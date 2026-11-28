@@ -55,7 +55,8 @@ export async function resetLedgerState(): Promise<void> {
       "sh_timeline", "sh_question", "sh_notify", "sh_offline_dispatch", "sh_note", "sh_note_log", "event_inbox", "worker_ack", "outbox",
       "sh_web_link", "sh_web_session", "sh_web_request", "sh_web_pairing", "sh_deploy", "device", "pairing", "sh_reap_pending", "sh_pr_consent",
       "sh_web_credential", "sh_web_webauthn_nonce", "sh_proposal", "sh_skill_offer", "sh_worker_usage", "sh_agent_cooldown",
-      "sh_inbound_source", "sh_skipped_event", "sh_pr_blind_review", "sh_outbound_webhook",
+      "sh_inbound_source", "sh_skipped_event", "sh_pr_blind_review", "sh_outbound_webhook", "sh_agent_profile", "sh_artifact",
+      "sh_committee_run",
       // sh_usage_day / sh_usage_cursor / sh_usage_event are NOT here: resetLlmStateForTests (called just
       // above) owns them, because pi's tables and the cursor must reset TOGETHER — dropping
       // both here would leave the cursor absent and swallow the next run's spend as a
@@ -431,9 +432,14 @@ export class FakeConnector {
   worktreeAudit = false;
   localProbes = false;
   gitPrDiff = false;
+  patchRelay = false;
+  qualityGates = false;
+  premergeVerify = false;
   approvedProbes: string[] = [];
   probeResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
   gitPrDiffResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
+  exportPatchResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
+  premergeVerifyResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
   /** Every directory_list request received so far. */
   readonly directoryRequests: Array<Record<string, unknown>> = [];
   /** Every worker_diff request received so far. */
@@ -448,6 +454,8 @@ export class FakeConnector {
   readonly worktreeCleanupRequests: Array<Record<string, unknown>> = [];
   readonly probeRequests: Array<Record<string, unknown>> = [];
   readonly gitPrDiffRequests: Array<Record<string, unknown>> = [];
+  readonly exportPatchRequests: Array<Record<string, unknown>> = [];
+  readonly premergeVerifyRequests: Array<Record<string, unknown>> = [];
   /** Every history_req the machine was asked (the full-session reads carry `format`/`since`). */
   readonly historyRequests: Array<Record<string, unknown>> = [];
   /** When set, the connector drops its connection after sending this many chunks. */
@@ -520,6 +528,9 @@ export class FakeConnector {
       ...(this.worktreeAudit ? { worktreeAudit: true } : {}),
       ...(this.localProbes ? { localProbes: true } : {}),
       ...(this.gitPrDiff ? { gitPrDiff: true } : {}),
+      ...(this.patchRelay ? { patchRelay: true } : {}),
+      ...(this.qualityGates ? { qualityGates: true } : {}),
+      ...(this.premergeVerify ? { premergeVerify: true } : {}),
     };
     return {
       bootId: this.bootId,
@@ -605,6 +616,20 @@ export class FakeConnector {
         this.gitPrDiffRequests.push(message);
         if (this.gitPrDiffResponder) {
           this.send({ t: "git_pr_diff_result", re: message.id, ...this.gitPrDiffResponder(message) });
+        }
+        continue;
+      }
+      if (message.t === "export_worker_patch") {
+        this.exportPatchRequests.push(message);
+        if (this.exportPatchResponder) {
+          this.send({ t: "export_worker_patch_result", re: message.id, ...this.exportPatchResponder(message) });
+        }
+        continue;
+      }
+      if (message.t === "premerge_verify") {
+        this.premergeVerifyRequests.push(message);
+        if (this.premergeVerifyResponder) {
+          this.send({ t: "premerge_verify_result", re: message.id, ...this.premergeVerifyResponder(message) });
         }
         continue;
       }

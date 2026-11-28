@@ -23,10 +23,14 @@ import { escapeMarkers } from "../wake-text.ts";
 import { LOW_TRUST_SOURCES, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
 import {
   titleOf,
+  type DispatchPlanInput,
+  type DispatchPlanOutcome,
   type InterruptWorkerInput,
   type InterruptWorkerOutcome,
   type SendToWorkerInput,
   type SendToWorkerOutcome,
+  type SpawnCommitteeInput,
+  type SpawnCommitteeOutcome,
   type StartWorkerInput,
   type StartWorkerOutcome,
 } from "../dispatch.ts";
@@ -52,6 +56,8 @@ export interface StewardExtensionContext {
   currentRun(): Promise<{ operationId: string; kind: string; provenance: string; routedThreadId: string | null } | null>;
   /** The deterministic dispatch service (ADR-0001 decision 6). */
   startWorker(input: StartWorkerInput): Promise<StartWorkerOutcome>;
+  spawnCommittee?(input: SpawnCommitteeInput): Promise<SpawnCommitteeOutcome>;
+  dispatchPlan?(input: DispatchPlanInput): Promise<DispatchPlanOutcome>;
   /** In-chat intervention (issue #9, connector-pi.md §6.1): send/interrupt land in the same
    *  deterministic service — the outcomes tell the model how the message will be delivered. */
   sendToWorker(input: SendToWorkerInput): Promise<SendToWorkerOutcome>;
@@ -183,9 +189,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   let actionAttemptedOperationId: string | undefined;
   let prWatchAttemptedOperationId: string | undefined;
   let prAlternativeAttemptedOperationId: string | undefined;
-  const prAlternatives = new Set(["start_worker", "send_to_worker", "interrupt_worker", "set_followup", "create_routine", "suggest_routine"]);
+  const prAlternatives = new Set(["start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "set_followup", "create_routine", "suggest_routine"]);
   const externalActionTools = new Set([
-    "start_worker", "send_to_worker", "interrupt_worker", "update_thread", "archive_thread", "answer_worker",
+    "start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "update_thread", "archive_thread", "answer_worker",
     "notes_propose", "notes_commit", "notes_confirm", "notes_pin", "notes_remove",
     "create_routine", "suggest_routine", "set_followup", "cancel_schedule", "pause_schedule",
     "create_pr_watch", "cancel_pr_watch",
@@ -286,8 +292,11 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           })),
           workers: workers.map((w) => ({
             workerId: w.workerId, state: w.state, agent: w.agent, mode: w.mode,
+            profileId: w.profileId ?? null, blueprintArtifactId: w.blueprintArtifactId ?? null,
+            gateStatus: w.gateStatus ?? "none", repairRound: w.repairRound ?? 0, recipe: w.recipe ?? null,
             branch: w.branch, parentWorker: w.parentWorker, contextPercent: w.contextPercent, lastOutcome: w.lastOutcome,
           })),
+          artifacts: ctx.ledger.artifacts.listByThread(thread.threadId),
           summaryUpdates: summaryStatus.updates,
           summaryRewriteDue: summaryStatus.rewriteDue,
           latestReport: report && { status: report.status, summary: report.summary, question: report.question, git: report.git },
@@ -494,13 +503,173 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     },
   });
 
+  const listProfiles = defineTool({
+    name: "list_profiles",
+    description: "查看当前配置的角色画像（architect/builder/verifier/advisor/general）及其适用场景 notes、默认模式与备选回退链。",
+    parameters: Type.Object({
+      seedDefaults: Type.Optional(Type.Boolean({ description: "若当前尚未配置任何画像，是否根据已接入机器自动初始化默认画像" })),
+    }),
+    replay: "safe",
+    execute: async (args) => {
+      const profiles = args.seedDefaults
+        ? ctx.ledger.profiles.seedDefaultsFromMachines()
+        : ctx.ledger.profiles.list();
+      return ok(JSON.stringify({ profiles }));
+    },
+  });
+
+  const spawnCommittee = defineTool({
+    name: "spawn_committee",
+    description:
+      "针对高风险架构选型或疑难隐蔽 Bug，在同一仓库并发启动 2–3 个异构只读引擎（双盲竞争性会诊），待所有成员全部完成后通过单一 committee_ready 事件一次性汇总唤醒。",
+    parameters: Type.Object({
+      topic: Type.String({ description: "会诊核心议题（≤80 字）" }),
+      prompt: Type.String({ description: "自包含的只读诊断/评审指令" }),
+      repoRef: Type.String({ description: "仓库名或 repoId" }),
+      threadId: Type.Optional(Type.String({ description: "挂靠到已有 Thread" })),
+      newTitle: Type.Optional(Type.String({ description: "新开 Thread 标题（≤24 字）" })),
+      routing: Type.Optional(
+        Type.Object({
+          confidence: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
+          reason: Type.String({ description: "为什么是它：引用 find_threads 的匹配或接续措辞" }),
+        }),
+      ),
+      profiles: Type.Optional(Type.Array(Type.String(), { minItems: 2, maxItems: 3, description: "可选：指定 2–3 个只读角色画像 ID" })),
+      provenanceRef: Type.Optional(Type.String({ description: "事件触发运行必填：user:<msgId>" })),
+      basis: Type.Union([
+        Type.Literal("user_explicit"),
+        Type.Literal("user_reply_to"),
+        Type.Literal("routine"),
+        Type.Literal("followup"),
+      ]),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      if (!ctx.spawnCommittee) return err("当前环境未启用 spawn_committee。");
+      const run = await ctx.currentRun();
+      const userAuthorized = run !== null && (run.kind === "user" || (run.kind === "verify" && run.provenance.startsWith("user:")));
+      let provenance = run?.provenance ?? "unknown";
+      if (run && !userAuthorized) {
+        if (!args.provenanceRef) return err("refused: 事件触发的运行必须提供 provenanceRef=user:<msgId>。");
+        if (!(await ctx.checkProvenanceRef(args.provenanceRef))) return err(`refused: provenanceRef ${args.provenanceRef} 不存在。`);
+        provenance = args.provenanceRef;
+      }
+      const out = await ctx.spawnCommittee({
+        topic: args.topic,
+        prompt: args.prompt,
+        repoRef: args.repoRef,
+        ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
+        ...(args.newTitle !== undefined ? { newTitle: titleOf(args.newTitle) } : {}),
+        ...(args.profiles !== undefined ? { profiles: args.profiles } : {}),
+        provenance,
+        cmdId: `tool:${api.taskId}`,
+        createdFromMsg: provenance.startsWith("user:") ? provenance.slice("user:".length) : null,
+      });
+      if (out.kind === "refused") return err(`refused: ${out.reason}`);
+      return ok(
+        `已在 Thread ${out.threadId} 发起并行只读会诊 ${out.committeeId}（成员：${out.members.map((m) => `${m.workerId}[${m.agent}@${m.machineName}]`).join("、")}），全部完成后将统一汇总汇报。`,
+      );
+    },
+  });
+
+  const dispatchPlan = defineTool({
+    name: "dispatch_plan",
+    description:
+      "一句话并发派发多智能体拓扑任务（Stage 4）：支持 split（2–4 路非重叠 inScope 并行拆单 + 自动临时集成树 premerge_verify 预合并）、pipeline（先只读 architect 出蓝图后自动扇出并发写分片）与 race（2–3 路独立候选赛马并由卡片择优）。",
+    parameters: Type.Object({
+      topology: Type.Union(
+        [Type.Literal("split"), Type.Literal("pipeline"), Type.Literal("race")],
+        { description: "并行拓扑：split=非重叠拆单+预合并；pipeline=蓝图先行+并发施工；race=竞争性赛马" },
+      ),
+      repoRef: Type.String({ description: "仓库名或 repoId" }),
+      threadId: Type.Optional(Type.String({ description: "挂靠到已有 Thread" })),
+      newTitle: Type.Optional(Type.String({ description: "新开 Thread 标题（≤24 字）" })),
+      routing: Type.Optional(
+        Type.Object({
+          confidence: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
+          reason: Type.String({ description: "为什么是它：引用 find_threads 的匹配或接续措辞" }),
+        }),
+      ),
+      goal: Type.Optional(Type.String({ description: "整体任务目标" })),
+      architectPrompt: Type.Optional(Type.String({ description: "pipeline 拓扑必填：前序只读蓝图阶段指令" })),
+      architectProfile: Type.Optional(Type.String({ description: "pipeline 可选：指定只读架构画像 ID" })),
+      legs: Type.Array(
+        Type.Object({
+          legId: Type.String({ description: "分片标识（如 api、ui、plan-a）" }),
+          prompt: Type.String({ description: "该分片自包含任务描述" }),
+          profile: Type.Optional(Type.String({ description: "可选角色画像 ID" })),
+          machineHint: Type.Optional(Type.String({ description: "可选指定机器名" })),
+          agent: Type.Optional(Type.String({ description: "可选指定 agent 种类" })),
+          recipe: Type.Optional(
+            Type.Union([Type.Literal("solo-fast"), Type.Literal("gated-standard"), Type.Literal("blueprint-first")]),
+          ),
+          contract: Type.Optional(
+            Type.Object({
+              inScope: Type.Optional(Type.Array(Type.String(), { maxItems: 32 })),
+              doNotEdit: Type.Optional(Type.Array(Type.String(), { maxItems: 32 })),
+              verifyCommands: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+              acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 6 })),
+              maxRepairRounds: Type.Optional(Type.Integer({ minimum: 0, maximum: 3 })),
+            }),
+          ),
+        }),
+        { minItems: 1, maxItems: 4, description: "并行施工或赛马分片列表" },
+      ),
+      verifyCommands: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "split/pipeline 预合并集成验证命令" })),
+      integrationMachineHint: Type.Optional(Type.String({ description: "指定执行 premerge_verify 的在线机器名" })),
+      keepBranchName: Type.Optional(Type.String({ description: "预合并通过后可选保存的集成分支名（如 otto/integrated/feat）" })),
+      provenanceRef: Type.Optional(Type.String({ description: "事件触发运行必填：user:<msgId>" })),
+      basis: Type.Union([
+        Type.Literal("user_explicit"),
+        Type.Literal("user_reply_to"),
+        Type.Literal("routine"),
+        Type.Literal("followup"),
+      ]),
+    }),
+    replay: "unsafe",
+    execute: async (args, api) => {
+      if (!ctx.dispatchPlan) return err("当前环境未启用 dispatch_plan。");
+      const run = await ctx.currentRun();
+      const userAuthorized = run !== null && (run.kind === "user" || (run.kind === "verify" && run.provenance.startsWith("user:")));
+      let provenance = run?.provenance ?? "unknown";
+      if (run && !userAuthorized) {
+        if (!args.provenanceRef) return err("refused: 事件触发的运行必须提供 provenanceRef=user:<msgId>。");
+        if (!(await ctx.checkProvenanceRef(args.provenanceRef))) return err(`refused: provenanceRef ${args.provenanceRef} 不存在。`);
+        provenance = args.provenanceRef;
+      }
+      const out = await ctx.dispatchPlan({
+        topology: args.topology,
+        repoRef: args.repoRef,
+        ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
+        ...(args.newTitle !== undefined ? { newTitle: titleOf(args.newTitle) } : {}),
+        ...(args.goal !== undefined ? { goal: args.goal } : {}),
+        ...(args.architectPrompt !== undefined ? { architectPrompt: args.architectPrompt } : {}),
+        ...(args.architectProfile !== undefined ? { architectProfile: args.architectProfile } : {}),
+        legs: args.legs,
+        ...(args.verifyCommands !== undefined ? { verifyCommands: args.verifyCommands } : {}),
+        ...(args.integrationMachineHint !== undefined ? { integrationMachineHint: args.integrationMachineHint } : {}),
+        ...(args.keepBranchName !== undefined ? { keepBranchName: args.keepBranchName } : {}),
+        provenance,
+        cmdId: `tool:${api.taskId}`,
+        createdFromMsg: provenance.startsWith("user:") ? provenance.slice("user:".length) : null,
+      });
+      if (out.kind === "refused") return err(`refused: ${out.reason}`);
+      if (out.topology === "pipeline" && out.status === "awaiting_architect") {
+        return ok(`已在 Thread ${out.threadId} 启动 Pipeline 架构蓝图阶段（worker=${out.architectWorkerId}，group=${out.groupId}），蓝图完成后将自动并发扇出下游施工分片并执行预合并试跑。`);
+      }
+      return ok(
+        `已在 Thread ${out.threadId} 启动 ${out.topology} 并行组 ${out.groupId}（分片：${out.legs.map((l) => `${l.legId}->${l.workerId}[${l.agent}@${l.machineName}]`).join("、")}）。`,
+      );
+    },
+  });
+
   const startWorker = defineTool({
     name: "start_worker",
     description:
       "派发一个编码任务到用户的机器。要么接续（threadId，来自 find_threads / get_thread），要么新开（newTitle + 可选 goal）。" +
       "只有显式路由的接续可免 routing：系统注已定归属（回复/按钮指向它），或本轮 find_threads 对它返回了 confidence=explicit；" +
       "其余接续必须带 routing: {confidence: 'high', reason}（政策硬性要求，把握不足改用 ask_user）。" +
-      "机器由确定性规则挑选；工具会让你知道结果（已派发 / 已用按钮问用户 / 需要你转问用户）。接续时系统会自动决定续用原会话（同 agent 同机器）或开新会话（换机器/换 agent/上下文过大/用户要全新视角时）并附交接简报——工具结果会说明，prompt 里写本棒任务本身即可。basis 是你派发的依据。" +
+      "机器由确定性规则挑选；若已配置角色画像（见态势简报或 list_profiles），可通过 profile 按任务轻重选路（如 architect 只读调研出蓝图、builder-fast 按蓝图施工），冷却或离线会自动沿 fallbackProfiles 回退。接续时系统会自动决定续用原会话或开新会话并附交接简报（及前序蓝图/跨机云端补丁）。basis 是你派发的依据。" +
       "mode 按任务性质选：纯研究/答疑/代码评审不改代码的用 readonly（在原仓库只读运行，无 worktree）；" +
       "会改代码的、或不确定的，用 write（默认，独享 worktree）。事件触发的运行里（⟦…⟧ 输入）必须另外给 " +
       "provenanceRef：一条真实存在的用户消息 id（user:<om_…>，来自时间线/汇报的 refs），" +
@@ -512,37 +681,50 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       newTitle: Type.Optional(Type.String({ description: "新 Thread 的标题（用户原话短语，≤24 字）" })),
       goal: Type.Optional(Type.String()),
       machineHint: Type.Optional(Type.String({ description: "用户点名的机器名（没点名就别填）" })),
-      /** §3.3 (issue #7): a non-explicit attach must state its confidence and reason; the
-       *  policy hook enforces high-or-ask. Omit when the run is already routed to this thread
-       *  (system note / card click) or find_threads just answered confidence=explicit for
-       *  it — those are the two explicit signals; everything else needs it. */
+      profile: Type.Optional(Type.String({ description: "角色画像 ID（如 architect、builder-fast、builder-deep、verifier），按画像 notes 选填" })),
+      blueprintArtifactId: Type.Optional(Type.String({ description: "显式注入到本次会话的云端蓝图 artifactId（如 art_01J…）" })),
+      recipe: Type.Optional(
+        Type.Union(
+          [
+            Type.Literal("solo-fast"),
+            Type.Literal("gated-standard"),
+            Type.Literal("blueprint-first"),
+          ],
+          {
+            description:
+              "任务编排配方：solo-fast=轻量直跑；gated-standard=完工进入温备并由异构只读 verifier 独立盲审自动返修；blueprint-first=蓝图施工+异构盲审",
+          },
+        ),
+      ),
+      contract: Type.Optional(
+        Type.Object(
+          {
+            inScope: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "允许修改的仓库相对路径前缀" })),
+            doNotEdit: Type.Optional(Type.Array(Type.String(), { maxItems: 32, description: "严禁修改的文件或目录前缀" })),
+            verifyCommands: Type.Optional(Type.Array(Type.String(), { maxItems: 8, description: "本地硬门禁验证命令（直接可执行文件+参数，不含管道/&&）" })),
+            acceptance: Type.Optional(Type.Array(Type.String(), { maxItems: 6, description: "盲审验收要点" })),
+            maxRepairRounds: Type.Optional(Type.Integer({ minimum: 0, maximum: 3, description: "最大自动温备返修轮数（默认 2，上限 3）" })),
+          },
+          { description: "任务范围与本地确定性验证契约（Stage 3 硬门禁）" },
+        ),
+      ),
       routing: Type.Optional(
         Type.Object({
           confidence: Type.Union([Type.Literal("high"), Type.Literal("medium"), Type.Literal("low")]),
           reason: Type.String({ description: "为什么是它：引用 find_threads 的匹配或接续措辞" }),
         }),
       ),
-      /** §11 (issue #16): the steward tells read-only and change-making tasks apart at
-       * dispatch; when unsure it must treat the task as "will make changes" → write. */
       mode: Type.Optional(
         Type.Union([Type.Literal("write"), Type.Literal("readonly")], {
           description: "readonly=只读运行（研究/答疑/评审，无 worktree）；write=会改代码（默认；拿不准就 write）",
         }),
       ),
-      /** §7.2 (review #4): in event/routine/follow-up runs the system input itself is not
-       * authorization — the model must point at the user message (later also routine/
-       * followup/watch id) that asked for this. */
       provenanceRef: Type.Optional(Type.String({ description: "授权来源：user:<msgId>（仅事件触发的运行里必填）" })),
-      /** Issue #8 (spec §5.3 case 2): the user asked for a fresh, unbiased look (「换个视角重新
-       *  评审」「不要受之前结论影响」) — always a new session with a handoff brief, never a
-       *  resume. Leave it out for ordinary continuations; the system resumes automatically. */
       freshReview: Type.Optional(
         Type.Boolean({ description: "用户明确要求全新视角/独立评审时 true；普通接续不要填（系统会自动续用原会话）" }),
       ),
-      /** Issue #17: the user names the agent (「用 Claude Code 跑」「用 Codex 跑」「用 OpenCode 跑」) —
-       *  hello.agents is the menu; the dispatcher refuses honestly when no machine has it installed. */
       agent: Type.Optional(
-        Type.String({ description: "agent 种类，如 claude-code、codex、opencode（机器上报过才行）；用户没点名就别填（默认 pi）" }),
+        Type.String({ description: "agent 种类，如 claude-code、codex、opencode（机器上报过才行）；已填 profile 或用户没点名就别填（默认 pi）" }),
       ),
       basis: Type.Union([
         Type.Literal("user_explicit"),
@@ -583,6 +765,10 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         ...(args.newTitle !== undefined ? { newTitle: titleOf(args.newTitle) } : {}),
         ...(args.goal !== undefined ? { goal: args.goal } : {}),
         ...(args.machineHint !== undefined ? { machineHint: args.machineHint } : {}),
+        ...(args.profile !== undefined ? { profile: args.profile } : {}),
+        ...(args.blueprintArtifactId !== undefined ? { blueprintArtifactId: args.blueprintArtifactId } : {}),
+        ...(args.recipe !== undefined ? { recipe: args.recipe } : {}),
+        ...(args.contract !== undefined ? { contract: args.contract } : {}),
         ...(args.mode !== undefined ? { mode: args.mode } : {}),
         ...(args.freshReview !== undefined ? { freshReview: args.freshReview } : {}),
         ...(args.agent !== undefined ? { agent: args.agent } : {}),
@@ -596,16 +782,21 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           `已用按钮卡片问用户（${outcome.machineName} 不在线：等它上线、换台机器，还是算了——命令先扣住，等用户点按钮）。本轮不要再派发或追问。`,
         );
       }
-      // Issue #8: the deterministic continuation — tell the model exactly what happened, so
-      // its reply to the user states it (resumed session / new session with brief) and it
-      // never claims a fresh session for a resume or vice versa.
       const cont = outcome.continuation;
+      const profileSuffix =
+        cont?.profileId
+          ? cont.fallbackFrom
+            ? `（原请求画像 ${cont.fallbackFrom} 已自动回退至 ${cont.profileId}）`
+            : `（画像 ${cont.profileId}）`
+          : "";
+      const bpSuffix = cont?.blueprintId ? `已注入云端蓝图 ${cont.blueprintId}。` : "";
+      const patchSuffix = cont?.patchRelayed ? "前序改动已通过云端轻量补丁跨机自动应用（无需先推分支）。" : "";
       const continuationNote =
         cont === undefined
           ? ""
           : cont.action === "resume"
-            ? "\n这是续用原会话（同 agent 同机器）：任务作为新输入进入原 session，未附交接简报。回复里据实说明。"
-            : `\n这是新会话接续${cont.parentWorker ? `：从 ${cont.parentWorker} 的分支${cont.base ? `（${cont.base}）` : ""}起跑，已自动附上交接简报（目标/现状/决定/遗留/git 指针），prompt 只需写本棒任务本身` : "（首棒，无前序分支）"}。` +
+            ? `\n这是续用原会话（同 agent 同机器）${profileSuffix}：任务作为新输入进入原 session，未附交接简报。回复里据实说明。`
+            : `\n这是新会话接续${profileSuffix}${cont.parentWorker ? `：从 ${cont.parentWorker}${cont.base ? ` 的分支（${cont.base}）` : ""}接力，已自动附上交接简报` : "（首棒，无前序分支）"}。${bpSuffix}${patchSuffix}` +
               (cont.crossMachine
                 ? "注意：接力分支在另一台机器上——需先 push/存量 fetch，否则 start 会在那台机器上失败（worktree_failed）；回复里提醒用户。"
                 : "");
@@ -1499,7 +1690,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           prWatchAttemptedOperationId = run.operationId;
         }
       }
-      if (call.name === "start_worker") {
+      if (call.name === "start_worker" || call.name === "spawn_committee" || call.name === "dispatch_plan") {
         if ((args.basis as string) === "inferred") {
           return { block: "Autonomy rule: 禁止凭推断派发。用 ask_user 与用户确认，或给出用户给过的依据。" };
         }
@@ -1664,7 +1855,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     name: "otto-steward",
     tools: [
       ...(webSearch ? [webSearch] : []),
-      situation, findThreads, getThread, updateThread, archiveThread, inspectWorkerCheckpoint, listRepoSkills, startWorker, sendToWorker, interruptWorker,
+      situation, findThreads, getThread, updateThread, archiveThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, sendToWorker, interruptWorker,
       notifyUser, askUser, answerWorker, noAction,
       createRoutine, suggestRoutine, setFollowup, listSchedules, cancelSchedule, pauseSchedule,
       createPrWatch, listPrWatches, cancelPrWatch,

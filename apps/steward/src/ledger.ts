@@ -13,14 +13,17 @@ import {
   MAX_IN_FLIGHT_SIBLINGS_PER_THREAD,
   MAX_PENDING_OWNER_PROPOSALS,
   MAX_PROPOSAL_DEPTH,
+  GateReceiptSchema,
   MAX_PROPOSALS_PER_WORKER,
   normalizeReportLabels,
+  normalizeSquadRecipe,
   PROPOSAL_CONFIRM_TTL_MS,
   ProposalEventSchema,
   REPO_SKILL_HELLO_MAX_ITEMS,
   RepoSkillBriefSchema,
   type AgentModelCatalog,
   type AgentModelObservation,
+  type GateReceipt,
   type ProposalKind,
   type ProposalRejectCode,
   type ProposalStatus,
@@ -28,11 +31,18 @@ import {
   type RepoSkillSummary,
   type RepoSkillTarget,
   type ReportLabel,
+  type SquadRecipe,
+  type WorkerContract,
+  type WorkerGateStatus,
 } from "@isaac2ingrid/protocol";
 import type { GitFacts, HelloMessage } from "@isaac2ingrid/protocol";
 import { createBudget } from "./budget.ts";
 import { createTelemetry, extractWorkerLiveTelemetry, updateWorkerTelemetryColumns } from "./telemetry.ts";
+import { createCommitteesAndAdvisor } from "./committee.ts";
 import { createNotes, type NoteRow } from "./notes.ts";
+import { createParallelGroups } from "./parallel-groups.ts";
+import { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
+import { createQualityGates, requiresQualityGateHold } from "./quality-gates.ts";
 import { createWorkspaceSearch } from "./search.ts";
 import { assembleBrief, type BriefDecision, type HandoffBrief } from "./handoff.ts";
 import { escapeMarkers, eventWakeText, externalActivityWakeText, queueReturnedWakeText } from "./wake-text.ts";
@@ -148,8 +158,16 @@ export interface WorkerRow {
   cmdId: string | null;
   /** The worker this one continues from (relay) or was proposed by (sibling). */
   parentWorker: string | null;
-  /** ADR-0022 Decision 6: `'relay'` main chain vs `'sibling'` read-only probe. */
-  workerRelation?: "relay" | "sibling";
+  profileId?: string | null;
+  blueprintArtifactId?: string | null;
+  gateStatus?: WorkerGateStatus;
+  repairRound?: number;
+  contract?: WorkerContract | null;
+  recipe?: SquadRecipe | null;
+  groupId?: string | null;
+  legRole?: string | null;
+  /** `'relay'` main chain, `'sibling'` read-only probe, or `'parallel_leg'` fan-out leg. */
+  workerRelation?: "relay" | "sibling" | "parallel_leg";
   /** ADR-0022 Decision 6: `0` for main-chain workers, `1` for spawned sibling probes. */
   proposalDepth?: number;
   lastOutcome: string | null;
@@ -180,6 +198,7 @@ export interface ReportRow {
   next: string | null;
   git: GitFacts | null;
   answer: string | null;
+  gateReceipt?: GateReceipt | null;
 }
 
 /** Git facts merged into the report event by the connector (connector-pi.md §7.2).
@@ -222,6 +241,7 @@ export interface MachineRow {
   lastSeen: number | null;
   agents: string[];
   agentCapabilities?: Record<string, Record<string, boolean>>;
+  agentAuthStatus?: Record<string, string>;
   modelCatalogs?: Record<string, AgentModelCatalog>;
   approvedProbes?: string[];
   maxWorkers: number;
@@ -633,7 +653,15 @@ export interface NewWorkerInput {
   modelSource?: 'agent-default' | 'task-default' | 'override';
   /** Relay (issue #8) or sibling parent (ADR-0022). */
   parentWorker?: string;
-  workerRelation?: "relay" | "sibling";
+  profileId?: string | null;
+  blueprintArtifactId?: string | null;
+  gateStatus?: WorkerGateStatus;
+  repairRound?: number;
+  contract?: WorkerContract | null;
+  recipe?: SquadRecipe | null;
+  groupId?: string | null;
+  legRole?: string | null;
+  workerRelation?: "relay" | "sibling" | "parallel_leg";
   proposalDepth?: number;
   /** Whether the connector will create an isolated git worktree (`write` or `readonly` with `base`). */
   hasWorktree?: boolean;
@@ -675,6 +703,7 @@ const viewMachine = (r: Record<string, unknown>): MachineRow => ({
   lastSeen: (r.lastSeen as number | null) ?? null,
   agents: jsonOrNull<string[]>(r.agents as string | null) ?? [],
   agentCapabilities: jsonOrNull<Record<string, Record<string, boolean>>>(r.agentCapabilities as string | null) ?? {},
+  agentAuthStatus: jsonOrNull<Record<string, string>>(r.agentAuthStatus as string | null) ?? {},
   modelCatalogs: jsonOrNull<Record<string, AgentModelCatalog>>(r.modelCatalogs as string | null) ?? {},
   approvedProbes: jsonOrNull<string[]>(r.approvedProbes as string | null) ?? [],
   maxWorkers: (r.maxWorkers as number | null) ?? 1,
@@ -710,7 +739,28 @@ const viewWorker = (r: Record<string, unknown>): WorkerRow => ({
   branch: (r.branch as string | null) ?? null,
   cmdId: (r.cmdId as string | null) ?? null,
   parentWorker: (r.parentWorker as string | null) ?? null,
-  workerRelation: r.workerRelation === "sibling" ? "sibling" : "relay",
+  profileId: (r.profileId as string | null) ?? null,
+  blueprintArtifactId: (r.blueprintArtifactId as string | null) ?? null,
+  gateStatus: (
+    r.gateStatus === "checking_local" ||
+    r.gateStatus === "pending_review" ||
+    r.gateStatus === "repairing" ||
+    r.gateStatus === "passed" ||
+    r.gateStatus === "escalated"
+      ? r.gateStatus
+      : "none"
+  ) as WorkerGateStatus,
+  repairRound: typeof r.repairRound === "number" ? r.repairRound : 0,
+  contract: jsonOrNull<WorkerContract>(r.contractJson as string | null),
+  recipe: normalizeSquadRecipe(r.recipe as string | null) ?? null,
+  groupId: (r.groupId as string | null) ?? null,
+  legRole: (r.legRole as string | null) ?? null,
+  workerRelation:
+    r.workerRelation === "sibling"
+      ? "sibling"
+      : r.workerRelation === "parallel_leg"
+        ? "parallel_leg"
+        : "relay",
   proposalDepth: typeof r.proposalDepth === "number" ? r.proposalDepth : 0,
   lastOutcome: (r.lastOutcome as string | null) ?? null,
   lastEventAt: (r.lastEventAt as number | null) ?? null,
@@ -762,6 +812,7 @@ const viewReport = (r: Record<string, unknown>): ReportRow => ({
   next: (r.next as string | null) ?? null,
   git: jsonOrNull<GitFacts>(r.git as string | null),
   answer: (r.answer as string | null) ?? null,
+  gateReceipt: jsonOrNull<GateReceipt>(r.gateReceiptJson as string | null),
 });
 
 const viewQuestion = (r: Record<string, unknown>): QuestionRow => ({
@@ -991,12 +1042,16 @@ export function createLedger(deps: LedgerDeps) {
         ),
       );
       const approvedProbesJson = JSON.stringify(hello.approvedProbes ?? []);
+      const agentAuthStatusJson = JSON.stringify(
+        Object.fromEntries(hello.agents.filter((a) => a.authStatus).map((a) => [a.kind, a.authStatus!])),
+      );
       sql`
-        INSERT INTO sh_machine (deviceId, name, online, lastSeen, agents, agentCapabilities, maxWorkers, bootId, modelCatalogs, approvedProbes)
-        VALUES (${hello.deviceId}, ${hello.machine.name}, 1, ${ts}, ${JSON.stringify(hello.agents.map((a) => a.kind))}, ${agentCapabilities}, ${hello.limits.maxWorkers}, ${hello.bootId}, ${JSON.stringify(Object.fromEntries(hello.agents.filter(a => a.modelCatalog).map(a => [a.kind, a.modelCatalog])))}, ${approvedProbesJson})
+        INSERT INTO sh_machine (deviceId, name, online, lastSeen, agents, agentCapabilities, agentAuthStatus, maxWorkers, bootId, modelCatalogs, approvedProbes)
+        VALUES (${hello.deviceId}, ${hello.machine.name}, 1, ${ts}, ${JSON.stringify(hello.agents.map((a) => a.kind))}, ${agentCapabilities}, ${agentAuthStatusJson}, ${hello.limits.maxWorkers}, ${hello.bootId}, ${JSON.stringify(Object.fromEntries(hello.agents.filter(a => a.modelCatalog).map(a => [a.kind, a.modelCatalog])))}, ${approvedProbesJson})
         ON CONFLICT (deviceId) DO UPDATE SET
           name = excluded.name, online = 1, lastSeen = excluded.lastSeen,
           agents = excluded.agents, agentCapabilities = excluded.agentCapabilities,
+          agentAuthStatus = excluded.agentAuthStatus,
           maxWorkers = excluded.maxWorkers, bootId = excluded.bootId, modelCatalogs = excluded.modelCatalogs,
           approvedProbes = excluded.approvedProbes
       `;
@@ -1437,17 +1492,91 @@ export function createLedger(deps: LedgerDeps) {
       sql`
         INSERT INTO sh_worker (
           workerId, threadId, deviceId, repoId, agent, mode, state, worktreeStatus, cmdId, parentWorker,
+          profileId, blueprintArtifactId, gateStatus, repairRound, contractJson, recipe,
+          groupId, legRole,
           workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource
         )
         VALUES (
           ${input.workerId}, ${input.threadId}, ${input.deviceId}, ${input.repoId ?? null},
           ${input.agent}, ${input.mode}, 'starting', ${initialWorktreeStatus}, ${input.cmdId ?? null}, ${input.parentWorker ?? null},
+          ${input.profileId ?? null}, ${input.blueprintArtifactId ?? null},
+          ${input.gateStatus ?? 'none'}, ${input.repairRound ?? 0},
+          ${input.contract ? JSON.stringify(input.contract) : null}, ${input.recipe ?? null},
+          ${input.groupId ?? null}, ${input.legRole ?? null},
           ${workerRelation}, ${proposalDepth}, ${ts}, ${ts}, ${input.requestedModel ?? null}, ${input.modelSource ?? 'agent-default'}
         )
       `;
       // A fresh run of this id: any deferred reap-reconcile verdict is void.
       sql`DELETE FROM sh_reap_pending WHERE workerId = ${input.workerId}`;
       return workers.get(input.workerId)!;
+    },
+    setGateState(
+      workerId: string,
+      patch: {
+        gateStatus?: WorkerGateStatus;
+        repairRound?: number;
+        contract?: WorkerContract | null;
+        recipe?: SquadRecipe | null;
+      },
+    ): WorkerRow | null {
+      const existing = workers.get(workerId);
+      if (!existing) return null;
+      const nextGate = patch.gateStatus ?? existing.gateStatus ?? "none";
+      const nextRound = patch.repairRound ?? existing.repairRound ?? 0;
+      const nextContract = patch.contract !== undefined ? patch.contract : (existing.contract ?? null);
+      const nextRecipe = patch.recipe !== undefined ? patch.recipe : (existing.recipe ?? null);
+      sql`
+        UPDATE sh_worker
+        SET gateStatus = ${nextGate},
+            repairRound = ${nextRound},
+            contractJson = ${nextContract ? JSON.stringify(nextContract) : null},
+            recipe = ${nextRecipe},
+            updatedAt = ${now()}
+        WHERE workerId = ${workerId}
+      `;
+      recomputeThreadState(existing.threadId);
+      return workers.get(workerId);
+    },
+    releaseGatedDoneReport(workerId: string): boolean {
+      const worker = workers.get(workerId);
+      if (!worker) return false;
+      const latest = reports.latestForWorker(workerId);
+      sql`
+        UPDATE sh_worker
+        SET gateStatus = 'passed', updatedAt = ${now()}
+        WHERE workerId = ${workerId}
+      `;
+      if (latest && latest.status === "done" && (worker.workerRelation ?? "relay") === "relay") {
+        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        notifications.queue(`report:${workerId}:${latest.seq}`, "done_report", worker.threadId, workerId);
+        const currentThreadRow = threads.get(worker.threadId);
+        wakes.queue(
+          "event",
+          `report:${workerId}:${latest.seq}`,
+          eventWakeText({
+            thread: currentThreadRow,
+            worker: workers.get(workerId)!,
+            machine: machines.get(worker.deviceId),
+            report: {
+              status: "done",
+              summary: latest.summary,
+              changes: latest.changes,
+              decisions: latest.decisions,
+              leftovers: latest.leftovers,
+              labels: latest.labels ?? null,
+              tests: latest.tests,
+              question: latest.question,
+              answer: latest.answer,
+              git: latest.git,
+            },
+            notified: true,
+            ...(threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
+          }),
+          { priority: "normal", autoHops: (currentThreadRow?.autoHops ?? 0) + 1 },
+        );
+      }
+      recomputeThreadState(worker.threadId);
+      return true;
     },
     hasSurvivingBranch,
     setWorktreeStatus(workerId: string, status: WorktreeStatus): boolean {
@@ -2591,6 +2720,7 @@ export function createLedger(deps: LedgerDeps) {
           id LIKE 'offer:%' OR id LIKE 'offline:%' OR id LIKE 'switch:%' OR id LIKE 'noteask:%'
           OR id LIKE 'noteconfirm:%' OR id LIKE 'skilloffer:%'
           OR id LIKE 'proposalapproval:%' OR id LIKE 'prwatchapproval:%'
+          OR id LIKE 'gate:%' OR id LIKE 'race:%'
           OR (id LIKE 'notify:report:%' AND payload LIKE '%pr_approve%')
           OR questionId IS NOT NULL OR payload LIKE '%"action":"ask:%' OR payload LIKE '%"action":"asknew:%'
         )
@@ -3111,10 +3241,21 @@ export function createLedger(deps: LedgerDeps) {
    * (protocol §4.3: persistence and processing are decoupled; a crash between the events_ack
    * and this call leaves the rows pending, and the next wake drains them again).
    */
-  function applyPendingEvents(): { applied: number; completedRelayWorkers: string[] } {
+  function applyPendingEvents(): {
+    applied: number;
+    completedRelayWorkers: string[];
+    completedAdvisorWorkers: string[];
+    completedGatedBuilders: Array<{ workerId: string; seq: number }>;
+    completedGateVerifiers: string[];
+    settledParallelGroupWorkers: string[];
+  } {
     return tx(() => {
       let applied = 0;
       const completedRelaySet = new Set<string>();
+      const completedAdvisorSet = new Set<string>();
+      const completedGatedMap = new Map<string, number>();
+      const completedVerifierSet = new Set<string>();
+      const settledGroupSet = new Set<string>();
       const tracked = sql<{ workerId: string; processedUpTo: number }>`
         SELECT workerId, processedUpTo FROM worker_ack
       `;
@@ -3122,13 +3263,32 @@ export function createLedger(deps: LedgerDeps) {
         for (;;) {
           const next = nextInboxRow(workerId);
           if (!next) break; // gap or fully drained: stop in order (resync fills gaps later)
-          if (applyEvent(JSON.parse(next.payload) as Record<string, unknown>) === "relay_done") {
+          const parsedPayload = JSON.parse(next.payload) as Record<string, unknown>;
+          const evType = String(parsedPayload.type ?? "");
+          const tag = applyEvent(parsedPayload);
+          if (tag === "relay_done") {
             completedRelaySet.add(workerId);
+          } else if (tag === "advisor_done") {
+            completedAdvisorSet.add(workerId);
+          } else if (tag === "gate_verifier_settled") {
+            completedVerifierSet.add(workerId);
+          } else if (tag && typeof tag === "object" && tag.kind === "gated_builder_done") {
+            completedGatedMap.set(workerId, tag.seq);
+          }
+          if ((evType === "settled" || evType === "broken") && parallelGroups.findActiveByWorker(workerId)) {
+            settledGroupSet.add(workerId);
           }
           applied += 1;
         }
       }
-      return { applied, completedRelayWorkers: [...completedRelaySet] };
+      return {
+        applied,
+        completedRelayWorkers: [...completedRelaySet],
+        completedAdvisorWorkers: [...completedAdvisorSet],
+        completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),
+        completedGateVerifiers: [...completedVerifierSet],
+        settledParallelGroupWorkers: [...settledGroupSet],
+      };
     });
   }
 
@@ -3143,7 +3303,9 @@ export function createLedger(deps: LedgerDeps) {
   }
 
   /** One event, already committed to the inbox. Deterministic; no LLM anywhere in here. */
-  function applyEvent(event: Record<string, unknown>): "relay_done" | void {
+  function applyEvent(
+    event: Record<string, unknown>,
+  ): "relay_done" | "advisor_done" | "gate_verifier_settled" | { kind: "gated_builder_done"; seq: number } | void {
     const workerId = String(event.workerId ?? "");
     const seq = Number(event.seq ?? 0);
     const type = String(event.type ?? "");
@@ -3247,6 +3409,7 @@ export function createLedger(deps: LedgerDeps) {
           timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
         }
         const isSibling = worker.workerRelation === "sibling";
+        const isParallelLeg = worker.workerRelation === "parallel_leg";
         const status = (event.status === "blocked" || event.status === "needs_decision" ? event.status : "done") as ReportRow["status"];
         const normalizedLabels = normalizeReportLabels(event.labels);
         if (normalizedLabels.dropped.length > 0) {
@@ -3256,8 +3419,10 @@ export function createLedger(deps: LedgerDeps) {
           `;
         }
         const storedLabels = normalizedLabels.labels;
+        const parsedGateReceipt = event.gateReceipt ? GateReceiptSchema.safeParse(event.gateReceipt) : null;
+        const gateReceipt = parsedGateReceipt?.success ? parsedGateReceipt.data : null;
         sql`
-          INSERT OR IGNORE INTO sh_report (workerId, seq, threadId, status, summary, changes, decisions, leftovers, labels, tests, question, next, git, answer, receivedAt)
+          INSERT OR IGNORE INTO sh_report (workerId, seq, threadId, status, summary, changes, decisions, leftovers, labels, tests, question, next, git, answer, gateReceiptJson, receivedAt)
           VALUES (${workerId}, ${seq}, ${worker.threadId}, ${status}, ${str(event.summary) ?? ""},
                   ${event.changes ? JSON.stringify(event.changes) : null},
                   ${event.decisions ? JSON.stringify(event.decisions) : null},
@@ -3265,13 +3430,23 @@ export function createLedger(deps: LedgerDeps) {
                   ${storedLabels !== undefined ? JSON.stringify(storedLabels) : null},
                   ${event.tests ? JSON.stringify(event.tests) : null},
                   ${str(event.question)}, ${str(event.next)},
-                  ${event.git ? JSON.stringify(event.git) : null}, ${str(event.answer)}, ${now()})
+                  ${event.git ? JSON.stringify(event.git) : null}, ${str(event.answer)},
+                  ${gateReceipt ? JSON.stringify(gateReceipt) : null}, ${now()})
         `;
         sql`
           UPDATE sh_worker SET lastOutcome = ${`reported:${status}`}, lastEventAt = ${ts}, updatedAt = ${now()}
           WHERE workerId = ${workerId}
         `;
-        if (!isSibling || status !== "done") {
+        const gateReviewRow = qualityGates.getByVerifier(workerId);
+        const freshWorker = workers.get(workerId)!;
+        const holdForGate =
+          status === "done" &&
+          !isSibling &&
+          gateReviewRow === null &&
+          requiresQualityGateHold(freshWorker, gateReceipt);
+        if (!isSibling && !holdForGate) {
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        } else if (isSibling && status !== "done" && gateReviewRow === null) {
           sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
         }
         const labelSuffix = storedLabels && storedLabels.length > 0 ? `\n标签：${storedLabels.join(", ")}` : "";
@@ -3284,53 +3459,111 @@ export function createLedger(deps: LedgerDeps) {
             seq,
             ...(isSibling ? { workerRelation: "sibling" } : {}),
             ...(storedLabels && storedLabels.length > 0 ? { labels: storedLabels } : {}),
+            ...(gateReceipt ? { gatePassed: gateReceipt.passed } : {}),
           },
         );
         let relayDone = false;
         if (status === "done") {
-          // ADR-0022 Decision 8: `sibling` done reports feed Steward synthesis via `event`
-          // wake without spamming a standalone owner done card.
-          if (!isSibling) {
+          const capturedBp = profilesAndArtifacts.artifacts.captureBlueprintFromReport({
+            worker: freshWorker,
+            status,
+            summary: str(event.summary) ?? "",
+            answer: str(event.answer),
+            decisions: Array.isArray(event.decisions) ? (event.decisions as string[]) : null,
+            changes: Array.isArray(event.changes) ? (event.changes as string[]) : null,
+            git: (event.git as { commit?: string } | null) ?? null,
+          });
+          if (capturedBp) {
+            timeline.add(
+              worker.threadId,
+              "note",
+              `已归档云端蓝图 ${capturedBp.artifactId}（${capturedBp.byteLength}B）`,
+              { workerId, artifactId: capturedBp.artifactId },
+            );
+          }
+          if (holdForGate) {
+            sql`
+              UPDATE sh_worker SET gateStatus = 'pending_review', updatedAt = ${now()}
+              WHERE workerId = ${workerId}
+            `;
+            timeline.add(
+              worker.threadId,
+              "note",
+              `汇报已进入质量门禁待审状态（pending_review），保留温备会话等待独立裁决`,
+              { workerId, seq, gateReceiptPassed: gateReceipt?.passed ?? null },
+            );
+            sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+            recomputeThreadState(worker.threadId);
+            return { kind: "gated_builder_done", seq };
+          }
+          // ADR-0022 Decision 8 & Stage 4: `sibling` probes and `parallel_leg` workers
+          // converge through their barriers rather than spamming standalone done cards.
+          if (!isSibling && !isParallelLeg) {
+            if (freshWorker.gateStatus !== "none") {
+              sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+            }
             notifications.queue(`report:${workerId}:${seq}`, "done_report", worker.threadId, workerId);
             relayDone = true;
+          } else if (isParallelLeg && freshWorker.gateStatus !== "none") {
+            sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;
           }
         } else {
-          questions.insert({
-            qid: `q_${workerId}_${seq}`, threadId: worker.threadId, workerId,
-            text: str(event.question) ?? str(event.summary) ?? '', kind: 'report',
-            fallbackDueAt: now() + QUESTION_WINDOW_MS,
-          });
+          if (freshWorker.gateStatus === "pending_review" || freshWorker.gateStatus === "repairing") {
+            sql`UPDATE sh_worker SET gateStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          }
+          if (gateReviewRow === null) {
+            questions.insert({
+              qid: `q_${workerId}_${seq}`, threadId: worker.threadId, workerId,
+              text: str(event.question) ?? str(event.summary) ?? '', kind: 'report',
+              fallbackDueAt: now() + QUESTION_WINDOW_MS,
+            });
+          }
         }
-        // §5.3: report events wake the steward for bookkeeping (summary, notes). The
-        // deterministic card above still goes out on its own — the LLM is not on its path.
-        const currentThreadRow = threads.get(worker.threadId);
-        const nextReportAutoHops = (currentThreadRow?.autoHops ?? 0) + 1;
-        wakes.queue(
-          "event",
-          `report:${workerId}:${seq}`,
-          eventWakeText({
-            thread: currentThreadRow,
-            worker: workers.get(workerId)!,
-            machine: machines.get(worker.deviceId),
-            report: {
-              status,
-              summary: str(event.summary) ?? "",
-              changes: Array.isArray(event.changes) ? (event.changes as string[]) : null,
-              decisions: Array.isArray(event.decisions) ? (event.decisions as string[]) : null,
-              leftovers: Array.isArray(event.leftovers) ? (event.leftovers as string[]) : null,
-              labels: storedLabels ?? null,
-              tests: (event.tests as ReportRow["tests"]) ?? null,
-              question: str(event.question),
-              answer: str(event.answer),
-              git: (event.git as ReportRow["git"]) ?? null,
-            },
-            notified: status === "done" && !isSibling,
-            // issue #8: the anti-drift rewrite prompt rides the done-bookkeeping wake.
-            ...(status === "done" && !isSibling && threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
-            ...(status !== "done" ? { questionId: `q_${workerId}_${seq}` } : {}),
-          }),
-          { priority: status === "done" ? "normal" : "high", autoHops: nextReportAutoHops },
-        );
+        const advisorMeta = status === "done" ? committeesAndAdvisor.advisorProposalForSpawnedWorker(workerId) : null;
+        const inActiveCommittee = committeesAndAdvisor.committees.activeForWorker(workerId) !== null;
+        const inActiveParallelGroup = parallelGroups.findActiveByWorker(workerId) !== null;
+        if (
+          !advisorMeta &&
+          !gateReviewRow &&
+          !(status === "done" && inActiveCommittee) &&
+          !(status === "done" && inActiveParallelGroup)
+        ) {
+          // §5.3: report events wake the steward for bookkeeping (summary, notes). Committee
+          // members suppress individual wakes until the barrier settles; advisor consults and
+          // gate verifiers are adjudicated deterministically.
+          const currentThreadRow = threads.get(worker.threadId);
+          const nextReportAutoHops = (currentThreadRow?.autoHops ?? 0) + 1;
+          wakes.queue(
+            "event",
+            `report:${workerId}:${seq}`,
+            eventWakeText({
+              thread: currentThreadRow,
+              worker: workers.get(workerId)!,
+              machine: machines.get(worker.deviceId),
+              report: {
+                status,
+                summary: str(event.summary) ?? "",
+                changes: Array.isArray(event.changes) ? (event.changes as string[]) : null,
+                decisions: Array.isArray(event.decisions) ? (event.decisions as string[]) : null,
+                leftovers: Array.isArray(event.leftovers) ? (event.leftovers as string[]) : null,
+                labels: storedLabels ?? null,
+                tests: (event.tests as ReportRow["tests"]) ?? null,
+                question: str(event.question),
+                answer: str(event.answer),
+                git: (event.git as ReportRow["git"]) ?? null,
+              },
+              notified: status === "done" && !isSibling,
+              ...(status === "done" && !isSibling && threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
+              ...(status !== "done" ? { questionId: `q_${workerId}_${seq}` } : {}),
+            }),
+            { priority: status === "done" ? "normal" : "high", autoHops: nextReportAutoHops },
+          );
+        }
+        if (advisorMeta) {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "advisor_done";
+        }
         if (relayDone) {
           sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
           recomputeThreadState(worker.threadId);
@@ -3475,15 +3708,47 @@ export function createLedger(deps: LedgerDeps) {
           outcome,
           event,
         });
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        if (readyCommittee) {
+          const cmtThread = threads.get(readyCommittee.threadId);
+          wakes.queue(
+            "event",
+            `committee:${readyCommittee.committeeId}`,
+            readyCommittee.wakeText,
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+          );
+          timeline.add(
+            readyCommittee.threadId,
+            "note",
+            `会诊委员会 ${readyCommittee.committeeId} 全部成员已完结，已汇总结果唤醒 Steward`,
+            { committeeId: readyCommittee.committeeId },
+          );
+        }
+        if (qualityGates.getByVerifier(workerId)?.status === "running") {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "gate_verifier_settled";
+        }
         break;
       }
       case "broken": {
-        // The connector currently surfaces a broken worker through settled error events
-        // (breakWorker emits error-class settles) and the hello/reap reconcile paths — this
-        // explicit protocol event is the defensive shape for a future producer. Review note
-        // (a): kept deliberately; the rules table's `broken` row is wired either way.
         sql`UPDATE sh_worker SET state = 'broken', lastOutcome = 'broken', lastEventAt = ${ts}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        if (qualityGates.getByVerifier(workerId)?.status === "running") {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "gate_verifier_settled";
+        }
         recordBrokenQuestion(worker, `q_${workerId}_${seq}`, str(event.reason) ?? '自动恢复未成功，需要你决定下一步。');
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        if (readyCommittee) {
+          const cmtThread = threads.get(readyCommittee.threadId);
+          wakes.queue(
+            "event",
+            `committee:${readyCommittee.committeeId}`,
+            readyCommittee.wakeText,
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+          );
+        }
         break;
       }
       case "lost":
@@ -3615,6 +3880,18 @@ export function createLedger(deps: LedgerDeps) {
         const dedupeKey = `${workerId}:${p.proposalKey}`;
         if (proposals.byDedupeKey(dedupeKey) !== null) {
           // Replay or duplicate proposalKey from the same worker: idempotent no-op.
+          break;
+        }
+        if (p.kind === "advisor_consult") {
+          committeesAndAdvisor.adjudicateAdvisorConsult({
+            workerId,
+            seq,
+            proposalKey: p.proposalKey,
+            dedupeKey,
+            question: p.question,
+            triedAndRuledOut: p.triedAndRuledOut,
+            relevantFiles: p.relevantFiles,
+          });
           break;
         }
         const safePrompt = escapeMarkers(p.prompt);
@@ -3893,7 +4170,16 @@ export function createLedger(deps: LedgerDeps) {
     sql`
       UPDATE sh_thread SET state = CASE
         WHEN EXISTS (
-          SELECT 1 FROM sh_worker w WHERE w.threadId = sh_thread.threadId AND w.state IN ('queued', 'starting', 'running', 'recovering')
+          SELECT 1 FROM sh_worker w
+          WHERE w.threadId = sh_thread.threadId
+            AND (
+              w.state IN ('queued', 'starting', 'running', 'recovering')
+              OR w.gateStatus IN ('checking_local', 'pending_review', 'repairing')
+            )
+        ) OR EXISTS (
+          SELECT 1 FROM sh_parallel_group pg
+          WHERE pg.threadId = sh_thread.threadId
+            AND pg.status IN ('awaiting_architect', 'running', 'premerging')
         ) THEN 'running'
         WHEN EXISTS (
           SELECT 1 FROM sh_question q WHERE q.threadId = sh_thread.threadId AND q.status = 'open'
@@ -4025,6 +4311,7 @@ export function createLedger(deps: LedgerDeps) {
               instruction: r.instruction,
             })),
           },
+          artifacts: profilesAndArtifacts.artifacts.listByThread(thread.threadId),
           timeline: timeline.recent(thread.threadId, WORKSPACE_TIMELINE),
         })),
         machines: machines.list().map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
@@ -4576,10 +4863,46 @@ export function createLedger(deps: LedgerDeps) {
     },
   };
 
+  const profilesAndArtifacts = createProfilesAndArtifacts({
+    sql,
+    tx,
+    now,
+    machines,
+    repos,
+    cooldowns,
+  });
+
+  const committeesAndAdvisor = createCommitteesAndAdvisor({
+    sql,
+    now,
+    machines,
+    repos,
+    cooldowns,
+    profiles: profilesAndArtifacts.profiles,
+    workers,
+    threads,
+    timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs ?? null),
+  });
+
+  const qualityGates = createQualityGates({ sql, now });
+  const baseParallelGroups = createParallelGroups({ sql, now });
+  const parallelGroups = {
+    ...baseParallelGroups,
+    setLegWorkerIds(groupId: string, legWorkerIds: string[]): void {
+      sql`UPDATE sh_parallel_group SET legWorkerIdsJson = ${JSON.stringify(legWorkerIds)} WHERE groupId = ${groupId}`;
+    },
+  };
+
   return {
     machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound,
     runs, ownerInputs, webRequests, wakes, notes, budget, telemetry, routines, followups, offers, skillOffers, handoff, proposals, cooldowns, inboundSources, skippedEvents, views, applyPendingEvents, recomputeThreadState, debug,
     prConsent, search,
+    profiles: profilesAndArtifacts.profiles,
+    artifacts: profilesAndArtifacts.artifacts,
+    committees: committeesAndAdvisor.committees,
+    advisorProposalForSpawnedWorker: committeesAndAdvisor.advisorProposalForSpawnedWorker,
+    qualityGates,
+    parallelGroups,
   };
 }
 

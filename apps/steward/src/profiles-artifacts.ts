@@ -1,0 +1,680 @@
+// Stage 1 (Migration 054): Agent Role Profiles (`sh_agent_profile`) & Cloud Artifacts (`sh_artifact`).
+//
+// - `profiles`: Natural-language `notes`-guided role profiles (`architect`, `builder`,
+//   `verifier`, `advisor`, `general`), hard `readonly` lock for review/research roles,
+//   automatic `fallbackProfiles` walk on quota cooldown / offline / unauthenticated CLI, and
+//   idempotent default profile seeding from paired machines.
+// - `artifacts`: Bounded cloud storage for `blueprint` (<= 64 KB) and cross-machine `patch`
+//   (<= 256 KB Unified Diff + `baseSha` + SHA-256), automatic blueprint capture from completed
+//   readonly architect/research reports, and 14-day archived patch pruning.
+import { createHash } from "node:crypto";
+import {
+  acceptsAgentModel,
+  agentModelCatalogFor,
+  AgentProfileSchema,
+  ARTIFACT_BLUEPRINT_MAX_BYTES,
+  ARTIFACT_PATCH_MAX_BYTES,
+  READONLY_LOCKED_ROLE_KINDS,
+  ulid,
+  type AgentModelCatalog,
+  type AgentProfile,
+  type AgentProfileRoleKind,
+  type ArtifactFileSummary,
+  type ArtifactKind,
+  type ArtifactRecord,
+  type ReasoningEffort,
+} from "@isaac2ingrid/protocol";
+import type { SqlExecutor } from "./schema.ts";
+
+export interface ProfileMachineView {
+  deviceId: string;
+  name: string;
+  online: boolean;
+  agents: string[];
+  agentAuthStatus?: Record<string, string>;
+  modelCatalogs?: Record<string, AgentModelCatalog>;
+  maxWorkers: number;
+}
+
+export interface ProfileRepoView {
+  repoId: string;
+  deviceId: string;
+  repoName?: string;
+}
+
+export interface FallbackHop {
+  fromProfileId: string;
+  toProfileId: string;
+  reason: string;
+}
+
+export type ProfileResolution =
+  | {
+      ok: true;
+      requestedProfileId: string;
+      profile: AgentProfile;
+      deviceId: string;
+      machineName: string;
+      repoId: string;
+      online: boolean;
+      agent: string;
+      model: string | null;
+      reasoningEffort: ReasoningEffort | null;
+      mode: "write" | "readonly";
+      readonlyLocked: boolean;
+      fallbackTrail: FallbackHop[];
+    }
+  | {
+      ok: false;
+      reason: string;
+    };
+
+export interface StoredArtifact extends ArtifactRecord {
+  content: string;
+}
+
+export interface StoreArtifactInput {
+  artifactId?: string;
+  threadId: string;
+  workerId?: string | null;
+  kind: ArtifactKind;
+  baseSha?: string | null;
+  headSha?: string | null;
+  summary: string;
+  files?: ArtifactFileSummary[];
+  content: string;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).byteLength;
+}
+
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function truncateUtf8ToBytes(text: string, maxBytes: number, suffix = "\n…[已按容量上限截断]"): string {
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const suffixBytes = utf8ByteLength(suffix);
+  const target = Math.max(0, maxBytes - suffixBytes);
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (utf8ByteLength(text.slice(0, mid)) <= target) lo = mid;
+    else hi = mid - 1;
+  }
+  return `${text.slice(0, lo)}${suffix}`;
+}
+
+function parseJsonOr<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || raw.length === 0) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function viewProfileRow(r: Record<string, unknown>): AgentProfile {
+  const roleKind = (r.roleKind as AgentProfileRoleKind) ?? "general";
+  const rawMode = r.defaultMode === "readonly" ? "readonly" : "write";
+  return {
+    profileId: String(r.profileId),
+    label: String(r.label),
+    roleKind,
+    notes: String(r.notes),
+    deviceHint: typeof r.deviceHint === "string" && r.deviceHint.length > 0 ? r.deviceHint : null,
+    agent: String(r.agent),
+    model: typeof r.model === "string" && r.model.length > 0 ? r.model : null,
+    reasoningEffort:
+      r.reasoningEffort === "low" || r.reasoningEffort === "medium" || r.reasoningEffort === "high" || r.reasoningEffort === "xhigh"
+        ? r.reasoningEffort
+        : null,
+    defaultMode: READONLY_LOCKED_ROLE_KINDS.has(roleKind) ? "readonly" : rawMode,
+    fallbackProfiles: parseJsonOr<string[]>(r.fallbackProfilesJson, []),
+    enabled: Boolean(r.enabled),
+    updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : undefined,
+  };
+}
+
+function viewArtifactRow(r: Record<string, unknown>, includeContent: true): StoredArtifact;
+function viewArtifactRow(r: Record<string, unknown>, includeContent: false): ArtifactRecord;
+function viewArtifactRow(r: Record<string, unknown>, includeContent: boolean): StoredArtifact | ArtifactRecord {
+  const base: ArtifactRecord = {
+    artifactId: String(r.artifactId),
+    threadId: String(r.threadId),
+    workerId: typeof r.workerId === "string" && r.workerId.length > 0 ? r.workerId : null,
+    kind: r.kind as ArtifactKind,
+    baseSha: typeof r.baseSha === "string" && r.baseSha.length > 0 ? r.baseSha : null,
+    headSha: typeof r.headSha === "string" && r.headSha.length > 0 ? r.headSha : null,
+    summary: String(r.summary ?? ""),
+    files: parseJsonOr<ArtifactFileSummary[]>(r.filesJson, []),
+    byteLength: Number(r.byteLength ?? 0),
+    sha256: String(r.sha256 ?? ""),
+    createdAt: Number(r.createdAt ?? 0),
+  };
+  if (!includeContent) return base;
+  return { ...base, content: String(r.content ?? "") };
+}
+
+export function createProfilesAndArtifacts(deps: {
+  sql: SqlExecutor;
+  tx: <T>(fn: () => T) => T;
+  now: () => number;
+  machines: {
+    get: (deviceId: string) => ProfileMachineView | null;
+    list: () => ProfileMachineView[];
+    runningCount: (deviceId: string) => number;
+  };
+  repos: {
+    machinesHaving: (repoRef: string) => ProfileRepoView[];
+  };
+  cooldowns: {
+    scopeFor: (args: { agent: string; model?: string | null; observedModelId?: string | null }) => { scopeKey: string; label: string };
+    activeFor: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
+  };
+}) {
+  const { sql, tx, now } = deps;
+
+  const profiles = {
+    upsert(rawInput: AgentProfile): AgentProfile {
+      const parsed = AgentProfileSchema.parse(rawInput);
+      const effectiveMode: "readonly" | "write" = READONLY_LOCKED_ROLE_KINDS.has(parsed.roleKind)
+        ? "readonly"
+        : parsed.defaultMode;
+      const ts = now();
+      const fallbacks = [...new Set(parsed.fallbackProfiles.filter((id) => id !== parsed.profileId))].slice(0, 6);
+      sql`
+        INSERT INTO sh_agent_profile (
+          profileId, label, roleKind, notes, deviceHint, agent, model, reasoningEffort,
+          defaultMode, fallbackProfilesJson, enabled, updatedAt
+        )
+        VALUES (
+          ${parsed.profileId}, ${parsed.label}, ${parsed.roleKind}, ${parsed.notes},
+          ${parsed.deviceHint ?? null}, ${parsed.agent}, ${parsed.model ?? null}, ${parsed.reasoningEffort ?? null},
+          ${effectiveMode}, ${JSON.stringify(fallbacks)}, ${parsed.enabled ? 1 : 0}, ${ts}
+        )
+        ON CONFLICT (profileId) DO UPDATE SET
+          label = excluded.label,
+          roleKind = excluded.roleKind,
+          notes = excluded.notes,
+          deviceHint = excluded.deviceHint,
+          agent = excluded.agent,
+          model = excluded.model,
+          reasoningEffort = excluded.reasoningEffort,
+          defaultMode = excluded.defaultMode,
+          fallbackProfilesJson = excluded.fallbackProfilesJson,
+          enabled = excluded.enabled,
+          updatedAt = excluded.updatedAt
+      `;
+      return profiles.get(parsed.profileId)!;
+    },
+
+    get(profileId: string): AgentProfile | null {
+      const row = sql<Record<string, unknown>>`
+        SELECT * FROM sh_agent_profile WHERE profileId = ${profileId}
+      `[0];
+      return row ? viewProfileRow(row) : null;
+    },
+
+    list(opts?: { enabledOnly?: boolean; roleKind?: AgentProfileRoleKind }): AgentProfile[] {
+      const rows = sql<Record<string, unknown>>`
+        SELECT * FROM sh_agent_profile ORDER BY roleKind, profileId
+      `.map(viewProfileRow);
+      return rows.filter((p) => {
+        if (opts?.enabledOnly && !p.enabled) return false;
+        if (opts?.roleKind && p.roleKind !== opts.roleKind) return false;
+        return true;
+      });
+    },
+
+    remove(profileId: string): boolean {
+      sql`DELETE FROM sh_agent_profile WHERE profileId = ${profileId}`;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+
+    /** Idempotently seeds out-of-the-box role profiles from currently registered machines
+     *  without overwriting any existing user-edited profile row. */
+    seedDefaultsFromMachines(): AgentProfile[] {
+      const machineList = deps.machines.list();
+      if (machineList.length === 0) return profiles.list();
+      const sortedMachines = [...machineList].sort((a, b) => Number(b.online) - Number(a.online));
+      const findMachineWith = (preferredAgents: string[]): { machine: ProfileMachineView; agent: string } | null => {
+        for (const agent of preferredAgents) {
+          const hit = sortedMachines.find(
+            (m) => m.agents.includes(agent) && m.agentAuthStatus?.[agent] !== "unauthenticated",
+          );
+          if (hit) return { machine: hit, agent };
+        }
+        return null;
+      };
+
+      const deepChoice = findMachineWith(["codex", "claude-code", "pi"]);
+      const altChoice = findMachineWith(["claude-code", "codex", "opencode", "pi"]);
+      const fastChoice = findMachineWith(["dsh", "pi", "opencode", "zcode", "claude-code", "codex"]);
+
+      const candidates: AgentProfile[] = [];
+      if (altChoice) {
+        candidates.push({
+          profileId: "builder-deep",
+          label: `深度实现 (${altChoice.agent})`,
+          roleKind: "builder",
+          notes: "适合跨模块复杂重构、并发状态机修复与多轮疑难返修",
+          deviceHint: null,
+          agent: altChoice.agent,
+          model: null,
+          reasoningEffort: altChoice.agent === "codex" ? "high" : null,
+          defaultMode: "write",
+          fallbackProfiles: fastChoice && fastChoice.agent !== altChoice.agent ? ["builder-fast"] : [],
+          enabled: true,
+        });
+      }
+      if (fastChoice) {
+        candidates.push({
+          profileId: "builder-fast",
+          label: `快速施工 (${fastChoice.agent})`,
+          roleKind: "builder",
+          notes: "适合有明确蓝图或范围清晰的功能实现、常规改动与测试补齐",
+          deviceHint: null,
+          agent: fastChoice.agent,
+          model: null,
+          reasoningEffort: null,
+          defaultMode: "write",
+          fallbackProfiles: altChoice ? ["builder-deep"] : [],
+          enabled: true,
+        });
+      }
+      if (deepChoice) {
+        candidates.push({
+          profileId: "architect",
+          label: `架构调研 (${deepChoice.agent})`,
+          roleKind: "architect",
+          notes: "只读全仓扫描、根因定位、接口边界设计与实施蓝图制定，严禁直接改码",
+          deviceHint: null,
+          agent: deepChoice.agent,
+          model: null,
+          reasoningEffort: deepChoice.agent === "codex" ? "high" : null,
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+        candidates.push({
+          profileId: "verifier",
+          label: `独立盲审 (${deepChoice.agent})`,
+          roleKind: "verifier",
+          notes: "对代码补丁与测试做独立只读盲审，输出结构化通过/驳回结论",
+          deviceHint: null,
+          agent: deepChoice.agent,
+          model: null,
+          reasoningEffort: deepChoice.agent === "codex" ? "medium" : null,
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+        candidates.push({
+          profileId: "advisor",
+          label: `二诊顾问 (${deepChoice.agent})`,
+          roleKind: "advisor",
+          notes: "针对施工卡壳问题提供跨模型只读第二意见，不触碰工作树",
+          deviceHint: null,
+          agent: deepChoice.agent,
+          model: null,
+          reasoningEffort: deepChoice.agent === "codex" ? "high" : null,
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+      }
+
+      return tx(() => {
+        for (const item of candidates) {
+          if (!profiles.get(item.profileId)) {
+            profiles.upsert(item);
+          }
+        }
+        return profiles.list();
+      });
+    },
+
+    /** Resolves `profileId` against repo availability, login status, model catalog, online
+     *  state, and quota cooldowns — walking `fallbackProfiles` automatically when blocked. */
+    resolveForDispatch(args: {
+      profileId: string;
+      repoRef: string;
+      requestedMode?: "write" | "readonly";
+      machineHint?: string | null;
+      lastMachine?: string | null;
+      allowCooldownProbe?: boolean;
+    }): ProfileResolution {
+      const root = profiles.get(args.profileId);
+      if (!root) {
+        return {
+          ok: false,
+          reason: `角色画像「${args.profileId}」不存在。可先调 list_profiles 查看已配置的画像。`,
+        };
+      }
+      if (!root.enabled) {
+        return {
+          ok: false,
+          reason: `角色画像「${args.profileId}」当前已停用。`,
+        };
+      }
+      const repoRows = deps.repos.machinesHaving(args.repoRef);
+      if (repoRows.length === 0) {
+        return {
+          ok: false,
+          reason: `没有机器登记过仓库「${args.repoRef}」。`,
+        };
+      }
+
+      const chainIds = [root.profileId, ...root.fallbackProfiles];
+      const visited = new Set<string>();
+      const skipReasons: string[] = [];
+      let firstOfflineCandidate:
+        | {
+            profile: AgentProfile;
+            deviceId: string;
+            machineName: string;
+            repoId: string;
+            mode: "write" | "readonly";
+            readonlyLocked: boolean;
+            fallbackTrail: FallbackHop[];
+          }
+        | undefined;
+
+      const trail: FallbackHop[] = [];
+      let prevId = root.profileId;
+      let prevSkipReason = "";
+
+      for (let idx = 0; idx < chainIds.length; idx += 1) {
+        const currentId = chainIds[idx]!;
+        if (visited.has(currentId)) continue;
+        visited.add(currentId);
+
+        const profile = idx === 0 ? root : profiles.get(currentId);
+        if (!profile || !profile.enabled) {
+          skipReasons.push(`${currentId}: 画像不存在或未启用`);
+          continue;
+        }
+        if (idx > 0 && prevSkipReason) {
+          trail.push({
+            fromProfileId: prevId,
+            toProfileId: profile.profileId,
+            reason: prevSkipReason,
+          });
+        }
+
+        const readonlyLocked = READONLY_LOCKED_ROLE_KINDS.has(profile.roleKind);
+        const effectiveMode: "write" | "readonly" = readonlyLocked
+          ? "readonly"
+          : (args.requestedMode ?? profile.defaultMode);
+
+        const effectiveHint = args.machineHint ?? profile.deviceHint ?? null;
+        const viableOnline: Array<{ machine: ProfileMachineView; repoId: string; freeSlots: number }> = [];
+        const viableOffline: Array<{ machine: ProfileMachineView; repoId: string }> = [];
+        const machineFailureNotes: string[] = [];
+
+        for (const repoRow of repoRows) {
+          const machine = deps.machines.get(repoRow.deviceId);
+          if (!machine) continue;
+          if (effectiveHint) {
+            const h = effectiveHint.toLowerCase();
+            if (machine.deviceId.toLowerCase() !== h && machine.name.toLowerCase() !== h) {
+              continue;
+            }
+          }
+          const installed = machine.agents.length > 0 ? machine.agents : ["pi"];
+          if (!installed.includes(profile.agent)) {
+            machineFailureNotes.push(`${machine.name} 未安装 ${profile.agent}`);
+            continue;
+          }
+          if (machine.agentAuthStatus?.[profile.agent] === "unauthenticated") {
+            machineFailureNotes.push(`${machine.name}/${profile.agent} 未登录`);
+            continue;
+          }
+          if (!acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, profile.agent), profile.model ?? null)) {
+            machineFailureNotes.push(`${machine.name}/${profile.agent} 不支持模型 ${profile.model}`);
+            continue;
+          }
+          if (!args.allowCooldownProbe) {
+            const scope = deps.cooldowns.scopeFor({ agent: profile.agent, model: profile.model ?? null });
+            const cd = deps.cooldowns.activeFor(machine.deviceId, scope.scopeKey);
+            if (cd) {
+              machineFailureNotes.push(`${machine.name}/${scope.label} 额度冷却至 ${new Date(cd.limitedUntil).toISOString()}`);
+              continue;
+            }
+          }
+          if (machine.online) {
+            const freeSlots = Math.max(0, machine.maxWorkers - deps.machines.runningCount(machine.deviceId));
+            viableOnline.push({ machine, repoId: repoRow.repoId, freeSlots });
+          } else {
+            viableOffline.push({ machine, repoId: repoRow.repoId });
+          }
+        }
+
+        if (viableOnline.length > 0) {
+          viableOnline.sort((a, b) => {
+            const aLast = args.lastMachine && a.machine.deviceId === args.lastMachine ? 1 : 0;
+            const bLast = args.lastMachine && b.machine.deviceId === args.lastMachine ? 1 : 0;
+            if (aLast !== bLast) return bLast - aLast;
+            return b.freeSlots - a.freeSlots;
+          });
+          const picked = viableOnline[0]!;
+          return {
+            ok: true,
+            requestedProfileId: root.profileId,
+            profile,
+            deviceId: picked.machine.deviceId,
+            machineName: picked.machine.name,
+            repoId: picked.repoId,
+            online: true,
+            agent: profile.agent,
+            model: profile.model ?? null,
+            reasoningEffort: profile.reasoningEffort ?? null,
+            mode: effectiveMode,
+            readonlyLocked,
+            fallbackTrail: [...trail],
+          };
+        }
+
+        if (viableOffline.length > 0 && !firstOfflineCandidate) {
+          const off = viableOffline[0]!;
+          firstOfflineCandidate = {
+            profile,
+            deviceId: off.machine.deviceId,
+            machineName: off.machine.name,
+            repoId: off.repoId,
+            mode: effectiveMode,
+            readonlyLocked,
+            fallbackTrail: [...trail],
+          };
+          prevId = profile.profileId;
+          prevSkipReason = `${off.machine.name} 当前离线`;
+          skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
+          continue;
+        }
+
+        prevId = profile.profileId;
+        prevSkipReason = machineFailureNotes.join("；") || (effectiveHint ? `未找到匹配机器「${effectiveHint}」` : "无可用机器");
+        skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
+      }
+
+      if (firstOfflineCandidate) {
+        return {
+          ok: true,
+          requestedProfileId: root.profileId,
+          profile: firstOfflineCandidate.profile,
+          deviceId: firstOfflineCandidate.deviceId,
+          machineName: firstOfflineCandidate.machineName,
+          repoId: firstOfflineCandidate.repoId,
+          online: false,
+          agent: firstOfflineCandidate.profile.agent,
+          model: firstOfflineCandidate.profile.model ?? null,
+          reasoningEffort: firstOfflineCandidate.profile.reasoningEffort ?? null,
+          mode: firstOfflineCandidate.mode,
+          readonlyLocked: firstOfflineCandidate.readonlyLocked,
+          fallbackTrail: firstOfflineCandidate.fallbackTrail,
+        };
+      }
+
+      return {
+        ok: false,
+        reason: `角色画像「${args.profileId}」及其备选链均不可用（${skipReasons.join(" -> ")}）。`,
+      };
+    },
+  };
+
+  const artifacts = {
+    store(input: StoreArtifactInput): StoredArtifact {
+      const maxBytes =
+        input.kind === "blueprint"
+          ? ARTIFACT_BLUEPRINT_MAX_BYTES
+          : input.kind === "patch"
+            ? ARTIFACT_PATCH_MAX_BYTES
+            : ARTIFACT_BLUEPRINT_MAX_BYTES;
+      const byteLength = utf8ByteLength(input.content);
+      if (byteLength > maxBytes) {
+        throw new Error(`artifact '${input.kind}' (${byteLength} bytes) exceeds limit of ${maxBytes} bytes`);
+      }
+      const artifactId = input.artifactId ?? `art_${ulid()}`;
+      const sha256 = sha256Hex(input.content);
+      const ts = now();
+      const summary = input.summary.trim().slice(0, 600) || input.kind;
+      const files = (input.files ?? []).slice(0, 500);
+
+      sql`
+        INSERT INTO sh_artifact (
+          artifactId, threadId, workerId, kind, baseSha, headSha,
+          summary, filesJson, content, byteLength, sha256, createdAt
+        )
+        VALUES (
+          ${artifactId}, ${input.threadId}, ${input.workerId ?? null}, ${input.kind},
+          ${input.baseSha ?? null}, ${input.headSha ?? null},
+          ${summary}, ${JSON.stringify(files)}, ${input.content}, ${byteLength}, ${sha256}, ${ts}
+        )
+      `;
+      return artifacts.get(artifactId)!;
+    },
+
+    get(artifactId: string): StoredArtifact | null {
+      const row = sql<Record<string, unknown>>`
+        SELECT * FROM sh_artifact WHERE artifactId = ${artifactId}
+      `[0];
+      return row ? viewArtifactRow(row, true) : null;
+    },
+
+    listByThread(threadId: string, kind?: ArtifactKind): ArtifactRecord[] {
+      const rows = kind
+        ? sql<Record<string, unknown>>`
+            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, byteLength, sha256, createdAt
+            FROM sh_artifact
+            WHERE threadId = ${threadId} AND kind = ${kind}
+            ORDER BY createdAt ASC, artifactId ASC
+          `
+        : sql<Record<string, unknown>>`
+            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, byteLength, sha256, createdAt
+            FROM sh_artifact
+            WHERE threadId = ${threadId}
+            ORDER BY createdAt ASC, artifactId ASC
+          `;
+      return rows.map((r) => viewArtifactRow(r, false));
+    },
+
+    latestForWorker(workerId: string, kind?: ArtifactKind): StoredArtifact | null {
+      const row = kind
+        ? sql<Record<string, unknown>>`
+            SELECT * FROM sh_artifact
+            WHERE workerId = ${workerId} AND kind = ${kind}
+            ORDER BY createdAt DESC, rowid DESC
+            LIMIT 1
+          `[0]
+        : sql<Record<string, unknown>>`
+            SELECT * FROM sh_artifact
+            WHERE workerId = ${workerId}
+            ORDER BY createdAt DESC, rowid DESC
+            LIMIT 1
+          `[0];
+      return row ? viewArtifactRow(row, true) : null;
+    },
+
+    latestBlueprintForThread(threadId: string): StoredArtifact | null {
+      const row = sql<Record<string, unknown>>`
+        SELECT * FROM sh_artifact
+        WHERE threadId = ${threadId} AND kind = 'blueprint'
+        ORDER BY createdAt DESC, rowid DESC
+        LIMIT 1
+      `[0];
+      return row ? viewArtifactRow(row, true) : null;
+    },
+
+    /** Auto-captures a structured `blueprint` artifact when a readonly `architect` profile
+     *  (or a main-chain readonly worker with a substantive `answer`) reports `done`. */
+    captureBlueprintFromReport(args: {
+      worker: {
+        workerId: string;
+        threadId: string;
+        mode: string;
+        profileId?: string | null;
+        legRole?: string | null;
+        workerRelation?: string;
+      };
+      status: string;
+      summary: string;
+      answer?: string | null;
+      decisions?: string[] | null;
+      changes?: string[] | null;
+      git?: { commit?: string } | null;
+    }): StoredArtifact | null {
+      if (args.status !== "done" || args.worker.mode !== "readonly") return null;
+      const existing = artifacts.latestForWorker(args.worker.workerId, "blueprint");
+      if (existing) return existing;
+
+      const profile = args.worker.profileId ? profiles.get(args.worker.profileId) : null;
+      const isArchitect = profile?.roleKind === "architect" || args.worker.legRole === "architect";
+      const isRelayReadonlyWithAnswer =
+        (args.worker.workerRelation ?? "relay") === "relay" && (args.answer?.trim().length ?? 0) >= 120;
+
+      if (!isArchitect && !isRelayReadonlyWithAnswer) return null;
+
+      const sections: string[] = [
+        `# 实施蓝图（来源 Worker: ${args.worker.workerId}${profile ? ` · ${profile.profileId}` : ""}）`,
+        `## 核心结论\n${args.summary.trim() || "（无摘要）"}`,
+      ];
+      if (args.decisions && args.decisions.length > 0) {
+        sections.push(`## 关键架构与实现决策\n${args.decisions.map((d) => `- ${d}`).join("\n")}`);
+      }
+      if (args.changes && args.changes.length > 0) {
+        sections.push(`## 涉及模块与要点\n${args.changes.map((c) => `- ${c}`).join("\n")}`);
+      }
+      if (args.answer && args.answer.trim().length > 0) {
+        sections.push(`## 详细调研与设计说明\n${args.answer.trim()}`);
+      }
+
+      const rawBody = sections.join("\n\n");
+      const bounded = truncateUtf8ToBytes(rawBody, ARTIFACT_BLUEPRINT_MAX_BYTES, "\n…[蓝图已按 64KB 上限截断]");
+      return artifacts.store({
+        threadId: args.worker.threadId,
+        workerId: args.worker.workerId,
+        kind: "blueprint",
+        headSha: args.git?.commit ?? null,
+        summary: args.summary.trim() || "架构与调研蓝图",
+        content: bounded,
+      });
+    },
+
+    /** Deletes expired `patch` artifacts belonging to archived threads (default > 14 days). */
+    pruneArchivedPatches(maxAgeMs = 14 * 86_400_000): number {
+      const cutoff = now() - Math.max(0, maxAgeMs);
+      sql`
+        DELETE FROM sh_artifact
+        WHERE kind = 'patch'
+          AND createdAt < ${cutoff}
+          AND threadId IN (SELECT threadId FROM sh_thread WHERE archived = 1)
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+    },
+  };
+
+  return { profiles, artifacts };
+}

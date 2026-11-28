@@ -192,6 +192,8 @@ export default {
         (url.pathname === "/api/pr-watches" && (request.method === "GET" || request.method === "POST")) ||
         (url.pathname === "/api/inbound-sources" && (request.method === "GET" || request.method === "POST")) ||
         (url.pathname === "/api/outbound-webhooks" && (request.method === "GET" || request.method === "POST")) ||
+        (url.pathname === "/api/profiles" && (request.method === "GET" || request.method === "POST")) ||
+        (url.pathname === "/api/artifacts" && request.method === "GET") ||
         (url.pathname === "/api/pairing" && request.method === "POST") ||
         (url.pathname === "/api/login-link" && request.method === "POST");
       if (!allowed) return new Response("not found", { status: 404 });

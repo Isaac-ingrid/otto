@@ -106,16 +106,28 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
     return ["Thread（等你 > 进行中 > 空闲）：", ...lines];
   };
 
-  const assemble = (keepQuestions: number, withSummaries: boolean): string =>
-    [header, machineLine, repoLine, ...questionLines(keepQuestions), ...threadLines(withSummaries)].join("\n");
+  const enabledProfiles = ledger.profiles?.list ? ledger.profiles.list({ enabledOnly: true }).slice(0, 6) : [];
+  const profileLines =
+    enabledProfiles.length > 0
+      ? [
+          `角色画像：${enabledProfiles
+            .map((p) => `${p.profileId}[${p.agent}/${p.defaultMode}]（${clip(p.notes, 32)}）`)
+            .join("；")}`,
+        ]
+      : [];
+
+  const assemble = (keepQuestions: number, withSummaries: boolean, withProfiles: boolean): string =>
+    [header, machineLine, repoLine, ...(withProfiles ? profileLines : []), ...questionLines(keepQuestions), ...threadLines(withSummaries)].join("\n");
 
   // Spend the budget in priority order: all questions with summaries, all questions without,
   // then progressively fewer questions — every partial drop carries its count line.
   for (let keep = questions.length; keep >= 0; keep--) {
     const withSummariesOptions = keep === questions.length ? [true, false] : [false];
     for (const withSummaries of withSummariesOptions) {
-      const brief = assemble(keep, withSummaries);
-      if (brief.length <= SITUATION_BUDGET) return brief;
+      for (const withProfiles of enabledProfiles.length > 0 ? [true, false] : [false]) {
+        const brief = assemble(keep, withSummaries, withProfiles);
+        if (brief.length <= SITUATION_BUDGET) return brief;
+      }
     }
   }
   // Last resort: even without summaries and with every question dropped, the omission is

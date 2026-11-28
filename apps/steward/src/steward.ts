@@ -27,6 +27,8 @@ import { PiHarness } from "agents/harness/pi";
 import { Harness, createRegistry, type Extension, type Registry } from "@earendil-works/pi-durable";
 import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
+  AgentProfileSchema,
+  ARTIFACT_KINDS,
   CloseCode,
   EventsGapMessageSchema,
   HISTORY_RELAY_TTL_MS,
@@ -34,6 +36,7 @@ import {
   mintToken,
   parseToken,
   ulid,
+  type ArtifactKind,
   type CmdMessage,
   type ErrorMessage,
   type ServerKey,
@@ -191,8 +194,9 @@ import { WebApp, linkTargetForThread, loginLinkPolicyFromEnv, parseSessionCookie
 
 /** Messages the workspace will queue before telling the owner to wait for the steward to catch up. */
 const MAX_OPEN_USER_RUNS = 10;
-/** Matches welcome.limits.maxMessageBytes (protocol §3.6 / §6.6). */
-const MAX_WS_MESSAGE_BYTES = 262_144;
+/** Browser sockets stay capped at 256 KiB; Connector sockets match welcome.limits.maxMessageBytes (512 KiB for patch relay). */
+const MAX_WEB_WS_MESSAGE_BYTES = 262_144;
+const MAX_CONNECTOR_WS_MESSAGE_BYTES = 524_288;
 /** ADR-0017: what the workspace is told after the owner stops a turn. `cancelled` lists the run
  *  operation ids that ended cancelled, so the caller can tell "nothing was running" from "one turn
  *  and its queue went away". */
@@ -391,6 +395,10 @@ export class Steward extends Agent<Env> {
       armQuestionFallback: () => this.armQuestionFallback(),
       dispatchApprovedProposals: () => this.dispatcher.dispatchApprovedProposals(),
       onRelayWorkerReportedDone: (workerId) => { void this.maybeOfferRepoSkill(workerId); },
+      onAdvisorWorkerReportedDone: (workerId) => this.dispatcher.relayCompletedAdvisor(workerId),
+      onGatedBuilderReportedDone: (workerId, seq) => this.dispatcher.runBuilderQualityGate(workerId, seq),
+      onGateVerifierSettled: (verifierWorkerId) => this.dispatcher.adjudicateGateVerifier(verifierWorkerId),
+      onParallelGroupWorkerSettled: (workerId) => this.dispatcher.onParallelGroupWorkerSettled(workerId),
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
     }));
@@ -757,6 +765,18 @@ export class Steward extends Agent<Env> {
         if (state.over && state.overNotedAt === null) this.ledger.budget.markNoted(state.day);
         return renderSpendStatus(state);
       },
+      exportWorkerPatch: (deviceId, args) => this.connectorProto.exportWorkerPatch(deviceId, args),
+      premergeVerify: (deviceId, args) => this.connectorProto.premergeVerify(deviceId, args),
+      drainWakesAndNotices: () => {
+        void this.drainNotifications();
+        void this.drainWakes();
+      },
+      onGatedBuilderPassed: (workerId) => {
+        void this.dispatcher.onParallelGroupWorkerSettled(workerId);
+        void this.drainNotifications();
+        void this.drainWakes();
+        void this.maybeOfferRepoSkill(workerId);
+      },
     }));
   }
 
@@ -1022,6 +1042,36 @@ export class Steward extends Agent<Env> {
         // about — backfill it onto the run so the run's reply (and quote-replies to it)
         // route to that Thread, exactly like an explicit quote-route does.
         if (outcome.kind === "dispatched" || outcome.kind === "asked_offline") {
+          if (run && run.routedThreadId === null) {
+            this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
+          }
+          if (run) {
+            this.ledger.runs.countDispatch(run.operationId);
+            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
+            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
+          }
+        }
+        return outcome;
+      },
+      spawnCommittee: async (input) => {
+        const run = await this.currentRunBinding();
+        const outcome = await this.dispatcher.spawnCommittee(input);
+        if (outcome.kind === "spawned") {
+          if (run && run.routedThreadId === null) {
+            this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
+          }
+          if (run) {
+            this.ledger.runs.countDispatch(run.operationId);
+            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
+            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
+          }
+        }
+        return outcome;
+      },
+      dispatchPlan: async (input) => {
+        const run = await this.currentRunBinding();
+        const outcome = await this.dispatcher.dispatchPlan(input);
+        if (outcome.kind === "dispatched") {
           if (run && run.routedThreadId === null) {
             this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
           }
@@ -1369,6 +1419,8 @@ export class Steward extends Agent<Env> {
       if (url.pathname === "/api/pr-watches" && (request.method === "GET" || request.method === "POST")) return this.handlePrWatches(request);
       if (url.pathname === "/api/inbound-sources" && (request.method === "GET" || request.method === "POST")) return this.handleApiInboundSources(request);
       if (url.pathname === "/api/outbound-webhooks" && (request.method === "GET" || request.method === "POST")) return this.handleApiOutboundWebhooks(request);
+      if (url.pathname === "/api/profiles" && (request.method === "GET" || request.method === "POST")) return this.handleApiProfiles(request);
+      if (url.pathname === "/api/artifacts" && request.method === "GET") return this.handleApiArtifacts(url);
       if (url.pathname === "/api/pairing" && request.method === "POST") return this.handleApiPairing();
       if (url.pathname === "/api/login-link" && request.method === "POST") return this.handleApiLoginLink();
       return new Response("not found", { status: 404 });
@@ -1566,11 +1618,13 @@ export class Steward extends Agent<Env> {
   }
 
   async onMessage(connection: Connection, raw: WSMessage): Promise<void> {
+    const state = connection.state as unknown as ConnState | null;
+    const maxBytes = state?.role === "web" ? MAX_WEB_WS_MESSAGE_BYTES : MAX_CONNECTOR_WS_MESSAGE_BYTES;
     if (typeof raw !== "string") {
-      if (raw.byteLength > MAX_WS_MESSAGE_BYTES) this.sendError(connection, "bad_request", "message too large");
+      if (raw.byteLength > maxBytes) this.sendError(connection, "bad_request", "message too large");
       return;
     }
-    if (raw.length * 3 > MAX_WS_MESSAGE_BYTES && new TextEncoder().encode(raw).byteLength > MAX_WS_MESSAGE_BYTES) {
+    if (raw.length * 3 > maxBytes && new TextEncoder().encode(raw).byteLength > maxBytes) {
       this.sendError(connection, "bad_request", "message too large");
       return;
     }
@@ -1583,7 +1637,6 @@ export class Steward extends Agent<Env> {
     }
     // §5.3 role fence: browsers only stream history; connectors do everything else. A
     // cross-role message is answered with forbidden and never reaches a handler.
-    const state = connection.state as unknown as ConnState | null;
     const t = (message as { t?: unknown }).t;
     if (state?.role === "web") {
       if (!this.webConnectionAlive(connection)) return;
@@ -1677,6 +1730,12 @@ export class Steward extends Agent<Env> {
         return;
       case "git_pr_diff_result":
         this.connectorProto.handleGitPrDiffResult(connection, message);
+        return;
+      case "export_worker_patch_result":
+        this.connectorProto.handleExportWorkerPatchResult(connection, message);
+        return;
+      case "premerge_verify_result":
+        this.connectorProto.handlePremergeVerifyResult(connection, message);
         return;
       case "error":
         // A connector reply to something the DO itself sent. The only DO-originated requests
@@ -3841,7 +3900,13 @@ export class Steward extends Agent<Env> {
     }
 
     const workers = this.ledger.workers.listByThread(thread.threadId);
-    const activeWorkers = workers.filter((w) => (ACTIVE_WORKER_STATES as readonly string[]).includes(w.state));
+    const activeWorkers = workers.filter(
+      (w) =>
+        (ACTIVE_WORKER_STATES as readonly string[]).includes(w.state) ||
+        w.gateStatus === "checking_local" ||
+        w.gateStatus === "pending_review" ||
+        w.gateStatus === "repairing",
+    );
     if (activeWorkers.length > 0) {
       throw new WorkspaceError("thread_active", 409, {
         activeWorkers: activeWorkers.map((w) => w.workerId),
@@ -4943,6 +5008,51 @@ export class Steward extends Agent<Env> {
     return Response.json({ ok: true, webhook: upserted.view });
   }
 
+  private async handleApiProfiles(request: Request): Promise<Response> {
+    if (request.method === "GET") {
+      return Response.json({ profiles: this.ledger.profiles.list() });
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonObject(request, 32 * 1024);
+    } catch {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    const action = typeof body.action === "string" ? body.action : "upsert";
+    if (action === "seed_defaults") {
+      const profiles = this.ledger.profiles.seedDefaultsFromMachines();
+      return Response.json({ ok: true, profiles });
+    }
+    if (action === "delete" || action === "remove") {
+      const profileId = typeof body.profileId === "string" ? body.profileId : "";
+      const removed = this.ledger.profiles.remove(profileId);
+      return Response.json({ ok: removed, profileId }, { status: removed ? 200 : 404 });
+    }
+    const candidate = typeof body.profile === "object" && body.profile !== null ? body.profile : body;
+    const parsed = AgentProfileSchema.safeParse(candidate);
+    if (!parsed.success) {
+      return Response.json({ error: "invalid_profile", issues: parsed.error.issues.map((i) => i.message) }, { status: 400 });
+    }
+    const saved = this.ledger.profiles.upsert(parsed.data);
+    return Response.json({ ok: true, profile: saved });
+  }
+
+  private handleApiArtifacts(url: URL): Response {
+    const artifactId = url.searchParams.get("artifactId")?.trim();
+    if (artifactId) {
+      const art = this.ledger.artifacts.get(artifactId);
+      if (!art) return Response.json({ error: "not_found" }, { status: 404 });
+      return Response.json({ artifact: art });
+    }
+    const threadId = url.searchParams.get("threadId")?.trim();
+    if (!threadId) {
+      return Response.json({ error: "missing_thread_or_artifact_id" }, { status: 400 });
+    }
+    const rawKind = url.searchParams.get("kind")?.trim();
+    const kind = rawKind && (ARTIFACT_KINDS as readonly string[]).includes(rawKind) ? (rawKind as ArtifactKind) : undefined;
+    return Response.json({ artifacts: this.ledger.artifacts.listByThread(threadId, kind) });
+  }
+
   /**
    * The notes lifecycle pass (issues #18/#19, steward.md §2.5): 60-day project demotions,
    * 90-day resident demotion *suggestions* (never automatic — resident entries have broad
@@ -4956,6 +5066,7 @@ export class Steward extends Agent<Env> {
   async notesMaintenance(_payload?: unknown): Promise<void> {
     try {
       this.ledger.notes.maintenance(Date.now());
+      this.ledger.artifacts.pruneArchivedPatches();
     } catch (err) {
       this.logChannel("notes_maintenance_failed", errorText(err));
       return;

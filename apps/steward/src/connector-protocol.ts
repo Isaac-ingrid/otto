@@ -31,6 +31,10 @@ import {
   WORKTREE_CLEANUP_TIMEOUT_MS,
   RUN_PROBE_TIMEOUT_MS,
   GIT_PR_DIFF_TIMEOUT_MS,
+  EXPORT_WORKER_PATCH_TIMEOUT_MS,
+  PREMERGE_VERIFY_TIMEOUT_MS,
+  ExportWorkerPatchResultMessageSchema,
+  PremergeVerifyResultMessageSchema,
   ProbeResultMessageSchema,
   GitPrDiffResultMessageSchema,
   WorkerCheckpointResultMessageSchema,
@@ -39,6 +43,10 @@ import {
   WorktreeCleanupResultMessageSchema,
   mintToken,
   ulid,
+  type ExportWorkerPatchMessage,
+  type ExportWorkerPatchResultMessage,
+  type PremergeVerifyMessage,
+  type PremergeVerifyResultMessage,
   type RunProbeMessage,
   type ProbeResultMessage,
   type GitPrDiffMessage,
@@ -93,6 +101,8 @@ type WorktreeAuditReadResult = WorktreeAuditResult | { ok: false; code: "machine
 type WorktreeCleanupReadResult = WorktreeCleanupResult | { ok: false; code: "machine_offline" | "cleanup_timeout" };
 type ProbeReadResult = ProbeResultMessage | { ok: false; code: "machine_offline" | "probe_timeout" | "unsupported" | "probe_failed" };
 type GitPrDiffReadResult = GitPrDiffResultMessage | { ok: false; code: "machine_offline" | "diff_timeout" | "unsupported" | "git_failed" };
+export type ExportWorkerPatchReadResult = ExportWorkerPatchResultMessage | { ok: false; code: "machine_offline" | "diff_timeout" | "unsupported" | "diff_failed" | "busy"; message?: string };
+export type PremergeVerifyReadResult = PremergeVerifyResultMessage | { ok: false; code: "machine_offline" | "premerge_timeout" | "unsupported" | "premerge_failed" | "busy"; message?: string };
 
 /** The pr_worker error codes (worker-manager.ts) → the failure card's stages (review
  *  finding 3): lets the failed-cmd_result path keep the stage-specific fix text even when it
@@ -146,6 +156,10 @@ export interface ConnectorProtocolDeps {
   armQuestionFallback: () => Promise<void>;
   dispatchApprovedProposals: () => Promise<unknown>;
   onRelayWorkerReportedDone?: (workerId: string) => void;
+  onAdvisorWorkerReportedDone?: (workerId: string) => Promise<unknown> | void;
+  onGatedBuilderReportedDone?: (workerId: string, seq: number) => Promise<unknown> | void;
+  onGateVerifierSettled?: (verifierWorkerId: string) => Promise<unknown> | void;
+  onParallelGroupWorkerSettled?: (workerId: string) => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
 }
@@ -207,6 +221,18 @@ export class ConnectorProtocol {
     connectionId: string;
     finish(result: GitPrDiffReadResult): void;
   }>();
+  private exportPatchTimeoutMs = EXPORT_WORKER_PATCH_TIMEOUT_MS;
+  private readonly exportPatchReads = new Map<string, {
+    deviceId: string;
+    connectionId: string;
+    finish(result: ExportWorkerPatchReadResult): void;
+  }>();
+  private premergeVerifyTimeoutMs = PREMERGE_VERIFY_TIMEOUT_MS;
+  private readonly premergeVerifyReads = new Map<string, {
+    deviceId: string;
+    connectionId: string;
+    finish(result: PremergeVerifyReadResult): void;
+  }>();
 
   constructor(private readonly deps: ConnectorProtocolDeps) {}
 
@@ -266,6 +292,9 @@ export class ConnectorProtocol {
       worktreeAudit: hello.capabilities?.worktreeAudit === true,
       localProbes: hello.capabilities?.localProbes === true,
       gitPrDiff: hello.capabilities?.gitPrDiff === true,
+      patchRelay: hello.capabilities?.patchRelay === true,
+      qualityGates: hello.capabilities?.qualityGates === true,
+      premergeVerify: hello.capabilities?.premergeVerify === true,
     } satisfies ConnState);
     // hello is the machine/repo snapshot's source of truth (protocol §6.1, steward.md §2.2):
     // name, agents, limits, and the full repo list — removals included — land in the ledger.
@@ -287,7 +316,7 @@ export class ConnectorProtocol {
       serverTime: Date.now(),
       sessionId: ulid(),
       acks,
-      limits: { maxMessageBytes: 262144, batchMs: 250, batchEvents: 50 },
+      limits: { maxMessageBytes: 524288, batchMs: 250, batchEvents: 50 },
       ...(rotatedToken ? { token: rotatedToken } : {}),
     };
     connection.send(JSON.stringify(welcome));
@@ -721,14 +750,32 @@ export class ConnectorProtocol {
   /** Reduces everything pending, then turns notification intents into outbound cards (§5.1). */
   applyLedgerEvents(): void {
     try {
-      const { applied, completedRelayWorkers } = this.deps.ledger.applyPendingEvents();
+      const {
+        applied,
+        completedRelayWorkers,
+        completedAdvisorWorkers,
+        completedGatedBuilders,
+        completedGateVerifiers,
+        settledParallelGroupWorkers,
+      } = this.deps.ledger.applyPendingEvents();
       if (applied > 0) {
         // Events catching up can release a parked hello-snapshot verdict for a reaped
         // worker (issue #13 review finding 2) — resolve before anything reads the state.
         this.deps.ledger.workers.resolveReapPending();
-        // ADR-0022 Stage 3: any auto-approved same-machine readonly proposals enqueue their
-        // `start_worker` (`mode: "readonly"`) command immediately after the reducer commits.
+        // ADR-0022 Stage 3 + Stage 2: auto-approved readonly probes and advisor consults.
         void this.deps.dispatchApprovedProposals();
+        for (const advisorWorkerId of completedAdvisorWorkers) {
+          void this.deps.onAdvisorWorkerReportedDone?.(advisorWorkerId);
+        }
+        for (const item of completedGatedBuilders) {
+          void this.deps.onGatedBuilderReportedDone?.(item.workerId, item.seq);
+        }
+        for (const verifierId of completedGateVerifiers) {
+          void this.deps.onGateVerifierSettled?.(verifierId);
+        }
+        for (const pgWorkerId of settledParallelGroupWorkers) {
+          void this.deps.onParallelGroupWorkerSettled?.(pgWorkerId);
+        }
         // Any applied event can start a run (started/resumed) or end one (settled/lost) —
         // the maintenance alarm follows suit (issue #13).
         this.deps.armWorkerSweeps();
@@ -1250,6 +1297,12 @@ export class ConnectorProtocol {
     for (const pending of this.gitPrDiffReads.values()) {
       if (pending.connectionId === connectionId) pending.finish({ ok: false, code: "machine_offline" });
     }
+    for (const pending of this.exportPatchReads.values()) {
+      if (pending.connectionId === connectionId) pending.finish({ ok: false, code: "machine_offline" });
+    }
+    for (const pending of this.premergeVerifyReads.values()) {
+      if (pending.connectionId === connectionId) pending.finish({ ok: false, code: "machine_offline" });
+    }
   }
 
   runMachineProbe(
@@ -1360,6 +1413,109 @@ export class ConnectorProtocol {
     pending.finish(parsed.success ? parsed.data : { ok: false, code: "git_failed" });
   }
 
+  exportWorkerPatch(
+    deviceId: string,
+    args: { workerId: string; maxBytes?: number },
+    signal?: AbortSignal,
+  ): Promise<ExportWorkerPatchReadResult> {
+    const device = this.sql<{ revoked: number }>`SELECT revoked FROM device WHERE deviceId = ${deviceId}`[0];
+    if (!device || device.revoked) return Promise.resolve({ ok: false, code: "machine_offline" });
+    const connection = this.deps.connFor(deviceId);
+    if (!connection) return Promise.resolve({ ok: false, code: "machine_offline" });
+    const connectionState = connection.state as ConnState | null;
+    if (!connectionState?.patchRelay) return Promise.resolve({ ok: false, code: "unsupported" });
+    if (this.exportPatchReads.size >= 8) return Promise.resolve({ ok: false, code: "busy" });
+    const id = ulid();
+    return new Promise((resolve) => {
+      const finish = (result: ExportWorkerPatchReadResult) => {
+        if (!this.exportPatchReads.delete(id)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        resolve(result);
+      };
+      const abort = () => finish({ ok: false, code: "diff_failed" });
+      const timer = setTimeout(() => finish({ ok: false, code: "diff_timeout" }), this.exportPatchTimeoutMs);
+      this.exportPatchReads.set(id, { deviceId, connectionId: connection.id, finish });
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      try {
+        connection.send(
+          JSON.stringify({
+            t: "export_worker_patch",
+            id,
+            workerId: args.workerId,
+            ...(args.maxBytes !== undefined ? { maxBytes: args.maxBytes } : {}),
+          } satisfies ExportWorkerPatchMessage),
+        );
+      } catch {
+        finish({ ok: false, code: "machine_offline" });
+      }
+    });
+  }
+
+  handleExportWorkerPatchResult(connection: Connection, raw: unknown): void {
+    if (raw === null || typeof raw !== "object" || !("re" in raw) || typeof raw.re !== "string") return;
+    const pending = this.exportPatchReads.get(raw.re);
+    const state = connection.state as ConnState | null;
+    if (!pending || pending.connectionId !== connection.id || pending.deviceId !== state?.deviceId) return;
+    const parsed = ExportWorkerPatchResultMessageSchema.safeParse(raw);
+    pending.finish(parsed.success ? parsed.data : { ok: false, code: "diff_failed" });
+  }
+
+  premergeVerify(
+    deviceId: string,
+    args: Omit<PremergeVerifyMessage, "t" | "id">,
+    signal?: AbortSignal,
+  ): Promise<PremergeVerifyReadResult> {
+    const device = this.sql<{ revoked: number }>`SELECT revoked FROM device WHERE deviceId = ${deviceId}`[0];
+    if (!device || device.revoked) return Promise.resolve({ ok: false, code: "machine_offline" });
+    const connection = this.deps.connFor(deviceId);
+    if (!connection) return Promise.resolve({ ok: false, code: "machine_offline" });
+    const connectionState = connection.state as ConnState | null;
+    if (!connectionState?.premergeVerify) return Promise.resolve({ ok: false, code: "unsupported" });
+    if (this.premergeVerifyReads.size >= 4) return Promise.resolve({ ok: false, code: "busy" });
+    const id = ulid();
+    return new Promise((resolve) => {
+      const finish = (result: PremergeVerifyReadResult) => {
+        if (!this.premergeVerifyReads.delete(id)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+        resolve(result);
+      };
+      const abort = () => finish({ ok: false, code: "premerge_failed" });
+      const timer = setTimeout(() => finish({ ok: false, code: "premerge_timeout" }), this.premergeVerifyTimeoutMs);
+      this.premergeVerifyReads.set(id, { deviceId, connectionId: connection.id, finish });
+      signal?.addEventListener("abort", abort, { once: true });
+      if (signal?.aborted) {
+        abort();
+        return;
+      }
+      try {
+        connection.send(
+          JSON.stringify({
+            t: "premerge_verify",
+            id,
+            ...args,
+          } satisfies PremergeVerifyMessage),
+        );
+      } catch {
+        finish({ ok: false, code: "machine_offline" });
+      }
+    });
+  }
+
+  handlePremergeVerifyResult(connection: Connection, raw: unknown): void {
+    if (raw === null || typeof raw !== "object" || !("re" in raw) || typeof raw.re !== "string") return;
+    const pending = this.premergeVerifyReads.get(raw.re);
+    const state = connection.state as ConnState | null;
+    if (!pending || pending.connectionId !== connection.id || pending.deviceId !== state?.deviceId) return;
+    const parsed = PremergeVerifyResultMessageSchema.safeParse(raw);
+    pending.finish(parsed.success ? parsed.data : { ok: false, code: "premerge_failed" });
+  }
+
   cancelReadsForDevice(deviceId: string, result: DirectoryReadResult): void {
     for (const pending of this.modelReads.values()) if (pending.deviceId === deviceId) pending.finish();
     for (const pending of this.directoryReads.values()) {
@@ -1384,6 +1540,12 @@ export class ConnectorProtocol {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }
     for (const pending of this.gitPrDiffReads.values()) {
+      if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
+    }
+    for (const pending of this.exportPatchReads.values()) {
+      if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
+    }
+    for (const pending of this.premergeVerifyReads.values()) {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }
   }

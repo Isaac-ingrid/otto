@@ -111,19 +111,25 @@ try {
   failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-// 3. SQLite migrations (050–053) & machine state
-section("3/4 Cloud SQLite Migrations (050–053) & Machine Snapshot");
+// 3. SQLite migrations (050–057) & machine state
+section("3/4 Cloud SQLite Migrations (050–057) & Machine Snapshot");
 try {
   const expectedTables = [
     "sh_agent_cooldown",
+    "sh_agent_profile",
+    "sh_artifact",
+    "sh_committee_run",
+    "sh_gate_review",
     "sh_inbound_source",
     "sh_outbound_webhook",
+    "sh_parallel_group",
     "sh_pr_blind_review",
     "sh_skipped_event",
   ];
+  const inClause = expectedTables.map((t) => `'${t}'`).join(",");
   const sqlScript = [
     "set -euo pipefail",
-    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN ('sh_agent_cooldown','sh_inbound_source','sh_skipped_event','sh_pr_blind_review','sh_outbound_webhook') ORDER BY name;"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${inClause}) ORDER BY name;"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;"`,
   ].join("\n");
   const sqlOut = execFileSync("bash", [remoteSh, sqlScript], {
@@ -140,9 +146,9 @@ try {
   }
   const missing = expectedTables.filter((t) => !foundTables.includes(t));
   if (missing.length === 0) {
-    pass(`All 5 Stage 1–5 SQLite tables present (${expectedTables.join(", ")})`);
+    pass(`All ${expectedTables.length} SQLite tables (050–057) present (${expectedTables.join(", ")})`);
   } else {
-    failCheck(`Missing SQLite tables on VPS: ${missing.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–053)`);
+    failCheck(`Missing SQLite tables on VPS: ${missing.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–057)`);
   }
 } catch (err) {
   failCheck(`Remote SQLite inspection failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -159,25 +165,31 @@ try {
     "  if (method === 'POST') req.write('{}');",
     "  req.end();",
     "});",
-    "Promise.all([check('GET','/api/inbound-sources'),check('GET','/api/outbound-webhooks'),check('POST','/owner/in/github')]).then(s=>console.log('STATUSES='+s.join(',')));",
+    "Promise.all([check('GET','/api/inbound-sources'),check('GET','/api/outbound-webhooks'),check('GET','/api/profiles'),check('GET','/api/artifacts'),check('POST','/owner/in/github')]).then(s=>console.log('STATUSES='+s.join(',')));",
   ].join(" ");
   const smokeOut = execFileSync("bash", [remoteSh, `node -e "${probeJs}"`], {
     cwd: rootDir,
     encoding: "utf8",
   });
-  const m = /STATUSES=(\d+),(\d+),(\d+)/.exec(smokeOut);
+  const m = /STATUSES=(\d+),(\d+),(\d+),(\d+),(\d+)/.exec(smokeOut);
   if (!m) {
     failCheck(`Unexpected HTTP smoke output: ${smokeOut.trim()}`);
   } else {
-    const [, s1, s2, s3] = m;
+    const [, s1, s2, s3, s4, s5] = m;
     if (s1 === "401") pass("GET /api/inbound-sources registered & auth-gated (HTTP 401 without token)");
     else failCheck(`GET /api/inbound-sources -> HTTP ${s1} (expected 401; 404 means older Steward bundle)`);
 
     if (s2 === "401") pass("GET /api/outbound-webhooks registered & auth-gated (HTTP 401 without token)");
     else failCheck(`GET /api/outbound-webhooks -> HTTP ${s2} (expected 401; 404 means older Steward bundle)`);
 
-    if (s3 === "401") pass("POST /owner/in/github registered & HMAC-gated (HTTP 401 without signature)");
-    else failCheck(`POST /owner/in/github -> HTTP ${s3} (expected 401; 404 means older Steward bundle)`);
+    if (s3 === "401") pass("GET /api/profiles registered & auth-gated (HTTP 401 without token)");
+    else failCheck(`GET /api/profiles -> HTTP ${s3} (expected 401; 404 means older Steward bundle)`);
+
+    if (s4 === "401") pass("GET /api/artifacts registered & auth-gated (HTTP 401 without token)");
+    else failCheck(`GET /api/artifacts -> HTTP ${s4} (expected 401; 404 means older Steward bundle)`);
+
+    if (s5 === "401") pass("POST /owner/in/github registered & HMAC-gated (HTTP 401 without signature)");
+    else failCheck(`POST /owner/in/github -> HTTP ${s5} (expected 401; 404 means older Steward bundle)`);
   }
 } catch (err) {
   failCheck(`Remote HTTP smoke test failed: ${err instanceof Error ? err.message : String(err)}`);

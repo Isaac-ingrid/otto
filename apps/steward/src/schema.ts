@@ -1709,4 +1709,153 @@ export const MIGRATIONS: readonly Migration[] = [
       )`;
     },
   },
+  {
+    // Multi-Agent Orchestration Stage 1: Role profiles (`sh_agent_profile`) and cloud
+    // blueprint / cross-machine patch artifacts (`sh_artifact`).
+    id: "054_agent_profiles_and_artifacts",
+    up: (sql) => {
+      sql`CREATE TABLE IF NOT EXISTS sh_agent_profile (
+        profileId TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        roleKind TEXT NOT NULL,
+        notes TEXT NOT NULL,
+        deviceHint TEXT,
+        agent TEXT NOT NULL,
+        model TEXT,
+        reasoningEffort TEXT,
+        defaultMode TEXT NOT NULL DEFAULT 'write',
+        fallbackProfilesJson TEXT NOT NULL DEFAULT '[]',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE TABLE IF NOT EXISTS sh_artifact (
+        artifactId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        workerId TEXT,
+        kind TEXT NOT NULL,
+        baseSha TEXT,
+        headSha TEXT,
+        summary TEXT NOT NULL,
+        filesJson TEXT NOT NULL DEFAULT '[]',
+        content TEXT NOT NULL,
+        byteLength INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        createdAt INTEGER NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_thread ON sh_artifact (threadId, kind, createdAt)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_worker ON sh_artifact (workerId, kind, createdAt)`;
+      if (hasTable(sql, "sh_machine")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_machine ADD COLUMN agentAuthStatus TEXT`;
+        });
+      }
+      if (hasTable(sql, "sh_worker")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN profileId TEXT`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN blueprintArtifactId TEXT`;
+        });
+      }
+    },
+  },
+  {
+    // Multi-Agent Orchestration Stage 2: Peer advisor second-opinion metadata (`consultMetaJson`
+    // on `sh_proposal`) and competitive blind committee runs (`sh_committee_run`).
+    id: "055_advisor_and_committee",
+    up: (sql) => {
+      if (hasTable(sql, "sh_proposal")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_proposal ADD COLUMN consultMetaJson TEXT`;
+        });
+      }
+      sql`CREATE TABLE IF NOT EXISTS sh_committee_run (
+        committeeId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        repoId TEXT,
+        topic TEXT NOT NULL,
+        memberWorkerIdsJson TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        createdAt INTEGER NOT NULL,
+        completedAt INTEGER
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_committee_thread ON sh_committee_run (threadId, status)`;
+    },
+  },
+  {
+    // Multi-Agent Orchestration Stage 3: `pending_review` warm-hold, deterministic local gate
+    // receipts (`gateReceiptJson`), and context-blind cross-engine `verifier` reviews (`sh_gate_review`).
+    id: "056_quality_gates_and_warm_repair",
+    up: (sql) => {
+      if (hasTable(sql, "sh_worker")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN gateStatus TEXT NOT NULL DEFAULT 'none'`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN repairRound INTEGER NOT NULL DEFAULT 0`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN contractJson TEXT`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN recipe TEXT`;
+        });
+      }
+      if (hasTable(sql, "sh_report")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_report ADD COLUMN gateReceiptJson TEXT`;
+        });
+      }
+      sql`CREATE TABLE IF NOT EXISTS sh_gate_review (
+        reviewId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        builderWorkerId TEXT NOT NULL,
+        builderSeq INTEGER NOT NULL,
+        verifierWorkerId TEXT NOT NULL UNIQUE,
+        round INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        verdictJson TEXT,
+        createdAt INTEGER NOT NULL,
+        completedAt INTEGER
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_builder ON sh_gate_review (builderWorkerId, builderSeq)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_thread ON sh_gate_review (threadId, status)`;
+    },
+  },
+  {
+    // Multi-Agent Orchestration Stage 4: Parallel fan-out (`split` / `pipeline` / `race`) and
+    // cross-machine temporary integration worktree pre-merge trial (`sh_parallel_group`).
+    id: "057_parallel_fanout_and_premerge",
+    up: (sql) => {
+      if (hasTable(sql, "sh_worker")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN groupId TEXT`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN legRole TEXT`;
+        });
+      }
+      sql`CREATE TABLE IF NOT EXISTS sh_parallel_group (
+        groupId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        repoRef TEXT NOT NULL,
+        topology TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        architectWorkerId TEXT,
+        legWorkerIdsJson TEXT NOT NULL DEFAULT '[]',
+        pendingLegsJson TEXT,
+        verifyCommandsJson TEXT,
+        keepBranchName TEXT,
+        integrationDeviceId TEXT,
+        integrationRepoId TEXT,
+        baseSha TEXT,
+        premergeResultJson TEXT,
+        winnerWorkerId TEXT,
+        integrationAttempts INTEGER NOT NULL DEFAULT 0,
+        createdAt INTEGER NOT NULL,
+        completedAt INTEGER
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_parallel_group_thread ON sh_parallel_group (threadId, status)`;
+    },
+  },
 ];
