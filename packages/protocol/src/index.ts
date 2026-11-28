@@ -19,3 +19,4 @@ export * from "./repo-skills.ts";
 export * from "./worktree-audit.ts";
 export * from "./probes.ts";
 export * from "./pr-diff.ts";
+export * from "./orchestration.ts";
