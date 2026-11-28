@@ -1,5 +1,6 @@
 // Deterministic owner control plane for three-layer memory, proactive schedules, and PR watches.
 // Zero LLM calls, zero worker dispatches: remains 100% operational when over daily budget or offline.
+import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import type { Ledger } from "./ledger.ts";
 import { isNoteKind, type NoteKind, type NoteLayer, type NoteRow, type NotesUsageSummary } from "./notes.ts";
@@ -407,6 +408,100 @@ export async function mutateSchedulesControlPlane(deps: ControlPlaneDeps, body: 
 
   deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
   deps.audit("web_schedule_mutated", action);
+  deps.onChanged?.();
+  return result;
+}
+
+export interface ProfilesControlPlaneView {
+  profiles: AgentProfile[];
+  machines: Array<{
+    deviceId: string;
+    name: string;
+    online: boolean;
+    agents: string[];
+    agentAuthStatus: Record<string, string>;
+    modelsByAgent: Record<string, Array<{ id: string; name: string }>>;
+  }>;
+}
+
+export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneView {
+  const profiles = ledger.profiles.list();
+  const machines = ledger.machines.list().map((m) => {
+    const modelsByAgent: Record<string, Array<{ id: string; name: string }>> = {};
+    for (const [agent, catalog] of Object.entries(m.modelCatalogs ?? {})) {
+      if (catalog && Array.isArray(catalog.models) && catalog.models.length > 0) {
+        modelsByAgent[agent] = catalog.models.map((entry) => ({ id: entry.id, name: entry.name }));
+      }
+    }
+    return {
+      deviceId: m.deviceId,
+      name: m.name,
+      online: m.online,
+      agents: m.agents,
+      agentAuthStatus: m.agentAuthStatus ?? {},
+      modelsByAgent,
+    };
+  });
+  return { profiles, machines };
+}
+
+export function mutateProfilesControlPlane(
+  deps: Pick<ControlPlaneDeps, "ledger" | "tx" | "audit" | "onChanged">,
+  body: Record<string, unknown>,
+): unknown {
+  const { id, action } = body;
+  if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof action !== "string") {
+    throw new WorkspaceError("bad_request", 400);
+  }
+  const { id: _ignored, ...rest } = body;
+  const key = `prof:${id}`;
+  const reqSig = JSON.stringify(rest);
+  const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
+  if (replayed !== null) return replayed;
+
+  const result = deps.tx(() => {
+    switch (action) {
+      case "seed_defaults": {
+        const profiles = deps.ledger.profiles.seedDefaultsFromMachines();
+        return { ok: true, id, profiles };
+      }
+      case "upsert": {
+        const candidate = typeof body.profile === "object" && body.profile !== null ? body.profile : null;
+        const parsed = AgentProfileSchema.safeParse(candidate);
+        if (!parsed.success) {
+          throw new WorkspaceError("invalid_profile", 400, {
+            message: parsed.error.issues.map((i) => i.message).join("; "),
+          });
+        }
+        const saved = deps.ledger.profiles.upsert(parsed.data);
+        return { ok: true, id, profile: saved };
+      }
+      case "toggle_enabled": {
+        const { profileId, enabled } = body;
+        if (typeof profileId !== "string" || !ENTITY_ID.test(profileId) || typeof enabled !== "boolean") {
+          throw new WorkspaceError("bad_request", 400);
+        }
+        const existing = deps.ledger.profiles.get(profileId);
+        if (!existing) throw new WorkspaceError("not_found", 404);
+        const saved = deps.ledger.profiles.upsert({ ...existing, enabled });
+        return { ok: true, id, profile: saved };
+      }
+      case "delete": {
+        const { profileId } = body;
+        if (typeof profileId !== "string" || !ENTITY_ID.test(profileId)) {
+          throw new WorkspaceError("bad_request", 400);
+        }
+        const removed = deps.ledger.profiles.remove(profileId);
+        if (!removed) throw new WorkspaceError("not_found", 404);
+        return { ok: true, id, profileId };
+      }
+      default:
+        throw new WorkspaceError("bad_request", 400);
+    }
+  });
+
+  deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
+  deps.audit("web_profile_mutated", action);
   deps.onChanged?.();
   return result;
 }

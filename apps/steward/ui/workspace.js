@@ -19,7 +19,7 @@ import { createSearchPalette } from './search-palette.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, FATAL_COPY, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -69,6 +69,7 @@ const state = {
   stoppingWorkers: new Set(),
   stoppingThreadPlans: new Set(),
   workerDiffs: new Map(),
+  artifacts: new Map(),
   diffRev: 0,
   historySlice: null,
 };
@@ -914,6 +915,101 @@ function threadPlansSection(thread) {
     }));
 }
 
+async function toggleThreadArtifact(artifactId) {
+  if (!artifactId) return;
+  const cur = state.artifacts.get(artifactId);
+  if (cur?.open) {
+    cur.open = false;
+    state.diffRev += 1;
+    renderContext();
+    return;
+  }
+  if (cur?.content) {
+    cur.open = true;
+    state.diffRev += 1;
+    renderContext();
+    return;
+  }
+  state.artifacts.set(artifactId, { open: true, loading: true, content: null, error: false });
+  state.diffRev += 1;
+  renderContext();
+  try {
+    const { status, data } = await request(`/app/api/artifacts?artifactId=${encodeURIComponent(artifactId)}`);
+    if (status === 200 && typeof data?.artifact?.content === 'string') {
+      state.artifacts.set(artifactId, { open: true, loading: false, content: data.artifact.content, error: false });
+    } else {
+      state.artifacts.set(artifactId, { open: true, loading: false, content: null, error: true });
+    }
+  } catch {
+    state.artifacts.set(artifactId, { open: true, loading: false, content: null, error: true });
+  }
+  state.diffRev += 1;
+  renderContext();
+}
+
+async function copyThreadArtifact(artifactId) {
+  if (!artifactId) return;
+  let content = state.artifacts.get(artifactId)?.content ?? null;
+  if (content === null) {
+    try {
+      const { status, data } = await request(`/app/api/artifacts?artifactId=${encodeURIComponent(artifactId)}`);
+      if (status === 200 && typeof data?.artifact?.content === 'string') {
+        content = data.artifact.content;
+        const prev = state.artifacts.get(artifactId);
+        state.artifacts.set(artifactId, { open: Boolean(prev?.open), loading: false, content, error: false });
+      }
+    } catch {
+      content = null;
+    }
+  }
+  if (content === null) {
+    toast(t('ckCopyFailed'));
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(content);
+    toast(t('ckCopied'));
+  } catch {
+    toast(t('ckCopyFailed'));
+  }
+}
+
+function threadArtifactsSection(thread) {
+  const list = thread.artifacts ?? [];
+  if (!list.length) return null;
+  return h('section', { class: 'context-section' },
+    h('h3', { class: 'section-title' }, t('threadArtifactsHeading'), h('span', null, String(list.length))),
+    list.map((art) => {
+      const entry = state.artifacts.get(art.id);
+      const isOpen = Boolean(entry?.open);
+      const kindKey = ARTIFACT_KIND_KEYS[art.kind];
+      const kb = Math.max(0.1, art.byteLength / 1024).toFixed(1);
+      return h('div', { class: 'thread-plan-card' },
+        h('div', { class: 'thread-plan-top' },
+          h('span', null, icon(art.kind === 'patch' ? 'diff' : 'layers'), ' ', kindKey ? t(kindKey) : art.kind, ` · ${kb} KB`),
+          h('div', { class: 'thread-plan-actions' },
+            h('button', {
+              type: 'button',
+              class: 'button quiet',
+              'aria-expanded': String(isOpen),
+              dataset: { action: 'toggle-artifact', artifact: art.id, focus: `art-view:${art.id}` },
+            }, t(isOpen ? 'artifactHideBtn' : 'artifactViewBtn')),
+            h('button', {
+              type: 'button',
+              class: 'button quiet',
+              dataset: { action: 'copy-artifact', artifact: art.id, focus: `art-copy:${art.id}` },
+            }, t('cpSkillCopy')))),
+        h('p', { class: 'thread-plan-body' }, art.summary),
+        isOpen
+          ? entry?.loading
+            ? h('p', { class: 'muted-copy' }, t('cpLoading'))
+            : entry?.error
+              ? h('p', { class: 'muted-copy' }, t('cpLoadFailed'))
+              : h('pre', { class: 'diff-patch' }, entry?.content ?? '')
+          : null);
+    }));
+}
+
 async function archiveThread(threadId, archived, cleanupPolicy = 'auto') {
   if (!threadId || state.archivingThreads.has(threadId)) return;
   state.archivingThreads.add(threadId);
@@ -1106,8 +1202,11 @@ function workerNode(thread, worker) {
     h('div', { class: 'worker-facts' }, t('agentModelObserved', { model: worker.lastObservedModel?.id ?? t('agentModelUnknown') }),
       worker.lastObservedModel ? h('small', { title: new Date(worker.lastObservedModel.observedAt).toISOString() }, ` · ${worker.lastObservedModel.source} · ${ago(worker.lastObservedModel.observedAt)}`) : null),
     worker.launchObservedModel && worker.launchObservedModel.id !== worker.lastObservedModel?.id ? h('div', { class: 'worker-facts' }, t('agentModelLaunch', { model: worker.launchObservedModel.id })) : null,
-    worker.branch || worktreeKey ? h('div', { class: 'thread-badge-row' },
+    (worker.branch || worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
+      worker.profileId ? h('code', null, worker.profileId) : null,
       worker.branch ? h('code', null, worker.branch) : null,
+      GATE_STATUS_KEYS[worker.gateStatus] ? h('span', { class: `worktree-badge ${worker.gateStatus === 'passed' ? 'active' : 'cleanup_blocked'}` }, t(GATE_STATUS_KEYS[worker.gateStatus])) : null,
+      worker.repairRound > 0 ? h('span', { class: 'worktree-badge' }, t('workerRepairRoundBadge', { round: worker.repairRound })) : null,
       worktreeKey ? h('span', { class: `worktree-badge ${worker.worktreeStatus}` }, t(worktreeKey)) : null) : null,
     workerContextNode(thread, worker, hasCheckpoint),
     progress ? h('div', { class: 'worker-facts' }, t('progress', { what: progress })) : null,
@@ -1190,6 +1289,7 @@ function renderContext() {
             }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))))),
         waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
         threadPlansSection(thread),
+        threadArtifactsSection(thread),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t(workers.length ? 'agent' : 'execution'), h('span', null, workers.length ? '' : t('noWorkers'))),
           workers.map((worker) => workerNode(thread, worker))),
@@ -3479,6 +3579,11 @@ document.addEventListener('click', (event) => {
       $('#message-input').focus();
       return toast(t('newTaskHint'));
     case 'control-plane': return openDialog('control-plane');
+    case 'profiles':
+      state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
+      drawn.delete('dialog');
+      controlPlane.open('profiles');
+      return renderDialog();
     case 'telemetry':
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
@@ -3583,6 +3688,8 @@ document.addEventListener('click', (event) => {
       return void refresh();
     case 'toggle-diff': return toggleWorkerDiff(dataset.worker);
     case 'refresh-diff': return void loadWorkerDiff(dataset.worker, true);
+    case 'toggle-artifact': return void toggleThreadArtifact(dataset.artifact);
+    case 'copy-artifact': return void copyThreadArtifact(dataset.artifact);
     case 'select-diff-file': return selectWorkerDiffFile(dataset.worker, dataset.path);
     case 'open-diff-dialog': return openDiffDialog(dataset.worker);
     case 'open-checkpoint':

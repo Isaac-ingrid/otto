@@ -195,6 +195,7 @@ export function cardKind(row: Pick<CardRow, "id" | "questionId">, view: CardView
   if (id.startsWith("offline:") || id.startsWith("switch:")) return "offline";
   if (id.startsWith("noteask:") || id.startsWith("noteconfirm:")) return "memory";
   if (id.startsWith("proposalapproval:")) return "consent";
+  if (id.startsWith("gate:") || id.startsWith("race:")) return "question";
   if (id.startsWith("notify:report:")) return view.buttons.some((button) => button.action === "pr_approve") ? "consent" : "report";
   if (row.questionId !== null || view.buttons.some((button) => /^ask(?:new)?:/.test(button.action ?? ""))) return "question";
   return "update";
@@ -235,6 +236,24 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
       ledger.questions.get(proposalId)?.status === "open" &&
       view.buttons.some((b) => b.action === `proposal:${proposalId}:approve`)
     );
+  }
+  if (id.startsWith("gate:")) {
+    const m = /^gate:([^:]+)(?::(\d+):)?/.exec(id);
+    if (!m) return false;
+    const workerId = m[1]!;
+    const round = m[2] !== undefined ? Number(m[2]) : undefined;
+    const worker = ledger.workers.get(workerId);
+    return (
+      worker !== null &&
+      worker.gateStatus === "escalated" &&
+      ledger.questions.get(`gate:${workerId}`)?.status === "open" &&
+      (round === undefined || (worker.repairRound ?? 0) === round)
+    );
+  }
+  if (id.startsWith("race:")) {
+    const groupId = id.slice("race:".length);
+    const group = ledger.parallelGroups.get(groupId);
+    return group !== null && group.winnerWorkerId === null && ledger.questions.get(id)?.status === "open";
   }
   if (id.startsWith("offer:")) return ledger.offers.get(id.slice("offer:".length))?.status === "offered";
   if (id.startsWith("skilloffer:")) {
@@ -539,6 +558,10 @@ export function workspaceSnapshot(input: {
           launchObservedModel: worker.launchObservedModel ?? null,
           lastObservedModel: worker.lastObservedModel ?? null,
           mode: worker.mode,
+          profileId: worker.profileId ?? null,
+          gateStatus: worker.gateStatus ?? 'none',
+          repairRound: worker.repairRound ?? 0,
+          recipe: worker.recipe ?? null,
           workerRelation: worker.workerRelation ?? 'relay',
           state: worker.state,
           worktreeStatus: worker.worktreeStatus ?? 'active',
@@ -572,6 +595,14 @@ export function workspaceSnapshot(input: {
         };
       }),
       plans: thread.plans,
+      artifacts: (thread.artifacts ?? []).map((a) => ({
+        id: a.artifactId,
+        workerId: a.workerId,
+        kind: a.kind,
+        summary: a.summary,
+        byteLength: a.byteLength,
+        createdAt: a.createdAt,
+      })),
       timeline: thread.timeline.map((entry) => ({ id: entry.id, at: entry.ts, kind: entry.kind, text: entry.text })),
     })),
     machines: devices.map((device) => {

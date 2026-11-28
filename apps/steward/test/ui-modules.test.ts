@@ -7,10 +7,11 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { STRINGS, getLocale, setLocale, t, tOr } from "../ui/i18n.js";
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, parseInline, parseMarkup, plainText, safeUrl, trimOpenMarkup } from "../ui/format.js";
-import { ACTION_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
+import { ACTION_KEYS, ARTIFACT_KIND_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
 import { createCheckpointModal, formatCheckpointPlainText } from "../ui/checkpoint.js";
 import { CONTROL_PLANE_I18N_KEYS, CONTROL_PLANE_TABS, controlPlaneCounts, createControlPlane, skillErrorKey, skillTargetI18nKey } from "../ui/control-plane.js";
 import { PR_DIAGNOSIS_I18N_KEYS, formatPrDiagnosisPlainText, prActionButtonKey, prDiagnosisCategoryKey, prDiagnosisSkipKey, prDiagnosisSourceKey, prReviewDecisionKey } from "../ui/pr-diagnosis.js";
+import { PROFILES_I18N_KEYS, isReadonlyLockedRole, normalizeProfileDraft } from "../ui/profiles.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
 import { TELEMETRY_CATEGORIES, TELEMETRY_I18N_KEYS, classifyWorkerContext, computeStackedChartGeometry, formatCompactTokens } from "../ui/telemetry.js";
 import { WORKTREE_AUDIT_I18N_KEYS, WORKTREE_CATEGORIES, buildWorktreeCleanupRequest, formatDiskBytes, selectSafeWorktreeKeys, summarizeSelectedWorktrees, worktreeCategoryI18nKey, worktreeErrorKey } from "../ui/worktree-audit.js";
@@ -33,7 +34,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "control-plane.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -145,7 +146,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "workspace.html", "session.js", "control-plane.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js"]) {
+    for (const name of ["workspace.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -157,7 +158,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1011,13 +1012,39 @@ describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Ente
 
 describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px targets, webauthn autofill, forced-colors)", () => {
   it("cycles WAI-ARIA roving tabindex items across ArrowRight, ArrowLeft, Home, and End", () => {
-    expect(CONTROL_PLANE_TABS).toEqual(["memory", "schedules", "telemetry", "skills", "worktrees"]);
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("schedules");
+    expect(CONTROL_PLANE_TABS).toEqual(["memory", "profiles", "schedules", "telemetry", "skills", "worktrees"]);
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("profiles");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("schedules");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("worktrees");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "worktrees", "ArrowRight")).toBe("memory");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "skills", "Home")).toBe("memory");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "End")).toBe("worktrees");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "Tab")).toBeNull();
+
+    // Profile draft normalization locks architect/verifier/advisor to readonly and deduplicates fallbacks
+    expect(isReadonlyLockedRole("architect")).toBe(true);
+    expect(isReadonlyLockedRole("builder")).toBe(false);
+    expect(
+      normalizeProfileDraft({
+        profileId: "Architect-Main",
+        label: " 主架构师 ",
+        roleKind: "architect",
+        agent: "Codex",
+        defaultMode: "write",
+        reasoningEffort: "xhigh",
+        fallbackText: "builder-fast, architect-main, builder-fast",
+        notes: " 负责复杂方案蓝图 ",
+      }),
+    ).toMatchObject({
+      profileId: "architect-main",
+      label: "主架构师",
+      roleKind: "architect",
+      agent: "codex",
+      defaultMode: "readonly",
+      reasoningEffort: "xhigh",
+      fallbackProfiles: ["builder-fast"],
+      notes: "负责复杂方案蓝图",
+    });
   });
 
   it("wires ARIA tabpanel/aria-controls in control-plane & search-palette and viewport resize on model-picker", async () => {

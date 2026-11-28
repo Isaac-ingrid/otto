@@ -315,4 +315,80 @@ describe("schedules & PR watches deterministic control plane", () => {
     expect(after.body.followups.find((f) => f.followupId === followupId)?.status).toBe("cancelled");
     expect(after.body.prWatches.find((w) => w.id === watchId)?.status).toBe("cancelled");
   });
+
+  it("seeds, upserts, toggles, and deletes role-based agent profiles via /app/api/profiles with CSRF & replay idempotency", async () => {
+    expect((await SELF.fetch(`${BASE}/app/api/profiles`)).status).toBe(401);
+
+    const mac = await pairFakeConnector("mac-m4", {
+      autorun: false,
+      agents: ["codex", "pi"],
+      repos: [{ repoId: "repo-1", name: "otto" }],
+    });
+    await mac.connect();
+
+    const b = await controlBrowser();
+    const noOrigin = await b.postJson("profiles", { id: "req_prof_noorigin", action: "seed_defaults" }, { origin: null });
+    expect(noOrigin.status).toBe(403);
+
+    const seeded = await b.postJson<{ ok: boolean; profiles: Array<{ profileId: string; roleKind: string; defaultMode: string }> }>(
+      "profiles",
+      { id: "req_prof_seed_01", action: "seed_defaults" },
+    );
+    expect(seeded.status).toBe(200);
+    expect(seeded.body.profiles.map((p) => p.profileId)).toEqual(
+      expect.arrayContaining(["architect", "builder-deep", "builder-fast", "verifier", "advisor"]),
+    );
+
+    // Upsert a custom profile; architect role must enforce `defaultMode: 'readonly'`
+    const upserted = await b.postJson<{ ok: boolean; profile: { profileId: string; defaultMode: string; reasoningEffort: string | null } }>(
+      "profiles",
+      {
+        id: "req_prof_upsert_01",
+        action: "upsert",
+        profile: {
+          profileId: "arch-xhigh",
+          label: "极高推理架构师",
+          roleKind: "architect",
+          notes: "全仓并发与协议边界设计",
+          deviceHint: "mac-m4",
+          agent: "codex",
+          model: null,
+          reasoningEffort: "xhigh",
+          defaultMode: "write",
+          fallbackProfiles: ["architect"],
+          enabled: true,
+        },
+      },
+    );
+    expect(upserted.status).toBe(200);
+    expect(upserted.body.profile.defaultMode).toBe("readonly");
+    expect(upserted.body.profile.reasoningEffort).toBe("xhigh");
+
+    // Toggle enabled -> false
+    const toggled = await b.postJson<{ ok: boolean; profile: { enabled: boolean } }>("profiles", {
+      id: "req_prof_toggle_01",
+      action: "toggle_enabled",
+      profileId: "arch-xhigh",
+      enabled: false,
+    });
+    expect(toggled.status).toBe(200);
+    expect(toggled.body.profile.enabled).toBe(false);
+
+    // Read `/app/api/profiles` returns both profiles and paired machines
+    const listed = await b.getJson<{ profiles: Array<{ profileId: string }>; machines: Array<{ name: string; agents: string[] }> }>("profiles");
+    expect(listed.status).toBe(200);
+    expect(listed.body.machines.find((m) => m.name === "mac-m4")?.agents).toEqual(["codex", "pi"]);
+    expect(listed.body.profiles.some((p) => p.profileId === "arch-xhigh")).toBe(true);
+
+    // Delete custom profile
+    const deleted = await b.postJson<{ ok: boolean; profileId: string }>("profiles", {
+      id: "req_prof_del_01",
+      action: "delete",
+      profileId: "arch-xhigh",
+    });
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.ok).toBe(true);
+
+    mac.close();
+  });
 });

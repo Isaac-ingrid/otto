@@ -29,8 +29,10 @@ import {
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
   mutateMemoryControlPlane,
+  mutateProfilesControlPlane,
   mutateSchedulesControlPlane,
   readMemoryControlPlane,
+  readProfilesControlPlane,
   readSchedulesControlPlane,
   type ControlPlaneDeps,
 } from "./control-plane.ts";
@@ -492,6 +494,24 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
+  if (url.pathname === "/app/api/profiles") {
+    if (request.method === "GET") {
+      return json(readProfilesControlPlane(deps.ledger));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/artifacts") {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    const artifactId = url.searchParams.get("artifactId")?.trim();
+    if (artifactId) {
+      const artifact = deps.ledger.artifacts.get(artifactId);
+      if (!artifact) return json({ error: "not_found" }, 404);
+      return json({ artifact });
+    }
+    const threadId = url.searchParams.get("threadId")?.trim();
+    if (!threadId) return json({ error: "bad_request" }, 400);
+    return json({ artifacts: deps.ledger.artifacts.listByThread(threadId) });
+  }
   if (url.pathname === "/app/api/schedules" && deps.controlPlane) {
     if (request.method === "GET") {
       return json(
@@ -531,6 +551,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   const requireOrigin =
     deps.requireOrigin ||
     url.pathname === "/app/api/memory" ||
+    url.pathname === "/app/api/profiles" ||
     url.pathname === "/app/api/schedules" ||
     url.pathname === "/app/api/settings/agent-model/refresh" ||
     url.pathname.startsWith("/app/api/machines/directories") ||
@@ -910,6 +931,20 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const body = await readJson(request);
       return json(
         mutateMemoryControlPlane(
+          {
+            ledger: deps.ledger,
+            tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+            ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+            audit: deps.audit,
+          },
+          body,
+        ),
+      );
+    }
+    if (url.pathname === "/app/api/profiles") {
+      const body = await readJson(request);
+      return json(
+        mutateProfilesControlPlane(
           {
             ledger: deps.ledger,
             tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),

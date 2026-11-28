@@ -8,16 +8,21 @@ const ACTIVE_WORKER_STATES = ['queued', 'starting', 'running', 'recovering'];
 
 export const isActiveWorker = (worker) => ACTIVE_WORKER_STATES.includes(worker.state);
 
-// Bound PR decisions only accept their dedicated buttons, never a composer answer.
+// Bound PR, quality-gate, and race decisions only accept their dedicated buttons, never a composer answer.
 // Use the durable card identity so this also covers cards saved before the copy fix.
-export const canAnswerCard = (card, cardId, open) => open && card.kind === 'question' && !cardId.startsWith('prwatchapproval:');
+export const canAnswerCard = (card, cardId, open) =>
+  open &&
+  card.kind === 'question' &&
+  !cardId.startsWith('prwatchapproval:') &&
+  !cardId.startsWith('gate:') &&
+  !cardId.startsWith('race:');
 
 export function threadMatches(thread, query) {
   const needle = String(query ?? '').trim().toLowerCase();
   if (needle === '') return true;
   const haystack = [
     thread.title, thread.goal, thread.summary, thread.machine, ...thread.repos,
-    ...thread.workers.flatMap((worker) => [worker.agent, worker.machine, worker.branch]),
+    ...thread.workers.flatMap((worker) => [worker.agent, worker.profileId, worker.machine, worker.branch]),
   ];
   return haystack.filter(Boolean).join('\n').toLowerCase().includes(needle);
 }
@@ -173,6 +178,19 @@ export const WORKTREE_STATUS_KEYS = {
   cleaning: 'worktreeCleaning',
   cleaned: 'worktreeCleaned',
   cleanup_blocked: 'worktreeBlocked',
+};
+
+export const GATE_STATUS_KEYS = {
+  pending_review: 'gateStatusPendingReview',
+  repairing: 'gateStatusRepairing',
+  passed: 'gateStatusPassed',
+  escalated: 'gateStatusEscalated',
+};
+
+export const ARTIFACT_KIND_KEYS = {
+  blueprint: 'artifactKindBlueprint',
+  patch: 'artifactKindPatch',
+  review_verdict: 'artifactKindVerdict',
 };
 
 export function diffErrorKey(code) {

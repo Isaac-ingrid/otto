@@ -227,3 +227,87 @@ describe("a question a worker asked", () => {
     fake.close();
   }, 45_000);
 });
+
+describe("quality gate escalation & race winner cards + cloud artifact preview in Web Workspace", () => {
+  it("surfaces gate: and race: decision cards with live buttons in attention, settles them via /app/api/actions, and serves /app/api/artifacts", async () => {
+    const cookie = await webLogin();
+    const fake = await pairFakeConnector("mac-studio", {
+      run: null,
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-a", name: "repo-a" }],
+    });
+    await fake.connect();
+
+    // 1. Launch a 2-leg `race` and store a cloud blueprint artifact on the thread
+    let groupId = "";
+    let threadId = "";
+    let legIds: string[] = [];
+    let artifactId = "";
+
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const internal = instance as unknown as { ledger: Ledger; dispatcher: import("../src/dispatch.ts").Dispatcher };
+      const out = await internal.dispatcher.dispatchPlan({
+        topology: "race",
+        repoRef: "repo-a",
+        newTitle: "Web 赛马择优与蓝图预览",
+        legs: [
+          { legId: "a", prompt: "方案 A", agent: "pi" },
+          { legId: "b", prompt: "方案 B", agent: "codex" },
+        ],
+        provenance: "user:msg_web_race",
+        cmdId: "tool:web_race_1",
+      });
+      if (out.kind !== "dispatched") throw new Error("race dispatch failed");
+      groupId = out.groupId;
+      threadId = out.threadId;
+      legIds = out.legs.map((l) => l.workerId);
+      const art = internal.ledger.artifacts.store({
+        threadId,
+        workerId: legIds[0]!,
+        kind: "blueprint",
+        summary: "双引擎解析器优化蓝图",
+        content: "# 架构蓝图\n采用零拷贝切片状态机。",
+      });
+      artifactId = art.artifactId;
+    });
+
+    await fake.waitForCmds(2);
+    for (const wid of legIds) {
+      await fake.emit("started", wid, { sessionId: `s-${wid}`, branch: `otto/${wid}` });
+      await fake.emit("report", wid, { status: "done", summary: `完成候选 ${wid}` });
+      await fake.emit("settled", wid, { outcome: "reported" });
+    }
+    await waitWhileOutboundPending();
+
+    const { get, post } = await browser();
+    const snap = await get();
+    const raceCard = snap.attention.find((entry) => entry.id === `race:${groupId}`);
+    expect(raceCard).toBeDefined();
+    expect(raceCard!.buttons.map((b) => b.action)).toEqual([
+      `racepick:${groupId}:${legIds[0]!}`,
+      `racepick:${groupId}:${legIds[1]!}`,
+    ]);
+
+    // Verify thread snapshot exposes `artifacts` summary and `/app/api/artifacts` returns full content
+    const wsFull = (await (await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } })).json()) as {
+      threads: Array<{ id: string; artifacts: Array<{ id: string; kind: string; summary: string }> }>;
+    };
+    const threadView = wsFull.threads.find((t) => t.id === threadId);
+    expect(threadView?.artifacts).toEqual([
+      expect.objectContaining({ id: artifactId, kind: "blueprint", summary: "双引擎解析器优化蓝图" }),
+    ]);
+    const artRes = await SELF.fetch(`${BASE}/app/api/artifacts?artifactId=${artifactId}`, { headers: { cookie } });
+    expect(artRes.status).toBe(200);
+    const artJson = (await artRes.json()) as { artifact: { content: string } };
+    expect(artJson.artifact.content).toContain("采用零拷贝切片状态机");
+
+    // Click winner button on the Web Workspace card!
+    expect((await post("actions", { id: "race-pick-web-1", cardId: `race:${groupId}`, action: `racepick:${groupId}:${legIds[1]!}` })).status).toBe(202);
+    await waitFor(() => webTexts(), (texts) => texts.some((text) => text.includes(`已采纳方案 ${legIds[1]!}`)), "race winner acknowledged");
+    expect((await get()).attention.find((entry) => entry.id === `race:${groupId}`)).toBeUndefined();
+    expect((await post("actions", { id: "race-pick-web-2", cardId: `race:${groupId}`, action: `racepick:${groupId}:${legIds[0]!}` })).status).toBe(409);
+
+    fake.close();
+  }, 45_000);
+});
