@@ -1,0 +1,287 @@
+// Stage 3 Deterministic Local Gate (`gate-check.ts`).
+//
+// Runs zero-LLM-token scope validation (`inScope` / `doNotEdit`) and shell-free local
+// verification commands (`execFile`, `shell: false`) before a contracted write worker
+// reports `done`.
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import {
+  matchesScopeEntry,
+  type GateFailureCode,
+  type GateReceipt,
+  type GateVerifyCommandReceipt,
+  type WorkerContract,
+} from "@isaac2ingrid/protocol";
+import { redactText } from "./redact.ts";
+
+const exec = promisify(execFile);
+
+/**
+ * Splits a shell-free command string into argv (`execFile`), honoring single and double
+ * quotes while rejecting unquoted shell operators (`|`, `;`, `&`, `` ` ``, `<`, `>`, `$(`).
+ */
+export function parseVerifyArgv(raw: string): { ok: true; argv: string[] } | { ok: false; reason: string } {
+  const out: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let started = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote) {
+      if (ch === "\\" && quote === '"' && i + 1 < raw.length) {
+        current += raw[++i]!;
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
+      current += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      started = true;
+      continue;
+    }
+    if (/[|;&`<>]/.test(ch) || (ch === "$" && raw[i + 1] === "(")) {
+      return {
+        ok: false,
+        reason: "Refused verifyCommand containing unquoted shell operators; pass a direct executable + arguments.",
+      };
+    }
+    if (/\s/.test(ch)) {
+      if (started) out.push(current);
+      current = "";
+      started = false;
+      continue;
+    }
+    current += ch;
+    started = true;
+  }
+  if (quote !== null) {
+    return { ok: false, reason: "Unterminated quote in verifyCommand." };
+  }
+  if (started) out.push(current);
+  if (out.length === 0) {
+    return { ok: false, reason: "Empty verifyCommand." };
+  }
+  return { ok: true, argv: out };
+}
+
+async function listChangedFiles(workDir: string, baseSha: string): Promise<{ ok: true; files: string[] } | { ok: false; error: string }> {
+  const files = new Set<string>();
+  try {
+    const { stdout: tracked } = await exec("git", ["diff", "--name-only", "-z", baseSha], {
+      cwd: workDir,
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    for (const p of tracked.split("\0")) {
+      if (p.trim()) files.add(p.trim());
+    }
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
+  try {
+    const { stdout: untracked } = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
+      cwd: workDir,
+      timeout: 15_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    for (const p of untracked.split("\0")) {
+      if (p.trim()) files.add(p.trim());
+    }
+  } catch {
+    // ignore untracked listing failure if tracked diff succeeded
+  }
+  return { ok: true, files: [...files].sort() };
+}
+
+export async function runVerifyCommand(opts: {
+  cwd: string;
+  command: string;
+  timeoutMs?: number;
+  extraSecrets?: readonly string[];
+}): Promise<GateVerifyCommandReceipt & { invalidCommand?: boolean }> {
+  const raw = opts.command.trim();
+  const startedAt = Date.now();
+  const parsed = parseVerifyArgv(raw);
+  if (!parsed.ok) {
+    return {
+      command: raw || "(empty)",
+      exitCode: 126,
+      durationMs: 0,
+      passed: false,
+      invalidCommand: true,
+      outputTail: parsed.reason,
+    };
+  }
+  const [bin, ...args] = parsed.argv as [string, ...string[]];
+  try {
+    const { stdout, stderr } = await exec(bin, args, {
+      cwd: opts.cwd,
+      timeout: opts.timeoutMs ?? 90_000,
+      maxBuffer: 8 * 1024 * 1024,
+    });
+    const combined = redactText(`${stdout}${stderr ? `\n${stderr}` : ""}`.trim(), opts.extraSecrets ?? []);
+    return {
+      command: raw,
+      exitCode: 0,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      passed: true,
+      ...(combined ? { outputTail: combined.slice(-4096) } : {}),
+    };
+  } catch (err) {
+    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string; killed?: boolean };
+    const exitCode = typeof e.code === "number" ? e.code : e.killed ? 124 : 1;
+    const rawOut = [e.stdout, e.stderr, typeof e.code === "string" ? e.message : ""]
+      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+      .join("\n");
+    const tail = redactText(rawOut, opts.extraSecrets ?? []).slice(-4096);
+    return {
+      command: raw,
+      exitCode,
+      durationMs: Math.max(0, Date.now() - startedAt),
+      passed: false,
+      outputTail: tail || "Command failed",
+    };
+  }
+}
+
+export async function runLocalGateCheck(opts: {
+  workDir: string;
+  baseSha: string;
+  contract: WorkerContract;
+  attempt?: number;
+  timeoutMs?: number;
+  extraSecrets?: readonly string[];
+}): Promise<GateReceipt> {
+  const attempt = Math.max(1, Math.trunc(opts.attempt ?? 1));
+  const checkedAt = Date.now();
+  const diffRes = await listChangedFiles(opts.workDir, opts.baseSha);
+  if (!diffRes.ok) {
+    return {
+      passed: false,
+      checkedAt,
+      attempt,
+      changedFiles: [],
+      outOfScopeFiles: [],
+      doNotEditViolations: [],
+      commands: [],
+      failureCode: "diff_failed",
+      summary: `Could not inspect changed files against ${opts.baseSha.slice(0, 12)}: ${diffRes.error.slice(0, 300)}`,
+    };
+  }
+
+  const changedFiles = diffRes.files.slice(0, 500);
+  const inScope = opts.contract.inScope ?? [];
+  const doNotEdit = opts.contract.doNotEdit ?? [];
+
+  const outOfScopeFiles =
+    inScope.length > 0
+      ? changedFiles.filter((file) => !inScope.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
+      : [];
+  const doNotEditViolations =
+    doNotEdit.length > 0
+      ? changedFiles.filter((file) => doNotEdit.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
+      : [];
+
+  if (doNotEditViolations.length > 0 || outOfScopeFiles.length > 0) {
+    const failureCode: GateFailureCode =
+      doNotEditViolations.length > 0 ? "do_not_edit_violation" : "out_of_scope_edits";
+    const summaryParts: string[] = [];
+    if (doNotEditViolations.length > 0) {
+      summaryParts.push(`doNotEdit violated (${doNotEditViolations.join(", ")})`);
+    }
+    if (outOfScopeFiles.length > 0) {
+      summaryParts.push(`out-of-scope files (${outOfScopeFiles.join(", ")})`);
+    }
+    return {
+      passed: false,
+      checkedAt,
+      attempt,
+      changedFiles,
+      outOfScopeFiles,
+      doNotEditViolations,
+      commands: [],
+      failureCode,
+      summary: summaryParts.join("; ").slice(0, 1000),
+    };
+  }
+
+  const commands: GateVerifyCommandReceipt[] = [];
+  let failureCode: GateFailureCode | undefined;
+  let failedSummary: string | undefined;
+
+  for (const cmd of (opts.contract.verifyCommands ?? []).slice(0, 8)) {
+    const { invalidCommand, ...receipt } = await runVerifyCommand({
+      cwd: opts.workDir,
+      command: cmd,
+      timeoutMs: opts.timeoutMs,
+      extraSecrets: opts.extraSecrets,
+    });
+    commands.push(receipt);
+    if (!receipt.passed) {
+      failureCode = invalidCommand ? "invalid_verify_command" : "verify_command_failed";
+      failedSummary = `Verification command failed (exit ${receipt.exitCode}): ${receipt.command}`.slice(0, 1000);
+      break;
+    }
+  }
+
+  if (failureCode) {
+    return {
+      passed: false,
+      checkedAt,
+      attempt,
+      changedFiles,
+      outOfScopeFiles: [],
+      doNotEditViolations: [],
+      commands,
+      failureCode,
+      summary: failedSummary ?? "Local verification failed",
+    };
+  }
+
+  return {
+    passed: true,
+    checkedAt,
+    attempt,
+    changedFiles,
+    outOfScopeFiles: [],
+    doNotEditViolations: [],
+    commands,
+    summary:
+      commands.length > 0
+        ? `Scope verified (${changedFiles.length} file(s)) and ${commands.length} command(s) passed.`
+        : `Scope verified (${changedFiles.length} file(s)).`,
+  };
+}
+
+export function formatLocalGateRepairPrompt(receipt: GateReceipt): string {
+  const lines = [
+    '[Otto Local Gate] Your `report(status: "done")` was held because the deterministic local gate failed:',
+  ];
+  if (receipt.doNotEditViolations.length > 0) {
+    lines.push(
+      `- Forbidden edits (\`doNotEdit\`): ${receipt.doNotEditViolations.join(", ")}. Revert these files immediately.`,
+    );
+  }
+  if (receipt.outOfScopeFiles.length > 0) {
+    lines.push(
+      `- Out-of-scope edits (\`inScope\`): ${receipt.outOfScopeFiles.join(", ")}. Revert edits outside your assigned scope.`,
+    );
+  }
+  for (const cmd of receipt.commands) {
+    if (!cmd.passed) {
+      lines.push(`- Verification command failed (exit ${cmd.exitCode}): \`${cmd.command}\``);
+      if (cmd.outputTail) {
+        lines.push(`  Output tail:\n${cmd.outputTail.slice(-1200)}`);
+      }
+    }
+  }
+  lines.push(
+    'Fix the issue(s) above in this workspace and call `report(status: "done", ...)` again once clean (or `report(status: "blocked", ...)` if genuinely blocked).',
+  );
+  return lines.join("\n");
+}

@@ -269,6 +269,15 @@ export class ConnectorApp {
           proxy: this.store.getProxyConfig(),
         });
       },
+      exportWorkerPatch: (request) => {
+        this.log?.("export_worker_patch_requested", { workerId: request.workerId });
+        return this.manager.exportWorkerPatch(request);
+      },
+      qualityGates: true,
+      premergeVerify: (args) => {
+        this.log?.("premerge_verify_requested", { repoId: args.repoId, groupId: args.groupId, legs: args.legs.length });
+        return this.manager.premergeVerify(args);
+      },
       // L3 raw-history reads (§11.4): live get_entries while the process runs, the session
       // JSONL along the current branch otherwise. Logged at lifecycle level only — the
       // transcript itself never reaches the log.

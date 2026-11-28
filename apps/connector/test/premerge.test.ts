@@ -1,0 +1,189 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { exportWorkerPatch } from "../src/patch-relay.ts";
+import { runPremergeVerify } from "../src/premerge.ts";
+
+function initPremergeRepo(): { repoDir: string; stateDir: string; baseSha: string } {
+  const repoDir = mkdtempSync(join(tmpdir(), "otto-premerge-repo-"));
+  const stateDir = mkdtempSync(join(tmpdir(), "otto-premerge-state-"));
+  execFileSync("git", ["init", "-b", "main"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.name", "Otto Test"], { cwd: repoDir });
+  execFileSync("git", ["config", "user.email", "otto@example.com"], { cwd: repoDir });
+  writeFileSync(join(repoDir, "shared.ts"), "export const a = 1;\nexport const b = 2;\n", "utf8");
+  execFileSync("git", ["add", "shared.ts"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
+  const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+  return { repoDir, stateDir, baseSha };
+}
+
+describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
+  const cleanups: string[] = [];
+
+  afterEach(() => {
+    while (cleanups.length > 0) {
+      rmSync(cleanups.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  it("applies multiple non-overlapping leg patches, runs verifyCommands, optionally keeps integration branch, and cleans up temp worktree", async () => {
+    const { repoDir, stateDir, baseSha } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    // Leg 1 adds `leg1.ts`
+    writeFileSync(join(repoDir, "leg1.ts"), "export const v1 = 10;\n", "utf8");
+    const exp1 = await exportWorkerPatch({ workerId: "w-leg-1", workDir: repoDir, base: baseSha });
+    rmSync(join(repoDir, "leg1.ts"));
+    expect(exp1.ok).toBe(true);
+    if (!exp1.ok) return;
+
+    // Leg 2 adds `leg2.ts` importing `leg1.ts`
+    writeFileSync(join(repoDir, "leg2.ts"), "export const v2 = 20;\n", "utf8");
+    const exp2 = await exportWorkerPatch({ workerId: "w-leg-2", workDir: repoDir, base: baseSha });
+    rmSync(join(repoDir, "leg2.ts"));
+    expect(exp2.ok).toBe(true);
+    if (!exp2.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_split_1",
+      baseSha,
+      legs: [
+        { legWorkerId: "w-leg-1", patch: exp1.export.patch },
+        { legWorkerId: "w-leg-2", patch: exp2.export.patch },
+      ],
+      verifyCommands: [
+        'node -e "const fs=require(\'node:fs\'); if(!fs.existsSync(\'leg1.ts\')||!fs.existsSync(\'leg2.ts\')) process.exit(1);"',
+      ],
+      keepBranchName: "otto/integrated/grp_split_1",
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.passed).toBe(true);
+    expect(outcome.result.keptBranch).toBe("otto/integrated/grp_split_1");
+    expect(outcome.result.combinedFiles?.map((f) => f.path)).toEqual(["leg1.ts", "leg2.ts"]);
+    expect(outcome.result.receipts).toHaveLength(1);
+
+    // Temporary worktree directory must be completely cleaned up!
+    const wtRoot = join(stateDir, "premerge-worktrees");
+    expect(!existsSync(wtRoot) || readdirSync(wtRoot).length === 0).toBe(true);
+
+    // Kept branch exists in main repo while main working tree remained untouched
+    const branchSha = execFileSync("git", ["rev-parse", "otto/integrated/grp_split_1"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    expect(branchSha).toBe(outcome.result.headSha);
+    expect(existsSync(join(repoDir, "leg1.ts"))).toBe(false);
+  });
+
+  it("attributes three-way merge conflicts to the exact colliding leg and file path", async () => {
+    const { repoDir, stateDir, baseSha } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    // Leg 1 rewrites line 1 of `shared.ts`
+    writeFileSync(join(repoDir, "shared.ts"), "export const a = 100;\nexport const b = 2;\n", "utf8");
+    const exp1 = await exportWorkerPatch({ workerId: "w-leg-a", workDir: repoDir, base: baseSha });
+    execFileSync("git", ["checkout", "--", "shared.ts"], { cwd: repoDir });
+
+    // Leg 2 also rewrites line 1 of `shared.ts` differently -> conflicts with Leg 1!
+    writeFileSync(join(repoDir, "shared.ts"), "export const a = 999;\nexport const b = 2;\n", "utf8");
+    const exp2 = await exportWorkerPatch({ workerId: "w-leg-b", workDir: repoDir, base: baseSha });
+    execFileSync("git", ["checkout", "--", "shared.ts"], { cwd: repoDir });
+
+    expect(exp1.ok && exp2.ok).toBe(true);
+    if (!exp1.ok || !exp2.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_conflict",
+      baseSha,
+      legs: [
+        { legWorkerId: "w-leg-a", patch: exp1.export.patch },
+        { legWorkerId: "w-leg-b", patch: exp2.export.patch },
+      ],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.passed).toBe(false);
+    expect(outcome.result.conflictLegWorkerId).toBe("w-leg-b");
+    expect(outcome.result.conflictFiles).toContain("shared.ts");
+
+    const wtRoot = join(stateDir, "premerge-worktrees");
+    expect(!existsSync(wtRoot) || readdirSync(wtRoot).length === 0).toBe(true);
+  });
+
+  it("reports integration verifyCommand semantic failures even when patches apply cleanly", async () => {
+    const { repoDir, stateDir, baseSha } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    writeFileSync(join(repoDir, "broken.ts"), "export const broken = true;\n", "utf8");
+    const exp1 = await exportWorkerPatch({ workerId: "w-leg-sem", workDir: repoDir, base: baseSha });
+    rmSync(join(repoDir, "broken.ts"));
+    expect(exp1.ok).toBe(true);
+    if (!exp1.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_sem_fail",
+      baseSha,
+      legs: [{ legWorkerId: "w-leg-sem", patch: exp1.export.patch }],
+      verifyCommands: ['node -e "console.error(\'Type mismatch between leg1 and leg2\'); process.exit(2);"'],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.passed).toBe(false);
+    expect(outcome.result.failedCommand).toContain("process.exit(2)");
+    expect(outcome.result.commandOutputTail).toContain("Type mismatch between leg1 and leg2");
+  });
+
+  it("cleanly merges two legs modifying non-overlapping hunks of the SAME file via --3way --index", async () => {
+    const { repoDir, stateDir } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    const multiLine = Array.from({ length: 20 }, (_, i) => `export const line${i + 1} = ${i + 1};`).join("\n") + "\n";
+    writeFileSync(join(repoDir, "shared.ts"), multiLine, "utf8");
+    execFileSync("git", ["add", "shared.ts"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "expand shared.ts"], { cwd: repoDir });
+    const base2 = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
+
+    // Leg 1 edits line 1
+    writeFileSync(join(repoDir, "shared.ts"), multiLine.replace("line1 = 1;", "line1 = 101;"), "utf8");
+    const exp1 = await exportWorkerPatch({ workerId: "w-same-1", workDir: repoDir, base: base2 });
+    execFileSync("git", ["checkout", "--", "shared.ts"], { cwd: repoDir });
+
+    // Leg 2 edits line 20 (non-overlapping hunk in the same file!)
+    writeFileSync(join(repoDir, "shared.ts"), multiLine.replace("line20 = 20;", "line20 = 202;"), "utf8");
+    const exp2 = await exportWorkerPatch({ workerId: "w-same-2", workDir: repoDir, base: base2 });
+    execFileSync("git", ["checkout", "--", "shared.ts"], { cwd: repoDir });
+
+    expect(exp1.ok && exp2.ok).toBe(true);
+    if (!exp1.ok || !exp2.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_same_file_clean",
+      baseSha: base2,
+      legs: [
+        { legWorkerId: "w-same-1", patch: exp1.export.patch },
+        { legWorkerId: "w-same-2", patch: exp2.export.patch },
+      ],
+      verifyCommands: [
+        'node -e "const s=require(\'node:fs\').readFileSync(\'shared.ts\',\'utf8\'); if(!s.includes(\'101\')||!s.includes(\'202\')) process.exit(1);"',
+      ],
+    });
+
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.passed).toBe(true);
+  });
+});

@@ -5,8 +5,10 @@
 import type {
   AgentModelCatalog,
   AgentModelObservation,
+  GateReceipt,
   HistoryPage,
   ProposalPayload,
+  ReasoningEffort,
   ReportLabel,
 } from "@isaac2ingrid/protocol";
 
@@ -70,6 +72,8 @@ export interface StartSpec {
   approveProject?: boolean;
   images?: { data: string; mimeType: string }[];
   model?: string;
+  /** Per-profile reasoning effort override (`low` | `medium` | `high` | `xhigh`). */
+  reasoningEffort?: ReasoningEffort;
   /** Trusted CLI state, never a model's own prose or the requested value. */
   onModelObserved?: (observation: AgentModelObservation) => void;
   /** Continuation launches (send-relaunch, resume, stall respawn) set this when the worker
@@ -139,6 +143,8 @@ export interface ReportPayload {
   answer?: string;
   /** Bounded categorical tags (ADR-0022 decision 2; max 3, controlled vocabulary). */
   labels?: ReportLabel[];
+  /** Stage 3 local deterministic gate receipt attached by Connector when contracted. */
+  gateReceipt?: GateReceipt;
 }
 
 export interface TokenUsage {

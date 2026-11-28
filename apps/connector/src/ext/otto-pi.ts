@@ -76,20 +76,42 @@ const reportParameters = Type.Object({
 const PROPOSAL_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
 
 const proposeParameters = Type.Object({
-  kind: Type.Literal("readonly_probe", {
-    description: "Only 'readonly_probe' is allowed; write tasks cannot be proposed by workers.",
+  kind: Type.Union([Type.Literal("readonly_probe"), Type.Literal("advisor_consult")], {
+    description:
+      "'readonly_probe' inspects a registered repository read-only; 'advisor_consult' requests a cross-model read-only second opinion (max 2 per worker).",
   }),
-  targetRepoRef: Type.String({
-    description: "Registered repository name, repoId, or path on this machine to inspect read-only.",
-  }),
-  prompt: Type.String({
-    description: "Self-contained read-only investigation instructions for the sibling probe.",
-  }),
-  reason: Type.String({
-    description: "Concise reason why an isolated read-only probe is needed.",
-  }),
+  targetRepoRef: Type.Optional(
+    Type.String({
+      description: "Required for 'readonly_probe': registered repository name, repoId, or path to inspect read-only.",
+    }),
+  ),
+  prompt: Type.Optional(
+    Type.String({
+      description: "Required for 'readonly_probe': self-contained read-only investigation instructions.",
+    }),
+  ),
+  reason: Type.Optional(
+    Type.String({
+      description: "Required for 'readonly_probe': concise reason why an isolated read-only probe is needed.",
+    }),
+  ),
+  question: Type.Optional(
+    Type.String({
+      description: "Required for 'advisor_consult': concrete root-cause or architectural question for the advisor.",
+    }),
+  ),
+  triedAndRuledOut: Type.Optional(
+    Type.String({
+      description: "Optional for 'advisor_consult': hypotheses or approaches already tried and ruled out.",
+    }),
+  ),
+  relevantFiles: Type.Optional(
+    Type.Array(Type.String(), {
+      description: "Optional for 'advisor_consult': up to 20 repo-relative file paths for the advisor to inspect.",
+    }),
+  ),
   proposalKey: Type.String({
-    description: "Idempotency key matching ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ (max 2 proposals per worker).",
+    description: "Idempotency key matching ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$.",
   }),
 });
 
@@ -131,40 +153,52 @@ export default function ottoExtension(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "propose",
-    label: "Propose Read-Only Probe",
+    label: "Propose Read-Only Probe or Advisor Consult",
     description:
-      "Submit a bounded read-only probe proposal (`readonly_probe`) to Otto Steward (for example, to inspect another registered repository without polluting this session). Asynchronous and non-blocking: Steward adjudicates later; never wait for or fabricate probe results.",
+      "Submit a bounded `readonly_probe` (inspect a registered repository read-only) or `advisor_consult` (request a cross-model read-only second opinion, max 2 per worker) to Otto Steward. Asynchronous and non-blocking: never fabricate results.",
     parameters: proposeParameters,
     async execute(_toolCallId, params) {
-      if (params.kind !== "readonly_probe") {
-        throw new Error("`kind` must be 'readonly_probe'");
-      }
-      const targetRepoRef = typeof params.targetRepoRef === "string" ? params.targetRepoRef.trim() : "";
-      const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
-      const reason = typeof params.reason === "string" ? params.reason.trim() : "";
       const proposalKey = typeof params.proposalKey === "string" ? params.proposalKey.trim() : "";
-      if (!targetRepoRef || targetRepoRef.length > 256) {
-        throw new Error("`targetRepoRef` must be 1..256 characters");
-      }
-      if (!prompt || prompt.length > 4000) {
-        throw new Error("`prompt` must be 1..4000 characters");
-      }
-      if (!reason || reason.length > 500) {
-        throw new Error("`reason` must be 1..500 characters");
-      }
       if (!PROPOSAL_KEY_PATTERN.test(proposalKey)) {
         throw new Error("`proposalKey` must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$");
+      }
+      if (params.kind === "readonly_probe") {
+        const targetRepoRef = typeof params.targetRepoRef === "string" ? params.targetRepoRef.trim() : "";
+        const prompt = typeof params.prompt === "string" ? params.prompt.trim() : "";
+        const reason = typeof params.reason === "string" ? params.reason.trim() : "";
+        if (!targetRepoRef || targetRepoRef.length > 256) {
+          throw new Error("`targetRepoRef` must be 1..256 characters");
+        }
+        if (!prompt || prompt.length > 4000) {
+          throw new Error("`prompt` must be 1..4000 characters");
+        }
+        if (!reason || reason.length > 500) {
+          throw new Error("`reason` must be 1..500 characters");
+        }
+      } else if (params.kind === "advisor_consult") {
+        const question = typeof params.question === "string" ? params.question.trim() : "";
+        if (!question || question.length > 3000) {
+          throw new Error("`question` must be 1..3000 characters for advisor_consult");
+        }
+        if (typeof params.triedAndRuledOut === "string" && params.triedAndRuledOut.trim().length > 2000) {
+          throw new Error("`triedAndRuledOut` must be <= 2000 characters");
+        }
+        if (Array.isArray(params.relevantFiles) && params.relevantFiles.length > 20) {
+          throw new Error("`relevantFiles` must have at most 20 items");
+        }
+      } else {
+        throw new Error("`kind` must be 'readonly_probe' or 'advisor_consult'");
       }
       return {
         content: [
           {
             type: "text",
             text:
-              `queued_for_steward_decision (proposalKey: ${proposalKey}). ` +
-              "Steward has NOT adjudicated or run this probe yet; do NOT wait for or fabricate probe results. Continue your task and call `report` when done.",
+              `queued_for_steward_decision (kind: ${params.kind}, proposalKey: ${proposalKey}). ` +
+              "Steward runs this asynchronously; if `advisor_consult` is approved, the second opinion will arrive as a follow-up message after your current step/turn.",
           },
         ],
-        details: { status: "queued_for_steward_decision", proposalKey },
+        details: { status: "queued_for_steward_decision", kind: params.kind, proposalKey },
       };
     },
   });

@@ -11,7 +11,9 @@ import {
   AgentModelCatalogSchema,
   type AgentModelCatalog,
   DirectoryListMessageSchema,
+  ExportWorkerPatchMessageSchema,
   GitPrDiffMessageSchema,
+  PremergeVerifyMessageSchema,
   PROTOCOL_VERSION,
   reconnectOn,
   RepoSkillOpMessageSchema,
@@ -23,9 +25,13 @@ import {
   WorktreeCleanupMessageSchema,
   type CmdMessage,
   type DirectoryListingMessage,
+  type ExportWorkerPatchResultMessage,
   type GitPrDiffArgs,
   type GitPrDiffResult,
   type GitPrDiffResultMessage,
+  type PremergeVerifyMessage,
+  type PremergeVerifyOutcome,
+  type PremergeVerifyResultMessage,
   type ProbeResult,
   type ProbeResultMessage,
   type RepoSkillOpArgs,
@@ -46,6 +52,7 @@ import {
   type WorktreeCleanupResult,
   type WorktreeCleanupResultMessage,
 } from "@isaac2ingrid/protocol";
+import type { ExportWorkerPatchResult } from "./patch-relay.ts";
 import { CommandLog, type CommandResult } from "./commands.ts";
 import { EventLog, type StoredEvent } from "./events.ts";
 import { HistoryStreams } from "./history-stream.ts";
@@ -80,6 +87,9 @@ export interface ClientOptions {
   cleanupWorktrees?: (op: WorktreeCleanupArgs) => Promise<WorktreeCleanupResult>;
   runProbe?: (args: RunProbeArgs) => Promise<ProbeResult>;
   gitPrDiff?: (args: GitPrDiffArgs) => Promise<GitPrDiffResult>;
+  exportWorkerPatch?: (args: { workerId: string; maxBytes?: number }) => Promise<ExportWorkerPatchResult>;
+  qualityGates?: boolean;
+  premergeVerify?: (args: Omit<PremergeVerifyMessage, "t" | "id">) => Promise<PremergeVerifyOutcome>;
   /** Honest hello snapshot for the non-worker sections (protocol §6.1): agents, repos, limits. */
   snapshot?: () => {
     agents: unknown[];
@@ -106,7 +116,7 @@ const DEFAULT_DEAD_AFTER_MS = 90_000;
 const DEFAULT_BATCH_MS = 250;
 const DEFAULT_BATCH_EVENTS = 50;
 const DEFAULT_BATCH_BYTES = 64 * 1024;
-const DEFAULT_MAX_MESSAGE_BYTES = 262_144;
+const DEFAULT_MAX_MESSAGE_BYTES = 524_288;
 
 export class ConnectorClient {
   private readonly store: LocalStore;
@@ -138,6 +148,8 @@ export class ConnectorClient {
   private worktreeAuditOps = 0;
   private probeRuns = 0;
   private prDiffReads = 0;
+  private patchExportOps = 0;
+  private premergeOps = 0;
   private discoveringModels = false;
   private maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES;
   /** §6.6 history streams for the current connection; reset whenever the socket dies. */
@@ -229,6 +241,9 @@ export class ConnectorClient {
             worktreeAudit: Boolean(this.options.auditWorktrees && this.options.cleanupWorktrees),
             localProbes: Boolean(this.options.runProbe),
             gitPrDiff: Boolean(this.options.gitPrDiff),
+            patchRelay: Boolean(this.options.exportWorkerPatch),
+            qualityGates: Boolean(this.options.qualityGates),
+            premergeVerify: Boolean(this.options.premergeVerify),
           },
           machine: {
             name: this.options.machineName ?? os.hostname(),
@@ -498,6 +513,49 @@ export class ConnectorClient {
         }).catch(() => {
           if (this.ws === ws) this.send(ws, { t: "git_pr_diff_result", re: request.id, ok: false, code: "diff_failed" } satisfies GitPrDiffResultMessage);
         }).finally(() => { this.prDiffReads--; });
+        return;
+      }
+      case "export_worker_patch": {
+        const parsed = ExportWorkerPatchMessageSchema.safeParse(message);
+        if (!parsed.success) return;
+        const request = parsed.data;
+        if (!this.options.exportWorkerPatch) {
+          this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "unsupported" } satisfies ExportWorkerPatchResultMessage);
+          return;
+        }
+        if (this.patchExportOps >= 4) {
+          this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "busy" } satisfies ExportWorkerPatchResultMessage);
+          return;
+        }
+        this.patchExportOps++;
+        void this.options.exportWorkerPatch({ workerId: request.workerId, ...(request.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}) }).then((result) => {
+          if (this.ws === ws) this.send(ws, { t: "export_worker_patch_result", re: request.id, ...result } satisfies ExportWorkerPatchResultMessage);
+        }).catch((err) => {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
+          if (this.ws === ws) this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "diff_failed", ...(msg ? { message: msg } : {}) } satisfies ExportWorkerPatchResultMessage);
+        }).finally(() => { this.patchExportOps--; });
+        return;
+      }
+      case "premerge_verify": {
+        const parsed = PremergeVerifyMessageSchema.safeParse(message);
+        if (!parsed.success) return;
+        const request = parsed.data;
+        if (!this.options.premergeVerify) {
+          this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "unsupported" } satisfies PremergeVerifyResultMessage);
+          return;
+        }
+        if (this.premergeOps >= 2) {
+          this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "busy" } satisfies PremergeVerifyResultMessage);
+          return;
+        }
+        this.premergeOps++;
+        const { t: _t, id: _id, ...args } = request;
+        void this.options.premergeVerify(args).then((result) => {
+          if (this.ws === ws) this.send(ws, { t: "premerge_verify_result", re: request.id, ...result } satisfies PremergeVerifyResultMessage);
+        }).catch((err) => {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
+          if (this.ws === ws) this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "premerge_failed", ...(msg ? { message: msg } : {}) } satisfies PremergeVerifyResultMessage);
+        }).finally(() => { this.premergeOps--; });
         return;
       }
       case "history_req": {

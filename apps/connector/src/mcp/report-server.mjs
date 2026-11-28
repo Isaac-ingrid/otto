@@ -20,7 +20,16 @@ const PROTOCOL_VERSION = "2024-11-05";
 const SERVER_INFO = { name: "otto-report", version: "1.1.0" };
 
 const PROPOSAL_KEY_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
-const ALLOWED_PROPOSAL_KEYS = new Set(["kind", "targetRepoRef", "prompt", "reason", "proposalKey"]);
+const ALLOWED_PROPOSAL_KEYS = new Set([
+  "kind",
+  "targetRepoRef",
+  "prompt",
+  "reason",
+  "question",
+  "triedAndRuledOut",
+  "relevantFiles",
+  "proposalKey",
+]);
 
 /** §7.2 (v1) — the same fields the pi extension's `report` tool takes. */
 const REPORT_TOOL = {
@@ -64,38 +73,51 @@ const REPORT_TOOL = {
   },
 };
 
-/** ADR-0022 Stage 3 (`readonly_probe`): non-blocking read-only probe proposal. */
+/** ADR-0022 Stage 3 + Stage 2 (`readonly_probe` | `advisor_consult`): non-blocking read-only proposals. */
 const PROPOSE_TOOL = {
   name: "propose",
   description:
-    "Submit a bounded read-only probe proposal (`readonly_probe`) to Otto Steward (for example, to inspect another registered repository without polluting this session). Asynchronous and non-blocking: Steward adjudicates later; never wait for or fabricate probe results.",
+    "Submit a bounded `readonly_probe` (inspect a registered repository read-only) or `advisor_consult` (request a cross-model read-only second opinion, max 2 per worker) to Otto Steward. Asynchronous and non-blocking: never fabricate results.",
   inputSchema: {
     type: "object",
     additionalProperties: false,
     properties: {
       kind: {
         type: "string",
-        enum: ["readonly_probe"],
-        description: "Only 'readonly_probe' is allowed; write tasks cannot be proposed by workers.",
+        enum: ["readonly_probe", "advisor_consult"],
+        description: "'readonly_probe' or 'advisor_consult'.",
       },
       targetRepoRef: {
         type: "string",
-        description: "Registered repository name, repoId, or path on this machine to inspect read-only.",
+        description: "Required for 'readonly_probe': registered repository name, repoId, or path to inspect read-only.",
       },
       prompt: {
         type: "string",
-        description: "Self-contained read-only investigation instructions for the sibling probe.",
+        description: "Required for 'readonly_probe': self-contained read-only investigation instructions.",
       },
       reason: {
         type: "string",
-        description: "Concise reason why an isolated read-only probe is needed.",
+        description: "Required for 'readonly_probe': concise reason why an isolated read-only probe is needed.",
+      },
+      question: {
+        type: "string",
+        description: "Required for 'advisor_consult': concrete root-cause or architectural question for the advisor.",
+      },
+      triedAndRuledOut: {
+        type: "string",
+        description: "Optional for 'advisor_consult': hypotheses or approaches already tried and ruled out.",
+      },
+      relevantFiles: {
+        type: "array",
+        items: { type: "string" },
+        description: "Optional for 'advisor_consult': up to 20 repo-relative file paths for the advisor to inspect.",
       },
       proposalKey: {
         type: "string",
-        description: "Idempotency key matching ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$ (max 2 proposals per worker).",
+        description: "Idempotency key matching ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$.",
       },
     },
-    required: ["kind", "targetRepoRef", "prompt", "reason", "proposalKey"],
+    required: ["kind", "proposalKey"],
   },
 };
 
@@ -132,37 +154,63 @@ function validateProposal(args) {
   }
   for (const key of Object.keys(args)) {
     if (!ALLOWED_PROPOSAL_KEYS.has(key)) {
-      return { error: `unexpected field '${key}'; only kind, targetRepoRef, prompt, reason, proposalKey are allowed.` };
+      return { error: `unexpected field '${key}'.` };
     }
-  }
-  if (args.kind !== "readonly_probe") {
-    return { error: "`kind` must be 'readonly_probe'." };
-  }
-  const targetRepoRef = typeof args.targetRepoRef === "string" ? args.targetRepoRef.trim() : "";
-  if (targetRepoRef.length === 0 || targetRepoRef.length > 256) {
-    return { error: "`targetRepoRef` must be 1..256 non-whitespace characters." };
-  }
-  const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
-  if (prompt.length === 0 || prompt.length > 4000) {
-    return { error: "`prompt` must be 1..4000 non-whitespace characters." };
-  }
-  const reason = typeof args.reason === "string" ? args.reason.trim() : "";
-  if (reason.length === 0 || reason.length > 500) {
-    return { error: "`reason` must be 1..500 non-whitespace characters." };
   }
   const proposalKey = typeof args.proposalKey === "string" ? args.proposalKey.trim() : "";
   if (!PROPOSAL_KEY_RE.test(proposalKey)) {
     return { error: "`proposalKey` must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$." };
   }
-  return {
-    value: {
-      kind: "readonly_probe",
-      targetRepoRef,
-      prompt,
-      reason,
-      proposalKey,
-    },
-  };
+  if (args.kind === "readonly_probe") {
+    const targetRepoRef = typeof args.targetRepoRef === "string" ? args.targetRepoRef.trim() : "";
+    if (targetRepoRef.length === 0 || targetRepoRef.length > 256) {
+      return { error: "`targetRepoRef` must be 1..256 non-whitespace characters." };
+    }
+    const prompt = typeof args.prompt === "string" ? args.prompt.trim() : "";
+    if (prompt.length === 0 || prompt.length > 4000) {
+      return { error: "`prompt` must be 1..4000 non-whitespace characters." };
+    }
+    const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+    if (reason.length === 0 || reason.length > 500) {
+      return { error: "`reason` must be 1..500 non-whitespace characters." };
+    }
+    return {
+      value: {
+        kind: "readonly_probe",
+        targetRepoRef,
+        prompt,
+        reason,
+        proposalKey,
+      },
+    };
+  }
+  if (args.kind === "advisor_consult") {
+    const question = typeof args.question === "string" ? args.question.trim() : "";
+    if (question.length === 0 || question.length > 3000) {
+      return { error: "`question` must be 1..3000 non-whitespace characters." };
+    }
+    const triedAndRuledOut = typeof args.triedAndRuledOut === "string" ? args.triedAndRuledOut.trim() : undefined;
+    if (triedAndRuledOut !== undefined && triedAndRuledOut.length > 2000) {
+      return { error: "`triedAndRuledOut` must be <= 2000 characters." };
+    }
+    let relevantFiles;
+    if (args.relevantFiles !== undefined) {
+      if (!Array.isArray(args.relevantFiles) || args.relevantFiles.length > 20) {
+        return { error: "`relevantFiles` must be an array of <= 20 strings." };
+      }
+      relevantFiles = args.relevantFiles.map((f) => String(f).trim()).filter((f) => f.length > 0 && f.length <= 512);
+    }
+    return {
+      value: {
+        kind: "advisor_consult",
+        question,
+        ...(triedAndRuledOut ? { triedAndRuledOut } : {}),
+        ...(relevantFiles && relevantFiles.length > 0 ? { relevantFiles } : {}),
+        proposalKey,
+      },
+    };
+  }
+  return { error: "`kind` must be 'readonly_probe' or 'advisor_consult'." };
 }
 
 async function handle(request) {

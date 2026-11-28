@@ -323,7 +323,10 @@ export class CodexAdapter implements AgentAdapter {
     return this.options.authStatus;
   }
 
-  private configuredReasoningEffort(): CodexReasoningEffort | undefined {
+  private configuredReasoningEffort(spec?: StartSpec): CodexReasoningEffort | undefined {
+    if (spec?.reasoningEffort && VALID_REASONING_EFFORTS.has(spec.reasoningEffort)) {
+      return spec.reasoningEffort;
+    }
     if (this.options.reasoningEffort && VALID_REASONING_EFFORTS.has(this.options.reasoningEffort)) {
       return this.options.reasoningEffort;
     }
@@ -389,7 +392,7 @@ export class CodexAdapter implements AgentAdapter {
       `developer_instructions=${tomlString(WORKER_SYSTEM_PROMPT)}`,
     );
 
-    const reasoningEffort = this.configuredReasoningEffort();
+    const reasoningEffort = this.configuredReasoningEffort(spec);
     if (reasoningEffort) {
       args.push("-c", `model_reasoning_effort=${tomlString(reasoningEffort)}`);
     }

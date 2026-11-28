@@ -110,6 +110,8 @@ export class LocalStore {
     // session-entry watermark a pre-launch comparison starts from.
     this.addColumnIfMissing("worker", "lastKnownEntryId", "TEXT");
     this.addColumnIfMissing("worker", "promptAccepted", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("worker", "contractJson", "TEXT");
+    this.addColumnIfMissing("worker", "localGateAttempts", "INTEGER NOT NULL DEFAULT 0");
     for (const column of ["workerId", "kind", "sessionFile", "afterEntryId"]) {
       this.addColumnIfMissing("command", column, "TEXT");
     }
@@ -511,11 +513,27 @@ export class LocalStore {
     return (
       (this.db
         .prepare(
-          `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel
+          `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel, contractJson, localGateAttempts
            FROM worker WHERE workerId = ?`,
         )
         .get(workerId) as WorkerRow | undefined) ?? null
     );
+  }
+
+  setWorkerGateContract(workerId: string, contractJson: string | null): void {
+    this.db
+      .prepare("UPDATE worker SET contractJson = ?, localGateAttempts = 0, updatedAt = ? WHERE workerId = ?")
+      .run(contractJson, Date.now(), workerId);
+  }
+
+  incrementWorkerGateAttempts(workerId: string): number {
+    this.db
+      .prepare("UPDATE worker SET localGateAttempts = COALESCE(localGateAttempts, 0) + 1, updatedAt = ? WHERE workerId = ?")
+      .run(Date.now(), workerId);
+    const row = this.db.prepare("SELECT localGateAttempts FROM worker WHERE workerId = ?").get(workerId) as
+      | { localGateAttempts: number }
+      | undefined;
+    return row?.localGateAttempts ?? 1;
   }
 
   setPromptAccepted(workerId: string, accepted = true): void {
@@ -719,6 +737,8 @@ export interface WorkerRow {
   base?: string | null;
   /** Set by cleanup_worktree (review finding 5): the worktree is gone on purpose. */
   worktreeCleanedAt?: number | null;
+  contractJson?: string | null;
+  localGateAttempts?: number;
   lastOutcome?: string | null;
   createdAt?: number;
   updatedAt?: number;

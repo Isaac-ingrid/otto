@@ -209,7 +209,7 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
     expect(result?.entries?.[1]).toMatchObject({ customType: REMINDER_ENTRY_TYPE });
   });
 
-  it("registers the propose tool (readonly_probe) returning queued_for_steward_decision and validates via normalizeProposal", async () => {
+  it("registers the propose tool (readonly_probe | advisor_consult) returning queued_for_steward_decision and validates via normalizeProposal", async () => {
     const { normalizeProposal } = await import("../src/pi-adapter.ts");
     const pi = fresh();
     const propose = pi.tools.get("propose");
@@ -219,6 +219,9 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
       "targetRepoRef",
       "prompt",
       "reason",
+      "question",
+      "triedAndRuledOut",
+      "relevantFiles",
       "proposalKey",
     ]);
 
@@ -231,6 +234,15 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
     })) as { content: { type: string; text: string }[] };
     expect(ack.content[0]!.text).toContain("queued_for_steward_decision");
 
+    const advisorAck = (await propose!.execute("call-p-adv", {
+      kind: "advisor_consult",
+      question: "Is retry idempotency preserved on reconnect?",
+      triedAndRuledOut: "Checked socket close sequence",
+      relevantFiles: ["src/client.ts"],
+      proposalKey: "adv-retry-1",
+    })) as { content: { type: string; text: string }[] };
+    expect(advisorAck.content[0]!.text).toContain("queued_for_steward_decision");
+
     await expect(
       propose!.execute("call-p2", {
         kind: "write_task",
@@ -239,7 +251,7 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
         reason: "Not allowed",
         proposalKey: "probe-bad",
       }),
-    ).rejects.toThrow(/readonly_probe/);
+    ).rejects.toThrow(/readonly_probe|advisor_consult/);
 
     expect(
       normalizeProposal({

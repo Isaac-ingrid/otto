@@ -23,8 +23,39 @@ import { readClaudeSessionHistory, readCodexSessionHistory, readSessionHistory }
 import { readFullSessionHistory, claudeSessionPath, codexSessionPath } from "./full-session-history.ts";
 import type { ClaudeAdapter } from "./claude-adapter.ts";
 import type { CodexAdapter } from "./codex-adapter.ts";
-import { acceptsAgentModel, AgentModelIdSchema, type HistoryPage, type RepoSkillOpArgs, type RepoSkillResult, type WorkerCheckpointArgs, type WorkerCheckpointResult, type WorkerDiffArgs, type WorkerDiffResult, type WorktreeAuditArgs, type WorktreeAuditResult, type WorktreeCleanupArgs, type WorktreeCleanupResult } from "@isaac2ingrid/protocol";
+import {
+  acceptsAgentModel,
+  AgentModelIdSchema,
+  InitialPatchSchema,
+  ReasoningEffortSchema,
+  WorkerContractSchema,
+  type GateReceipt,
+  type HistoryPage,
+  type InitialPatch,
+  type PremergeVerifyMessage,
+  type PremergeVerifyOutcome,
+  type ReasoningEffort,
+  type RepoSkillOpArgs,
+  type RepoSkillResult,
+  type WorkerCheckpointArgs,
+  type WorkerCheckpointResult,
+  type WorkerContract,
+  type WorkerDiffArgs,
+  type WorkerDiffResult,
+  type WorktreeAuditArgs,
+  type WorktreeAuditResult,
+  type WorktreeCleanupArgs,
+  type WorktreeCleanupResult,
+} from "@isaac2ingrid/protocol";
 import type { LocalStore, RegisteredRepo, WorkerRow } from "./store.ts";
+import { formatLocalGateRepairPrompt, runLocalGateCheck } from "./gate-check.ts";
+import {
+  applyInitialPatchInWorktree,
+  exportWorkerPatch,
+  PatchApplyError,
+  type ExportWorkerPatchResult,
+} from "./patch-relay.ts";
+import { runPremergeVerify } from "./premerge.ts";
 import { executeRepoSkillOp } from "./repo-skills.ts";
 import { StallWatchdog, stallContinueNote, type StallWatchdogOptions, type WatchdogCandidate } from "./watchdog.ts";
 import { collectWorkerCheckpoint } from "./worker-checkpoint.ts";
@@ -127,6 +158,9 @@ export interface StartWorkerArgs {
   images?: { data: string; mimeType: string }[];
   model?: string;
   modelSource?: 'agent-default' | 'task-default' | 'override';
+  reasoningEffort?: ReasoningEffort;
+  initialPatch?: InitialPatch;
+  contract?: WorkerContract;
 }
 
 export interface StartWorkerResult {
@@ -295,6 +329,10 @@ export class WorkerManager {
    * start_worker for the same id overwrites it.
    */
   private readonly runPrompts = new Map<string, string>();
+  /** Stage 3 local deterministic gate contract per worker (write runs). */
+  private readonly workerContracts = new Map<string, WorkerContract>();
+  /** Tracks whether a contracted worker already consumed its single local self-repair turn. */
+  private readonly localGateRetried = new Set<string>();
 
   constructor(options: WorkerManagerOptions) {
     this.store = options.store;
@@ -592,9 +630,10 @@ export class WorkerManager {
       if (useWorktree) {
         try {
           if (args.mode === "readonly") {
-            // The base is the previous leg's branch — resolve it to a commit first so the
+            // The base is the previous leg's branch or initialPatch.baseSha — resolve it to a commit first so the
             // detached HEAD pins the exact tip even if the branch moves while this runs.
-            const resolved = await resolveCommitish(repo.path, args.base!);
+            const targetBase = args.initialPatch?.baseSha ?? args.base!;
+            const resolved = await resolveCommitish(repo.path, targetBase);
             const ro = await createReadonlyWorktree(repo.path, {
               worktreesRoot: join(this.stateDir, "worktrees"),
               base: resolved,
@@ -605,7 +644,8 @@ export class WorkerManager {
             base = ro.base;
             readonlyWorktree = true;
           } else {
-            const created = await this.worktrees.create({ repoPath: repo.path, threadId: args.threadId, base: args.base });
+            const targetBase = args.initialPatch?.baseSha ?? args.base;
+            const created = await this.worktrees.create({ repoPath: repo.path, threadId: args.threadId, base: targetBase });
             cwd = created.path;
             branch = created.branch;
             base = created.base;
@@ -616,6 +656,20 @@ export class WorkerManager {
           if (err instanceof CommandError) throw err;
           const message = err instanceof Error ? err.message : String(err);
           throw new CommandError("worktree_failed", `could not create worktree: ${message}`);
+        }
+        if (args.initialPatch && worktree) {
+          try {
+            await applyInitialPatchInWorktree({
+              worktreePath: worktree,
+              stateDir: this.stateDir,
+              initialPatch: args.initialPatch,
+            });
+          } catch (patchErr) {
+            if (patchErr instanceof PatchApplyError) {
+              throw new CommandError(patchErr.code, patchErr.message);
+            }
+            throw new CommandError("patch_apply_failed", patchErr instanceof Error ? patchErr.message : String(patchErr));
+          }
         }
       }
       // `main` mode ignores `base`: the checkout is whatever the owner left it at — the
@@ -672,6 +726,14 @@ export class WorkerManager {
       // The original task prompt, so a stall respawn can resend it with the continuation
       // note (issue #13); cleared when the run ends or the launch fails.
       this.runPrompts.set(args.workerId, args.prompt);
+      if (args.contract && args.mode === "write") {
+        this.workerContracts.set(args.workerId, args.contract);
+        this.store.setWorkerGateContract(args.workerId, JSON.stringify(args.contract));
+      } else {
+        this.workerContracts.delete(args.workerId);
+        this.store.setWorkerGateContract(args.workerId, null);
+      }
+      this.localGateRetried.delete(args.workerId);
 
       const spec: StartSpec = {
         workerId: args.workerId,
@@ -695,6 +757,7 @@ export class WorkerManager {
         approveProject: repo.approved === true ? true : undefined,
         images: args.images,
         model: args.model,
+        ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}),
         onModelObserved: observation => this.store.setModelObservation(args.workerId, observation, initialLaunch),
       };
 
@@ -1058,6 +1121,40 @@ export class WorkerManager {
       base: worker.base,
       filePath: args.filePath,
       contextLines: args.contextLines,
+      extraSecrets: this.redactionSecrets(),
+    });
+  }
+
+  /** Stage 1 cross-machine patch export (`export_worker_patch` -> `export_worker_patch_result`). */
+  async exportWorkerPatch(args: { workerId: string; maxBytes?: number }): Promise<ExportWorkerPatchResult> {
+    const worker = this.store.getWorker(args.workerId);
+    if (!worker) return { ok: false, code: "worker_not_found", message: `worker ${args.workerId} not found` };
+    const repo = this.store.getRepo(worker.repoId);
+    if (!repo || repo.capability.kind !== "git") return { ok: false, code: "not_git_repo", message: "worker repository is not git-backed" };
+    const workDir = worker.worktree ?? (worker.mode === "write" ? repo.path : null);
+    if (!workDir || !worker.base) return { ok: false, code: "worktree_missing", message: "worker has no worktree or base commit" };
+    return exportWorkerPatch({
+      workerId: worker.workerId,
+      workDir,
+      base: worker.base,
+      ...(args.maxBytes !== undefined ? { maxBytes: args.maxBytes } : {}),
+      extraSecrets: this.redactionSecrets(),
+    });
+  }
+
+  /** Stage 4 temporary detached-HEAD integration premerge trial (`premerge_verify` -> `premerge_verify_result`). */
+  async premergeVerify(args: Omit<PremergeVerifyMessage, "t" | "id">): Promise<PremergeVerifyOutcome> {
+    const repo = this.store.getRepo(args.repoId);
+    if (!repo) return { ok: false, code: "not_registered_repo", message: `repo ${args.repoId} is not registered` };
+    if (repo.capability.kind !== "git") return { ok: false, code: "not_git_repo", message: `repo ${repo.name} is not a git repository` };
+    return runPremergeVerify({
+      repoPath: repo.path,
+      stateDir: this.stateDir,
+      groupId: args.groupId,
+      baseSha: args.baseSha,
+      legs: args.legs,
+      verifyCommands: args.verifyCommands,
+      keepBranchName: args.keepBranchName,
       extraSecrets: this.redactionSecrets(),
     });
   }
@@ -2415,14 +2512,77 @@ export class WorkerManager {
           this.store.setWorkerSessionId(event.workerId, event.sessionId);
         }
         const context = this.active.get(event.workerId);
+        const storedWorker = this.store.getWorker(event.workerId);
+        const gateWorkDir =
+          context?.worktree ??
+          storedWorker?.worktree ??
+          (storedWorker?.mode === "write" ? this.store.getRepo(storedWorker.repoId)?.path : undefined);
+        const gateBaseSha = context?.base ?? storedWorker?.base ?? undefined;
         this.recordSessionTail(event.workerId); // §10 baseline: everything up to this settle is ours
-        // `report` merged with GitFacts (§7.2): facts come from git, not the model.
+        let gateReceipt: GateReceipt | undefined;
+        let contract = this.workerContracts.get(event.workerId);
+        if (!contract && storedWorker?.contractJson) {
+          try {
+            const parsed = WorkerContractSchema.safeParse(JSON.parse(storedWorker.contractJson));
+            if (parsed.success) {
+              contract = parsed.data;
+              this.workerContracts.set(event.workerId, contract);
+            }
+          } catch {
+            // ignore corrupt stored contract
+          }
+        }
+        const alreadyRetried =
+          this.localGateRetried.has(event.workerId) || (storedWorker?.localGateAttempts ?? 0) >= 1;
+        if (
+          event.outcome === "reported" &&
+          event.report?.status === "done" &&
+          contract &&
+          gateWorkDir &&
+          gateBaseSha
+        ) {
+          gateReceipt = await runLocalGateCheck({
+            workDir: gateWorkDir,
+            baseSha: gateBaseSha,
+            contract,
+            attempt: alreadyRetried ? 2 : 1,
+            extraSecrets: this.redactionSecrets(),
+          });
+          if (!gateReceipt.passed && !alreadyRetried) {
+            this.localGateRetried.add(event.workerId);
+            this.store.incrementWorkerGateAttempts(event.workerId);
+            try {
+              this.store.setWorkerState(event.workerId, "idle", "local_gate_retry");
+              this.throttles.delete(event.workerId);
+              this.watchdog.forget(event.workerId);
+              await this.emitEvent(event.workerId, "progress", {
+                phase: "tool",
+                tool: "local_gate",
+                target: "local_gate_repair",
+                turn: 1,
+              });
+              const workerForRepair = this.requireWorker(event.workerId);
+              await this.deliverSend(workerForRepair, `local-gate:${event.workerId}`, {
+                text: formatLocalGateRepairPrompt(gateReceipt),
+                intent: "after",
+              });
+              return;
+            } catch {
+              // If in-place self-repair delivery cannot run, attach receipt and let Steward adjudicate.
+            }
+          }
+        }
+        // `report` merged with GitFacts (§7.2) + Stage 3 deterministic GateReceipt.
         if (event.outcome === "reported" && event.report) {
           const git =
             context?.worktree && context.base
               ? await collectGitFacts(context.worktree, context.base).catch(() => undefined)
               : undefined;
-          await this.emitEvent(event.workerId, "report", { ...event.report, ...(git ? { git } : {}) });
+          await this.emitEvent(event.workerId, "report", {
+            ...event.report,
+            ...(git ? { git } : {}),
+            ...(gateReceipt ? { gateReceipt } : {}),
+          });
         }
         const mergedTelemetry = mergeWorkerTelemetry(
           this.pendingTelemetry.get(event.workerId),
@@ -2610,9 +2770,9 @@ export class WorkerManager {
  *  against a base commit needs a real Git ancestry — there is no in-place equivalent), and
  *  that genuinely requires a Git-backed repo, checked explicitly here since the type of
  *  `args.base` alone can't express it. */
-function useWorktreeFor(repo: RegisteredRepo, args: Pick<StartWorkerArgs, "mode" | "base">): boolean {
+function useWorktreeFor(repo: RegisteredRepo, args: Pick<StartWorkerArgs, "mode" | "base" | "initialPatch">): boolean {
   if (args.mode === "readonly") {
-    if (!args.base) return false;
+    if (!args.base && !args.initialPatch?.baseSha) return false;
     if (repo.capability.kind !== "git") {
       throw new CommandError(
         "unsupported_base",
@@ -2620,6 +2780,12 @@ function useWorktreeFor(repo: RegisteredRepo, args: Pick<StartWorkerArgs, "mode"
       );
     }
     return true;
+  }
+  if (args.initialPatch && repo.writePolicy.isolation === "in-place") {
+    throw new CommandError(
+      "unsupported_base",
+      `'${repo.name}' uses in-place write mode; cross-machine initialPatch relay requires an isolated Git worktree`,
+    );
   }
   return repo.writePolicy.isolation !== "in-place";
 }
@@ -2696,6 +2862,21 @@ function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {
   if (args.modelSource !== undefined) {
     if (!['agent-default', 'task-default', 'override'].includes(String(args.modelSource))) throw new CommandError('invalid_model', 'Invalid model source');
     parsed.modelSource = args.modelSource as StartWorkerArgs['modelSource'];
+  }
+  if (args.reasoningEffort !== undefined) {
+    const eff = ReasoningEffortSchema.safeParse(args.reasoningEffort);
+    if (!eff.success) throw new CommandError('bad_request', 'Invalid reasoningEffort');
+    parsed.reasoningEffort = eff.data;
+  }
+  if (args.initialPatch !== undefined) {
+    const patchParsed = InitialPatchSchema.safeParse(args.initialPatch);
+    if (!patchParsed.success) throw new CommandError('bad_request', 'Invalid initialPatch payload');
+    parsed.initialPatch = patchParsed.data;
+  }
+  if (args.contract !== undefined) {
+    const contractParsed = WorkerContractSchema.safeParse(args.contract);
+    if (!contractParsed.success) throw new CommandError('bad_request', 'Invalid worker contract');
+    parsed.contract = contractParsed.data;
   }
   return parsed;
 }
