@@ -6,33 +6,35 @@
 
 <p align="center"><strong>Your agents, in one conversation.</strong></p>
 
-<p align="center">English · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center">English · <a href="README.zh-CN.md">简体中文</a> · <a href="https://isaac-ingrid.github.io/otto/">Website</a></p>
 
 **Otto is an always-on coordinator for the coding agents on your computers.** You talk to one personal agent in a web workspace; it remembers ongoing work, routes tasks to local agents, and brings their progress and decisions back to the same conversation. The steward runs on your own server, while the agents work in repositories you choose on your own machines.
 
 - **An always-on coordinator.** The steward stays online on your VPS even when your computers are asleep; it keeps conversations, memory, scheduled follow-ups, and SHA-256-approved local zero-token probes. Local coding work waits for an available connector.
 - **One conversation across machines.** Tasks, decisions, follow-ups, live context/tool telemetry and progress stay together, searchable via `Cmd/Ctrl+K` hybrid FTS5 search, with optional OS desktop notifications (`otto notify`), Web Push, and signed outbound webhooks (Feishu Schema 2.0 cards, DingTalk, WeCom, Slack, Generic HMAC).
 - **Your code stays on your machines.** A connector runs **pi**, **Claude Code**, **Codex CLI**, ACP v1 agents (**OpenCode**, **Agentica**), or locally allowlisted command presets (**`dsh`**, **`zcode`**) with per-repo write isolation (`worktree`/`in-place`), concurrency (`parallel`/`serial`), and optional approved hooks; full coding-agent session records stay on local disk.
+- **Role profiles, cloud blueprints & cross-machine patch relay.** Define role-based agent profiles (`architect`, `builder`, `verifier`, `advisor`, `general`) with routing `notes`, reasoning effort tiers (`low`–`xhigh`), automatic `fallbackProfiles` failover on quota holds or offline machines, and hard `readonly` locks on non-builder roles. Steward stores bounded blueprints (`<=64 KB`) and redacted unified patches (`<=256 KB`) in SQLite so cross-machine relays apply changes via `git apply --3way` without requiring an intermediate GitHub push.
+- **Multi-agent consults, two-tier quality gates & parallel pre-merge trials.** Workers can request bounded cross-family second opinions (`advisor_consult`, max 2) or Steward can run 2–3 blind read-only committees (`spawn_committee`). Gated runs enforce local shell-free scope/command checks on the connector, hold the builder warm in `pending_review` for an author-isolated cross-engine `verifier`, and repair in place within `maxRepairRounds`. `dispatch_plan` supports `split` (upfront `inScope` overlap rejection + temporary detached-HEAD `premerge_verify` trials), `pipeline` (`architect` blueprint -> parallel builders), and `race` (competing candidates with a winner card).
 - **Resilient quota handling & report salvage.** Rate-limit or subscription-window exhaustion (`error:rate_limited`) parks the session in `idle` under a per-`(machine, provider/agent)` cooldown table and auto-resumes with zero LLM calls when the window resets; clean `unreported` runs execute at most one read-only salvage pass to recover structured reports.
-- **Memory, skills & control plane with boundaries.** Otto keeps preferences and project conventions separately from conversation history (tracking source and confirmation), mines cross-session repo patterns to propose new or updated `SKILL.md` skills only with sufficient evidence and owner approval, and provides deterministic worker checkpoints, dual-ledger budget/telemetry charts, and read-only worktree audits with guarded cleanup.
+- **Memory, skills & 6-tab control plane.** Otto keeps preferences and project conventions separately from conversation history (tracking source and confirmation), mines cross-session repo patterns to propose new or updated `SKILL.md` skills only with sufficient evidence and owner approval, and provides deterministic worker checkpoints, agent profile management, dual-ledger budget/telemetry charts, and read-only worktree audits with guarded cleanup.
 - **Read-only PR follow-up & zero-checkout blind review.** Bind a GitHub PR to an existing task Thread to monitor CI checks, diagnose failing logs, detect merge conflicts, triage trusted reviews, and alert on stalled PRs (`>2h`). With your confirmation, Otto extracts `git_pr_diff` directly from git objects without checking out branches or touching dirty worktrees, and runs an author-isolated cross-engine read-only review.
 - **You stay in control.** Stopping a reply, stopping/interrupting a worker (with 5-state stop diagnostics and inline interrupt), and cancelling a PR watch are three separate operations, backed by an 8-hop `autoHops` circuit breaker against unattended event loops.
 
 ## Architecture
 
 ```text
-Browser workspace (Cmd/Ctrl+K search · 5-tab Control Plane) / optional Owner API
+Browser workspace (Cmd/Ctrl+K search · 6-tab Control Plane · Artifact Preview) / optional Owner API
                 │ HTTPS / WebSocket  (+ verified /owner/in/github|gitlab & signed outbound webhooks)
                 ▼
 Your VPS: Otto steward (Node.js + SQLite + FTS5)
-  ├─ deterministic core: events, deadlines, quota cooldowns, PR triage, probe schedules, queues
-  ├─ LLM steward: routing, judgment, summaries, tool calls, skill distillation (autoHops <= 8)
-  └─ ledger: Threads, decisions, notes, dual-ledger budget/telemetry, repo policies
+  ├─ deterministic core: events, deadlines, quota cooldowns, gate/committee/pre-merge barriers, PR triage, queues
+  ├─ LLM steward: profile routing, parallel plans, judgment, summaries, skill distillation (autoHops <= 8)
+  └─ ledger: Threads, profiles, blueprints/patches, gate reviews, notes, dual-ledger budget/telemetry
                 ▲ outbound WebSocket connections
                 │
 Connectors on macOS / Linux / Windows
   ├─ local adapters: pi, Claude Code, Codex CLI, OpenCode / Agentica (ACP), dsh / zcode
-  └─ local relays: worktree diff/audit/cleanup, zero-checkout PR diff, SHA-256 probes, checkpoints, repo skills, desktop notify
+  └─ local relays: local gate checks, 3-way patch relay, temp pre-merge worktrees, zero-checkout PR diff, probes, desktop notify
 ```
 
 The steward uses a single persistent SQLite database; connectors initiate connections, so your computers need no inbound ports. Repository contents and complete coding-agent session records stay on those computers. The steward and local agents use separately configured models. The **same steward logic** can alternatively run on [Cloudflare Workers + a SQLite-backed Durable Object](docs/design/node-host.md); the VPS deployment uses a Node host adapter rather than a separate product.
@@ -53,6 +55,7 @@ Rather than copying external orchestrators wholesale, Otto selectively adopted c
 - **No speculative parallel turns:** starting a second answer before the first settles risks missing conversation context or dispatching the same intent twice. Otto instead keeps turns serial, durable and stoppable.
 - **Dual-granularity quota cooldowns & one-shot report salvage:** rate-limited runs (`pi:<provider>` or `agent:<kind>`) park in `idle` rather than `broken` and resume automatically once the reset timestamp arrives; clean exits missing `report` run at most one read-only salvage turn.
 - **Zero-token local probes & zero-checkout blind PR review:** recurring checks run locally approved scripts under `~/.otto/probes/` without waking the LLM unless triggered, and PR blind reviews inspect bare git diffs (`core.hooksPath=/dev/null`) in a clean or cross-engine read-only session without checking out branches.
+- **Two-tier quality gates, warm repair & temporary pre-merge integration ([multi-agent orchestration](docs/plan/multi-agent-orchestration-and-gates.md)):** gated tasks verify `inScope`/`doNotEdit` globs and shell-free commands locally on the connector before Steward holds the builder warm in `pending_review` for a context-blind cross-engine `verifier` (auto-downgrading `pass` if any `high`/`blocker` finding exists); parallel `split` and `pipeline` legs test three-way patch merges (`git apply --3way --index`) in a temporary detached-HEAD worktree before waking Steward once.
 
 ### Bounded web search (optional)
 
@@ -168,14 +171,16 @@ pnpm deploy:vps -- --apply-env
 pnpm verify:prod
 ```
 
-`pnpm connector:restart` rebuilds `apps/connector` and restarts your paired background service (run `otto install` once after service-unit updates without re-pairing; `PiAdapter` defaults to a 20s startup RPC timeout). `pnpm deploy:vps` backs up SQLite online, uploads the gzipped Steward bundle atomically with SSH drop retries and automatic rollback on failure, checks ACME renewal, and runs `deploy/doctor.sh`. `pnpm verify:prod` performs zero-secret smoke checks across local Connector state, local-vs-remote bundle SHA-256 alignment, remote `doctor.sh`, SQLite `050`–`053` tables, and loopback auth/HMAC gates.
+`pnpm connector:restart` rebuilds `apps/connector` and restarts your paired background service (run `otto install` once after service-unit updates without re-pairing; `PiAdapter` defaults to a 20s startup RPC timeout). `pnpm deploy:vps` backs up SQLite online, uploads the gzipped Steward bundle atomically with SSH drop retries and automatic rollback on failure, checks ACME renewal, and runs `deploy/doctor.sh`. `pnpm verify:prod` performs zero-secret smoke checks across local Connector state, local-vs-remote bundle SHA-256 alignment, remote `doctor.sh`, SQLite `050`–`057` tables, and loopback auth/HMAC gates.
 
 ## Documentation
 
+- [Project showcase site](https://isaac-ingrid.github.io/otto/) — interactive workflow previews, architecture diagram and quickstart commands.
 - [Cloud-server runbook](docs/self-hosted.md) — service, reverse proxy, TLS, upgrades and backups.
 - [Connector runbook](docs/agent-connect.md) — pairing, directories, local probes, notifications, proxies and diagnostics.
-- [Usage and API](docs/usage.md) — owner API, webhook endpoints, local agent behavior and session viewing.
+- [Usage and API](docs/usage.md) — owner API, profiles/artifacts endpoints, webhook endpoints, local agent behavior and session viewing.
 - [PR follow-up](docs/pr-watches.md) — confirmation cards, stuck detection, zero-checkout blind review and GitHub evidence scopes.
+- [Multi-agent orchestration & quality gates](docs/plan/multi-agent-orchestration-and-gates.md) — role profiles, cloud blueprints/patches, advisor/committee consults, two-tier gates with warm repair, and parallel pre-merge trials.
 - [Supervised improvement](docs/design/otto-improvement.md) — retained experiments, evaluation gates and human acceptance; not autonomous production self-modification.
 - [Architecture](docs/design/steward.md) · [Product spec](docs/spec.md) · [Agent-autoloop adoptions](docs/plan/agent-autoloop-adoptions.md) · [Routing eval](docs/routing-eval.md) · [Memory eval](docs/memory-eval.md) — for contributors.
 

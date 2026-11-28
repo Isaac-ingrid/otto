@@ -6,33 +6,35 @@
 
 <p align="center"><strong>汇聚你的所有 agent。</strong></p>
 
-<p align="center"><a href="README.md">English</a> · 简体中文</p>
+<p align="center"><a href="README.md">English</a> · 简体中文 · <a href="https://isaac-ingrid.github.io/otto/">项目主页</a></p>
 
 **Otto 是一个持续在线、协调你各台电脑上 coding agent 的个人智能体。** 你只需在一个网页工作台里对话；它记住持续进行的事项，把任务交给本机 agent，并把进展与待你决定的问题带回同一处。服务端负责协调，本机 agent 才在你选定的仓库里执行代码工作。
 
 - **服务端常驻，随时响应。** 即使电脑休眠，Steward 仍在云服务器上保留对话、记忆、定时回看与经 SHA-256 审批的本地零 Token 探针排期；本地编码任务等连接器上线后继续执行。
 - **多台机器，一处对话。** 任务、待决事项、实时上下文/工具遥测与进展集中在一起，支持 `Cmd/Ctrl+K` 全局混合检索（FTS5），并可按需开启本机桌面通知（`otto notify`）、Web Push 以及飞书 Schema 2.0 卡片 / 钉钉 / 企微 / Slack 签名出站 Webhook。
 - **代码留在自己的电脑上。** 连接器在本地运行 **pi**、**Claude Code**、**Codex CLI**、基于 ACP v1 的 **OpenCode** / **Agentica** 或本机白名单命令预设（**`dsh`**、**`zcode`**），按仓库执行写入隔离（`worktree`/`in-place`）、并发策略（`parallel`/`serial`）与授权钩子；coding agent 的完整会话记录始终留在本机磁盘。
+- **角色画像选路、云端蓝图与跨机补丁中继。** 支持按任务职责配置角色画像（`architect`、`builder`、`verifier`、`advisor`、`general`），携带 `notes` 选路说明、推理强度档位（`low`–`xhigh`）与冷却/离线自动回退链（`fallbackProfiles`），并对非施工角色强制锁定 `readonly` 模式。调研产出的架构蓝图（`<=64 KB`）与脱敏统一补丁（`<=256 KB`）存入云端 SQLite，跨机器接力可直接通过 `git apply --3way` 续接改动，无需先将半成品推上 GitHub。
+- **多引擎会诊、双层质量门禁与并行预合并试跑。** 施工会话遇阻可发起跨引擎只读二诊（`advisor_consult`，上限 2 次），Steward 也可对疑难问题并发启动 2–3 路双盲只读会诊（`spawn_committee`）。开启门禁的任务先在连接器完成无 Shell 元字符的范围与命令硬校验，再将施工会话留在 `pending_review` 温备态等待异构只读 `verifier` 独立盲审，未通过时直接在原 worktree 内自动返修。`dispatch_plan` 支持 `split`（前置拦截 `inScope` 路径重叠 + 临时分离头工作树 `premerge_verify` 三路预合并）、`pipeline`（蓝图先行自动扇出）与 `race`（多路候选赛马卡片择优）。
 - **限流冷却挂起与单次补报抢救。** 遇到套餐窗口或配额限流（`error:rate_limited`）时，会话挂起为 `idle`（不判为 `broken`），按 `(机器, provider/agent)` 双粒度冷却表登记重置时刻并在到期后零模型开销自动续跑；无错结束但漏调 `report` 工具时，最多执行一次只读补报回收结构化结论。
-- **有边界的记忆、技能与控制面。** 偏好和项目约定与聊天记录分开保存（记录来源及确认状态），结合同仓库历史会话识别重复模式，仅在证据充分时提议新增或增量更新 `SKILL.md` 技能并等待确认落盘；同时提供确定性 worker 检查点、双账本预算与遥测图表，以及只读 Worktree 体检与带确认门禁的安全回收。
+- **有边界的记忆、技能与 6 标签控制面。** 偏好和项目约定与聊天记录分开保存（记录来源及确认状态），结合同仓库历史会话识别重复模式，仅在证据充分时提议新增或增量更新 `SKILL.md` 技能并等待确认落盘；控制面板涵盖记忆、角色画像、计划、预算遥测、仓库技能与只读 Worktree 体检回收。
 - **只读跟进 PR 与零检出交叉盲审。** 把 GitHub PR 关联到已有事项，服务器持续监测 CI 状态、诊断失败日志、检测合并冲突、分诊可信评审意见，并在同一提交停滞超过 2 小时时推送去重确认卡；经你点击确认后，连接器可直接从裸 Git 对象提取 `git_pr_diff`（不切分支、不污染本地脏工作区），派发剥离作者推理过程的跨引擎/净空只读盲审。
 - **随时由你掌控。** 停止回复、停止/中断 worker（支持 5 态停止诊断与行内中断）、取消 PR 跟进是三个独立操作，并配有跨轮 `autoHops <= 8` 自动推进熔断保护。
 
 ## 架构
 
 ```text
-网页工作台（Cmd/Ctrl+K 全局检索 · 5 标签控制面）/ 可选的 Owner API
+网页工作台（Cmd/Ctrl+K 全局检索 · 6 标签控制面 · 蓝图/补丁预览）/ 可选的 Owner API
              │ HTTPS / WebSocket （含 /owner/in/github|gitlab 验签入站与签名出站 Webhook）
              ▼
 你的云服务器：Otto steward（Node.js + SQLite + FTS5）
-  ├─ 确定性核心：事件、期限、双粒度限流冷却、PR 诊断分诊、本地探针排期、持久队列
-  ├─ 模型协调层：路由、判断、摘要、工具调用、技能提炼（含 autoHops 8 跳熔断）
-  └─ 事项账本：Threads、待决事项、记忆、双账本预算/遥测、仓库策略
+  ├─ 确定性核心：事件、期限、双粒度限流冷却、门禁/会诊/预合并屏障、PR 诊断分诊、持久队列
+  ├─ 模型协调层：画像选路、并行编排、判断、摘要、技能提炼（含 autoHops 8 跳熔断）
+  └─ 事项账本：Threads、角色画像、蓝图与补丁产物、门禁评审、记忆、双账本预算/遥测
              ▲ connector 主动建立 WebSocket 出站连接
              │
 macOS / Linux / Windows 上的 connector
   ├─ 本地适配器：pi、Claude Code、Codex CLI、OpenCode / Agentica（ACP）、dsh / zcode
-  └─ 本地受控中继：Worktree 差异/体检/清理、零检出 PR Diff、SHA-256 探针、检查点、仓库技能、系统桌面通知
+  └─ 本地受控中继：本地门禁校验、三路补丁中继、临时预合并树、零检出 PR Diff、SHA-256 探针、桌面通知
 ```
 
 服务端状态保存在一个持久化 SQLite 数据库里；连接器主动连出，本机无需开放入站端口。仓库内容和 coding agent 的完整会话记录留在本机；服务端与本地 agent 各用各的模型配置。**同一套协调逻辑**也可以部署在 [Cloudflare Workers + SQLite Durable Object](docs/design/node-host.md) 上；VPS 运行的是 Node 适配层，不是另一套产品。
@@ -53,6 +55,7 @@ Otto 不是照搬外部编排工具；项目分别对照评估并记录了[Super
 - **不做推测式并行回答：** 前一轮未结束就启动下一轮，可能丢失上下文或重复派发同一意图。Otto 选择持久化、串行、可停止的轮次。
 - **双粒度限流冷却与单次补报抢救：** `pi:<provider>` 与 `agent:<kind>` 限流窗口挂起在 `idle` 而非打成 `broken`，窗口恢复后自动续跑；正常结束但漏调 `report` 时最多执行一次原会话只读补报。
 - **零 Token 本地探针与零检出 PR 盲审：** 高频巡检先跑 `~/.otto/probes/` 下经本机 SHA-256 审批的脚本，未触发时不唤醒大模型；PR 盲审直接基于裸 Git 对象提取差异（`core.hooksPath=/dev/null`），优先使用异构引擎在只读净空会话中审查。
+- **双层质量门禁、温备返修与临时集成树预合并（[多智能体编排与门禁方案](docs/plan/multi-agent-orchestration-and-gates.md)）：** 开启门禁的任务先由连接器本地校验 `inScope`/`doNotEdit` 范围及无 Shell 注入风险的验证命令，随后将原会话保持在 `pending_review` 温备态等待异构只读 `verifier` 盲审（存在 `high`/`blocker` 问题时强制降级 `pass`），不通过时直接在原 worktree 内定量返修；并行 `split` / `pipeline` 分片全部就绪后自动在临时分离头工作树执行 `git apply --3way --index` 与集成命令试跑，汇总为单次事件唤醒 Steward。
 
 ### 受限网页搜索（可选）
 
@@ -168,14 +171,16 @@ pnpm deploy:vps -- --apply-env
 pnpm verify:prod
 ```
 
-`pnpm connector:restart` 重新构建 `apps/connector` 并重启本机守护进程（若服务配置模板有更新，无需重新配对，运行一次 `otto install` 刷新即可；`PiAdapter` 启动握手默认超时 20 秒）。`pnpm deploy:vps` 自动完成远端 SQLite 在线备份、Steward 产物 gzip 压缩原子上传（含 SSH 255 断连自动重试）与 UI 发布（启动失败自动回滚）、证书续期守卫及 `deploy/doctor.sh` 巡检。`pnpm verify:prod` 执行零密钥只读冒烟校验，核对本机连接器状态、本地与云端产物 SHA-256 一致性、远端 `doctor.sh`、SQLite `050`–`053` 迁移表及回环接口鉴权/验签门禁。
+`pnpm connector:restart` 重新构建 `apps/connector` 并重启本机守护进程（若服务配置模板有更新，无需重新配对，运行一次 `otto install` 刷新即可；`PiAdapter` 启动握手默认超时 20 秒）。`pnpm deploy:vps` 自动完成远端 SQLite 在线备份、Steward 产物 gzip 压缩原子上传（含 SSH 255 断连自动重试）与 UI 发布（启动失败自动回滚）、证书续期守卫及 `deploy/doctor.sh` 巡检。`pnpm verify:prod` 执行零密钥只读冒烟校验，核对本机连接器状态、本地与云端产物 SHA-256 一致性、远端 `doctor.sh`、SQLite `050`–`057` 迁移表及回环接口鉴权/验签门禁。
 
 ## 进一步了解
 
+- [项目介绍主页](https://isaac-ingrid.github.io/otto/)：典型工作流交互预览、架构示意图与快速上手命令。
 - [云服务器自托管操作手册](docs/self-hosted.md)：服务、反向代理、TLS、升级和备份。
 - [连接器操作文档](docs/agent-connect.md)：配对、目录、本地探针、桌面通知、代理和排错。
-- [使用说明与 API](docs/usage.md)：Owner API、入站/出站 Webhook 接口、本地 agent 行为和会话查看。
+- [使用说明与 API](docs/usage.md)：Owner API、角色画像与云端产物接口、入站/出站 Webhook、本地 agent 行为和会话查看。
 - [PR 跟进说明](docs/pr-watches.md)：确认卡、停滞提醒、零检出交叉盲审和 GitHub 证据范围。
+- [多智能体编排与质量门禁方案](docs/plan/multi-agent-orchestration-and-gates.md)：角色画像选路、云端蓝图与补丁中继、二诊顾问与会诊、双层门禁温备返修及跨机预合并试跑。
 - [人工监督的改进流程](docs/design/otto-improvement.md)：保留实验、评测门禁和人工接纳，不是自主修改生产系统。
 - [架构设计](docs/design/steward.md) · [产品规格](docs/spec.md) · [agent-autoloop 采纳方案](docs/plan/agent-autoloop-adoptions.md) · [路由评测](docs/routing-eval.md) · [记忆评测](docs/memory-eval.md)：面向贡献者。
 

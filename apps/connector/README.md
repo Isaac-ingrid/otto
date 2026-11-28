@@ -4,9 +4,9 @@
 
 # Otto connector
 
-**English** · [简体中文](#otto-connector-简体中文)
+**English** · [简体中文](#otto-connector-简体中文) · [Website](https://isaac-ingrid.github.io/otto/)
 
-`@isaac2ingrid/otto` installs the `otto` command. Otto is a self-hosted personal agent that runs primarily as a Node process on your own server, with Cloudflare Workers as an alternative. The connector runs on macOS, Linux, or Windows and connects that computer to Otto. It keeps an outbound WebSocket connection to your deployment, starts local coding agents (`pi`, Claude Code, Codex CLI, ACP v1 `opencode` / `agentica`, or locally allowlisted `dsh` / `zcode` presets), runs local SHA-256-approved zero-token probes and zero-checkout PR diffs, and reports progress back to your personal agent.
+`@isaac2ingrid/otto` installs the `otto` command. Otto is a self-hosted personal agent that runs primarily as a Node process on your own server, with Cloudflare Workers as an alternative. The connector runs on macOS, Linux, or Windows and connects that computer to Otto. It keeps an outbound WebSocket connection to your deployment, starts local coding agents (`pi`, Claude Code, Codex CLI, ACP v1 `opencode` / `agentica`, or locally allowlisted `dsh` / `zcode` presets), enforces deterministic local scope/command quality gates, relays redacted three-way Git patches and temporary pre-merge integration trials across machines, runs local SHA-256-approved zero-token probes and zero-checkout PR diffs, and reports progress back to your personal agent.
 
 The connector makes only an outbound connection. You do not need to open an inbound port on your computer.
 
@@ -87,16 +87,20 @@ Released under the [MIT License](LICENSE).
 
 The deployment and connector runbooks live in the Otto repository checkout:
 
+- Project showcase site — <https://isaac-ingrid.github.io/otto/>
 - Deploy Otto on your own server (primary) — `docs/self-hosted.md`
 - Deploy on Cloudflare Workers (alternative) — `docs/deploy.md`
 - Connect a machine — `docs/agent-connect.md`
+- Multi-agent orchestration & quality gates — `docs/plan/multi-agent-orchestration-and-gates.md`
 - Usage and agent behavior — `docs/usage.md`
 
 ---
 
 # Otto connector 简体中文
 
-`@isaac2ingrid/otto` 会安装 `otto` 命令。Otto 是自托管 personal agent，主要以 Node 进程运行在自己的服务器上，也可选择部署到 Cloudflare Workers；connector 运行在 macOS、Linux 或 Windows 电脑上，把这台电脑接入 Otto。它保持到你部署地址的出站 WebSocket 连接，启动本地的 `pi`、Claude Code、Codex CLI、OpenCode / Agentica（ACP v1）或本机白名单命令预设（`dsh` / `zcode`），执行经 SHA-256 审批的本地零 Token 探针与零检出 PR Diff，并把进展回传给服务端。
+[English](#otto-connector) · **简体中文** · [项目主页](https://isaac-ingrid.github.io/otto/)
+
+`@isaac2ingrid/otto` 会安装 `otto` 命令。Otto 是自托管 personal agent，主要以 Node 进程运行在自己的服务器上，也可选择部署到 Cloudflare Workers；connector 运行在 macOS、Linux 或 Windows 电脑上，把这台电脑接入 Otto。它保持到你部署地址的出站 WebSocket 连接，启动本地的 `pi`、Claude Code、Codex CLI、OpenCode / Agentica（ACP v1）或本机白名单命令预设（`dsh` / `zcode`），执行本地确定性范围/命令门禁、跨机脱敏三路补丁导出与临时分离头预合并验证、经 SHA-256 审批的本地零 Token 探针与零检出 PR Diff，并把进展回传给服务端。
 
 Connector 只主动发起出站连接，不需要在电脑上开放入站端口。
 

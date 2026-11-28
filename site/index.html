@@ -6,10 +6,12 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#070a08">
   <title>Otto · 在一个网页里调度你几台电脑上的 coding agent</title>
-  <meta name="description" content="Otto 在你自己的服务器上跑一个常驻进程，把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页里用，支持限流冷却自动续跑、零 Token 本地探针与零检出 PR 盲审，代码和会话留在原机器上。">
+  <meta name="description" content="Otto 在你自己的服务器上运行常驻进程，把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页使用，支持角色画像选路、云端蓝图与补丁中继、异构盲审温备返修、跨机并行预合并与限流自动续跑，代码和会话留在原机器上。">
+  <link rel="canonical" href="https://isaac-ingrid.github.io/otto/">
   <meta property="og:type" content="website">
+  <meta property="og:url" content="https://isaac-ingrid.github.io/otto/">
   <meta property="og:title" content="Otto">
-  <meta property="og:description" content="Coordinate the coding agents on your computers from one self-hosted web workspace.">
+  <meta property="og:description" content="Coordinate local coding agents across your computers with role profiles, two-tier quality gates, cloud patch relay, and parallel pre-merge trials.">
   <meta property="og:image" content="./og-card.svg">
   <link rel="icon" type="image/svg+xml" href="./brand/otto.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -53,7 +55,7 @@
           <span data-i18n="heroEyebrow">开源 · 自托管</span>
         </span>
         <h1 data-i18n="heroTitle">在一个网页里，调度你几台电脑上的 coding agent。</h1>
-        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪各台机器上的任务进度。Otto 在你自己的服务器上运行一个常驻进程（Steward），统一维护对话、事项状态、限流冷却恢复与待办提醒；涉及读写代码的任务则分发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库与完整会话日志始终留在本地。</p>
+        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪各台机器上的任务进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护对话、角色画像、云端蓝图与补丁产物、双层质量门禁和限流冷却恢复；涉及读写代码的任务则分发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库与完整会话日志始终留在本地。</p>
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="#quickstart" data-i18n="heroCtaStart">安装与运行</a>
@@ -67,7 +69,7 @@
 
         <div class="hero-facts">
           <span><i></i><span data-i18n="factAgents">本地适配器：pi · Claude Code · Codex CLI · OpenCode / Agentica（ACP）· dsh / zcode</span></span>
-          <span><i></i><span data-i18n="factOS">连接器运行环境：macOS · Linux · Windows（出站连接，免开入站端口，含桌面通知与本地探针）</span></span>
+          <span><i></i><span data-i18n="factOS">连接器运行环境：macOS · Linux · Windows（出站连接，含本地硬门禁、三路预合并、探针与桌面通知）</span></span>
           <span><i></i><span data-i18n="factHost">服务端运行环境：Linux VPS（Node.js + SQLite）或 Cloudflare Workers</span></span>
         </div>
       </div>
@@ -77,7 +79,7 @@
       <div class="container">
         <div class="section-head">
           <span class="section-kicker" data-i18n="previewKicker">界面示例</span>
-          <h2 data-i18n="previewTitle">日常使用的五个典型场景</h2>
+          <h2 data-i18n="previewTitle">日常使用的六个典型场景</h2>
           <p data-i18n="previewSub">点击下方标签（或按键盘 ← / → 方向键）切换不同工作流。</p>
         </div>
 
@@ -86,20 +88,24 @@
             <span class="tab-num">01</span>
             <span data-i18n="scTabDispatch">派发本地任务</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-pr" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="pr">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-orchestrate" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="orchestrate">
             <span class="tab-num">02</span>
+            <span data-i18n="scTabOrchestrate">多引擎编排与门禁</span>
+          </button>
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-pr" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="pr">
+            <span class="tab-num">03</span>
             <span data-i18n="scTabPr">PR 跟进与盲审</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-autoloop" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="autoloop">
-            <span class="tab-num">03</span>
+            <span class="tab-num">04</span>
             <span data-i18n="scTabAutoloop">限流挂起与探针</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-memory" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="memory">
-            <span class="tab-num">04</span>
+            <span class="tab-num">05</span>
             <span data-i18n="scTabMemory">项目记忆与技能</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-audit" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="audit">
-            <span class="tab-num">05</span>
+            <span class="tab-num">06</span>
             <span data-i18n="scTabAudit">费用与目录清理</span>
           </button>
         </div>
@@ -172,7 +178,7 @@
         <div class="section-head">
           <span class="section-kicker" data-i18n="archKicker">系统结构</span>
           <h2 data-i18n="archTitle">整体架构与职责划分</h2>
-          <p data-i18n="archSub">服务端使用单个 SQLite 文件持久化状态并接收验签 Webhook；本地电脑通过出站 WebSocket 连接服务端，无需公网 IP 或端口映射。</p>
+          <p data-i18n="archSub">服务端使用单个 SQLite 文件持久化事项、画像、蓝图补丁与门禁状态；本地电脑通过出站 WebSocket 接入，无需公网 IP 或端口映射。</p>
         </div>
 
         <div class="stamped-card arch-card">
@@ -186,7 +192,7 @@
             <rect x="16" y="34" width="248" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
             <text x="34" y="64" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">01 · WEB &amp; CHANNELS</text>
             <text x="34" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT1Title">浏览器与外部通知</text>
-            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 对话记录与待处理卡片</text>
+            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 6 页签控制面 + 蓝图补丁预览</text>
             <text x="34" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B2">• Cmd/Ctrl+K 全文混合检索</text>
             <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">• Passkey、Push 与飞书签名卡</text>
             <text x="34" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">ES Modules · No bundler</text>
@@ -199,11 +205,11 @@
             <text x="374" y="48" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">02 · STEWARD</text>
             <text x="374" y="76" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT2Title">云服务器（或 Workers）</text>
             <rect x="374" y="92" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：冷却 / 探针 / PR 分诊</text>
+            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：门禁 / 预合并 / 冷却</text>
             <rect x="374" y="134" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">模型调用：路由 / 摘要（8 跳熔断）</text>
+            <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">模型协调：画像选路 / 并行编排</text>
             <rect x="374" y="176" width="244" height="36" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">单文件 SQLite + FTS5 + Webhook</text>
+            <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">SQLite（蓝图/补丁/FTS5）+ Webhook</text>
 
             <line x1="722" y1="112" x2="642" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)"/>
             <text x="682" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5" data-i18n="svgLink2Top">出站连接</text>
@@ -213,7 +219,7 @@
             <text x="744" y="64" fill="#F5B455" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">03 · CONNECTORS</text>
             <text x="744" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600">macOS / Linux / Windows</text>
             <text x="744" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B1">• pi / Claude / Codex / ACP 等</text>
-            <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">• Worktree、零检出 Diff 与探针</text>
+            <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">• 本地硬门禁、三路预合并与探针</text>
             <text x="744" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B3">• 仓库留本机磁盘 + 系统桌面通知</text>
             <text x="744" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">@isaac2ingrid/otto</text>
           </svg>
@@ -223,7 +229,7 @@
           <article class="info-card">
             <span class="tag" data-i18n="pillarATag">离线可用</span>
             <h3 data-i18n="pillarATitle">本地设备休眠时仍可记录与排期</h3>
-            <p data-i18n="pillarABody">笔记本休眠期间，网页端依然可以发起对话、记录备忘、查看历史事项与 PR 状态。需要读写代码的任务会先进入队列，待目标机器重连后自动下发。</p>
+            <p data-i18n="pillarABody">笔记本休眠期间，网页端依然可以发起对话、记录备忘、查看历史事项与云端蓝图。需要读写代码的任务会先进入队列或顺延回退画像，待目标机器在线后下发。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="pillarBTag">网络与密钥</span>
@@ -244,7 +250,7 @@
         <div class="section-head">
           <span class="section-kicker" data-i18n="boundKicker">设计取舍</span>
           <h2 data-i18n="boundTitle">关键工程取舍</h2>
-          <p data-i18n="boundSub">针对长周期任务中常见的上下文遗忘、配额限流、死循环与误操作问题，系统在实现上做了以下约束。</p>
+          <p data-i18n="boundSub">针对长周期与多机并行开发中常见的上下文遗忘、配额限流、自审盲区、合并冲突与死循环问题，系统在实现上做了以下约束。</p>
         </div>
 
         <div class="boundary-grid">
@@ -257,6 +263,16 @@
             <span class="tag" data-i18n="bound2Tag">减少模型依赖</span>
             <h3 data-i18n="bound2Title">固定流程与本地探针直接走常规代码</h3>
             <p data-i18n="bound2Body">超时检测、PR 轮询与 ~/.otto/probes/ 下经 SHA-256 审批的本地巡检脚本均由确定性代码驱动（未触发时消耗 0 Token）；worker 漏调 report 时也仅做最多一次只读补报。</p>
+          </article>
+          <article class="info-card">
+            <span class="tag" data-i18n="bound7Tag">画像与云端补丁</span>
+            <h3 data-i18n="bound7Title">角色画像分工，轻量补丁跨机三路续接</h3>
+            <p data-i18n="bound7Body">按画像 notes 选路并支持推理档位与冷却自动回退，调研/盲审/二诊画像硬锁只读；≤64KB 蓝图与 ≤256KB 脱敏补丁存入云端 SQLite，跨机接力直接执行 git apply --3way 续写，无需先推半成品上 GitHub。</p>
+          </article>
+          <article class="info-card">
+            <span class="tag" data-i18n="bound8Tag">门禁与预合并</span>
+            <h3 data-i18n="bound8Title">异构盲审温备返修，临时工作树预合并验证</h3>
+            <p data-i18n="bound8Body">连接器先做无 Shell 元字符的范围与命令硬校验，再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在临时分离头工作树完成三路合并试跑。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="bound3Tag">权限确认</span>
@@ -324,7 +340,7 @@ pnpm local:up</code></pre>
         <div class="section-head">
           <span class="section-kicker" data-i18n="docsKicker">文档</span>
           <h2 data-i18n="docsTitle">说明文档</h2>
-          <p data-i18n="docsSub">具体的反向代理配置、常见故障排查、API 格式与已知边界说明均整理在仓库的 docs/ 目录中。</p>
+          <p data-i18n="docsSub">具体的反向代理配置、常见故障排查、API 格式与多引擎编排方案均整理在仓库的 docs/ 目录中。</p>
         </div>
 
         <div class="docs-grid" id="docs-grid"></div>
