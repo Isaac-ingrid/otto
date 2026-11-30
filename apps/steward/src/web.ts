@@ -281,6 +281,7 @@ export interface WebDeps {
     | "diffWorker"
     | "checkpointWorker"
     | "distillWorker"
+    | "reconcileWorker"
     | "repoSkillOp"
     | "auditWorktrees"
     | "cleanupWorktrees"
@@ -303,6 +304,28 @@ export interface WebDeps {
 }
 
 export type SessionAuthMethod = "password" | "passkey" | "link";
+
+export interface ActiveSessionView {
+  /** Opaque non-reversible public identifier (never the raw session cookie sid). */
+  id: string;
+  authMethod: SessionAuthMethod;
+  createdAt: number;
+  lastSeenAt: number;
+  expiresAt: number;
+  current: boolean;
+}
+
+async function sessionPublicId(sid: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256", enc.encode(`otto-session-id:${sid}`));
+  return [...new Uint8Array(digest)]
+    .slice(0, 8)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function normalizeAuthMethod(raw: string | null | undefined): SessionAuthMethod {
+  return raw === "password" || raw === "passkey" ? raw : "link";
+}
 
 interface SessionRow {
   sid: string;
@@ -561,9 +584,74 @@ export class WebApp {
   }
 
   /** No "last passkey" guard: the deployment password remains available, so removing the only
-   *  passkey cannot lock the owner out. */
-  removePasskey(credentialId: string): void {
+   *  passkey cannot lock the owner out. Returns whether a row existed and its label for alerts. */
+  removePasskey(credentialId: string): { removed: boolean; label: string | null } {
+    const existing = this.#sql<{ label: string }>`
+      SELECT label FROM sh_web_credential WHERE credentialId = ${credentialId}
+    `[0];
+    if (!existing) return { removed: false, label: null };
     this.#sql`DELETE FROM sh_web_credential WHERE credentialId = ${credentialId}`;
+    this.#deps.audit("webauthn_removed", credentialId);
+    return { removed: true, label: existing.label };
+  }
+
+  /** Feature F2: list active browser sessions without ever exposing raw cookie secrets. */
+  async listActiveSessions(currentSid: string): Promise<ActiveSessionView[]> {
+    const now = this.#now();
+    this.#purgeExpiredWebRows(now);
+    const rows = this.#sql<{
+      sid: string;
+      authMethod: string | null;
+      createdAt: number;
+      lastSeenAt: number;
+      expiresAt: number;
+    }>`
+      SELECT sid, authMethod, createdAt, lastSeenAt, expiresAt
+      FROM sh_web_session
+      WHERE expiresAt > ${now}
+      ORDER BY lastSeenAt DESC, createdAt DESC
+    `;
+    return Promise.all(
+      rows.map(async (row) => ({
+        id: await sessionPublicId(row.sid),
+        authMethod: normalizeAuthMethod(row.authMethod),
+        createdAt: row.createdAt,
+        lastSeenAt: row.lastSeenAt,
+        expiresAt: row.expiresAt,
+        current: row.sid === currentSid,
+      })),
+    );
+  }
+
+  /** Feature F2: revoke one session identified by its opaque public id. */
+  async revokeSessionByPublicId(
+    publicId: string,
+    currentSid: string,
+  ): Promise<{ revoked: boolean; wasCurrent: boolean }> {
+    const now = this.#now();
+    const rows = this.#sql<{ sid: string }>`SELECT sid FROM sh_web_session WHERE expiresAt > ${now}`;
+    for (const row of rows) {
+      if ((await sessionPublicId(row.sid)) === publicId) {
+        this.#sql`DELETE FROM sh_web_session WHERE sid = ${row.sid}`;
+        this.#deps.sessionEnded?.(row.sid);
+        this.#deps.audit("web_session_revoked", publicId);
+        return { revoked: true, wasCurrent: row.sid === currentSid };
+      }
+    }
+    return { revoked: false, wasCurrent: false };
+  }
+
+  /** Feature F2: sign out all browser sessions other than the caller's current session. */
+  revokeOtherSessions(currentSid: string): number {
+    const now = this.#now();
+    const others = this.#sql<{ sid: string }>`
+      SELECT sid FROM sh_web_session WHERE sid <> ${currentSid} AND expiresAt > ${now}
+    `;
+    if (others.length === 0) return 0;
+    this.#sql`DELETE FROM sh_web_session WHERE sid <> ${currentSid}`;
+    for (const row of others) this.#deps.sessionEnded?.(row.sid);
+    this.#deps.audit("web_sessions_revoked_others", String(others.length));
+    return others.length;
   }
 
   /** Session liveness for browser WebSocket upgrades (the Worker layer only checks the MAC). */
@@ -648,6 +736,9 @@ export class WebApp {
         devices: () => this.#deviceViews().map(({ deviceId, name, online, revoked }) => ({ deviceId, name, online, revoked })),
         now: () => this.#now(),
         endSession: (sid) => { this.#sql`DELETE FROM sh_web_session WHERE sid = ${sid}`; this.#deps.sessionEnded?.(sid); },
+        listSessions: (sid) => this.listActiveSessions(sid),
+        revokeSession: (publicId, currentSid) => this.revokeSessionByPublicId(publicId, currentSid),
+        revokeOtherSessions: (currentSid) => this.revokeOtherSessions(currentSid),
         audit: (reason, detail) => this.#deps.audit(reason, detail),
         ...this.#deps.workspace,
       });

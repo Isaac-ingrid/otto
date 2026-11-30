@@ -109,6 +109,8 @@ export function formatBlindVerifierPrompt(args: {
   changedFiles?: string[] | null;
   baseSha?: string | null;
   patchExcerpt?: string | null;
+  previousFindings?: NormalizedReviewVerdict["findings"] | null;
+  round?: number;
 }): string {
   const sections: string[] = [
     "【独立盲审门禁（Context-Blind Verifier）】",
@@ -134,6 +136,15 @@ export function formatBlindVerifierPrompt(args: {
     if (cLines.length > 0) {
       sections.push(`## 任务契约\n${cLines.join("\n")}`);
     }
+  }
+
+  if (args.previousFindings && args.previousFindings.length > 0) {
+    const header = `## 上轮待核销问题清单（第 ${args.round ?? 2} 轮复审）`;
+    const items = args.previousFindings.map((f) => {
+      const loc = f.line ? `${f.file}:${f.line}` : f.file;
+      return `- [${f.id}][${f.severity.toUpperCase()}] ${loc} — 原问题：${f.problem}；修复要求：${f.requiredFix}`;
+    });
+    sections.push([header, "请逐项核验以下上轮缺陷是否已彻底修复，并检查新改动是否引入回归：", ...items].join("\n"));
   }
 
   if (args.gateReceipt) {
@@ -189,6 +200,56 @@ export function formatBlindVerifierPrompt(args: {
     ].join("\n"),
   );
 
+  return sections.join("\n\n");
+}
+
+export function formatIncrementalBlindReReviewPrompt(args: {
+  round: number;
+  previousFindings: NormalizedReviewVerdict["findings"];
+  gateReceipt?: GateReceipt | null;
+  changedFiles?: string[] | null;
+  baseSha?: string | null;
+  builderBranch?: string | null;
+  patchExcerpt?: string | null;
+}): string {
+  const sections: string[] = [
+    `【增量盲审复查（第 ${args.round} 轮，复用只读验收会话）】`,
+    "施工者已根据你上一轮的审查结论完成返修。严禁修改任何文件，请逐项核销上轮 findings 并确认未引入新回归。",
+    [
+      "## 上轮待核销问题清单",
+      ...args.previousFindings.map((f) => {
+        const loc = f.line ? `${f.file}:${f.line}` : f.file;
+        return `- [${f.id}][${f.severity.toUpperCase()}] ${loc} — 原问题：${f.problem}；修复要求：${f.requiredFix}`;
+      }),
+    ].join("\n"),
+  ];
+  if (args.gateReceipt) {
+    const cmdInfo =
+      args.gateReceipt.commands.length > 0
+        ? args.gateReceipt.commands.map((c) => `\`${c.command}\` -> exit ${c.exitCode} (${c.durationMs}ms)`).join("; ")
+        : "（未配置命令）";
+    sections.push(
+      `## 本轮本地确定性门禁回执\n- 状态: ${args.gateReceipt.passed ? "通过" : "未通过"}（${args.gateReceipt.summary}）\n- 变更文件: ${args.gateReceipt.changedFiles.join(", ") || "（无）"}\n- 验证命令: ${cmdInfo}`,
+    );
+  } else if (args.changedFiles && args.changedFiles.length > 0) {
+    sections.push(`## 本轮申报变更文件\n${args.changedFiles.map((f) => `- ${f}`).join("\n")}`);
+  }
+  const diffLines: string[] = ["## 本轮最新变更快照"];
+  if (args.builderBranch) {
+    diffLines.push(`- 施工者分支: \`${args.builderBranch}\`（如需核查最新提交，请使用 \`git diff ${args.baseSha ?? "HEAD"} ${args.builderBranch}\` 或 \`git show ${args.builderBranch}\`）`);
+  } else if (args.baseSha) {
+    diffLines.push(`- 基准提交 (baseSha): \`${args.baseSha}\``);
+  }
+  if (args.patchExcerpt && args.patchExcerpt.trim().length > 0) {
+    const MAX_EXCERPT = 12_000;
+    const trimmed = args.patchExcerpt.trim();
+    const clipped = trimmed.length > MAX_EXCERPT ? `${trimmed.slice(0, MAX_EXCERPT)}\n... [diff truncated]` : trimmed;
+    diffLines.push(`\`\`\`diff\n${clipped}\n\`\`\``);
+  }
+  if (diffLines.length > 1) sections.push(diffLines.join("\n"));
+  sections.push(
+    '请仅对尚未解决的问题或新引入的回归输出 findings；若上轮问题全部核销且无新缺陷，请输出 `verdict: "pass"` 与空 `findings: []`。完成后必须调用 `report(status: "done", summary: "...", answer: "<严格 JSON>")`。',
+  );
   return sections.join("\n\n");
 }
 
@@ -308,7 +369,10 @@ export function createQualityGates(deps: { sql: SqlExecutor; now: () => number }
 
     getByVerifier(verifierWorkerId: string): GateReviewRow | null {
       const row = sql<Record<string, unknown>>`
-        SELECT * FROM sh_gate_review WHERE verifierWorkerId = ${verifierWorkerId} LIMIT 1
+        SELECT * FROM sh_gate_review
+        WHERE verifierWorkerId = ${verifierWorkerId}
+        ORDER BY (status = 'running') DESC, createdAt DESC, reviewId DESC
+        LIMIT 1
       `[0];
       return row ? viewGateReview(row) : null;
     },

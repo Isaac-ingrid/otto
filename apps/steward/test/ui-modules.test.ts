@@ -34,7 +34,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -146,7 +146,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js"]) {
+    for (const name of ["workspace.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -1012,13 +1012,13 @@ describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Ente
 
 describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px targets, webauthn autofill, forced-colors)", () => {
   it("cycles WAI-ARIA roving tabindex items across ArrowRight, ArrowLeft, Home, and End", () => {
-    expect(CONTROL_PLANE_TABS).toEqual(["memory", "profiles", "schedules", "telemetry", "skills", "worktrees"]);
+    expect(CONTROL_PLANE_TABS).toEqual(["memory", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("profiles");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("schedules");
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("worktrees");
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "worktrees", "ArrowRight")).toBe("memory");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("ops");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "ops", "ArrowRight")).toBe("memory");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "skills", "Home")).toBe("memory");
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "End")).toBe("worktrees");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "End")).toBe("ops");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "Tab")).toBeNull();
 
     // Profile draft normalization locks architect/verifier/advisor to readonly and deduplicates fallbacks

@@ -1,0 +1,542 @@
+// Read-model views and whole-ledger debug snapshot extracted from ledger.ts.
+import type { NoteRow } from "./notes.ts";
+import type { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
+import type { MachineRepoStores } from "./ledger-machines.ts";
+import type { PrFailureSnapshot, PrFeedbackSnapshot, PrMergeState, PrReviewDecision, PrWatchGoal } from "./pr-evidence.ts";
+import {
+  buildDeterministicPrDiagnosis,
+  buildDeterministicPrFeedbackTriage,
+  hasActionablePrFeedback,
+  type PrDiagnosisStatus,
+  type PrFailureDiagnosis,
+  type PrFeedbackTriage,
+} from "./pr-failure-diagnoser.ts";
+import {
+  WORKSPACE_DECISION_WINDOW_MS,
+  WORKSPACE_MESSAGES,
+  WORKSPACE_TIMELINE,
+  jsonOrNull,
+  viewOffer,
+  viewPrConsent,
+  viewReport,
+  viewRoutine,
+  type FollowupRow,
+  type LedgerSql,
+  type MachineRow,
+  type NotifyRow,
+  type PrConsentRow,
+  type ProposalRow,
+  type QuestionRow,
+  type RepoSummaryRow,
+  type ReportRow,
+  type RoutineOfferRow,
+  type RoutineRow,
+  type RunRow,
+  type ThreadListEntry,
+  type ThreadRow,
+  type TimelineRow,
+  type TimelineView,
+  type WakeRow,
+  type WorkerRow,
+} from "./ledger-types.ts";
+
+export interface LedgerViewsDeps {
+  sql: LedgerSql;
+  now: () => number;
+  machines: MachineRepoStores["machines"];
+  repos: MachineRepoStores["repos"];
+  profilesAndArtifacts: ReturnType<typeof createProfilesAndArtifacts>;
+  threads: {
+    archivedCount: () => number;
+    get: (threadId: string) => ThreadRow | null;
+    list: (opts?: { includeArchived?: boolean }) => ThreadRow[];
+    repoIds: (threadId: string) => string[];
+  };
+  workers: {
+    listByThread: (threadId: string) => WorkerRow[];
+    latestOnThread: (threadId: string) => WorkerRow | null;
+  };
+  reports: {
+    latestForWorker: (workerId: string) => ReportRow | null;
+  };
+  prConsent: {
+    latestForWorker: (workerId: string) => PrConsentRow | null;
+  };
+  proposals: {
+    list: () => ProposalRow[];
+  };
+  questions: {
+    openForThread: (threadId: string) => QuestionRow | null;
+  };
+  timeline: {
+    list: (threadId: string) => TimelineRow[];
+    recent: (threadId: string, limit: number) => TimelineRow[];
+  };
+  notifications: {
+    pending: () => NotifyRow[];
+  };
+  outbound: {
+    decisionCards: (sinceMs: number) => Record<string, unknown>[];
+  };
+  runs: {
+    openRows: () => RunRow[];
+    rows: () => RunRow[];
+  };
+  routines: {
+    list: () => RoutineRow[];
+  };
+  followups: {
+    list: () => FollowupRow[];
+    listByThread: (threadId: string) => FollowupRow[];
+  };
+}
+
+export function createLedgerViews(deps: LedgerViewsDeps) {
+  const {
+    sql,
+    now,
+    machines,
+    repos,
+    profilesAndArtifacts,
+    threads,
+    workers,
+    reports,
+    prConsent,
+    proposals,
+    questions,
+    timeline,
+    notifications,
+    outbound,
+    runs,
+    routines,
+    followups,
+  } = deps;
+
+  // ---- views: the web read model (steward.md §10) ------------------------------------------------
+
+  const withMachineName = (worker: WorkerRow): WorkerRow & { machineName: string } => ({
+    ...worker,
+    machineName: machines.get(worker.deviceId)?.name ?? worker.deviceId,
+  });
+
+  const views = {
+    /** Owner-facing data only: internal wake/run text and worker transcripts stay out. */
+    workspace(opts?: { includeArchived?: boolean }) {
+      const activeParallelGroupsByThread = new Map<string, number>();
+      for (const row of sql<{ threadId: string; n: number }>`
+        SELECT threadId, COUNT(*) AS n
+        FROM sh_parallel_group
+        WHERE status IN ('awaiting_architect', 'running', 'premerging')
+        GROUP BY threadId
+      `) {
+        activeParallelGroupsByThread.set(row.threadId, row.n);
+      }
+      const activeCommitteesByThread = new Map<string, number>();
+      for (const row of sql<{ threadId: string; n: number }>`
+        SELECT threadId, COUNT(*) AS n
+        FROM sh_committee_run
+        WHERE status = 'running'
+        GROUP BY threadId
+      `) {
+        activeCommitteesByThread.set(row.threadId, row.n);
+      }
+      return {
+        archivedCount: threads.archivedCount(),
+        activePrWatches: sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n,
+        threads: threads.list(opts).map((thread) => {
+          const threadWorkers = workers.listByThread(thread.threadId).map((worker) => ({
+            ...withMachineName(worker),
+            report: reports.latestForWorker(worker.workerId),
+            consent: prConsent.latestForWorker(worker.workerId),
+          }));
+          const activeGates = threadWorkers.filter(
+            (w) => w.gateStatus && w.gateStatus !== "none" && w.gateStatus !== "passed",
+          ).length;
+          return {
+            ...thread,
+            repoIds: threads.repoIds(thread.threadId),
+            orchestration: {
+              activeGates,
+              activeParallelGroups: activeParallelGroupsByThread.get(thread.threadId) ?? 0,
+              activeCommittees: activeCommitteesByThread.get(thread.threadId) ?? 0,
+            },
+            workers: threadWorkers,
+          plans: {
+            followups: followups
+              .listByThread(thread.threadId)
+              .filter((f) => f.status === 'open')
+              .sort((a, b) => a.dueAt - b.dueAt)
+              .map((f) => ({ id: f.followupId, dueAt: f.dueAt, reason: f.reason })),
+            prWatches: sql<{
+              id: string;
+              url: string;
+              nextCheckAt: number;
+              head: string | null;
+              observedState: string | null;
+              failed: number;
+              pending: number;
+              watchGoal: PrWatchGoal | null;
+              snapshotJson: string | null;
+              diagnosisJson: string | null;
+              diagnosisStatus: PrDiagnosisStatus | null;
+              fbHead: string | null;
+              fbMergeState: string | null;
+              fbReviewDecision: string | null;
+              fbSnapshotJson: string | null;
+              fbTriageJson: string | null;
+              fbTriageStatus: PrDiagnosisStatus | null;
+            }>`
+              SELECT w.id, w.url, w.nextCheckAt, w.head, w.observedState, w.failed, w.pending, w.watchGoal,
+                     d.snapshotJson, d.diagnosisJson, d.diagnosisStatus,
+                     f.head AS fbHead, f.mergeState AS fbMergeState, f.reviewDecision AS fbReviewDecision,
+                     f.snapshotJson AS fbSnapshotJson, f.triageJson AS fbTriageJson, f.triageStatus AS fbTriageStatus
+              FROM sh_pr_watch w
+              LEFT JOIN sh_pr_watch_diagnosis d ON d.watchId = w.id AND d.head = w.head
+              LEFT JOIN sh_pr_watch_feedback f ON f.watchId = w.id
+              WHERE w.threadId = ${thread.threadId} AND w.status = 'active'
+              ORDER BY w.nextCheckAt, w.id
+            `.map((r) => {
+              const snap = r.observedState === 'failure' ? jsonOrNull<PrFailureSnapshot>(r.snapshotJson) : null;
+              const diag = snap ? jsonOrNull<PrFailureDiagnosis>(r.diagnosisJson) : null;
+              const fbMatchesHead = r.fbHead !== null && (!r.head || r.fbHead === r.head);
+              const fbSnap = fbMatchesHead ? jsonOrNull<PrFeedbackSnapshot>(r.fbSnapshotJson) : null;
+              const fbTriage = fbSnap ? jsonOrNull<PrFeedbackTriage>(r.fbTriageJson) : null;
+              const mergeState: PrMergeState =
+                fbMatchesHead && (r.fbMergeState === 'mergeable' || r.fbMergeState === 'conflicted')
+                  ? r.fbMergeState
+                  : 'unknown';
+              const reviewDecision: PrReviewDecision =
+                fbMatchesHead &&
+                (r.fbReviewDecision === 'changes_requested' ||
+                  r.fbReviewDecision === 'approved' ||
+                  r.fbReviewDecision === 'commented')
+                  ? r.fbReviewDecision
+                  : 'none';
+              const failureHeadline = snap ? (diag?.headline ?? buildDeterministicPrDiagnosis(snap, r.url).headline) : null;
+              const fbActionable = fbSnap ? hasActionablePrFeedback(fbSnap) : false;
+              const fbHeadline = fbSnap ? (fbTriage?.headline ?? buildDeterministicPrFeedbackTriage(fbSnap, r.url).headline) : null;
+              const hasActionableFeedback = snap !== null || fbActionable;
+              let attentionHeadline: string | null = null;
+              if (mergeState === 'conflicted' && fbHeadline) {
+                attentionHeadline = failureHeadline ? `${fbHeadline} · ${failureHeadline}`.slice(0, 140) : fbHeadline;
+              } else if (failureHeadline) {
+                attentionHeadline = failureHeadline;
+              } else if (fbActionable && fbHeadline) {
+                attentionHeadline = fbHeadline;
+              }
+              return {
+                id: r.id,
+                url: r.url,
+                nextCheckAt: r.nextCheckAt,
+                head: r.head,
+                observedState: r.observedState,
+                failed: r.failed,
+                pending: r.pending,
+                watchGoal: r.watchGoal === 'merged' ? 'merged' : 'ci_pass',
+                mergeState,
+                reviewDecision,
+                hasFailureDetail: snap !== null,
+                hasActionableFeedback,
+                failureHeadline,
+                attentionHeadline,
+                diagnosisStatus: snap
+                  ? (r.diagnosisStatus ?? 'skipped_no_model')
+                  : fbActionable
+                    ? (r.fbTriageStatus ?? 'skipped_no_model')
+                    : null,
+              };
+            }),
+            routines: sql<Record<string, unknown>>`
+              SELECT * FROM sh_routine
+              WHERE threadId = ${thread.threadId} AND status = 'active'
+              ORDER BY createdAt, routineId
+            `.map(viewRoutine).map((r) => ({
+              id: r.routineId,
+              kind: r.kind,
+              scheduleKind: r.scheduleKind,
+              cron: r.cron,
+              onceAt: r.onceAt,
+              instruction: r.instruction,
+            })),
+          },
+          artifacts: profilesAndArtifacts.artifacts.listByThread(thread.threadId),
+          timeline: timeline.recent(thread.threadId, WORKSPACE_TIMELINE),
+        };
+        }),
+        machines: machines.list().map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
+        repos: repos.list(),
+        inputs: sql<{ id: string; text: string; threadId: string | null; at: number; channel: string }>`
+          SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+          FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+          WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${WORKSPACE_MESSAGES}
+        `.reverse(),
+        outbound: sql<Record<string, unknown>>`
+          SELECT * FROM sh_outbound ORDER BY createdAt DESC, id DESC LIMIT ${WORKSPACE_MESSAGES}
+        `.reverse(),
+        decisionCards: outbound.decisionCards(now() - WORKSPACE_DECISION_WINDOW_MS),
+        activity: sql<TimelineRow>`SELECT id, threadId, ts, kind, text FROM sh_timeline ORDER BY id DESC LIMIT 20`.reverse(),
+        /** The steward is working on something the owner asked for. */
+        busy: runs.openRows().some((run) => run.kind === "user" || run.kind === "verify"),
+      };
+    },
+    /** `views.timeline` — the L2 page: thread, summary events, workers, the open question. */
+    timeline(threadId: string): TimelineView | null {
+      const thread = threads.get(threadId);
+      if (!thread) return null;
+      return {
+        thread,
+        entries: timeline.list(threadId),
+        workers: workers.listByThread(threadId).map(withMachineName),
+        openQuestion: questions.openForThread(threadId),
+      };
+    },
+    /** The L1 index: threads.list plus each one's latest worker and situation bits. */
+    threadList(): ThreadListEntry[] {
+      return threads.list().map((thread) => ({
+        thread,
+        lastWorker: (worker => (worker ? withMachineName(worker) : null))(workers.latestOnThread(thread.threadId)),
+        workerCount: workers.listByThread(thread.threadId).length,
+      }));
+    },
+    /**
+     * Historical message context window around `messageId` (`GET /app/api/messages/around`).
+     * Resolves `user:<msgId>` (owner-authorized inbound) or `<outboundId>` (non-private outbound),
+     * returning up to `limit` chronological visible rows plus `hasOlder` / `hasNewer` flags.
+     */
+    messagesAround(input: { messageId: string; threadId?: string | null; limit?: number }) {
+      type InputSliceRow = { id: string; text: string; threadId: string | null; at: number; channel: string };
+      type MergedItem =
+        | { sortId: string; at: number; kind: "in"; inRow: InputSliceRow }
+        | { sortId: string; at: number; kind: "out"; outRow: Record<string, unknown> };
+
+      const limit = Math.max(5, Math.min(60, Math.trunc(input.limit ?? 30)));
+      const scopeThreadId = input.threadId?.trim() ? input.threadId.trim() : null;
+
+      let anchorItem: MergedItem | null = null;
+      let resolvedThreadId: string | null = null;
+
+      if (input.messageId.startsWith("user:")) {
+        const rawMsgId = input.messageId.slice("user:".length);
+        if (!rawMsgId) return null;
+        const inRow = sql<InputSliceRow>`
+          SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+          FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+          WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL AND i.msgId = ${rawMsgId}
+          ORDER BY (i.channel = 'local') DESC, i.receivedAt DESC LIMIT 1
+        `[0];
+        if (!inRow) return null;
+        resolvedThreadId = inRow.threadId ?? null;
+        anchorItem = { sortId: `user:${inRow.id}`, at: Number(inRow.at), kind: "in", inRow };
+      } else {
+        const outRow = sql<Record<string, unknown>>`
+          SELECT * FROM sh_outbound
+          WHERE id = ${input.messageId}
+            AND json_valid(payload)
+            AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+          LIMIT 1
+        `[0];
+        if (!outRow) return null;
+        resolvedThreadId = (outRow.threadId as string | null) ?? null;
+        anchorItem = { sortId: String(outRow.id), at: Number(outRow.createdAt), kind: "out", outRow };
+      }
+
+      if (scopeThreadId !== null && resolvedThreadId !== scopeThreadId) {
+        return null;
+      }
+
+      const anchorAt = anchorItem.at;
+      const anchorId = anchorItem.sortId;
+      const fetchCap = limit + 1;
+      const cmpAsc = (a: MergedItem, b: MergedItem): number =>
+        a.at - b.at || (a.sortId < b.sortId ? -1 : a.sortId > b.sortId ? 1 : 0);
+
+      const olderInputs = scopeThreadId !== null
+        ? sql<InputSliceRow>`
+            SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+            FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+            WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(r.routedThreadId, i.threadId) = ${scopeThreadId}
+              AND (i.receivedAt < ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) < ${anchorId}))
+            ORDER BY i.receivedAt DESC, ('user:' || i.msgId) DESC LIMIT ${fetchCap}
+          `
+        : sql<InputSliceRow>`
+            SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+            FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+            WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND (i.receivedAt < ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) < ${anchorId}))
+            ORDER BY i.receivedAt DESC, ('user:' || i.msgId) DESC LIMIT ${fetchCap}
+          `;
+
+      const olderOutbound = scopeThreadId !== null
+        ? sql<Record<string, unknown>>`
+            SELECT * FROM sh_outbound
+            WHERE threadId = ${scopeThreadId}
+              AND json_valid(payload)
+              AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              AND (createdAt < ${anchorAt} OR (createdAt = ${anchorAt} AND id < ${anchorId}))
+            ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+          `
+        : sql<Record<string, unknown>>`
+            SELECT * FROM sh_outbound
+            WHERE json_valid(payload)
+              AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              AND (createdAt < ${anchorAt} OR (createdAt = ${anchorAt} AND id < ${anchorId}))
+            ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+          `;
+
+      const olderMerged: MergedItem[] = [
+        ...olderInputs.map((inRow): MergedItem => ({ sortId: `user:${inRow.id}`, at: Number(inRow.at), kind: "in", inRow })),
+        ...olderOutbound.map((outRow): MergedItem => ({ sortId: String(outRow.id), at: Number(outRow.createdAt), kind: "out", outRow })),
+      ]
+        .sort((a, b) => cmpAsc(b, a))
+        .slice(0, fetchCap);
+
+      const newerInputs = scopeThreadId !== null
+        ? sql<InputSliceRow>`
+            SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+            FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+            WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(r.routedThreadId, i.threadId) = ${scopeThreadId}
+              AND (i.receivedAt > ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) > ${anchorId}))
+            ORDER BY i.receivedAt ASC, ('user:' || i.msgId) ASC LIMIT ${fetchCap}
+          `
+        : sql<InputSliceRow>`
+            SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+            FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+            WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND (i.receivedAt > ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) > ${anchorId}))
+            ORDER BY i.receivedAt ASC, ('user:' || i.msgId) ASC LIMIT ${fetchCap}
+          `;
+
+      const newerOutbound = scopeThreadId !== null
+        ? sql<Record<string, unknown>>`
+            SELECT * FROM sh_outbound
+            WHERE threadId = ${scopeThreadId}
+              AND json_valid(payload)
+              AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              AND (createdAt > ${anchorAt} OR (createdAt = ${anchorAt} AND id > ${anchorId}))
+            ORDER BY createdAt ASC, id ASC LIMIT ${fetchCap}
+          `
+        : sql<Record<string, unknown>>`
+            SELECT * FROM sh_outbound
+            WHERE json_valid(payload)
+              AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              AND (createdAt > ${anchorAt} OR (createdAt = ${anchorAt} AND id > ${anchorId}))
+            ORDER BY createdAt ASC, id ASC LIMIT ${fetchCap}
+          `;
+
+      const newerMerged: MergedItem[] = [
+        ...newerInputs.map((inRow): MergedItem => ({ sortId: `user:${inRow.id}`, at: Number(inRow.at), kind: "in", inRow })),
+        ...newerOutbound.map((outRow): MergedItem => ({ sortId: String(outRow.id), at: Number(outRow.createdAt), kind: "out", outRow })),
+      ]
+        .sort(cmpAsc)
+        .slice(0, fetchCap);
+
+      const sideBudget = limit - 1;
+      const targetBefore = Math.floor(sideBudget / 2);
+      const targetAfter = sideBudget - targetBefore;
+
+      let beforeTake = Math.min(olderMerged.length, targetBefore);
+      let afterTake = Math.min(newerMerged.length, targetAfter);
+      if (beforeTake < targetBefore) {
+        afterTake = Math.min(newerMerged.length, sideBudget - beforeTake);
+      }
+      if (afterTake < targetAfter) {
+        beforeTake = Math.min(olderMerged.length, sideBudget - afterTake);
+      }
+
+      const windowItems = [
+        ...olderMerged.slice(0, beforeTake).reverse(),
+        anchorItem,
+        ...newerMerged.slice(0, afterTake),
+      ];
+
+      const inputs: InputSliceRow[] = [];
+      const outbound: Array<Record<string, unknown>> = [];
+      for (const item of windowItems) {
+        if (item.kind === "in") inputs.push(item.inRow);
+        else outbound.push(item.outRow);
+      }
+
+      return {
+        anchorId,
+        threadId: resolvedThreadId,
+        inputs,
+        outbound,
+        hasOlder: olderMerged.length > beforeTake,
+        hasNewer: newerMerged.length > afterTake,
+      };
+    },
+  };
+
+  // ---- whole-ledger debug view for tests (read-only) ---------------------------------------------
+
+  const debug = {
+    snapshot(): {
+      machines: MachineRow[];
+      repos: RepoSummaryRow[];
+      threads: Array<ThreadRow & { repoIds: string[]; workers: WorkerRow[]; questions: QuestionRow[]; timeline: TimelineRow[] }>;
+      reports: ReportRow[];
+      /** Every question row, threadless routing asks included (issue #7). */
+      questions: QuestionRow[];
+      /** The consent gate's rows (issue #21) — what the user tapped and what came back. */
+      prConsent: PrConsentRow[];
+      /** ADR-0022 Stage 3: worker read-only proposals and their deterministic verdicts. */
+      proposals: ProposalRow[];
+      pendingNotifications: NotifyRow[];
+      runs: RunRow[];
+      wakes: WakeRow[];
+      notes: NoteRow[];
+      noteLog: Array<{ id: number; ts: number; op: string; noteId: string; text: string; reason: string | null; reportedAt: number | null }>;
+      routines: RoutineRow[];
+      followups: FollowupRow[];
+      offers: RoutineOfferRow[];
+      /** The newest timeline entries across ALL threads — routine fires may be Thread-less. */
+      timelineRecent: Array<{ id: number; threadId: string | null; ts: number; kind: string; text: string }>;
+      /** The open/answered offline asks (issue #14): cmdId → status + machine choices. */
+      offlineDispatches: Array<{ cmdId: string; threadId: string; deviceId: string; status: string; choices: string[] }>;
+    } {
+      return {
+        machines: machines.list(),
+        repos: repos.list(),
+        threads: threads.list().map((t) => ({
+          ...t,
+          repoIds: threads.repoIds(t.threadId),
+          workers: workers.listByThread(t.threadId),
+          questions: sql<QuestionRow>`
+            SELECT * FROM sh_question WHERE threadId = ${t.threadId} ORDER BY askedAt
+          `,
+          timeline: timeline.list(t.threadId),
+        })),
+        reports: sql<Record<string, unknown>>`SELECT * FROM sh_report ORDER BY receivedAt, seq`.map(viewReport),
+        questions: sql<QuestionRow>`
+          SELECT * FROM sh_question ORDER BY askedAt
+        `,
+        prConsent: sql<Record<string, unknown>>`SELECT * FROM sh_pr_consent ORDER BY decidedAt`.map(viewPrConsent),
+        proposals: proposals.list(),
+        pendingNotifications: notifications.pending(),
+        runs: runs.rows(),
+        wakes: sql<WakeRow>`SELECT * FROM sh_wake ORDER BY id`,
+        notes: sql<Record<string, unknown>>`SELECT * FROM sh_note ORDER BY createdAt, noteId`.map((r) => ({
+          ...r,
+          confirmed: !!r.confirmed,
+          pinned: !!r.pinned,
+        })) as unknown as NoteRow[],
+        noteLog: sql<{ id: number; ts: number; op: string; noteId: string; text: string; reason: string | null; reportedAt: number | null }>`
+          SELECT id, ts, op, noteId, text, reason, reportedAt FROM sh_note_log ORDER BY id
+        `,
+        routines: routines.list(),
+        followups: followups.list(),
+        offers: sql<Record<string, unknown>>`SELECT * FROM sh_routine_offer ORDER BY createdAt`.map(viewOffer),
+        timelineRecent: sql<{ id: number; threadId: string | null; ts: number; kind: string; text: string }>`
+          SELECT id, threadId, ts, kind, text FROM sh_timeline ORDER BY id DESC LIMIT 20
+        `.reverse(),
+        offlineDispatches: sql<{ cmdId: string; threadId: string; deviceId: string; status: string; choices: string | null }>`
+          SELECT cmdId, threadId, deviceId, status, choices FROM sh_offline_dispatch ORDER BY cmdId
+        `.map((r) => ({ ...r, choices: JSON.parse(r.choices ?? "[]") })),
+      };
+    },
+  };
+
+  return { views, debug };
+}

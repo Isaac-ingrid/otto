@@ -577,6 +577,7 @@ export function workspaceSnapshot(input: {
           compactionCount: worker.compactionCount ?? 0,
           lastToolDurationMs: worker.lastToolDurationMs ?? null,
           lastEventAt: worker.lastEventAt,
+          lastEventGap: worker.lastEventGap ?? null,
           createdAt: worker.createdAt,
           git: git
             ? {
@@ -618,6 +619,7 @@ export function workspaceSnapshot(input: {
         slots: machine ? { running: machine.running, max: machine.maxWorkers } : null,
         repos: repoNamesByMachine.get(device.deviceId) ?? [],
         repoPolicies: repoPoliciesByMachine.get(device.deviceId) ?? [],
+        lastDiagnostic: machine?.lastDiagnostic ?? null,
       };
     }),
     messages,

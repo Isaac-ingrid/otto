@@ -266,6 +266,14 @@ export class ConnectorProtocol {
       const detail = issue ? `${path}${issue.message}` : "invalid hello";
       const reason = `invalid hello (${detail})`.slice(0, 120);
       const reqId = typeof (raw as { id?: unknown } | null)?.id === "string" ? (raw as { id: string }).id : undefined;
+      if (auth?.deviceId) {
+        this.deps.ledger.machines.recordDiagnostic(auth.deviceId, {
+          code: "hello_rejected",
+          message: reason,
+          at: Date.now(),
+          upgradeHint: true,
+        });
+      }
       this.deps.logChannel("hello_rejected", `${auth?.deviceId ?? "unknown"} ${reason}`);
       this.deps.sendError(connection, "bad_request", reason, reqId);
       connection.close(1008, reason);
@@ -273,6 +281,16 @@ export class ConnectorProtocol {
     }
     const hello = parsedHello.data;
     if (!versionRangesOverlap(hello.protocol, PROTOCOL_VERSION)) {
+      const auth = connection.state as unknown as ConnState | null;
+      const targetDevice = auth?.deviceId ?? hello.deviceId;
+      if (targetDevice) {
+        this.deps.ledger.machines.recordDiagnostic(targetDevice, {
+          code: "version_mismatch",
+          message: `supported ${PROTOCOL_VERSION.min}-${PROTOCOL_VERSION.max}`,
+          at: Date.now(),
+          upgradeHint: true,
+        });
+      }
       connection.close(CloseCode.VERSION_MISMATCH, `supported ${PROTOCOL_VERSION.min}-${PROTOCOL_VERSION.max}`);
       return;
     }
@@ -849,6 +867,7 @@ export class ConnectorProtocol {
         `worker=${workerId} range=${effectiveFrom}..${to} upTo=${finalUpTo}`,
       );
       if (worker) {
+        this.deps.ledger.workers.recordEventGap(workerId, { from: effectiveFrom, to, at: Date.now() });
         this.deps.ledger.timeline.add(
           worker.threadId,
           "note",
@@ -859,6 +878,58 @@ export class ConnectorProtocol {
     }
 
     this.applyLedgerEvents();
+  }
+
+  /**
+   * Feature F4: owner-initiated worker event reconciliation. Sends an explicit `resync` frame
+   * from `upTo + 1` when the machine is online and immediately drains any buffered inbox events.
+   */
+  reconcileWorker(workerId: string): {
+    ok: boolean;
+    status: "resync_sent" | "machine_offline";
+    workerId: string;
+    from?: number;
+    upTo: number;
+    processedUpTo: number;
+    applied?: number;
+  } {
+    const worker = this.deps.ledger.workers.get(workerId);
+    if (!worker) throw new WorkspaceError("not_found", 404);
+    const ack = this.sql<{ upTo: number; processedUpTo: number }>`
+      SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+    `[0] ?? { upTo: 0, processedUpTo: 0 };
+    const conn = this.deps.connFor(worker.deviceId);
+    if (!conn) {
+      return {
+        ok: false,
+        status: "machine_offline",
+        workerId,
+        upTo: ack.upTo,
+        processedUpTo: ack.processedUpTo,
+      };
+    }
+    const from = ack.upTo + 1;
+    conn.send(JSON.stringify({ t: "resync", workerId, from } satisfies ResyncMessage));
+    const applied = this.deps.ledger.applyPendingEvents().applied;
+    const afterAck = this.sql<{ upTo: number; processedUpTo: number }>`
+      SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+    `[0] ?? ack;
+    if (afterAck.processedUpTo >= afterAck.upTo) {
+      this.deps.ledger.workers.clearEventGap(workerId);
+    }
+    this.deps.logChannel(
+      "worker_reconcile_requested",
+      `worker=${workerId} device=${worker.deviceId} from=${from} applied=${applied}`,
+    );
+    return {
+      ok: true,
+      status: "resync_sent",
+      workerId,
+      from,
+      upTo: afterAck.upTo,
+      processedUpTo: afterAck.processedUpTo,
+      applied,
+    };
   }
 
   canSyncRepoSkills(deviceId: string): boolean {

@@ -36,6 +36,7 @@ import {
   buildGateEscalationCard,
   formatBlindVerifierPrompt,
   formatGateFailureRepairEnvelope,
+  formatIncrementalBlindReReviewPrompt,
   maxRepairRoundsFor,
   parseReviewVerdict,
   requiresBlindVerifier,
@@ -872,7 +873,11 @@ export class Dispatcher {
     this.ledger.threads.markRead(threadId!); // a click is both read and a reply (§6.5)
 
     if (input.action.startsWith("racepick:")) {
-      await handleRacePickAction({ ledger: this.ledger, sendText: this.#deps.sendText }, input.action, threadId!);
+      await handleRacePickAction(
+        { ledger: this.ledger, sendText: this.#deps.sendText, enqueueCommand: this.#deps.enqueueCommand },
+        input.action,
+        threadId!,
+      );
       return;
     }
 
@@ -1802,6 +1807,64 @@ export class Dispatcher {
       return;
     }
 
+    const previousReview = this.ledger.qualityGates.latestForBuilder(builderWorkerId);
+    const previousFindings = previousReview?.verdict?.findings ?? [];
+    const nextReviewRound = curRound + 1;
+
+    // Feature F8: on round >= 2 (same machine), try reusing the warm verifier session to check off
+    // prior findings incrementally instead of cold-starting a new session; fall back cleanly on refusal.
+    if (!crossMachine && previousReview && previousFindings.length > 0) {
+      const prevVerifier = this.ledger.workers.get(previousReview.verifierWorkerId);
+      if (
+        prevVerifier &&
+        prevVerifier.state === "idle" &&
+        prevVerifier.sessionId !== null &&
+        prevVerifier.deviceId === target.deviceId &&
+        prevVerifier.repoId === target.repoId &&
+        prevVerifier.agent === target.agent &&
+        prevVerifier.worktreeStatus !== "cleaned"
+      ) {
+        const reuseReviewRow = this.ledger.qualityGates.createReview({
+          threadId: builder.threadId,
+          builderWorkerId,
+          builderSeq,
+          verifierWorkerId: prevVerifier.workerId,
+          round: nextReviewRound,
+        });
+        const incrementalPrompt = formatIncrementalBlindReReviewPrompt({
+          round: nextReviewRound,
+          previousFindings,
+          gateReceipt: report.gateReceipt,
+          changedFiles: report.changes,
+          baseSha: reviewBaseSha,
+          builderBranch: builder.branch,
+          patchExcerpt: reviewPatchExcerpt,
+        });
+        const reuseRes = await this.sendToWorker({
+          workerId: prevVerifier.workerId,
+          text: incrementalPrompt,
+          intent: "after",
+          provenance: `evt:gate_rereview:${reuseReviewRow.reviewId}`,
+          cmdId: `gate-verify:${reuseReviewRow.reviewId}`,
+        });
+        if (reuseRes.kind !== "refused") {
+          this.ledger.timeline.add(
+            builder.threadId,
+            "dispatch",
+            `复用独立盲审会话 ${prevVerifier.workerId}（${target.agent}@${target.machineName}，第 ${nextReviewRound} 轮增量核销 ${previousFindings.length} 项上轮问题）`,
+            {
+              workerId: prevVerifier.workerId,
+              builderWorkerId,
+              reviewId: reuseReviewRow.reviewId,
+              incrementalReuse: true,
+            },
+          );
+          return;
+        }
+        this.ledger.qualityGates.completeReview(reuseReviewRow.reviewId, "cancelled", null);
+      }
+    }
+
     const latestBpId =
       builder.blueprintArtifactId ??
       this.ledger.artifacts.listByThread(builder.threadId, "blueprint").at(-1)?.artifactId ??
@@ -1816,6 +1879,8 @@ export class Dispatcher {
       changedFiles: report.changes,
       baseSha: reviewBaseSha,
       patchExcerpt: reviewPatchExcerpt,
+      previousFindings,
+      round: nextReviewRound,
     });
     const verifierPrompt = repoContext ? `${repoContext}\n\n${rawVerifierPrompt}` : rawVerifierPrompt;
 
@@ -1825,7 +1890,7 @@ export class Dispatcher {
       builderWorkerId,
       builderSeq,
       verifierWorkerId,
-      round: curRound + 1,
+      round: nextReviewRound,
     });
     const verifierCmdId = `gate-verify:${reviewRow.reviewId}`;
 

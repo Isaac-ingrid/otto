@@ -2,7 +2,8 @@
 // Zero LLM calls, zero worker dispatches: remains 100% operational when over daily budget or offline.
 import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
-import type { Ledger } from "./ledger.ts";
+import { MAX_AUTO_HOPS, type Ledger, type RunRow } from "./ledger.ts";
+import type { FtsIntegrityResult, StorageHealthReport } from "./ledger-retention.ts";
 import { isNoteKind, type NoteKind, type NoteLayer, type NoteRow, type NotesUsageSummary } from "./notes.ts";
 import type { PrWatchFailureBrief, PrWatchRow } from "./pr-watch.ts";
 import { WorkspaceError } from "./workspace.ts";
@@ -502,6 +503,106 @@ export function mutateProfilesControlPlane(
 
   deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
   deps.audit("web_profile_mutated", action);
+  deps.onChanged?.();
+  return result;
+}
+
+export interface OpsControlPlaneView {
+  storage: StorageHealthReport;
+  fts: FtsIntegrityResult;
+  runs: Array<{
+    operationId: string;
+    kind: RunRow["kind"];
+    status: RunRow["status"];
+    replyTo: string | null;
+    channel: string | null;
+    routedThreadId: string | null;
+    dispatchCount: number;
+    autoHops: number;
+    resultStatus: string | null;
+    resultReason: string | null;
+    createdAt: number;
+    settledAt: number | null;
+  }>;
+  circuitBreakers: ReturnType<Ledger["threads"]["listAutoHops"]>;
+  maxAutoHops: number;
+}
+
+export function readOpsControlPlane(ledger: Ledger, runLimit = 30): OpsControlPlaneView {
+  const runs = ledger.runs.recent(runLimit).map((r) => ({
+    operationId: r.operationId,
+    kind: r.kind,
+    status: r.status,
+    replyTo: r.replyTo,
+    channel: r.channel,
+    routedThreadId: r.routedThreadId,
+    dispatchCount: r.dispatchCount,
+    autoHops: r.autoHops ?? 0,
+    resultStatus: r.resultStatus,
+    resultReason: r.resultReason,
+    createdAt: r.createdAt,
+    settledAt: r.settledAt,
+  }));
+  return {
+    storage: ledger.retention.storageHealth(),
+    fts: ledger.retention.checkFtsIntegrity(),
+    runs,
+    circuitBreakers: ledger.threads.listAutoHops(),
+    maxAutoHops: MAX_AUTO_HOPS,
+  };
+}
+
+export function mutateOpsControlPlane(
+  deps: Pick<ControlPlaneDeps, "ledger" | "tx" | "audit" | "onChanged">,
+  body: Record<string, unknown>,
+): unknown {
+  const { id, action } = body;
+  if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof action !== "string") {
+    throw new WorkspaceError("bad_request", 400);
+  }
+  const { id: _ignored, ...rest } = body;
+  const key = `ops:${id}`;
+  const reqSig = JSON.stringify(rest);
+  const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
+  if (replayed !== null) return replayed;
+
+  let result: Record<string, unknown>;
+  switch (action) {
+    case "prune_retention": {
+      const pruned = deps.ledger.retention.prune();
+      result = { ok: true, id, pruned, ops: readOpsControlPlane(deps.ledger) };
+      break;
+    }
+    case "check_fts": {
+      const fts = deps.ledger.retention.checkFtsIntegrity();
+      result = { ok: true, id, fts, ops: readOpsControlPlane(deps.ledger) };
+      break;
+    }
+    case "rebuild_fts": {
+      const rebuilt = deps.ledger.retention.rebuildThreadFts();
+      result = { ok: true, id, rebuilt, ops: readOpsControlPlane(deps.ledger) };
+      break;
+    }
+    case "reset_auto_hops": {
+      const threadId = typeof body.threadId === "string" ? body.threadId.trim() : "";
+      if (!threadId || !ENTITY_ID.test(threadId)) throw new WorkspaceError("bad_request", 400);
+      const thread = deps.ledger.threads.get(threadId);
+      if (!thread) throw new WorkspaceError("not_found", 404);
+      deps.tx(() => {
+        deps.ledger.threads.resetAutoHops(threadId);
+        deps.ledger.timeline.add(threadId, "note", "Owner 已在系统运维面板重置自主循环跳数（autoHops = 0）", {
+          resetAutoHops: true,
+        });
+      });
+      result = { ok: true, id, threadId, ops: readOpsControlPlane(deps.ledger) };
+      break;
+    }
+    default:
+      throw new WorkspaceError("bad_request", 400);
+  }
+
+  deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
+  deps.audit("web_ops_mutated", action);
   deps.onChanged?.();
   return result;
 }

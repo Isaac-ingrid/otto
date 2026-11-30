@@ -29,9 +29,11 @@ import {
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
   mutateMemoryControlPlane,
+  mutateOpsControlPlane,
   mutateProfilesControlPlane,
   mutateSchedulesControlPlane,
   readMemoryControlPlane,
+  readOpsControlPlane,
   readProfilesControlPlane,
   readSchedulesControlPlane,
   type ControlPlaneDeps,
@@ -189,6 +191,16 @@ export interface WorkspaceApiDeps {
    *  deployments/test doubles that never open a model session. */
   stopTurn?(input: { id: string }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
   endSession(sid: string): void;
+  listSessions?(currentSid: string): Promise<Array<{
+    id: string;
+    authMethod: "password" | "passkey" | "link";
+    createdAt: number;
+    lastSeenAt: number;
+    expiresAt: number;
+    current: boolean;
+  }>>;
+  revokeSession?(publicId: string, currentSid: string): Promise<{ revoked: boolean; wasCurrent: boolean }>;
+  revokeOtherSessions?(currentSid: string): number;
   audit(reason: string, detail: string): void;
   requireOrigin?: boolean;
   settings?(): Promise<unknown>;
@@ -210,6 +222,15 @@ export interface WorkspaceApiDeps {
   diffWorker?(input: WorkerDiffRequestInput, signal: AbortSignal): Promise<WorkerDiffPayload>;
   checkpointWorker?(workerId: string, signal: AbortSignal): Promise<WorkerCheckpointPayload>;
   distillWorker?(input: { id: string; workerId: string; mode: DistillMode }, signal: AbortSignal): Promise<DistillResult>;
+  reconcileWorker?(workerId: string): {
+    ok: boolean;
+    status: "resync_sent" | "machine_offline";
+    workerId: string;
+    from?: number;
+    upTo: number;
+    processedUpTo: number;
+    applied?: number;
+  };
   repoSkillOp?(input: { deviceId: string; op: RepoSkillOpArgs }, signal: AbortSignal): Promise<RepoSkillData>;
   auditWorktrees?(input: { deviceId: string; staleDays: number; repoId?: string }, signal: AbortSignal): Promise<MachineWorktreeAuditResponse>;
   cleanupWorktrees?(input: { id: string; deviceId: string; op: WorktreeCleanupArgs }, signal: AbortSignal): Promise<ReconciledWorktreeCleanupResponse>;
@@ -231,7 +252,7 @@ export interface WorkspaceApiDeps {
     excludeCredentials: { id: string; transports: string[] }[];
   }>;
   webauthnRegisterVerify?(sid: string, rpId: string, origin: string, label: string, attestation: unknown): Promise<void>;
-  webauthnRemove?(credentialId: string): void;
+  webauthnRemove?(credentialId: string): void | Promise<void>;
   pushSubscribe?(subscription: unknown, timeZone: string, quiet: boolean): boolean | Promise<boolean>;
   pushUnsubscribe?(endpoint: string): void;
   pushTest?(endpoint: string): Promise<boolean>;
@@ -487,6 +508,11 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
   }
   if (url.pathname === "/app/api/settings" && request.method === "GET" && deps.settings) return json(await deps.settings());
+  if (url.pathname === "/app/api/sessions") {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    const sessions = deps.listSessions ? await deps.listSessions(session.sid) : [];
+    return json({ sessions });
+  }
   if (url.pathname === "/app/api/memory") {
     if (request.method === "GET") {
       try {
@@ -503,6 +529,19 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       return json(readProfilesControlPlane(deps.ledger));
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/ops") {
+    if (request.method === "GET") {
+      const limit = parseBoundedIntParam(url.searchParams.get("limit"), 1, 100, 30);
+      return json(readOpsControlPlane(deps.ledger, limit));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/runs") {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    const limit = parseBoundedIntParam(url.searchParams.get("limit"), 1, 100, 30);
+    const ops = readOpsControlPlane(deps.ledger, limit);
+    return json({ runs: ops.runs, circuitBreakers: ops.circuitBreakers, maxAutoHops: ops.maxAutoHops });
   }
   if (url.pathname === "/app/api/artifacts") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
@@ -556,6 +595,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     deps.requireOrigin ||
     url.pathname === "/app/api/memory" ||
     url.pathname === "/app/api/profiles" ||
+    url.pathname === "/app/api/ops" ||
     url.pathname === "/app/api/schedules" ||
     url.pathname === "/app/api/settings/agent-model/refresh" ||
     url.pathname.startsWith("/app/api/machines/directories") ||
@@ -564,6 +604,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
     /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop)$/.test(url.pathname) ||
+    url.pathname === "/app/api/sessions/revoke" ||
     url.pathname.startsWith("/app/api/push/");
   if (!sameSecret(request.headers.get("x-csrf-token") ?? "", session.csrf) || (requireOrigin ? origin !== url.origin : origin !== null && origin !== url.origin)) {
     return json({ error: "forbidden" }, 403);
@@ -668,8 +709,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (url.pathname === "/app/api/settings/webauthn/remove" && deps.webauthnRemove) {
       const { credentialId } = await readJson(request);
       if (typeof credentialId !== "string" || !credentialId) return json({ error: "bad_request" }, 400);
-      deps.webauthnRemove(credentialId);
+      await deps.webauthnRemove(credentialId);
       return json({ ok: true });
+    }
+    if (url.pathname === "/app/api/sessions/revoke" && (deps.revokeSession || deps.revokeOtherSessions)) {
+      const body = await readJson(request);
+      if (body.othersOnly === true) {
+        if (!deps.revokeOtherSessions) return json({ error: "not_found" }, 404);
+        const revokedCount = deps.revokeOtherSessions(session.sid);
+        return json({ ok: true, revokedCount });
+      }
+      if (typeof body.sessionId !== "string" || !/^[a-f0-9]{16}$/.test(body.sessionId)) {
+        return json({ error: "bad_request" }, 400);
+      }
+      if (!deps.revokeSession) return json({ error: "not_found" }, 404);
+      const outcome = await deps.revokeSession(body.sessionId, session.sid);
+      if (!outcome.revoked) return json({ error: "not_found" }, 404);
+      return json({ ok: true, revoked: true, wasCurrent: outcome.wasCurrent });
     }
     if (url.pathname === "/app/api/messages") {
       const input = parseMessage(await readJson(request));
@@ -737,6 +793,10 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         throw new WorkspaceError("bad_request", 400);
       }
       return json(await deps.stopWorker({ id, workerId: workerStopMatch[1]! }));
+    }
+    const workerReconcileMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/reconcile$/.exec(url.pathname);
+    if (workerReconcileMatch && deps.reconcileWorker) {
+      return json(deps.reconcileWorker(workerReconcileMatch[1]!));
     }
     const threadStopMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/stop$/.exec(url.pathname);
     if (threadStopMatch && deps.stopThread) {
@@ -950,6 +1010,20 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const body = await readJson(request);
       return json(
         mutateProfilesControlPlane(
+          {
+            ledger: deps.ledger,
+            tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+            ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+            audit: deps.audit,
+          },
+          body,
+        ),
+      );
+    }
+    if (url.pathname === "/app/api/ops") {
+      const body = await readJson(request);
+      return json(
+        mutateOpsControlPlane(
           {
             ledger: deps.ledger,
             tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),

@@ -1,0 +1,394 @@
+// Thread archiving and three-way stop orchestration extracted from steward.ts (ADR-0011/0017).
+import type { Dispatcher } from "./dispatch.ts";
+import { ACTIVE_WORKER_STATES, type Ledger, type WorkerRow } from "./ledger.ts";
+import type { PrWatchService } from "./pr-watch.ts";
+import { isWarmGateActive } from "./quality-gates.ts";
+import type { RoutineService } from "./routines.ts";
+import type { StewardEnqueueFn } from "./steward-types.ts";
+import { WorkspaceError } from "./workspace.ts";
+import type {
+  ThreadArchiveInput,
+  ThreadArchiveResult,
+  ThreadCleanupPolicy,
+  ThreadStopInput,
+  ThreadStopResult,
+  WorkerStopInput,
+  WorkerStopOutcome,
+  WorkerStopResult,
+} from "./workspace-api.ts";
+
+export interface StewardLifecycleDeps {
+  ctx: DurableObjectState;
+  ledger: Ledger;
+  dispatcher: Dispatcher;
+  prWatches: PrWatchService;
+  routineService: RoutineService;
+  enqueue: StewardEnqueueFn;
+  notifyWorkspaces: () => void;
+  logChannel: (reason: string, detail: string) => void;
+}
+
+export class StewardLifecycleService {
+  constructor(private readonly deps: StewardLifecycleDeps) {}
+
+  async archiveThread(input: ThreadArchiveInput): Promise<ThreadArchiveResult> {
+    const key = `archive:${input.id}`;
+    const policy: ThreadCleanupPolicy = input.cleanupPolicy ?? "auto";
+    const reqSig = JSON.stringify({
+      threadId: input.threadId,
+      archived: input.archived,
+      cleanupPolicy: policy,
+    });
+    const previous = this.deps.ledger.webRequests.get(key);
+    if (previous) {
+      const parsed = JSON.parse(previous.payload) as { req?: string; res?: ThreadArchiveResult };
+      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
+      if (previous.status === "done" && parsed.res) return parsed.res;
+    }
+
+    const thread = this.deps.ledger.threads.get(input.threadId);
+    if (!thread) throw new WorkspaceError("thread_not_found", 404);
+
+    if (!input.archived) {
+      if (thread.archived) {
+        this.deps.ledger.threads.setArchived(thread.threadId, false);
+        this.deps.ledger.timeline.add(
+          thread.threadId,
+          "note",
+          "Thread 已取消归档（后续派发将自动开启新棒会话）",
+          { unarchived: true },
+        );
+      }
+      const res: ThreadArchiveResult = {
+        id: input.id,
+        threadId: thread.threadId,
+        archived: false,
+        cleanedWorkers: [],
+        queuedWorkers: [],
+        keptWorkers: [],
+      };
+      this.deps.ctx.storage.transactionSync(() => {
+        this.deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
+        this.deps.ledger.webRequests.complete(key);
+      });
+      this.deps.logChannel("thread_unarchived", thread.threadId);
+      return res;
+    }
+
+    const workers = this.deps.ledger.workers.listByThread(thread.threadId);
+    const activeWorkers = workers.filter(
+      (w) =>
+        (ACTIVE_WORKER_STATES as readonly string[]).includes(w.state) ||
+        w.gateStatus === "checking_local" ||
+        w.gateStatus === "pending_review" ||
+        w.gateStatus === "repairing",
+    );
+    const activeGroups = this.deps.ledger.parallelGroups
+      .listByThread(thread.threadId)
+      .filter((g) => g.status === "awaiting_architect" || g.status === "running" || g.status === "premerging");
+    if (activeWorkers.length > 0 || activeGroups.length > 0) {
+      throw new WorkspaceError("thread_active", 409, {
+        activeWorkers: activeWorkers.map((w) => w.workerId),
+        ...(activeGroups.length > 0 ? { activeParallelGroups: activeGroups.map((g) => g.groupId) } : {}),
+      });
+    }
+
+    const toClean: Array<{ worker: WorkerRow; force: boolean }> = [];
+    const keptWorkers: string[] = [];
+    const alreadyQueued: string[] = [];
+    const unmergedWorkers: Array<{
+      workerId: string;
+      branch: string | null;
+      ahead: number | null;
+      dirty: number | null;
+      cleanupBlocked: boolean;
+    }> = [];
+
+    for (const w of workers) {
+      const repo = w.repoId ? this.deps.ledger.repos.get(w.repoId, w.deviceId) : null;
+      if (!w.repoId || repo?.capabilityKind === "plain") {
+        if (w.worktreeStatus !== "none") this.deps.ledger.workers.setWorktreeStatus(w.workerId, "none");
+        continue;
+      }
+      const status = w.worktreeStatus ?? "active";
+      if (status === "cleaned" || status === "none") continue;
+      if (status === "cleaning") {
+        alreadyQueued.push(w.workerId);
+        continue;
+      }
+      if (w.mode === "readonly") {
+        toClean.push({ worker: w, force: false });
+        continue;
+      }
+      if (w.sessionId === null && w.branch === null) {
+        this.deps.ledger.workers.setWorktreeStatus(w.workerId, "none");
+        continue;
+      }
+      const latestGit = this.deps.ledger.reports.latestForWorker(w.workerId)?.git ?? null;
+      const prUrl = this.deps.ledger.prConsent.branchState(w.workerId).url;
+      const isPushedClean =
+        (latestGit?.pushed === true && latestGit.dirty === 0) ||
+        (prUrl !== null && (latestGit?.dirty ?? 0) === 0);
+      const isZeroChanges = latestGit !== null && latestGit.ahead === 0 && latestGit.dirty === 0;
+      if (status !== "cleanup_blocked" && (isPushedClean || isZeroChanges)) {
+        toClean.push({ worker: w, force: false });
+        continue;
+      }
+      if (policy === "auto") {
+        unmergedWorkers.push({
+          workerId: w.workerId,
+          branch: w.branch,
+          ahead: latestGit?.ahead ?? null,
+          dirty: latestGit?.dirty ?? null,
+          cleanupBlocked: status === "cleanup_blocked",
+        });
+      } else if (policy === "force") {
+        toClean.push({ worker: w, force: true });
+      } else {
+        keptWorkers.push(w.workerId);
+      }
+    }
+
+    if (unmergedWorkers.length > 0) {
+      throw new WorkspaceError("worktree_unmerged", 409, { unmergedWorkers });
+    }
+
+    const cleanedWorkers: string[] = [];
+    const queuedWorkers: string[] = [...alreadyQueued];
+    for (const item of toClean) {
+      this.deps.ledger.workers.setWorktreeStatus(item.worker.workerId, "cleaning");
+      const cmdId = `cleanup:${thread.threadId}:${item.worker.workerId}:${input.id}`;
+      const { state } = await this.deps.enqueue(
+        item.worker.deviceId,
+        "cleanup_worktree",
+        { workerId: item.worker.workerId, ...(item.force ? { force: true } : {}) },
+        { workerId: item.worker.workerId, notAfter: null, cmdId },
+      );
+      if (state === "queued") queuedWorkers.push(item.worker.workerId);
+      else cleanedWorkers.push(item.worker.workerId);
+    }
+
+    const cancelledFollowups: string[] = [];
+    for (const f of this.deps.ledger.followups.listByThread(thread.threadId)) {
+      if (f.status !== "open") continue;
+      const cancelled = await this.deps.routineService.cancel(f.followupId);
+      if (cancelled.ok) cancelledFollowups.push(f.followupId);
+    }
+    const cancelledPrWatches: string[] = [];
+    for (const w of this.deps.prWatches.list()) {
+      if (w.threadId !== thread.threadId || w.status !== "active") continue;
+      if (this.deps.prWatches.cancel(w.id)) cancelledPrWatches.push(w.id);
+    }
+    const expiredProposals = this.deps.ledger.proposals.cancelOpenForThread(
+      thread.threadId,
+      "Thread 已归档",
+      "user:thread_archive",
+    );
+
+    this.deps.ledger.questions.closeOpen(thread.threadId, "Thread 已归档");
+    this.deps.ledger.threads.setArchived(thread.threadId, true);
+    const notes: string[] = [];
+    if (cleanedWorkers.length > 0) notes.push(`下发清理 ${cleanedWorkers.length} 个工作树`);
+    if (queuedWorkers.length > 0) notes.push(`离线排队清理 ${queuedWorkers.length} 个工作树`);
+    if (keptWorkers.length > 0) notes.push(`保留 ${keptWorkers.length} 个工作树`);
+    if (cancelledFollowups.length > 0) notes.push(`取消 ${cancelledFollowups.length} 条挂起跟进`);
+    if (cancelledPrWatches.length > 0) notes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
+    if (expiredProposals.length > 0) notes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
+    this.deps.ledger.timeline.add(
+      thread.threadId,
+      "note",
+      `Thread 已归档${notes.length > 0 ? `（${notes.join("，")}）` : ""}`,
+      {
+        archived: true,
+        policy,
+        cleanedWorkers,
+        queuedWorkers,
+        keptWorkers,
+        cancelledFollowups,
+        cancelledPrWatches,
+        expiredProposals,
+      },
+    );
+
+    const res: ThreadArchiveResult = {
+      id: input.id,
+      threadId: thread.threadId,
+      archived: true,
+      cleanedWorkers,
+      queuedWorkers,
+      keptWorkers,
+      ...(cancelledFollowups.length > 0 ? { cancelledFollowups } : {}),
+      ...(cancelledPrWatches.length > 0 ? { cancelledPrWatches } : {}),
+      ...(expiredProposals.length > 0 ? { expiredProposals } : {}),
+    };
+    this.deps.ctx.storage.transactionSync(() => {
+      this.deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
+      this.deps.ledger.webRequests.complete(key);
+    });
+    this.deps.logChannel("thread_archived", `${thread.threadId} policy=${policy}`);
+    this.deps.notifyWorkspaces();
+    return res;
+  }
+
+  async stopWorkerCore(worker: WorkerRow, cmdId: string): Promise<WorkerStopOutcome> {
+    if (worker.state === "idle" || worker.state === "broken") return "already_stopped";
+    if (worker.state === "lost") return "unreachable";
+    const outcome = await this.deps.dispatcher.interruptWorker({
+      workerId: worker.workerId,
+      provenance: "web_direct",
+      cmdId,
+    });
+    if (outcome.kind === "refused") return "already_stopped";
+    if (outcome.withdrawn) return "withdrawn";
+    return outcome.machineOffline ? "interrupt_queued_offline" : "interrupt_sent";
+  }
+
+  async stopWorkerByOwner(input: WorkerStopInput): Promise<WorkerStopResult> {
+    const key = `wstop:${input.id}`;
+    const reqSig = JSON.stringify({ workerId: input.workerId });
+    const previous = this.deps.ledger.webRequests.get(key);
+    if (previous) {
+      const parsed = JSON.parse(previous.payload) as { req?: string; res?: WorkerStopResult };
+      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
+      if (previous.status === "done" && parsed.res) return parsed.res;
+    }
+    const worker = this.deps.ledger.workers.get(input.workerId);
+    if (!worker) throw new WorkspaceError("worker_not_found", 404);
+    const outcome = await this.stopWorkerCore(worker, key);
+    const res: WorkerStopResult = {
+      ok: true,
+      id: input.id,
+      workerId: worker.workerId,
+      threadId: worker.threadId,
+      outcome,
+    };
+    this.deps.ctx.storage.transactionSync(() => {
+      this.deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
+      this.deps.ledger.webRequests.complete(key);
+    });
+    this.deps.logChannel("web_worker_stopped", `${worker.workerId}:${outcome}`);
+    this.deps.notifyWorkspaces();
+    return res;
+  }
+
+  async stopThreadByOwner(input: ThreadStopInput): Promise<ThreadStopResult> {
+    const key = `tstop:${input.id}`;
+    const reqSig = JSON.stringify({
+      threadId: input.threadId,
+      stopWorkers: Boolean(input.stopWorkers),
+      cancelFollowups: Boolean(input.cancelFollowups),
+      cancelPrWatches: Boolean(input.cancelPrWatches),
+      expireProposals: Boolean(input.expireProposals),
+      pauseRoutines: Boolean(input.pauseRoutines),
+      ...(input.cancelOrchestration !== undefined ? { cancelOrchestration: Boolean(input.cancelOrchestration) } : {}),
+    });
+    const previous = this.deps.ledger.webRequests.get(key);
+    if (previous) {
+      const parsed = JSON.parse(previous.payload) as { req?: string; res?: ThreadStopResult };
+      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
+      if (previous.status === "done" && parsed.res) return parsed.res;
+    }
+    const thread = this.deps.ledger.threads.get(input.threadId);
+    if (!thread) throw new WorkspaceError("thread_not_found", 404);
+
+    const workers: Array<{ workerId: string; outcome: WorkerStopOutcome }> = [];
+    if (input.stopWorkers) {
+      for (const w of this.deps.ledger.workers.listByThread(thread.threadId)) {
+        if (!(ACTIVE_WORKER_STATES as readonly string[]).includes(w.state)) continue;
+        const outcome = await this.stopWorkerCore(w, `${key}:${w.workerId}`);
+        workers.push({ workerId: w.workerId, outcome });
+      }
+    }
+
+    const cancelledFollowups: string[] = [];
+    if (input.cancelFollowups) {
+      for (const f of this.deps.ledger.followups.listByThread(thread.threadId)) {
+        if (f.status !== "open") continue;
+        const cancelled = await this.deps.routineService.cancel(f.followupId);
+        if (cancelled.ok) cancelledFollowups.push(f.followupId);
+      }
+    }
+
+    const cancelledPrWatches: string[] = [];
+    if (input.cancelPrWatches) {
+      for (const w of this.deps.prWatches.list()) {
+        if (w.threadId !== thread.threadId || w.status !== "active") continue;
+        if (this.deps.prWatches.cancel(w.id)) cancelledPrWatches.push(w.id);
+      }
+    }
+
+    const expiredProposals = input.expireProposals
+      ? this.deps.ledger.proposals.cancelOpenForThread(thread.threadId, "已手动取消挂起探针确认", "user:thread_stop")
+      : [];
+
+    const pausedRoutines: string[] = [];
+    if (input.pauseRoutines) {
+      for (const r of this.deps.ledger.routines.list()) {
+        if (r.threadId !== thread.threadId || r.status !== "active") continue;
+        const paused = await this.deps.routineService.pause(r.routineId, true);
+        if (paused.ok) pausedRoutines.push(r.routineId);
+      }
+    }
+
+    const cancelledGates: string[] = [];
+    const cancelledParallelGroups: string[] = [];
+    const cancelledCommittees: string[] = [];
+    if (input.cancelOrchestration) {
+      for (const w of this.deps.ledger.workers.listByThread(thread.threadId)) {
+        if (isWarmGateActive(w.gateStatus) || w.gateStatus === "escalated") {
+          this.deps.ledger.workers.setGateState(w.workerId, { gateStatus: "none" });
+          this.deps.ledger.questions.close(`gate:${w.workerId}`, "owner_cancelled");
+          cancelledGates.push(w.workerId);
+        }
+      }
+      this.deps.ledger.qualityGates.cancelForThread(thread.threadId);
+      for (const gid of this.deps.ledger.parallelGroups.cancelActiveForThread(thread.threadId)) {
+        this.deps.ledger.questions.close(`race:${gid}`, "owner_cancelled");
+        cancelledParallelGroups.push(gid);
+      }
+      for (const cid of this.deps.ledger.committees.cancelActiveForThread(thread.threadId)) {
+        cancelledCommittees.push(cid);
+      }
+      this.deps.ledger.recomputeThreadState(thread.threadId);
+    }
+
+    const planNotes: string[] = [];
+    if (cancelledGates.length > 0) planNotes.push(`强制结束 ${cancelledGates.length} 项质量门禁`);
+    if (cancelledParallelGroups.length > 0) planNotes.push(`强制结束 ${cancelledParallelGroups.length} 个并行编排组`);
+    if (cancelledCommittees.length > 0) planNotes.push(`结束 ${cancelledCommittees.length} 项会诊`);
+    if (cancelledFollowups.length > 0) planNotes.push(`取消 ${cancelledFollowups.length} 条待触发跟进`);
+    if (cancelledPrWatches.length > 0) planNotes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
+    if (expiredProposals.length > 0) planNotes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
+    if (pausedRoutines.length > 0) planNotes.push(`暂停 ${pausedRoutines.length} 项关联例行任务`);
+    if (planNotes.length > 0) {
+      this.deps.ledger.timeline.add(thread.threadId, "note", `已手动收口事项计划：${planNotes.join("，")}`, {
+        cancelledFollowups,
+        cancelledPrWatches,
+        expiredProposals,
+        pausedRoutines,
+      });
+    }
+
+    const res: ThreadStopResult = {
+      ok: true,
+      id: input.id,
+      threadId: thread.threadId,
+      workers,
+      cancelledFollowups,
+      cancelledPrWatches,
+      expiredProposals,
+      pausedRoutines,
+      ...(input.cancelOrchestration ? { cancelledGates, cancelledParallelGroups, cancelledCommittees } : {}),
+    };
+    this.deps.ctx.storage.transactionSync(() => {
+      this.deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
+      this.deps.ledger.webRequests.complete(key);
+    });
+    this.deps.logChannel(
+      "web_thread_stopped",
+      `${thread.threadId} workers=${workers.length} followups=${cancelledFollowups.length} watches=${cancelledPrWatches.length} routines=${pausedRoutines.length}`,
+    );
+    this.deps.notifyWorkspaces();
+    return res;
+  }
+}

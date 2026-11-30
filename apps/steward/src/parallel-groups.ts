@@ -193,6 +193,16 @@ export function formatIntegrationRepairEnvelope(args: {
   });
 }
 
+function formatRaceDuration(ms: number | null | undefined): string | null {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return null;
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const sec = Math.round(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  const rem = sec % 60;
+  return rem > 0 ? `${min}m${rem}s` : `${min}m`;
+}
+
 export function buildRaceComparisonCard(args: {
   threadTitle: string;
   groupId: string;
@@ -201,11 +211,25 @@ export function buildRaceComparisonCard(args: {
     label: string;
     summary: string;
     branch: string | null;
+    git?: { filesChanged?: number; insertions?: number; deletions?: number } | null;
+    gateReceipt?: { passed: boolean; summary: string; commandsCount?: number } | null;
+    durationMs?: number | null;
   }>;
 }) {
-  const summaryLines = args.candidates.map(
-    (c, idx) => `${idx + 1}. ${c.label}${c.branch ? ` (${c.branch})` : ""}：${c.summary.slice(0, 140)}`,
-  );
+  const summaryLines = args.candidates.map((c, idx) => {
+    const metrics: string[] = [];
+    if (c.git && (c.git.filesChanged || c.git.insertions || c.git.deletions)) {
+      metrics.push(`${c.git.filesChanged ?? 0} 文件 +${c.git.insertions ?? 0}/-${c.git.deletions ?? 0}`);
+    }
+    if (c.gateReceipt) {
+      const cmdPart = typeof c.gateReceipt.commandsCount === "number" ? `(${c.gateReceipt.commandsCount}条)` : "";
+      metrics.push(`门禁${c.gateReceipt.passed ? "通过" : "未通过"}${cmdPart}`);
+    }
+    const dur = formatRaceDuration(c.durationMs);
+    if (dur) metrics.push(`耗时 ${dur}`);
+    const metricSuffix = metrics.length > 0 ? ` [${metrics.join(" | ")}]` : "";
+    return `${idx + 1}. ${c.label}${c.branch ? ` (${c.branch})` : ""}${metricSuffix}：${c.summary.slice(0, 140)}`;
+  });
   return askUserCard({
     threadTitle: args.threadTitle,
     question: `并行赛马（${args.candidates.length} 路独立实现）已全部完成，请选择采纳哪一路方案作为主分支基线：\n${summaryLines.join("\n")}`,
@@ -964,6 +988,10 @@ export async function settleParallelGroupWorker(
   const legSummaries = legWorkers.map((w) => {
     const rep = ledger.workers.reportsForWorker(w!.workerId).at(-1) ?? null;
     const machineName = ledger.machines.get(w!.deviceId)?.name ?? w!.deviceId;
+    const durationMs =
+      typeof w!.lastEventAt === "number" && typeof w!.createdAt === "number" && w!.lastEventAt >= w!.createdAt
+        ? w!.lastEventAt - w!.createdAt
+        : null;
     return {
       worker: w!,
       workerId: w!.workerId,
@@ -972,6 +1000,9 @@ export async function settleParallelGroupWorker(
       status: rep?.status ?? w!.lastOutcome ?? w!.state,
       summary: rep?.summary ?? "（无汇报摘要）",
       branch: w!.branch,
+      git: rep?.git ?? null,
+      gateReceipt: rep?.gateReceipt ?? null,
+      durationMs,
     };
   });
 
@@ -997,6 +1028,21 @@ export async function settleParallelGroupWorker(
           label: `${l.agent}@${l.machineName}`,
           summary: l.summary,
           branch: l.branch,
+          git: l.git
+            ? {
+                filesChanged: l.git.filesChanged,
+                insertions: l.git.insertions,
+                deletions: l.git.deletions,
+              }
+            : null,
+          gateReceipt: l.gateReceipt
+            ? {
+                passed: l.gateReceipt.passed,
+                summary: l.gateReceipt.summary,
+                commandsCount: l.gateReceipt.commands.length,
+              }
+            : null,
+          durationMs: l.durationMs,
         })),
       }),
       group.threadId,
@@ -1266,7 +1312,9 @@ async function runClaimedPremerge(
 }
 
 export async function handleRacePickAction(
-  deps: Pick<ParallelOrchestratorDeps, "ledger" | "sendText">,
+  deps: Pick<ParallelOrchestratorDeps, "ledger" | "sendText"> & {
+    enqueueCommand?: ParallelOrchestratorDeps["enqueueCommand"];
+  },
   action: string,
   threadId: string,
 ): Promise<void> {
@@ -1289,15 +1337,44 @@ export async function handleRacePickAction(
   deps.ledger.questions.close(`race:${groupId}`, winnerWorkerId);
   deps.ledger.parallelGroups.setWinner(groupId, winnerWorkerId);
   const winner = deps.ledger.workers.get(winnerWorkerId);
+
+  // Feature F8: automatically schedule best-effort cleanup for losing leg worktrees.
+  const cleanedLosers: string[] = [];
+  if (deps.enqueueCommand) {
+    for (const loserId of group.legWorkerIds) {
+      if (loserId === winnerWorkerId) continue;
+      const loser = deps.ledger.workers.get(loserId);
+      if (!loser || loser.worktreeStatus !== "active") continue;
+      try {
+        deps.ledger.workers.setWorktreeStatus(loser.workerId, "cleaning");
+        await deps.enqueueCommand(
+          loser.deviceId,
+          "cleanup_worktree",
+          { workerId: loser.workerId },
+          { workerId: loser.workerId, notAfter: null, cmdId: `race-cleanup:${groupId}:${loser.workerId}` },
+        );
+        cleanedLosers.push(loser.workerId);
+      } catch {
+        // Non-fatal: losing worktree can still be cleaned manually via worktree audit.
+      }
+    }
+  }
+
   deps.ledger.recomputeThreadState(threadId);
   deps.ledger.timeline.add(
     threadId,
     "note",
-    `用户采纳赛马胜出方案 ${winnerWorkerId}${winner?.branch ? `（分支 ${winner.branch}）` : ""}`,
-    { groupId, winnerWorkerId },
+    `用户采纳赛马胜出方案 ${winnerWorkerId}${winner?.branch ? `（分支 ${winner.branch}）` : ""}${
+      cleanedLosers.length > 0 ? `，已触发清理 ${cleanedLosers.length} 路落选工作树` : ""
+    }`,
+    { groupId, winnerWorkerId, cleanedLosers },
   );
   await deps.sendText(
-    `已采纳方案 ${winnerWorkerId}${winner?.branch ? `（分支 ${winner.branch}）` : ""}，其余候选工作树仍保留供参考。`,
+    `已采纳方案 ${winnerWorkerId}${winner?.branch ? `（分支 ${winner.branch}）` : ""}，${
+      cleanedLosers.length > 0
+        ? `已为其余 ${cleanedLosers.length} 路落选候选下发工作树自动清理。`
+        : "其余候选工作树仍保留供参考。"
+    }`,
     threadId,
   );
 }

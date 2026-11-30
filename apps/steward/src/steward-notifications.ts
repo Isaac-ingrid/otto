@@ -1,0 +1,546 @@
+// Outbound notification rendering, local delivery, quiet merging, push queueing, and webhook fan-out.
+import type { ServerKey } from "@isaac2ingrid/protocol";
+import { fanOutOutboundWebhooks, type OutboundWebhookStore } from "./channel/webhooks.ts";
+import type { Ledger, LedgerSql, NotifyRow, OutboundDeliveryRow } from "./ledger.ts";
+import { renderChangeReports } from "./notes.ts";
+import type { PushService } from "./push.ts";
+import {
+  type LocalMessage,
+  type QuietSection,
+  didBullets,
+  failureCard,
+  machineOfflineCard,
+  machineOnlineCard,
+  mergeQuietOutbound,
+  mergedSendUuid,
+  needsYouOf,
+  noteDecisionCard,
+  prConsentFor,
+  prCreatedCard,
+  prFailureNeedsYou,
+  proposalApprovalCard,
+  reportCardFor,
+  sectionFromPayload,
+  stallCard,
+  toneOfReport,
+  waitedStartCard,
+  workerQuestionCard,
+} from "./report-template.ts";
+import {
+  OUTBOUND_BATCH,
+  OUTBOUND_CLAIM_MS,
+  OWNER_ID,
+  errorText,
+  parseNotifyPayload,
+  type EnqueueOutboundInput,
+} from "./steward-types.ts";
+import { linkTargetForThread, type WebApp } from "./web.ts";
+
+export interface StewardNotificationDeps {
+  sql: LedgerSql;
+  ledger: Ledger;
+  web: WebApp;
+  push: PushService;
+  outboundWebhooks: OutboundWebhookStore;
+  serverKeys: () => Promise<ServerKey[]>;
+  ownerOpenIdSync: () => string | null;
+  enqueueOutbound: (input: EnqueueOutboundInput) => Promise<{ id: string }>;
+  rearmNoticeDrain: () => void;
+  rearmDeliveryAlarm: () => void;
+  schedule: (delaySeconds: number, callback: string) => Promise<unknown>;
+  logChannel: (reason: string, detail: string) => void;
+}
+
+export class StewardNotificationService {
+  private recordedWebhookDeliveriesForTest: Array<{ url: string; headers: Record<string, string>; body: string }> | null = null;
+
+  constructor(private readonly deps: StewardNotificationDeps) {}
+
+  setOutboundWebhookCaptureForTest(enabled: boolean): void {
+    this.recordedWebhookDeliveriesForTest = enabled ? [] : null;
+  }
+
+  recordedOutboundWebhooksForTest(): Array<{ url: string; headers: Record<string, string>; body: string }> {
+    return this.recordedWebhookDeliveriesForTest ? [...this.recordedWebhookDeliveriesForTest] : [];
+  }
+
+  async drainNotifyPass(): Promise<void> {
+    for (const intent of this.deps.ledger.notifications.pending()) {
+      try {
+        const rendered = await this.renderNotification(intent);
+        if (rendered === null) {
+          // Its data is gone (thread archived / worker pruned), or the news evaporated (a
+          // drop that healed inside the debounce window): remove the intent rather than
+          // retry forever — and never count it as "the owner was told".
+          this.deps.ledger.notifications.drop(intent.id);
+          continue;
+        }
+        const question = intent.questionId !== null ? this.deps.ledger.questions.get(intent.questionId) : null;
+        const questionTied = question !== null && question.status === "open";
+        const thread = this.deps.ledger.threads.get(intent.threadId);
+        // Issue #11 (spec §7.6): an ordinary done report is QUIET — it merges over the
+        // 60-second window instead of buzzing the phone. Everything the reducer queues for
+        // the user's attention (question-bound reports, stalls, failures) pushes at once,
+        // and a done report on a Thread already waiting on the user pushes too. Issue #21:
+        // a done report carrying the consent ask is waiting_you in card form — [同意]/[先不
+        // 要] cannot ride a merged card (sections carry no buttons, and one merged message
+        // settles N member rows' providerMsgIds, which would break the tap's §3.1 routing) —
+        // so it pushes on its own, buttons intact.
+        const isProposalConfirm = intent.kind === "proposal_confirm" && intent.questionId !== null;
+        const quiet =
+          intent.kind === "quota_hold" ||
+          (intent.kind === "done_report" &&
+            !questionTied &&
+            thread?.state !== "waiting_you" &&
+            rendered.holdsConsentAsk !== true);
+        await this.deps.enqueueOutbound({
+          kind: "card",
+          to: OWNER_ID,
+          // Stable id (issue #21 / ADR-0022): done-card PR consent (`notify:report:<w>:<seq>`)
+          // and cross-machine readonly proposal confirmation (`proposalapproval:<proposalId>`)
+          // resolve through their bound outbound row id on callback.
+          id: isProposalConfirm ? `proposalapproval:${intent.questionId}` : `notify:${intent.dedupeKey}`,
+          threadId: intent.threadId,
+          questionId: isProposalConfirm
+            ? intent.questionId
+            : questionTied && question!.threadId !== null
+              ? question!.qid
+              : null,
+          card: rendered.card,
+          urgency: quiet ? "quiet" : "push",
+          ...(quiet && rendered.section !== undefined ? { part: rendered.section } : {}),
+        });
+        this.deps.ledger.notifications.markSent(intent.id);
+      } catch (err) {
+        this.deps.logChannel("notify_drain_failed", `${intent.id} ${errorText(err)}`);
+      }
+    }
+    this.deps.rearmNoticeDrain(); // a still-debounced intent needs its own wake
+  }
+
+  /** Deterministic core templates (steward.md §6.2 source 1): data in, card out, no LLM.
+   *  Done reports also carry their merge section (issue #11) so a quiet window folds several
+   *  threads into one card that keeps each one's three parts. */
+  private async renderNotification(intent: NotifyRow): Promise<
+    { card: unknown; section?: QuietSection; holdsConsentAsk?: boolean } | null
+  > {
+    const worker = intent.workerId ? this.deps.ledger.workers.get(intent.workerId) : null;
+    const thread = this.deps.ledger.threads.get(intent.threadId);
+    if (!worker || !thread) return null;
+    const machine = this.deps.ledger.machines.get(worker.deviceId);
+    const machineName = machine?.name ?? worker.deviceId;
+    // Review note (c): only cards bound to an open REPORT-kind question teach the answer
+    // path (that is the deterministic relay); failure/unreported replies go to the steward,
+    // and a done report keeps the plain continuation footer (there is nothing to answer).
+    const boundQuestion = intent.questionId !== null ? this.deps.ledger.questions.get(intent.questionId) : null;
+    const asksQuestion = boundQuestion !== null && boundQuestion.kind === "report" && boundQuestion.status === "open" && boundQuestion.threadId !== null;
+    const footer = asksQuestion
+      ? `Thread「${thread.title}」 · ${worker.agent} @ ${machineName} · 引用回复这个卡片即可回答它`
+      : `Thread「${thread.title}」 · ${worker.agent} @ ${machineName} · 引用回复可继续这个 Thread`;
+    // steward.md §6.4: the timeline link is appended by the system — a fresh one-time link
+    // per card, never by the (M2) LLM.
+    const detailsUrl = await this.deps.web.linkUrl(linkTargetForThread(thread.threadId));
+
+    if (intent.kind === "proposal_confirm") {
+      if (!intent.questionId) return null;
+      const proposal = this.deps.ledger.proposals.get(intent.questionId);
+      if (
+        !proposal ||
+        proposal.status !== "pending_owner" ||
+        proposal.expiresAt === null ||
+        proposal.expiresAt <= Date.now() ||
+        !proposal.targetDeviceId ||
+        !proposal.targetRepoId ||
+        !proposal.selectedAgent
+      ) {
+        return null;
+      }
+      const targetMachine = this.deps.ledger.machines.get(proposal.targetDeviceId);
+      const targetRepo = this.deps.ledger.repos.get(proposal.targetRepoId, proposal.targetDeviceId);
+      return {
+        card: proposalApprovalCard({
+          proposalId: proposal.id,
+          threadTitle: thread.title,
+          workerId: worker.workerId,
+          sourceMachineName: machineName,
+          targetMachineName: targetMachine?.name ?? proposal.targetDeviceId,
+          targetRepoName: targetRepo?.name ?? proposal.targetRepoRef,
+          targetRepoId: proposal.targetRepoId,
+          selectedAgent: proposal.selectedAgent,
+          reason: proposal.reason,
+          prompt: proposal.prompt,
+        }),
+        holdsConsentAsk: true,
+      };
+    }
+
+    // Machine status (issue #14, steward.md §5.3): only when in-flight work is affected,
+    // debounced two minutes — and the drop only counts if the worker is still unreachable
+    // when the window closes (a blip that healed produces no notice at all).
+    if (intent.kind === "machine_offline") {
+      if (!worker.unreachable) return null;
+      return { card: machineOfflineCard(machineName, thread.title, footer) };
+    }
+    if (intent.kind === "machine_online") {
+      // "X is back" only when the owner heard about THIS outage: the offline intent paired
+      // to this transition (dedupeKey machine:<dev>:<T>:on:<worker> ← machine:<dev>:<T-1>:off:<worker>)
+      // must have actually been sent. A sub-debounce blip's offline intent was dropped as
+      // healed, so its recovery stays quiet too — and a later blip cannot ride an earlier
+      // outage's notice (PR #51 review finding 7).
+      const paired = /^machine:([^:]+):(\d+):on:(.+)$/.exec(intent.dedupeKey);
+      const offlineKey = paired ? `machine:${paired[1]}:${Number(paired[2]) - 1}:off:${paired[3]}` : null;
+      const announced =
+        offlineKey === null
+          ? 0
+          : this.deps.sql<{ n: number }>`
+              SELECT COUNT(*) AS n FROM sh_notify WHERE dedupeKey = ${offlineKey} AND sentAt IS NOT NULL
+            `[0]!.n;
+      if (announced === 0) return null;
+      const outcome =
+        worker.state === "running" || worker.state === "recovering"
+          ? "已恢复运行"
+          : worker.state === "starting" || worker.state === "queued"
+            ? "仍在排队/启动中"
+            : worker.state === "lost" || worker.state === "broken"
+              ? "未恢复（见时间线）"
+              : "已结束，结果已对账";
+      return { card: machineOnlineCard(machineName, thread.title, outcome, footer) };
+    }
+    if (intent.kind === "waited_started") {
+      return { card: waitedStartCard(machineName, thread.title, footer, detailsUrl ?? undefined) };
+    }
+
+    if (intent.kind === "done_report") {
+      // The intent's own seq (its dedupeKey is `report:<workerId>:<seq>`), so the consent
+      // gate binds to the report this card rendered — not to a newer one that arrived in
+      // between (issue #21: the [同意] tap must key on exactly what the user saw).
+      const seqMatch = /^report:([^:]+):(\d+)$/.exec(intent.dedupeKey);
+      const report = seqMatch
+        ? (this.deps.ledger.workers.reportsForWorker(seqMatch[1]!)?.find((r) => r.seq === Number(seqMatch[2])) ??
+          this.deps.ledger.workers.reportsForWorker(worker.workerId).at(-1))
+        : this.deps.ledger.workers.reportsForWorker(worker.workerId).at(-1);
+      if (!report) return null;
+      const needsYou = needsYouOf(report);
+      // Issue #21 × #11: a consent-carrying done report asks the user ([同意]/[先不要]) — it
+      // pushes as its own card (see drainNotifyPass) and never contributes a merge section
+      // (sections carry no buttons). Ordinary completions keep #11's quiet merge.
+      const consent = prConsentFor(report, worker);
+      return {
+        card: reportCardFor(report, worker, machineName, thread.title, detailsUrl ?? undefined),
+        ...(consent
+          ? { holdsConsentAsk: true }
+          : {
+              // The merge section (issue #11): the same three parts the single card renders,
+              // kept per Thread when several done reports share one quiet window.
+              section: {
+                kind: "report",
+                tone: toneOfReport(report.status),
+                conclusion: report.summary,
+                did: didBullets(report),
+                ...(report.labels?.length ? { labels: report.labels } : {}),
+                ...(needsYou !== undefined ? { needsYou } : {}),
+                threadTitle: thread.title,
+                ...(detailsUrl ? { detailsUrl } : {}),
+              } satisfies QuietSection,
+            }),
+      };
+    }
+
+    // The consent gate's async answers (issue #21): the PR URL, or the classified failure —
+    // both deterministic, both from the payload the reducer attached to the intent. Both are
+    // the user's awaited answer to their own tap: push, never a merge section.
+    if (intent.kind === "pr_created") {
+      const payload = parseNotifyPayload(intent.payload);
+      return {
+        card: prCreatedCard({
+          url: payload.url ?? "",
+          branch: payload.branch ?? "",
+          threadTitle: thread.title,
+          footer,
+          detailsUrl: detailsUrl ?? undefined,
+        }),
+      };
+    }
+    if (intent.kind === "pr_failed") {
+      const payload = parseNotifyPayload(intent.payload);
+      return {
+        card: failureCard(
+          "推送 / 创建 PR 失败",
+          prFailureNeedsYou(String(payload.stage ?? ""), String(payload.message ?? "")),
+          thread.title,
+          footer,
+          detailsUrl ?? undefined,
+        ),
+      };
+    }
+
+    // §5.3 (issue #10): a blocked/needs_decision question that nothing handled within the
+    // window — the worker's question reaches the user verbatim, from data, with no LLM.
+    // settle:transient never gets here (it queues no question and no intent); error/unreported
+    // classes have their own failure_push rendering below.
+    if (intent.kind === "attention_report" && intent.questionId !== null) {
+      const question = this.deps.ledger.questions.get(intent.questionId);
+      if (!question) return null;
+      const report = this.deps.ledger.workers.reportsForWorker(worker.workerId).at(-1);
+      return {
+        card: workerQuestionCard({
+          question: question.text,
+          ...(report?.summary ? { summary: report.summary } : {}),
+          ...(report?.changes?.length ? { did: didBullets(report) } : {}),
+          ...(report?.labels?.length ? { labels: report.labels } : {}),
+          threadTitle: thread.title,
+          footer,
+          detailsUrl: detailsUrl ?? undefined,
+        }),
+      };
+    }
+
+    // stall_notice (§8.4): attention, not failure — the run may still be a very long tool
+    // call. The minutes are recomputed at render time (no event has arrived since the stall,
+    // or the intent would have been for a different, newer stall).
+    if (intent.kind === "stall_notice") {
+      const minutes = Math.max(1, Math.round((Date.now() - (worker.lastEventAt ?? worker.createdAt)) / 60_000));
+      return { card: stallCard(minutes, worker, machineName, thread.title, footer, detailsUrl ?? undefined) };
+    }
+
+    if (intent.kind === "quota_hold") {
+      const payload = parseNotifyPayload(intent.payload);
+      const scopeLabel = typeof payload.scopeLabel === "string" && payload.scopeLabel ? payload.scopeLabel : worker.agent;
+      const resetIso = typeof payload.resetIso === "string" && payload.resetIso ? payload.resetIso : "稍后";
+      const alternatives = Array.isArray(payload.alternatives)
+        ? payload.alternatives.filter((x): x is string => typeof x === "string")
+        : [];
+      const altHint = alternatives.length > 0 ? `；也可直接回复切到同机未限流的 ${alternatives.join("、")} 继续` : "";
+      return {
+        card: failureCard(
+          `${scopeLabel} 额度冷却挂起`,
+          `当前窗口额度已用尽，原会话已保留，将于 ${resetIso} 到期后自动恢复${altHint}。`,
+          thread.title,
+          footer,
+          detailsUrl ?? undefined,
+        ),
+      };
+    }
+
+    // failure_push: either the start never happened or the run ended in a failure class that
+    // needs a human (steward.md §5.3); the matching open question carries the specifics.
+    if (worker.lastOutcome?.startsWith("resume_failed:")) {
+      return {
+        card: failureCard(
+          `接续原会话失败`,
+          `${worker.lastOutcome.slice("resume_failed:".length)}。原会话未受影响，重新说一次要做什么即可。`,
+          thread.title,
+          footer,
+          detailsUrl ?? undefined,
+        ),
+      };
+    }
+    const needsYou =
+      boundQuestion?.status === "open" && boundQuestion.text.trim().length > 0
+        ? boundQuestion.text
+        : "查看 Thread 时间线了解详情。";
+    if (worker.lastOutcome?.startsWith("start_failed:")) {
+      return {
+        card: failureCard(
+          `派发失败：任务没有开始`,
+          `${worker.lastOutcome.slice("start_failed:".length)}。重新说一次要做什么即可。`,
+          thread.title,
+          footer,
+          detailsUrl ?? undefined,
+        ),
+      };
+    }
+    return {
+      card: failureCard(
+        worker.lastOutcome === "unreported" ? "运行结束但没有汇报" : "运行出错，需要你决定下一步",
+        needsYou,
+        thread.title,
+        footer,
+        detailsUrl ?? undefined,
+      ),
+    };
+  }
+
+  async deliverNotesChanges(): Promise<void> {
+    const owner = this.deps.ownerOpenIdSync();
+    if (owner === null) return; // nobody to tell yet: rows stay pending for the first reply
+    const batch = this.deps.ledger.notes.pendingMaintenance();
+    if (batch.length === 0) return;
+    // Finding 8: a suggestion whose note sank since the pass (an eviction at commit time,
+    // an owner archive on another card) gets no card — the ask settles as gone instead of
+    // asking the owner to keep something that no longer exists.
+    const actionable: typeof batch = [];
+    for (const item of batch) {
+      if (item.op !== "suggest_demote" || item.noteId === null) continue;
+      const note = this.deps.ledger.notes.get(item.noteId);
+      if (note && note.status === "active" && note.layer === "resident") actionable.push(item);
+      else this.deps.ledger.notes.abandonAsk(item.id, item.noteId);
+    }
+    const bookkeeping = batch.filter((p) => p.op !== "suggest_demote");
+    if (bookkeeping.length > 0) {
+      await this.deps.enqueueOutbound({
+        id: `notechg:${bookkeeping[bookkeeping.length - 1]!.id}`,
+        kind: "text",
+        to: owner,
+        urgency: "quiet",
+        text: renderChangeReports(bookkeeping.map((p) => ({ op: p.op, noteId: p.noteId ?? "", text: p.text, reason: p.reason }))),
+      });
+    }
+    for (const item of actionable) {
+      await this.deps.enqueueOutbound({
+        id: `noteask:${item.noteId}:${item.id}`,
+        kind: "card",
+        to: owner,
+        card: noteDecisionCard({ noteId: item.noteId!, text: item.text }),
+        urgency: "push",
+      });
+    }
+    this.deps.ledger.notes.markPendingMaintenanceReported(batch[batch.length - 1]!.id);
+  }
+
+  async deliverOutboundPass(): Promise<void> {
+    // Reclaim rows whose delivery pass died mid-send (claim expired): back to queued.
+    this.deps.ledger.outbound.reclaimExpiredClaims(Date.now());
+    // Issue #11: due QUIET rows for one channel+receiver fold into a single merged message —
+    // everything else (push) goes out on its own, in arrival order.
+    const due = this.deps.ledger.outbound.dueRows(Date.now(), OUTBOUND_BATCH);
+    const grouped = new Set<string>();
+    for (const row of due) {
+      if (grouped.has(row.id)) continue;
+      if (row.urgency !== "quiet") {
+        await this.deliverOneOutbound(row.id);
+        continue;
+      }
+      const group = due.filter(
+        (r) => r.urgency === "quiet" && r.channel === row.channel && r.receiveId === row.receiveId && !grouped.has(r.id),
+      );
+      for (const member of group) grouped.add(member.id);
+      if (group.length === 1) await this.deliverOneOutbound(row.id);
+      else await this.deliverMergedGroup(group.map((r) => r.id));
+    }
+    this.deps.rearmDeliveryAlarm();
+  }
+
+  /** The merged settle (issue #11, ADR-0003): claim every sibling row, render ONE text message
+   *  from their sections, and settle all rows against the same providerMsgId — so a quote
+   *  reply marks every bound thread read while routing to the conversation (the steward
+   *  decides which matter the reply belongs to). GET /api/messages groups on that shared id
+   *  and re-renders the same merged text for the group. */
+  private async deliverMergedGroup(ids: string[]): Promise<void> {
+    const claimed: Array<{ row: OutboundDeliveryRow }> = [];
+    for (const id of ids) {
+      const row = this.deps.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
+      if (row) claimed.push({ row });
+    }
+    if (claimed.length === 0) return;
+    if (claimed.length === 1) return this.deliverClaimed(claimed[0]!.row); // siblings got stolen mid-claim
+
+    const sections = claimed
+      .map(({ row }) => sectionFromPayload(JSON.parse(row.payload) as { text?: string; card?: unknown; part?: QuietSection }))
+      .filter((section): section is QuietSection => section !== null);
+    if (sections.length === 0) {
+      // Nothing mergeable (unreachable with today's producers, but merging must never emit
+      // an empty message on their behalf): fail the rows loudly and permanently.
+      for (const { row } of claimed) {
+        this.deps.ledger.outbound.settleFailure(row.id, row.claim, row.attempts + 1, "no_mergeable_sections", null, Date.now());
+      }
+      return;
+    }
+    mergeQuietOutbound(sections); // validates the budget path; the read side re-renders it
+    const providerMsgId = mergedSendUuid(claimed.map(({ row }) => row.id));
+    for (const { row } of claimed) {
+      this.deps.ledger.outbound.settleSent(row.id, row.claim, providerMsgId, Date.now());
+      await this.queuePushForOutbound(row);
+    }
+  }
+
+  private async deliverOneOutbound(id: string): Promise<void> {
+    // The claim: only a queued row (or one whose claim has expired) can be taken, so two
+    // concurrent passes never both settle it.
+    const row = this.deps.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
+    if (!row) return; // another pass owns this row
+    await this.deliverClaimed(row);
+  }
+
+  /** ADR-0003: "delivery" is local — the row IS the message (providerMsgId = row id), read
+   *  back through GET /api/messages. Malformed payloads fail loudly instead of "sending". */
+  private async deliverClaimed(row: OutboundDeliveryRow): Promise<void> {
+    const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage };
+    this.deps.ledger.outbound.settleSent(row.id, row.claim, row.id, Date.now());
+    await this.queuePushForOutbound(row);
+    await this.fanOutOutboundWebhookForRow(row, parsed);
+  }
+
+  private async fanOutOutboundWebhookForRow(
+    row: OutboundDeliveryRow,
+    parsed: { text?: string; card?: LocalMessage },
+  ): Promise<void> {
+    const eventType = row.id.startsWith("notify:report:")
+      ? "worker_report"
+      : row.id.startsWith("notify:quota_hold:")
+        ? "quota_hold"
+        : row.id.startsWith("prstuck:")
+          ? "pr_watch_stuck"
+          : row.id.startsWith("proposalapproval:")
+            ? "proposal_approval"
+            : row.id.startsWith("digest:")
+              ? "digest"
+              : row.kind === "card"
+                ? "card"
+                : "message";
+    const hooks = this.deps.outboundWebhooks.listEnabledForEvent(eventType);
+    if (hooks.length === 0) return;
+    const localCard: LocalMessage =
+      row.kind === "card" && parsed.card && typeof parsed.card.text === "string"
+        ? parsed.card
+        : { text: typeof parsed.text === "string" ? parsed.text : "" };
+    if (!localCard.text.trim()) return;
+
+    const target = row.threadId ? linkTargetForThread(row.threadId) : "home";
+    // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token).
+    const workspaceUrl = this.deps.web.appUrl(target);
+    const threadTitle = row.threadId ? (this.deps.ledger.threads.get(row.threadId)?.title ?? undefined) : undefined;
+    const testCapture = this.recordedWebhookDeliveriesForTest;
+    const captureFetch: typeof fetch | undefined = testCapture
+      ? ((async (input: RequestInfo | URL, init?: RequestInit) => {
+          const headersObj: Record<string, string> = {};
+          if (init?.headers && typeof init.headers === "object") {
+            for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+              headersObj[k.toLowerCase()] = String(v);
+            }
+          }
+          testCapture.push({
+            url: String(input),
+            headers: headersObj,
+            body: String(init?.body ?? ""),
+          });
+          return new Response("ok", { status: 200 });
+        }) as typeof fetch)
+      : undefined;
+    const keys = await this.deps.serverKeys();
+    await fanOutOutboundWebhooks({
+      hooks,
+      event: {
+        id: row.id,
+        eventType,
+        threadId: row.threadId,
+        ...(threadTitle ? { threadTitle } : {}),
+        card: localCard,
+        workspaceUrl,
+      },
+      secretKeys: keys,
+      onReseal: (id, sealed) => this.deps.outboundWebhooks.updateSealedSecret(id, sealed),
+      ...(captureFetch ? { fetchImpl: captureFetch } : {}),
+      onLog: (reason, detail) => this.deps.logChannel(reason, detail),
+    });
+  }
+
+  private async queuePushForOutbound(row: OutboundDeliveryRow): Promise<void> {
+    // Only durable cards needing the owner's input and worker reports; not LLM replies,
+    // machine presence, routine chatter or private card text. No message content leaves here.
+    if (!this.deps.push.settings().available || row.kind !== "card" ||
+        (row.questionId === null && !row.id.startsWith("notify:report:"))) return;
+    this.deps.push.queue(row.id, row.questionId ? "attention" : "done");
+    await this.deps.schedule(1, "drainPush");
+  }
+}

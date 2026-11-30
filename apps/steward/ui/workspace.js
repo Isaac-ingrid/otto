@@ -1220,11 +1220,15 @@ function workerNode(thread, worker) {
   const diffOpen = Boolean(state.workerDiffs.get(worker.id)?.open);
   const hasSession = worker.sessionId !== null || active;
   const hasCheckpoint = Boolean(worker.sessionId || worker.outcome || worker.progress);
+  const needsReconcile = Boolean(worker.unreachable || worker.lastEventGap);
   return h('div', { class: 'worker-card', dataset: { workerCard: worker.id } },
     h('div', { class: 'worker-title' },
       h('span', null, h('span', { class: 'agent-icon' }, worker.agent === 'pi' ? 'π' : worker.agent.startsWith('claude') ? '✳' : worker.agent === 'codex' ? '⌘' : worker.agent.slice(0, 1).toUpperCase()), agentName(worker.agent)),
       h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${active ? 'green' : 'gray'}` }), tOr(`worker${cap(worker.state)}`, worker.state))),
     h('div', { class: 'worker-meta' }, [worker.machine, worker.unreachable ? t('unreachable') : null].filter(Boolean).join(' · ')),
+    worker.lastEventGap
+      ? h('p', { class: 'dialog-error worker-gap-notice', role: 'status' }, t('workerEventGapNotice', { from: worker.lastEventGap.from, to: worker.lastEventGap.to }))
+      : null,
     h('div', { class: 'worker-facts' }, t('agentModelRequested', { model: worker.requestedModel ?? t('agentModelFollow') })),
     h('div', { class: 'worker-facts' }, t('agentModelObserved', { model: worker.lastObservedModel?.id ?? t('agentModelUnknown') }),
       worker.lastObservedModel ? h('small', { title: new Date(worker.lastObservedModel.observedAt).toISOString() }, ` · ${worker.lastObservedModel.source} · ${ago(worker.lastObservedModel.observedAt)}`) : null),
@@ -1243,13 +1247,17 @@ function workerNode(thread, worker) {
       : pr?.failure ? h('p', { class: 'worker-pr failed' }, `${t('prFailed')}: ${pr.failure}`)
         : pr?.decision === 'approved' ? h('p', { class: 'worker-pr' }, t('prPending'))
           : pr?.decision === 'declined' ? h('p', { class: 'worker-pr' }, t('prDeclined')) : null,
-    active || hasSession || canDiff || hasCheckpoint ? h('div', { class: 'worker-actions' },
+    active || hasSession || canDiff || hasCheckpoint || needsReconcile ? h('div', { class: 'worker-actions' },
       active ? h('button', {
         type: 'button',
         class: 'stop-worker-btn',
         disabled: state.stoppingWorkers.has(worker.id) ? true : null,
         dataset: { action: 'stop-worker', worker: worker.id, thread: thread.id, focus: `stop-worker:${worker.id}` },
       }, icon('stop'), state.stoppingWorkers.has(worker.id) ? t('stoppingWorkerBtn') : t('stopWorkerBtn')) : null,
+      needsReconcile ? h('button', {
+        type: 'button',
+        dataset: { action: 'reconcile-worker', worker: worker.id, focus: `reconcile-worker:${worker.id}` },
+      }, icon('repeat'), t('workerReconcileBtn')) : null,
       hasSession ? h('a', { href: urlFor(thread.id, worker.id), dataset: { nav: thread.id, worker: worker.id, focus: `session:${worker.id}` } }, t('rawHistory'), icon('chevron-right')) : null,
       canDiff ? h('button', { type: 'button', 'aria-expanded': String(diffOpen), dataset: { action: 'toggle-diff', worker: worker.id, focus: `diff:${worker.id}` } }, icon('diff'), t(diffOpen ? 'hideChanges' : 'viewChanges')) : null,
       hasCheckpoint ? h('button', { type: 'button', dataset: { action: 'open-checkpoint', worker: worker.id, thread: thread.id, focus: `checkpoint:${worker.id}` } }, icon('sparkle'), t('checkpointOpen')) : null) : null,
@@ -1507,9 +1515,21 @@ function machineCard(machine) {
   const detail = machine.revoked ? '' : machine.online ? t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })
     : machine.lastSeen ? t('lastSeen', { time: ago(machine.lastSeen) }) : t('neverConnected');
   const confirming = state.dialog?.confirm === machine.id;
+  const diag = machine.lastDiagnostic ?? null;
   return h('section', { class: `machine-card${machine.revoked ? ' revoked' : ''}` },
     h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${machine.online ? 'green' : 'gray'}` }), status)),
     detail ? h('p', null, detail) : null,
+    diag && !machine.revoked
+      ? h('div', { class: 'machine-diagnostic', role: 'alert' },
+        h('strong', null, icon('alert'), ' ', t('machineDiagTitle', { code: diag.code })),
+        h('p', { class: 'dialog-hint' }, t('machineDiagDetail', { message: diag.message, time: ago(diag.at) })),
+        diag.upgradeHint
+          ? h('div', { class: 'machine-upgrade-box' },
+            h('p', { class: 'dialog-hint' }, t('machineUpgradeHint')),
+            h('code', { class: 'pairing-command', tabindex: '0' }, 'npx @isaac2ingrid/otto upgrade'),
+            h('button', { type: 'button', class: 'button quiet', dataset: { action: 'copy-upgrade-cmd' } }, icon('check'), t('machineUpgradeCopy')))
+          : null)
+      : null,
     h('dl', null,
       h('div', null, h('dt', null, t('agents')), h('dd', null, machine.agents.join(', ') || t('noneListed'))),
       h('div', null, h('dt', null, t('repositories')), h('dd', null, machine.repos.join(', ') || t('noneListed'))),
@@ -1570,8 +1590,31 @@ function passkeyRow(passkey) {
 
 const securityState = () => state.onboarding ?? state.dialog;
 
+function sessionRow(sess) {
+  const methodLabel = sess.authMethod === 'passkey'
+    ? t('sessionMethodPasskey')
+    : sess.authMethod === 'password'
+      ? t('sessionMethodPassword')
+      : t('sessionMethodLink');
+  return h('div', { class: 'passkey-row session-row' },
+    h('div', null,
+      h('strong', null, methodLabel,
+        sess.current ? h('span', { class: 'badge ok session-current-badge' }, t('sessionCurrentBadge')) : null),
+      h('p', { class: 'dialog-hint' }, t('sessionMeta', {
+        id: sess.id.slice(0, 8),
+        lastSeen: ago(sess.lastSeenAt),
+        created: ago(sess.createdAt),
+      }))),
+    sess.current
+      ? null
+      : h('div', { class: 'dialog-actions' },
+        h('button', { type: 'button', class: 'button danger', dataset: { action: 'session-revoke', session: sess.id } }, t('sessionRevoke'))));
+}
+
 function securitySection() {
   const passkeys = state.settings?.passkeys ?? [];
+  const sessions = state.onboarding ? [] : (state.settings?.sessions ?? []);
+  const otherSessions = sessions.filter((s) => !s.current);
   const security = securityState();
   return h('section', { class: 'security-settings settings-section' },
     h('div', { class: 'section-heading' }, icon('shield'),
@@ -1584,7 +1627,18 @@ function securitySection() {
       h('div', { class: 'passkey-input-row' },
         h('input', { id: 'passkey-label', maxlength: '80', autocomplete: 'off', placeholder: t('passkeyLabelPlaceholder'), value: state.passkeyLabelDraft, dataset: { focus: 'passkey-label' } }),
         h('button', { type: 'submit', class: 'button primary', disabled: security.passkeyAdd === 'creating' },
-          security.passkeyAdd === 'creating' ? t('passkeyAdding') : t('passkeyAdd')))));
+          security.passkeyAdd === 'creating' ? t('passkeyAdding') : t('passkeyAdd')))),
+    sessions.length > 0
+      ? h('div', { class: 'sessions-panel' },
+        h('div', { class: 'sessions-header' },
+          h('div', null,
+            h('h4', null, t('sessionsTitle', { count: sessions.length })),
+            h('p', { class: 'dialog-hint' }, t('sessionsHelp'))),
+          otherSessions.length > 0
+            ? h('button', { type: 'button', class: 'button danger', dataset: { action: 'session-revoke-others' } }, t('sessionRevokeOthers', { count: otherSessions.length }))
+            : null),
+        sessions.map(sessionRow))
+      : null);
 }
 
 function providerGrid() {
@@ -3000,10 +3054,14 @@ try { state.pushQuiet = localStorage.getItem('otto.push.quiet') !== 'false'; } c
 
 async function loadSettings(initial = false) {
   try {
-    const { status, data } = await request('/app/api/settings');
+    const [{ status, data }, sessRes] = await Promise.all([
+      request('/app/api/settings'),
+      request('/app/api/sessions').catch(() => ({ status: 0, data: null })),
+    ]);
     if (status === 401) return;
     if (status !== 200 || !data) throw new Error('settings_failed');
-    state.settings = data;
+    const sessions = sessRes.status === 200 && Array.isArray(sessRes.data?.sessions) ? sessRes.data.sessions : [];
+    state.settings = { ...data, sessions };
     renderComposerModels();
     state.settingsError = false;
     if (initial || !state.setupChecked) {
@@ -3180,6 +3238,36 @@ async function copyPairing() {
   }
 }
 
+async function copyUpgradeCommand() {
+  try {
+    await navigator.clipboard.writeText('npx @isaac2ingrid/otto upgrade');
+    toast(t('machineUpgradeCopied'));
+  } catch {
+    toast(t('pairingCopyFailed'));
+  }
+}
+
+async function reconcileWorker(workerId) {
+  if (!workerId) return;
+  try {
+    const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/reconcile`, {});
+    if (status === 200 && data) {
+      if (data.status === 'resync_sent') {
+        toast(t('workerReconcileSent', { from: data.from ?? 1, applied: data.applied ?? 0 }));
+      } else if (data.status === 'machine_offline') {
+        toast(t('workerReconcileOffline'));
+      } else {
+        toast(t('workerReconcileFailed'));
+      }
+      await refresh();
+      return;
+    }
+    if (status !== 401) toast(t('workerReconcileFailed'));
+  } catch {
+    toast(t('workerReconcileFailed'));
+  }
+}
+
 async function revokeMachine(deviceId) {
   try {
     const { status } = await request('/app/api/machines/revoke', { deviceId });
@@ -3300,6 +3388,36 @@ async function removePasskey(credentialId) {
   if (securityState()) securityState().confirm = null;
   await loadSettings();
   bumpDialog();
+}
+
+async function revokeSessionById(sessionId) {
+  try {
+    const { status } = await request('/app/api/sessions/revoke', { sessionId });
+    if (status === 200) {
+      toast(t('sessionRevoked'));
+      await loadSettings();
+      bumpDialog();
+      return;
+    }
+    if (status !== 401) toast(t('sessionRevokeFailed'));
+  } catch {
+    toast(t('sessionRevokeFailed'));
+  }
+}
+
+async function revokeOtherSessions() {
+  try {
+    const { status, data } = await request('/app/api/sessions/revoke', { othersOnly: true });
+    if (status === 200) {
+      toast(t('sessionsRevokedOthers', { count: data?.revokedCount ?? 0 }));
+      await loadSettings();
+      bumpDialog();
+      return;
+    }
+    if (status !== 401) toast(t('sessionRevokeFailed'));
+  } catch {
+    toast(t('sessionRevokeFailed'));
+  }
 }
 
 // ---- navigation ------------------------------------------------------------------------------------------
@@ -3680,6 +3798,8 @@ document.addEventListener('click', (event) => {
     case 'push-quiet': return void setPushQuiet(!state.pushQuiet);
     case 'create-pairing': return void createPairing();
     case 'copy-pairing': return void copyPairing();
+    case 'copy-upgrade-cmd': return void copyUpgradeCommand();
+    case 'reconcile-worker': return void reconcileWorker(dataset.worker);
     case 'agent-model-refresh': return void refreshAgentModels(button);
     case 'directory-open': return openDirectoryPicker(dataset.machine);
     case 'directory-navigate': return void browseDirectory(dataset.path);
@@ -3728,6 +3848,8 @@ document.addEventListener('click', (event) => {
       securityState().confirm = null;
       return bumpDialog();
     case 'passkey-remove-yes': return void removePasskey(dataset.passkey);
+    case 'session-revoke': return void revokeSessionById(dataset.session);
+    case 'session-revoke-others': return void revokeOtherSessions();
     case 'toggle-archived':
       state.showArchived = !state.showArchived;
       renderSidebar();

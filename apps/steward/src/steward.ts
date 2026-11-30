@@ -167,8 +167,22 @@ import {
   OutboundWebhookStore,
   type OutboundWebhookKind,
 } from "./channel/webhooks.ts";
-import type { OutboxRow } from "./steward-types.ts";
+import {
+  MAX_OPEN_USER_RUNS,
+  OWNER_ID,
+  errorText,
+  readJsonObject,
+  type EnqueueOutboundInput,
+  type OutboxRow,
+} from "./steward-types.ts";
+export { readJsonObject };
 export type { OutboxRow };
+import { runSweepOrchestration } from "./steward-orchestration.ts";
+import { StewardLifecycleService } from "./steward-lifecycle.ts";
+import { StewardNotificationService } from "./steward-notifications.ts";
+import { StewardCardActionsService } from "./steward-card-actions.ts";
+import { StewardOwnerApiService } from "./steward-owner-api.ts";
+import { StewardPrIntelligenceService } from "./steward-pr-intelligence.ts";
 import { PushService } from "./push.ts";
 import { escapeMarkers, verifyWakeText, wakeOwnerNotified, watchdogWakeText } from "./wake-text.ts";
 import { WorkspaceError, cardOpen, cardView, type WorkspaceActionInput, type WorkspaceInput } from "./workspace.ts";
@@ -193,8 +207,6 @@ import {
 import { WorkspaceStream } from "./workspace-stream.ts";
 import { WebApp, linkTargetForThread, loginLinkPolicyFromEnv, parseSessionCookie, verifyLinkToken } from "./web.ts";
 
-/** Messages the workspace will queue before telling the owner to wait for the steward to catch up. */
-const MAX_OPEN_USER_RUNS = 10;
 /** Browser sockets stay capped at 256 KiB; Connector sockets match welcome.limits.maxMessageBytes (512 KiB for patch relay). */
 const MAX_WEB_WS_MESSAGE_BYTES = 262_144;
 const MAX_CONNECTOR_WS_MESSAGE_BYTES = DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES;
@@ -219,28 +231,6 @@ function rateLimited(retryAfterSec: number): Response {
     status: 429,
     headers: { "retry-after": String(Math.max(1, retryAfterSec)), "cache-control": "no-store" },
   });
-}
-
-export async function readJsonObject(request: Request, maximumBytes: number): Promise<Record<string, unknown>> {
-  const reader = request.body?.getReader();
-  if (!reader) throw new Error("missing body");
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > maximumBytes) {
-      await reader.cancel();
-      throw new Error("body too large");
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  text += decoder.decode();
-  const parsed: unknown = JSON.parse(text);
-  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("body must be an object");
-  return parsed as Record<string, unknown>;
 }
 
 // Protocol §4.2: 15s ack deadline; "re-sends once more... after two failures it marks the
@@ -271,10 +261,7 @@ const WORKER_SWEEP_INTERVAL_S = 60;
 // ---- Owner outbound queue (ADR-0003): rows render locally, read back via GET /api/messages ----
 // The claim stays the double-settle guard: the conditional UPDATE hands a row to exactly one
 // delivery pass, so the inline fire and the alarm pass can never both settle it.
-const OUTBOUND_CLAIM_MS = 30_000;
-const OUTBOUND_BATCH = 20;
-/** The single local-channel recipient; browser authority is defined by ADR-0010. */
-const OWNER_ID = "owner";
+// Constants (OUTBOUND_CLAIM_MS, OUTBOUND_BATCH, OWNER_ID) live in steward-types.ts.
 // steward.md §6.3: while any sh_run is open, an alarm-driven task polls every 2 seconds; on
 // settlement a user run's final text becomes the reply, everything else is discarded.
 const RUN_POLL_S = 2;
@@ -327,39 +314,6 @@ const BACKGROUND_CONTEXT: Parameters<Harness["usage"]>[0] = Object.freeze({
   toString: () => "[Context steward background]",
 });
 
-/** The pr notify intents' render inputs (issue #21): JSON written by the reducer, read here;
- *  malformed/absent payload degrades to empty strings, never a thrown render. */
-function parseNotifyPayload(payload: string | null): {
-  url?: string;
-  branch?: string;
-  stage?: string;
-  message?: string;
-  scopeLabel?: string;
-  resetIso?: string;
-  limitedUntil?: number;
-  alternatives?: unknown[];
-} {
-  if (payload === null) return {};
-  try {
-    const parsed = JSON.parse(payload) as Record<string, unknown>;
-    return {
-      ...(typeof parsed.url === "string" ? { url: parsed.url } : {}),
-      ...(typeof parsed.branch === "string" ? { branch: parsed.branch } : {}),
-      ...(typeof parsed.stage === "string" ? { stage: parsed.stage } : {}),
-      ...(typeof parsed.message === "string" ? { message: parsed.message } : {}),
-      ...(typeof parsed.scopeLabel === "string" ? { scopeLabel: parsed.scopeLabel } : {}),
-      ...(typeof parsed.resetIso === "string" ? { resetIso: parsed.resetIso } : {}),
-      ...(typeof parsed.limitedUntil === "number" ? { limitedUntil: parsed.limitedUntil } : {}),
-      ...(Array.isArray(parsed.alternatives) ? { alternatives: parsed.alternatives } : {}),
-    };
-  } catch {
-    return {};
-  }
-}
-
-function errorText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
 
 export type PairResult =
   | { ok: true; deviceId: string; token: string }
@@ -403,6 +357,106 @@ export class Steward extends Agent<Env> {
       onWorkerStartFailed: () => this.sweepOrchestration(),
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
+    }));
+  }
+
+
+  private lifecycleSvc_?: StewardLifecycleService;
+  private get lifecycleSvc(): StewardLifecycleService {
+    return (this.lifecycleSvc_ ??= new StewardLifecycleService({
+      ctx: this.ctx,
+      ledger: this.ledger,
+      dispatcher: this.dispatcher,
+      prWatches: this.prWatches,
+      routineService: this.routineService,
+      enqueue: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
+      notifyWorkspaces: () => this.notifyWorkspaces(),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  private notificationsSvc_?: StewardNotificationService;
+  private get notificationsSvc(): StewardNotificationService {
+    return (this.notificationsSvc_ ??= new StewardNotificationService({
+      sql: this.sql.bind(this),
+      ledger: this.ledger,
+      web: this.web,
+      push: this.push,
+      outboundWebhooks: this.outboundWebhooks,
+      serverKeys: () => this.serverKeys(),
+      ownerOpenIdSync: () => this.ownerOpenIdSync(),
+      enqueueOutbound: (input) => this.enqueueOutbound(input),
+      rearmNoticeDrain: () => this.rearmNoticeDrain(),
+      rearmDeliveryAlarm: () => this.rearmDeliveryAlarm(),
+      schedule: (delaySeconds, callback) => this.schedule(delaySeconds, callback as never),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  private cardActionsSvc_?: StewardCardActionsService;
+  private get cardActionsSvc(): StewardCardActionsService {
+    return (this.cardActionsSvc_ ??= new StewardCardActionsService({
+      sql: this.sql.bind(this),
+      ledger: this.ledger,
+      dispatcher: this.dispatcher,
+      connectorProto: this.connectorProto,
+      prWatches: this.prWatches,
+      prWatchApprovals: this.prWatchApprovals,
+      enqueue: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
+      enqueueOutbound: (input) => this.enqueueOutbound(input),
+      armPrWatches: () => this.armPrWatches(),
+      ownerMessageRef: (msgId) => this.ownerMessageRef(msgId),
+      answerWorkerQuestion: (input) => this.answerWorkerQuestion(input),
+      submitUserMessage: (input) => this.submitUserMessage(input),
+      runBlindPrReviewForWatch: (watchId, opts) => this.runBlindPrReviewForWatch(watchId, opts),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  private ownerApiSvc_?: StewardOwnerApiService;
+  private get ownerApiSvc(): StewardOwnerApiService {
+    return (this.ownerApiSvc_ ??= new StewardOwnerApiService({
+      ctx: this.ctx,
+      sql: this.sql.bind(this),
+      ledger: this.ledger,
+      dispatcher: this.dispatcher,
+      prWatches: this.prWatches,
+      outboundWebhooks: this.outboundWebhooks,
+      web: this.web,
+      push: this.push,
+      webInputs: this.webInputs,
+      serverKeys: () => this.serverKeys(),
+      ownerOpenIdSync: () => this.ownerOpenIdSync(),
+      createPairing: () => this.createPairing(),
+      armPrWatches: () => this.armPrWatches(),
+      drainPush: () => this.drainPush(),
+      drainWakes: () => this.drainWakes(),
+      enqueueOutbound: (input) => this.enqueueOutbound(input),
+      submitUserMessage: (input) => this.submitUserMessage(input),
+      handleInlineStopCommand: (reqId, threadId) => this.handleInlineStopCommand(reqId, threadId),
+      dispatchCardAction: (input) => this.dispatchCardAction(input),
+      configureInboundSource: (source, secret, pausedUntil) => this.configureInboundSource(source, secret, pausedUntil),
+      pauseInboundSource: (source, pausedUntil) => this.pauseInboundSource(source, pausedUntil),
+      replaySkippedEvents: (opts) => this.replaySkippedEvents(opts),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  private prIntelSvc_?: StewardPrIntelligenceService;
+  private get prIntelSvc(): StewardPrIntelligenceService {
+    return (this.prIntelSvc_ ??= new StewardPrIntelligenceService({
+      ctx: this.ctx,
+      sql: this.sql.bind(this),
+      ledger: this.ledger,
+      connectorProto: this.connectorProto,
+      prWatches: this.prWatches,
+      budgetState: () => this.budgetState(),
+      syncUsageQuietly: (reason, attribution) => this.syncUsageQuietly(reason, attribution),
+      completeBackgroundText: (input) => this.completeBackgroundText(input),
+      enqueue: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
+      enqueueOutbound: (input) => this.enqueueOutbound(input),
+      notifyWorkspaces: () => this.notifyWorkspaces(),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }
 
@@ -927,6 +981,7 @@ export class Steward extends Agent<Env> {
         diffWorker: (input, signal) => this.connectorProto.diffWorker(input, signal),
         checkpointWorker: (workerId, signal) => this.connectorProto.checkpointWorker(workerId, signal),
         distillWorker: (input, signal) => this.distillWorker(input, signal),
+        reconcileWorker: (workerId) => this.connectorProto.reconcileWorker(workerId),
         repoSkillOp: ({ deviceId, op }, signal) => this.connectorProto.repoSkillOp(deviceId, op, signal),
         auditWorktrees: (input, signal) => this.auditWorktreesForWorkspace(input, signal),
         cleanupWorktrees: (input, signal) => this.cleanupWorktreesForWorkspace(input, signal),
@@ -949,9 +1004,43 @@ export class Steward extends Agent<Env> {
           onChanged: () => this.notifyWorkspaces(),
         },
         webauthnRegisterOptions: (sid: string, rpId: string) => this.web.webauthnRegisterOptions(sid, rpId),
-        webauthnRegisterVerify: (sid: string, rpId: string, origin: string, label: string, attestation: unknown) =>
-          this.web.webauthnRegisterVerify(sid, rpId, origin, label, attestation),
-        webauthnRemove: (credentialId: string) => this.web.removePasskey(credentialId),
+        webauthnRegisterVerify: async (sid: string, rpId: string, origin: string, label: string, attestation: unknown) => {
+          await this.web.webauthnRegisterVerify(sid, rpId, origin, label, attestation);
+          const alertId = `security:passkey-add:${ulid()}`;
+          await this.enqueueOutbound({
+            id: alertId,
+            kind: "card",
+            to: OWNER_ID,
+            urgency: "push",
+            card: {
+              text: `安全提醒：已新增通行密钥「${label}」。如非本人操作，请立即前往设置中的安全中心移除该密钥并撤销其他设备会话。`,
+            },
+          });
+          if (this.push.settings().available) {
+            this.push.queue(alertId, "attention");
+            await this.schedule(1, "drainPush");
+          }
+          this.notifyWorkspaces();
+        },
+        webauthnRemove: async (credentialId: string) => {
+          const outcome = this.web.removePasskey(credentialId);
+          if (!outcome.removed) return;
+          const alertId = `security:passkey-remove:${ulid()}`;
+          await this.enqueueOutbound({
+            id: alertId,
+            kind: "card",
+            to: OWNER_ID,
+            urgency: "push",
+            card: {
+              text: `安全提醒：已移除通行密钥「${outcome.label ?? credentialId}」。如非本人操作，请立即修改密码并撤销其他设备会话。`,
+            },
+          });
+          if (this.push.settings().available) {
+            this.push.queue(alertId, "attention");
+            await this.schedule(1, "drainPush");
+          }
+          this.notifyWorkspaces();
+        },
         pushSubscribe: async (subscription, timeZone, quiet) => {
           if (!this.push.subscribe(subscription, timeZone, quiet)) return false;
           await this.schedule(1, "drainPush");
@@ -1779,300 +1868,7 @@ export class Steward extends Agent<Env> {
   }
 
   private async drainNotifyPass(): Promise<void> {
-    for (const intent of this.ledger.notifications.pending()) {
-      try {
-        const rendered = await this.renderNotification(intent);
-        if (rendered === null) {
-          // Its data is gone (thread archived / worker pruned), or the news evaporated (a
-          // drop that healed inside the debounce window): remove the intent rather than
-          // retry forever — and never count it as "the owner was told".
-          this.ledger.notifications.drop(intent.id);
-          continue;
-        }
-        const question = intent.questionId !== null ? this.ledger.questions.get(intent.questionId) : null;
-        const questionTied = question !== null && question.status === "open";
-        const thread = this.ledger.threads.get(intent.threadId);
-        // Issue #11 (spec §7.6): an ordinary done report is QUIET — it merges over the
-        // 60-second window instead of buzzing the phone. Everything the reducer queues for
-        // the user's attention (question-bound reports, stalls, failures) pushes at once,
-        // and a done report on a Thread already waiting on the user pushes too. Issue #21:
-        // a done report carrying the consent ask is waiting_you in card form — [同意]/[先不
-        // 要] cannot ride a merged card (sections carry no buttons, and one merged message
-        // settles N member rows' providerMsgIds, which would break the tap's §3.1 routing) —
-        // so it pushes on its own, buttons intact.
-        const isProposalConfirm = intent.kind === "proposal_confirm" && intent.questionId !== null;
-        const quiet =
-          intent.kind === "quota_hold" ||
-          (intent.kind === "done_report" &&
-            !questionTied &&
-            thread?.state !== "waiting_you" &&
-            rendered.holdsConsentAsk !== true);
-        await this.enqueueOutbound({
-          kind: "card",
-          to: OWNER_ID,
-          // Stable id (issue #21 / ADR-0022): done-card PR consent (`notify:report:<w>:<seq>`)
-          // and cross-machine readonly proposal confirmation (`proposalapproval:<proposalId>`)
-          // resolve through their bound outbound row id on callback.
-          id: isProposalConfirm ? `proposalapproval:${intent.questionId}` : `notify:${intent.dedupeKey}`,
-          threadId: intent.threadId,
-          questionId: isProposalConfirm
-            ? intent.questionId
-            : questionTied && question!.threadId !== null
-              ? question!.qid
-              : null,
-          card: rendered.card,
-          urgency: quiet ? "quiet" : "push",
-          ...(quiet && rendered.section !== undefined ? { part: rendered.section } : {}),
-        });
-        this.ledger.notifications.markSent(intent.id);
-      } catch (err) {
-        this.logChannel("notify_drain_failed", `${intent.id} ${errorText(err)}`);
-      }
-    }
-    this.rearmNoticeDrain(); // a still-debounced intent needs its own wake
-  }
-
-  /** Deterministic core templates (steward.md §6.2 source 1): data in, card out, no LLM.
-   *  Done reports also carry their merge section (issue #11) so a quiet window folds several
-   *  threads into one card that keeps each one's three parts. */
-  private async renderNotification(intent: NotifyRow): Promise<
-    { card: unknown; section?: QuietSection; holdsConsentAsk?: boolean } | null
-  > {
-    const worker = intent.workerId ? this.ledger.workers.get(intent.workerId) : null;
-    const thread = this.ledger.threads.get(intent.threadId);
-    if (!worker || !thread) return null;
-    const machine = this.ledger.machines.get(worker.deviceId);
-    const machineName = machine?.name ?? worker.deviceId;
-    // Review note (c): only cards bound to an open REPORT-kind question teach the answer
-    // path (that is the deterministic relay); failure/unreported replies go to the steward,
-    // and a done report keeps the plain continuation footer (there is nothing to answer).
-    const boundQuestion = intent.questionId !== null ? this.ledger.questions.get(intent.questionId) : null;
-    const asksQuestion = boundQuestion !== null && boundQuestion.kind === "report" && boundQuestion.status === "open" && boundQuestion.threadId !== null;
-    const footer = asksQuestion
-      ? `Thread「${thread.title}」 · ${worker.agent} @ ${machineName} · 引用回复这个卡片即可回答它`
-      : `Thread「${thread.title}」 · ${worker.agent} @ ${machineName} · 引用回复可继续这个 Thread`;
-    // steward.md §6.4: the timeline link is appended by the system — a fresh one-time link
-    // per card, never by the (M2) LLM.
-    const detailsUrl = await this.web.linkUrl(linkTargetForThread(thread.threadId));
-
-    if (intent.kind === "proposal_confirm") {
-      if (!intent.questionId) return null;
-      const proposal = this.ledger.proposals.get(intent.questionId);
-      if (
-        !proposal ||
-        proposal.status !== "pending_owner" ||
-        proposal.expiresAt === null ||
-        proposal.expiresAt <= Date.now() ||
-        !proposal.targetDeviceId ||
-        !proposal.targetRepoId ||
-        !proposal.selectedAgent
-      ) {
-        return null;
-      }
-      const targetMachine = this.ledger.machines.get(proposal.targetDeviceId);
-      const targetRepo = this.ledger.repos.get(proposal.targetRepoId, proposal.targetDeviceId);
-      return {
-        card: proposalApprovalCard({
-          proposalId: proposal.id,
-          threadTitle: thread.title,
-          workerId: worker.workerId,
-          sourceMachineName: machineName,
-          targetMachineName: targetMachine?.name ?? proposal.targetDeviceId,
-          targetRepoName: targetRepo?.name ?? proposal.targetRepoRef,
-          targetRepoId: proposal.targetRepoId,
-          selectedAgent: proposal.selectedAgent,
-          reason: proposal.reason,
-          prompt: proposal.prompt,
-        }),
-        holdsConsentAsk: true,
-      };
-    }
-
-    // Machine status (issue #14, steward.md §5.3): only when in-flight work is affected,
-    // debounced two minutes — and the drop only counts if the worker is still unreachable
-    // when the window closes (a blip that healed produces no notice at all).
-    if (intent.kind === "machine_offline") {
-      if (!worker.unreachable) return null;
-      return { card: machineOfflineCard(machineName, thread.title, footer) };
-    }
-    if (intent.kind === "machine_online") {
-      // "X is back" only when the owner heard about THIS outage: the offline intent paired
-      // to this transition (dedupeKey machine:<dev>:<T>:on:<worker> ← machine:<dev>:<T-1>:off:<worker>)
-      // must have actually been sent. A sub-debounce blip's offline intent was dropped as
-      // healed, so its recovery stays quiet too — and a later blip cannot ride an earlier
-      // outage's notice (PR #51 review finding 7).
-      const paired = /^machine:([^:]+):(\d+):on:(.+)$/.exec(intent.dedupeKey);
-      const offlineKey = paired ? `machine:${paired[1]}:${Number(paired[2]) - 1}:off:${paired[3]}` : null;
-      const announced =
-        offlineKey === null
-          ? 0
-          : this.sql<{ n: number }>`
-              SELECT COUNT(*) AS n FROM sh_notify WHERE dedupeKey = ${offlineKey} AND sentAt IS NOT NULL
-            `[0]!.n;
-      if (announced === 0) return null;
-      const outcome =
-        worker.state === "running" || worker.state === "recovering"
-          ? "已恢复运行"
-          : worker.state === "starting" || worker.state === "queued"
-            ? "仍在排队/启动中"
-            : worker.state === "lost" || worker.state === "broken"
-              ? "未恢复（见时间线）"
-              : "已结束，结果已对账";
-      return { card: machineOnlineCard(machineName, thread.title, outcome, footer) };
-    }
-    if (intent.kind === "waited_started") {
-      return { card: waitedStartCard(machineName, thread.title, footer, detailsUrl ?? undefined) };
-    }
-
-    if (intent.kind === "done_report") {
-      // The intent's own seq (its dedupeKey is `report:<workerId>:<seq>`), so the consent
-      // gate binds to the report this card rendered — not to a newer one that arrived in
-      // between (issue #21: the [同意] tap must key on exactly what the user saw).
-      const seqMatch = /^report:([^:]+):(\d+)$/.exec(intent.dedupeKey);
-      const report = seqMatch
-        ? (this.ledger.workers.reportsForWorker(seqMatch[1]!)?.find((r) => r.seq === Number(seqMatch[2])) ??
-          this.ledger.workers.reportsForWorker(worker.workerId).at(-1))
-        : this.ledger.workers.reportsForWorker(worker.workerId).at(-1);
-      if (!report) return null;
-      const needsYou = needsYouOf(report);
-      // Issue #21 × #11: a consent-carrying done report asks the user ([同意]/[先不要]) — it
-      // pushes as its own card (see drainNotifyPass) and never contributes a merge section
-      // (sections carry no buttons). Ordinary completions keep #11's quiet merge.
-      const consent = prConsentFor(report, worker);
-      return {
-        card: reportCardFor(report, worker, machineName, thread.title, detailsUrl ?? undefined),
-        ...(consent
-          ? { holdsConsentAsk: true }
-          : {
-              // The merge section (issue #11): the same three parts the single card renders,
-              // kept per Thread when several done reports share one quiet window.
-              section: {
-                kind: "report",
-                tone: toneOfReport(report.status),
-                conclusion: report.summary,
-                did: didBullets(report),
-                ...(report.labels?.length ? { labels: report.labels } : {}),
-                ...(needsYou !== undefined ? { needsYou } : {}),
-                threadTitle: thread.title,
-                ...(detailsUrl ? { detailsUrl } : {}),
-              } satisfies QuietSection,
-            }),
-      };
-    }
-
-    // The consent gate's async answers (issue #21): the PR URL, or the classified failure —
-    // both deterministic, both from the payload the reducer attached to the intent. Both are
-    // the user's awaited answer to their own tap: push, never a merge section.
-    if (intent.kind === "pr_created") {
-      const payload = parseNotifyPayload(intent.payload);
-      return {
-        card: prCreatedCard({
-          url: payload.url ?? "",
-          branch: payload.branch ?? "",
-          threadTitle: thread.title,
-          footer,
-          detailsUrl: detailsUrl ?? undefined,
-        }),
-      };
-    }
-    if (intent.kind === "pr_failed") {
-      const payload = parseNotifyPayload(intent.payload);
-      return {
-        card: failureCard(
-          "推送 / 创建 PR 失败",
-          prFailureNeedsYou(String(payload.stage ?? ""), String(payload.message ?? "")),
-          thread.title,
-          footer,
-          detailsUrl ?? undefined,
-        ),
-      };
-    }
-
-    // §5.3 (issue #10): a blocked/needs_decision question that nothing handled within the
-    // window — the worker's question reaches the user verbatim, from data, with no LLM.
-    // settle:transient never gets here (it queues no question and no intent); error/unreported
-    // classes have their own failure_push rendering below.
-    if (intent.kind === "attention_report" && intent.questionId !== null) {
-      const question = this.ledger.questions.get(intent.questionId);
-      if (!question) return null;
-      const report = this.ledger.workers.reportsForWorker(worker.workerId).at(-1);
-      return {
-        card: workerQuestionCard({
-          question: question.text,
-          ...(report?.summary ? { summary: report.summary } : {}),
-          ...(report?.changes?.length ? { did: didBullets(report) } : {}),
-          ...(report?.labels?.length ? { labels: report.labels } : {}),
-          threadTitle: thread.title,
-          footer,
-          detailsUrl: detailsUrl ?? undefined,
-        }),
-      };
-    }
-
-    // stall_notice (§8.4): attention, not failure — the run may still be a very long tool
-    // call. The minutes are recomputed at render time (no event has arrived since the stall,
-    // or the intent would have been for a different, newer stall).
-    if (intent.kind === "stall_notice") {
-      const minutes = Math.max(1, Math.round((Date.now() - (worker.lastEventAt ?? worker.createdAt)) / 60_000));
-      return { card: stallCard(minutes, worker, machineName, thread.title, footer, detailsUrl ?? undefined) };
-    }
-
-    if (intent.kind === "quota_hold") {
-      const payload = parseNotifyPayload(intent.payload);
-      const scopeLabel = typeof payload.scopeLabel === "string" && payload.scopeLabel ? payload.scopeLabel : worker.agent;
-      const resetIso = typeof payload.resetIso === "string" && payload.resetIso ? payload.resetIso : "稍后";
-      const alternatives = Array.isArray(payload.alternatives)
-        ? payload.alternatives.filter((x): x is string => typeof x === "string")
-        : [];
-      const altHint = alternatives.length > 0 ? `；也可直接回复切到同机未限流的 ${alternatives.join("、")} 继续` : "";
-      return {
-        card: failureCard(
-          `${scopeLabel} 额度冷却挂起`,
-          `当前窗口额度已用尽，原会话已保留，将于 ${resetIso} 到期后自动恢复${altHint}。`,
-          thread.title,
-          footer,
-          detailsUrl ?? undefined,
-        ),
-      };
-    }
-
-    // failure_push: either the start never happened or the run ended in a failure class that
-    // needs a human (steward.md §5.3); the matching open question carries the specifics.
-    if (worker.lastOutcome?.startsWith("resume_failed:")) {
-      return {
-        card: failureCard(
-          `接续原会话失败`,
-          `${worker.lastOutcome.slice("resume_failed:".length)}。原会话未受影响，重新说一次要做什么即可。`,
-          thread.title,
-          footer,
-          detailsUrl ?? undefined,
-        ),
-      };
-    }
-    const needsYou =
-      boundQuestion?.status === "open" && boundQuestion.text.trim().length > 0
-        ? boundQuestion.text
-        : "查看 Thread 时间线了解详情。";
-    if (worker.lastOutcome?.startsWith("start_failed:")) {
-      return {
-        card: failureCard(
-          `派发失败：任务没有开始`,
-          `${worker.lastOutcome.slice("start_failed:".length)}。重新说一次要做什么即可。`,
-          thread.title,
-          footer,
-          detailsUrl ?? undefined,
-        ),
-      };
-    }
-    return {
-      card: failureCard(
-        worker.lastOutcome === "unreported" ? "运行结束但没有汇报" : "运行出错，需要你决定下一步",
-        needsYou,
-        thread.title,
-        footer,
-        detailsUrl ?? undefined,
-      ),
-    };
+    return this.notificationsSvc.drainNotifyPass();
   }
 
   // `/加机器` in chat and `POST /api/pairing` are the triggers (issue #22); `/pair` is the
@@ -2549,127 +2345,16 @@ export class Steward extends Agent<Env> {
    * async continuation was interrupted by a Durable Object restart.
    */
   async sweepOrchestration(now = Date.now()): Promise<{ committees: number; gates: number; parallelGroups: number }> {
-    let committeesAdvanced = 0;
-    let gatesAdvanced = 0;
-    let parallelGroupsAdvanced = 0;
-    const isTerminal = (state: string | null | undefined): boolean =>
-      state === "idle" || state === "broken" || state === "lost";
-
-    // 1. Committees: settle whenever all members are terminal (idle/broken/lost).
-    for (const cmt of this.ledger.committees.listRunning()) {
-      const firstMember = cmt.memberWorkerIds[0];
-      if (!firstMember) continue;
-      const ready = this.ledger.committees.onMemberSettled(firstMember);
-      if (ready) {
-        committeesAdvanced += 1;
-        const cmtThread = this.ledger.threads.get(ready.threadId);
-        this.ledger.wakes.queue("event", `committee:${ready.committeeId}`, ready.wakeText, {
-          priority: "normal",
-          autoHops: (cmtThread?.autoHops ?? 0) + 1,
-        });
-        this.ledger.timeline.add(
-          ready.threadId,
-          "note",
-          `会诊委员会 ${ready.committeeId} 全部成员已完结（看门狗巡检推进），已汇总结果唤醒 Steward`,
-          { committeeId: ready.committeeId, watchdog: true },
-        );
-        void this.drainWakes();
-      }
-    }
-
-    // 2. Running gate reviews whose verifier died/failed-start/reaped/settled without adjudicating.
-    for (const review of this.ledger.qualityGates.listRunning()) {
-      const verifier = this.ledger.workers.get(review.verifierWorkerId);
-      if (!verifier || isTerminal(verifier.state)) {
-        await this.dispatcher.adjudicateGateVerifier(review.verifierWorkerId);
-        gatesAdvanced += 1;
-      }
-    }
-
-    // 3. Gated builders stranded in pending_review / repairing / checking_local.
-    for (const builder of this.ledger.workers.listGatedActive()) {
-      if (builder.gateStatus === "pending_review") {
-        if (this.dispatcher.isGateInFlight(builder.workerId)) continue;
-        const latestReview = this.ledger.qualityGates.latestForBuilder(builder.workerId);
-        if (latestReview?.status === "running") continue;
-        const latestDone = this.ledger.workers.reportsForWorker(builder.workerId).filter((r) => r.status === "done").at(-1);
-        if (latestDone && !this.ledger.qualityGates.getByBuilderSeq(builder.workerId, latestDone.seq)) {
-          await this.dispatcher.runBuilderQualityGate(builder.workerId, latestDone.seq);
-          gatesAdvanced += 1;
-        } else if (
-          builder.state === "broken" ||
-          builder.state === "lost" ||
-          now - (builder.lastEventAt ?? builder.createdAt) >= this.orchestrationStuckMs
-        ) {
-          await this.dispatcher.escalateStuckGate(
-            builder.workerId,
-            `质量门禁处于 pending_review 但无活跃盲审任务（builder=${builder.state}），已由编排看门狗升级裁决`,
-          );
-          gatesAdvanced += 1;
-        }
-        continue;
-      }
-      if (builder.gateStatus === "repairing" || builder.gateStatus === "checking_local") {
-        const pendingOutbox = this.sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM outbox WHERE workerId = ${builder.workerId} AND state IN ('queued', 'sent')
-        `[0]!.n;
-        const dead = builder.state === "broken" || builder.state === "lost";
-        const stalledIdle =
-          builder.state === "idle" &&
-          pendingOutbox === 0 &&
-          now - (builder.lastEventAt ?? builder.createdAt) >= Math.min(this.orchestrationStuckMs, 60_000);
-        if (dead || stalledIdle) {
-          await this.dispatcher.escalateStuckGate(
-            builder.workerId,
-            `门禁阶段 ${builder.gateStatus} 已失去活跃施工进程（builder=${builder.state}），已由编排看门狗升级裁决`,
-          );
-          gatesAdvanced += 1;
-        }
-      }
-    }
-
-    // 4. Active parallel groups: architect failure, leg start-fail/reap, or DO-restart mid-premerging.
-    for (const group of this.ledger.parallelGroups.listActive()) {
-      if (group.status === "awaiting_architect") {
-        if (!group.architectWorkerId) continue;
-        const arch = this.ledger.workers.get(group.architectWorkerId);
-        if (!arch || isTerminal(arch.state)) {
-          await this.dispatcher.onParallelGroupWorkerSettled(group.architectWorkerId);
-          parallelGroupsAdvanced += 1;
-        }
-        continue;
-      }
-      if (group.status === "premerging") {
-        if (isPremergeInFlight(group.groupId)) continue;
-        if (group.integrationAttempts <= 2 && group.legWorkerIds.length > 0) {
-          if (this.ledger.parallelGroups.reopenStalePremerge(group.groupId)) {
-            await this.dispatcher.onParallelGroupWorkerSettled(group.legWorkerIds[0]!);
-            parallelGroupsAdvanced += 1;
-          }
-        } else {
-          this.ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
-          this.ledger.recomputeThreadState(group.threadId);
-          this.ledger.timeline.add(
-            group.threadId,
-            "question",
-            `并行预合并 ${group.groupId} 多次中断未能完成，已由编排看门狗升级人工处理`,
-            { groupId: group.groupId, watchdog: true },
-          );
-          parallelGroupsAdvanced += 1;
-        }
-        continue;
-      }
-      if (group.status === "running" && group.legWorkerIds.length > 0) {
-        const legs = group.legWorkerIds.map((id) => this.ledger.workers.get(id));
-        const allTerminal = legs.every((w) => w !== null && isTerminal(w.state) && !isWarmGateActive(w.gateStatus));
-        if (allTerminal) {
-          await this.dispatcher.onParallelGroupWorkerSettled(group.legWorkerIds[0]!);
-          parallelGroupsAdvanced += 1;
-        }
-      }
-    }
-
-    return { committees: committeesAdvanced, gates: gatesAdvanced, parallelGroups: parallelGroupsAdvanced };
+    return runSweepOrchestration(
+      {
+        sql: this.sql.bind(this),
+        ledger: this.ledger,
+        dispatcher: this.dispatcher,
+        orchestrationStuckMs: () => this.orchestrationStuckMs,
+        drainWakes: () => this.drainWakes(),
+      },
+      now,
+    );
   }
 
   /** Whether the watchdog ask is enabled for this deployment (env WATCHDOG_LLM, issue #3). */
@@ -3015,80 +2700,6 @@ export class Steward extends Agent<Env> {
     await this.markRunNotified();
     return proposal;
   }
-  private async handlePrWatchApprovalAction(msgId: string, action: string, cardMsgId: string): Promise<void> {
-    const match = /^prwatch:(q_pwa_[a-f0-9-]+):(confirm|decline)$/.exec(action);
-    const inbound = this.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
-    if (!match || inbound.length !== 1) return;
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    if (!row || row.id !== `prwatchapproval:${match[1]}`) return;
-    const card = this.ledger.outbound.row(row.id);
-    if (card?.kind !== 'card' || !cardView((JSON.parse(String(card.payload)) as { card?: unknown }).card).buttons.some(b => b.action === action)) return;
-    try {
-      const result = this.prWatchApprovals.decide(match[1]!, match[2] === 'confirm', `user:${msgId}`);
-      const threadId = approvalThread(result.command);
-      this.ledger.ownerInputs.record('local', msgId, match[2] === 'confirm' ? '确认此 PR 跟进操作' : '不执行此 PR 跟进操作', threadId);
-      let text = result.status === 'applied' ? (result.command.action === 'cancel' ? '已确认取消此 PR 跟进；不影响 worker、turn 或其他计划。' : '已确认此 PR 跟进；范围和期限按确认卡执行。') : result.status === 'declined' ? '未执行此 PR 跟进操作。' : '确认已过期，请重新发起提案。';
-      if (result.appliedNow && result.command.action === 'cancel' && result.watch) text += ` 编号：${result.watch.id}。`;
-      if (result.appliedNow && result.command.action !== 'cancel' && result.watch) text += ` 编号：${result.watch.id}；到期：${new Date(result.watch.expiresAt).toISOString()}。${result.watch.evidenceMode === 'statuses-only' ? '仅验证 commit statuses，未验证 Checks/Actions。' : '验证 check runs 和 commit statuses，不代表需求验收。'}${result.watch.watchGoal === 'merged' ? ' 持续跟进至 PR 合并或关闭。' : ''}`;
-      if (result.status === 'applied' && !result.appliedNow) text = `该确认已处理，不重复执行；当前跟进状态：${result.watch?.status ?? '不存在'}。`;
-      if (result.appliedNow && result.command.action !== 'cancel' && result.watch?.status === 'active') {
-        try { await this.armPrWatches(); } catch { text = 'PR 跟进已保存，但调度尚未确认；请管理员检查或重启恢复，不代表已经开始轮询。'; this.logChannel('pr_watch_schedule', 'approval_rearm_failed'); }
-      }
-      await this.dispatcher.replyToCard(cardMsgId, text, threadId);
-    } catch {
-      await this.dispatcher.replyToCard(cardMsgId, PR_WATCH_APPROVAL_FAILURE);
-    }
-  }
-
-  private async handleProposalApprovalAction(msgId: string, action: string, cardMsgId: string): Promise<void> {
-    const match = /^proposal:(prop_[A-Za-z0-9_-]+):(approve|decline)$/.exec(action);
-    const inbound = this.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
-    if (!match || inbound.length !== 1) return;
-    const proposalId = match[1]!;
-    const approve = match[2] === "approve";
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    if (!row || row.id !== `proposalapproval:${proposalId}`) return;
-    const card = this.ledger.outbound.row(row.id);
-    if (
-      card?.kind !== "card" ||
-      !cardView((JSON.parse(String(card.payload)) as { card?: unknown }).card).buttons.some((b) => b.action === action)
-    ) {
-      return;
-    }
-    try {
-      const result = this.ledger.proposals.decide(proposalId, approve, `user:${msgId}`);
-      if (result.status === "not_found") return;
-      const threadId = result.proposal.threadId;
-      this.ledger.ownerInputs.record(
-        "local",
-        msgId,
-        approve ? "批准跨机只读探针" : "暂不探测跨机只读探针",
-        threadId,
-      );
-      let text: string;
-      if (result.status === "approved") {
-        await this.dispatcher.dispatchApprovedProposals();
-        const targetMachineName = result.proposal.targetDeviceId
-          ? (this.ledger.machines.get(result.proposal.targetDeviceId)?.name ?? result.proposal.targetDeviceId)
-          : "目标机器";
-        text = `已批准跨机只读探针 ${result.spawnedWorkerId}（${result.proposal.selectedAgent}@${targetMachineName}，仓库 ${result.proposal.targetRepoRef}），正在只读模式下启动；不影响主会话写分支与其他提问。`;
-      } else if (result.status === "declined") {
-        text = result.appliedNow
-          ? "已拒绝此次跨机只读探针；未启动远端会话，主任务与其他提问不受影响。"
-          : "该跨机只读探针此前已拒绝，不会重复执行。";
-      } else if (result.status === "expired") {
-        text = "该跨机只读探针确认已过期（超过 10 分钟），未启动远端会话。";
-      } else if (result.status === "rejected") {
-        text = `无法启动跨机只读探针（${result.rejectCode}）：目标机器或仓库状态已变化，未下发任何执行命令。`;
-      } else {
-        text = `该跨机只读探针确认已处理（当前状态：${result.proposal.status}），不会重复启动。`;
-      }
-      await this.dispatcher.replyToCard(cardMsgId, text, threadId);
-    } catch (err) {
-      this.logChannel("proposal_approval_failed", `${proposalId} ${errorText(err)}`);
-      await this.dispatcher.replyToCard(cardMsgId, "处理跨机只读探针确认时出错，未启动任何远端会话。");
-    }
-  }
 
   private async armPrWatches(): Promise<void> {
     // One idempotent cron, not an LLM heartbeat or a self-extending one-shot chain.
@@ -3099,210 +2710,35 @@ export class Steward extends Agent<Env> {
   async pollPrWatches(): Promise<void> { await this.prWatches.tick(); }
 
   private async handlePrWatches(request: Request): Promise<Response> {
-    const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
-    if (request.method === "GET") return json({ watches: this.prWatches.list() });
-    let body: Record<string, unknown>;
-    try { body = await readJsonObject(request, 4096); } catch { return json({ error: "bad_request" }, 400); }
-    if (!this.ownerOpenIdSync()) return json({ error: "not_ready" }, 503);
-    if (body.action === "cancel") {
-      if (typeof body.id !== "string") return json({ error: "invalid_id" }, 400);
-      return this.prWatches.cancel(body.id) ? json({ ok: true }) : json({ error: "not_found" }, 404);
-    }
-    if (body.action !== "create") return json({ error: "invalid_action" }, 400);
-    try {
-      const watch = this.prWatches.create({ id: body.id, threadId: body.threadId, url: body.url,
-        expiresAt: body.expiresAt, intervalSeconds: body.intervalSeconds, evidenceMode: body.evidenceMode,
-        ...(body.watchGoal !== undefined ? { watchGoal: body.watchGoal } : {}) });
-      // Persist first; retrying the same owner id repairs a failed schedule write.
-      await this.armPrWatches();
-      return json({ watch });
-    } catch (error) {
-      return error instanceof PrWatchInputError ? json({ error: error.message }, error.message === "id_conflict" ? 409 : 400)
-        : json({ error: "schedule_unavailable_retry_same_id" }, 503);
-    }
+    return this.ownerApiSvc.handlePrWatches(request);
   }
 
-  /** Trusted monitor input becomes a deterministic local notice, never an agent turn. */
   private async handleHealthNotice(request: Request): Promise<Response> {
-    const raw = await request.text();
-    if (raw.length > 4096) return new Response("too large", { status: 413 });
-    let input: { id?: string; issue?: string; event?: string };
-    try { input = JSON.parse(raw); } catch { return new Response("bad JSON", { status: 400 }); }
-    if (!input || typeof input.id !== "string" || !/^[a-f0-9-]{36}$/.test(input.id) ||
-        typeof input.issue !== "string" || !/^[A-Za-z0-9 ()'.,:_/-]{1,180}$/.test(input.issue) ||
-        !["failure", "reminder", "recovery"].includes(input.event ?? "")) return new Response("bad notice", { status: 400 });
-    const owner = this.ownerOpenIdSync();
-    if (!owner) return new Response("not ready", { status: 503 });
-    const id = `health:${input.id}`;
-    const label = input.event === "recovery" ? "自检恢复" : input.event === "reminder" ? "自检故障持续" : "自检发现故障";
-    await this.enqueueOutbound({ id, kind: "text", to: owner, text: `${label}：${input.issue}\n这是只读检查结果，未自动重派任务。`, urgency: "push" });
-    this.push.queue(id, "health");
-    void this.drainPush();
-    return Response.json({ ok: true });
+    return this.ownerApiSvc.handleHealthNotice(request);
   }
 
-  /** POST /api/messages — the owner's text. `replyTo` quotes one of our sent messages (the
-   *  outbound row id / merged group id), which routes deterministically before the model ever
-   *  sees the text (§3.1 signal 1). Idempotent on the client-chosen `id`. */
   private async handleApiMessage(request: Request): Promise<Response> {
-    let parsed: { id?: string; text: string; replyTo?: string };
-    try {
-      parsed = parseApiMessage(await readJson(request, MAX_BODY_BYTES));
-    } catch (error) {
-      if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    const id = parsed.id ?? ulid();
-    const key = `api:${id}`;
-    const payload = JSON.stringify({ text: parsed.text, ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}) });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous && previous.payload !== payload) return Response.json({ error: "id_conflict" }, { status: 409 });
-    if (previous?.status === "done") return Response.json({ id, deduped: true });
-    const inflight = this.webInputs.get(key);
-    if (inflight) {
-      await inflight;
-      return Response.json({ id, deduped: true });
-    }
-    const existingInbound = this.sql<{ text: string | null }>`
-      SELECT text FROM sh_inbound WHERE channel = 'local' AND msgId = ${id}
-    `[0];
-    if (existingInbound) {
-      if (existingInbound.text !== parsed.text) return Response.json({ error: "id_conflict" }, { status: 409 });
-      return Response.json({ id, deduped: true });
-    }
-    // The spend readout stays deterministic (issue #28): it must answer with the model gone and
-    // must not be blocked by the user-turn queue limit.
-    const command = parseOwnerCommand(parsed.text);
-    if (command) {
-      this.sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text)
-        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text})
-      `;
-      this.logChannel("owner_command", `${id} ${command.kind}`);
-      if (command.kind === "stop") {
-        await this.handleInlineStopCommand(id, null);
-      } else {
-        await this.dispatcher.handleOwnerCommand(command);
-      }
-      return Response.json({ id });
-    }
-    try {
-      const admitted = this.admitMessageRequest(key, payload, () => {
-        this.sql`
-          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text)
-          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text})
-        `;
-      });
-      if (admitted === "duplicate") return Response.json({ id, deduped: true });
-    } catch (error) {
-      if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
-      throw error;
-    }
-    this.logChannel("owner_message", `${id} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
-    const work = this.submitUserMessage({ msgId: id, text: parsed.text, parentId: parsed.replyTo })
-      .then(() => { this.ledger.webRequests.complete(key); })
-      .finally(() => { this.webInputs.delete(key); });
-    this.webInputs.set(key, work);
-    await work;
-    return Response.json({ id });
+    return this.ownerApiSvc.handleApiMessage(request);
   }
 
-  /** Shared atomic queue-admission gate for both workspace and Owner API user turns. */
   private admitMessageRequest(key: string, payload: string, onAdmit?: () => void): "admitted" | "duplicate" {
-    return this.ctx.storage.transactionSync(() => {
-      const previous = this.ledger.webRequests.get(key);
-      if (previous) {
-        if (previous.payload !== payload) throw new WorkspaceError("id_conflict", 409);
-        return "duplicate";
-      }
-      if (this.ledger.runs.openRows().filter((r) => r.kind === "user").length >= MAX_OPEN_USER_RUNS) {
-        throw new WorkspaceError("queue_full", 429);
-      }
-      this.ledger.webRequests.start(key, payload);
-      onAdmit?.();
-      return "admitted";
-    });
+    return this.ownerApiSvc.admitMessageRequest(key, payload, onAdmit);
   }
 
-  /** GET /api/messages?after=<sentAt-ms>&limit=N — the owner's read side: sent rows grouped
-   *  by providerMsgId (a quiet-merged group shares one id and re-renders as one message). */
   private handleApiListMessages(url: URL): Response {
-    const after = Number(url.searchParams.get("after") ?? 0) || 0;
-    const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
-    type SentRow = { id: string; providerMsgId: string | null; kind: string; payload: string; threadId: string | null; questionId: string | null; sentAt: number };
-    const rows = this.sql<SentRow>`
-      SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
-      WHERE status = 'sent' AND sentAt > ${after} ORDER BY sentAt, id LIMIT ${limit + 1}
-    `;
-    const hasMore = rows.length > limit;
-    const page = hasMore ? rows.slice(0, limit) : rows;
-    // A merged quiet group shares one providerMsgId across text AND card members — the group
-    // is one message (the old wire behavior: texts ride along inside the merged card).
-    const groups = new Map<string, SentRow[]>();
-    for (const row of page) {
-      const key = row.providerMsgId ?? row.id;
-      const members = groups.get(key);
-      if (members) members.push(row);
-      else groups.set(key, [row]);
-    }
-    const messages = [...groups.entries()].map(([id, members]) => {
-      if (members.length > 1) {
-        const sections = members
-          .map((row) => sectionFromPayload(JSON.parse(row.payload) as { text?: string; card?: unknown; part?: QuietSection }))
-          .filter((section): section is QuietSection => section !== null);
-        return { id, text: mergeQuietOutbound(sections).text, threadId: null, questionId: null, buttons: [], sentAt: members[0]!.sentAt };
-      }
-      const row = members[0]!;
-      const payload = JSON.parse(row.payload) as { text?: string; card?: LocalMessage };
-      if (row.kind === "card" && payload.card) {
-        return { id, text: payload.card.text ?? "", buttons: payload.card.buttons ?? [], threadId: row.threadId, questionId: row.questionId, sentAt: row.sentAt };
-      }
-      return { id, text: payload.text ?? "", buttons: [], threadId: row.threadId, questionId: row.questionId, sentAt: row.sentAt };
-    });
-    return Response.json({ messages, cursor: page.length > 0 ? page[page.length - 1]!.sentAt : after, hasMore });
+    return this.ownerApiSvc.handleApiListMessages(url);
   }
 
-  /** POST /api/actions — a button callback on one of our messages (ask options, PR consent,
-   *  note decisions, offline asks). Idempotent on (message, action). */
   private async handleApiActions(request: Request): Promise<Response> {
-    let body: { cardMsgId?: unknown; action?: unknown };
-    try {
-      body = (await readJson(request, 16 * 1024)) as typeof body;
-    } catch (error) {
-      if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    if (typeof body.cardMsgId !== "string" || typeof body.action !== "string" || body.action.length === 0) {
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    // No request-level dedup on purpose: the handlers are idempotent (an answered question
-    // gets its polite "already answered" reply; a consent re-tap retries), and Feishu-style
-    // redelivery no longer exists. The sh_inbound row carries the provenance for answer relay.
-    const msgId = `act:${body.cardMsgId}:${body.action}:${ulid()}`;
-    this.sql`
-      INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized)
-      VALUES ('local', ${msgId}, NULL, 'action', ${Date.now()}, 1)
-    `;
-    this.logChannel("owner_action", `${body.cardMsgId} ${body.action}`);
-    await this.dispatchCardAction({ msgId, action: body.action, cardMsgId: body.cardMsgId });
-    return Response.json({ ok: true });
+    return this.ownerApiSvc.handleApiActions(request);
   }
 
-  /** POST /api/pairing — the machine-add flow (was the chat /加机器 command): mints a
-   *  one-time code and returns the exact connect command to run on the new machine. */
   private async handleApiPairing(): Promise<Response> {
-    const origin = this.web.origin();
-    if (!origin) return Response.json({ error: "origin_unknown" }, { status: 409 });
-    const { code } = await this.createPairing();
-    this.logChannel("pairing_minted", "api");
-    return Response.json({ code, command: `npx @isaac2ingrid/otto connect ${origin} ${code}` });
+    return this.ownerApiSvc.handleApiPairing();
   }
 
-  /** POST /api/login-link — a fresh one-time web login link (was the chat /网页 command). */
   private async handleApiLoginLink(): Promise<Response> {
-    const url = await this.web.linkUrl("home");
-    if (!url) return Response.json({ error: "origin_unknown" }, { status: 409 });
-    return Response.json({ url });
+    return this.ownerApiSvc.handleApiLoginLink();
   }
 
   /** A user message becomes one steward input, idempotent on the msgId (steward.md §9.1/§11).
@@ -3605,27 +3041,20 @@ export class Steward extends Agent<Env> {
     return work;
   }
 
-  private readonly skillTriageInFlight = new Map<string, Promise<void>>();
-  private ambientSkillRepliesForTest: string[] | null = null;
-  private prDiagnosisRepliesForTest: string[] | null = null;
-  private prFeedbackRepliesForTest: string[] | null = null;
-
   async setAmbientSkillRepliesForTest(replies: string[] | null): Promise<void> {
-    this.ambientSkillRepliesForTest = replies ? [...replies] : null;
+    this.prIntelSvc.setAmbientSkillRepliesForTest(replies);
   }
 
   async setPrDiagnosisRepliesForTest(replies: string[] | null): Promise<void> {
-    this.prDiagnosisRepliesForTest = replies ? [...replies] : null;
+    this.prIntelSvc.setPrDiagnosisRepliesForTest(replies);
   }
 
   async setPrFeedbackRepliesForTest(replies: string[] | null): Promise<void> {
-    this.prFeedbackRepliesForTest = replies ? [...replies] : null;
+    this.prIntelSvc.setPrFeedbackRepliesForTest(replies);
   }
 
   async waitSkillTriageIdleForTest(): Promise<void> {
-    while (this.skillTriageInFlight.size > 0) {
-      await Promise.allSettled([...this.skillTriageInFlight.values()]);
-    }
+    return this.prIntelSvc.waitSkillTriageIdleForTest();
   }
 
   private async diagnosePrFailure(
@@ -3633,30 +3062,7 @@ export class Steward extends Agent<Env> {
     prUrl: string,
     signal: AbortSignal = AbortSignal.timeout(15_000),
   ) {
-    await this.syncUsageQuietly();
-    return diagnosePrFailureWithLlm(
-      {
-        budget: () => this.budgetState(),
-        completeText: async ({ systemPrompt, userPrompt, signal: sig, maxTokens }) => {
-          if (this.prDiagnosisRepliesForTest !== null) {
-            const scripted = this.prDiagnosisRepliesForTest.shift();
-            if (scripted === undefined) throw new WorkspaceError("distill_failed", 502);
-            return scripted;
-          }
-          return this.completeBackgroundText({
-            systemPrompt,
-            userPrompt,
-            signal: sig,
-            maxTokens,
-            telemetry: this.ledger.telemetry.resolvePrAttribution(prUrl, "pr_ci"),
-          });
-        },
-        audit: (reason, detail) => this.logChannel(reason, detail),
-      },
-      snapshot,
-      prUrl,
-      signal,
-    );
+    return this.prIntelSvc.diagnosePrFailure(snapshot, prUrl, signal);
   }
 
   private async diagnosePrFeedback(
@@ -3664,121 +3070,14 @@ export class Steward extends Agent<Env> {
     prUrl: string,
     signal: AbortSignal = AbortSignal.timeout(15_000),
   ) {
-    await this.syncUsageQuietly();
-    return diagnosePrFeedbackWithLlm(
-      {
-        budget: () => this.budgetState(),
-        completeText: async ({ systemPrompt, userPrompt, signal: sig, maxTokens }) => {
-          if (this.prFeedbackRepliesForTest !== null) {
-            const scripted = this.prFeedbackRepliesForTest.shift();
-            if (scripted === undefined) throw new WorkspaceError("distill_failed", 502);
-            return scripted;
-          }
-          if (this.prDiagnosisRepliesForTest !== null) {
-            const scripted = this.prDiagnosisRepliesForTest.shift();
-            if (scripted === undefined) throw new WorkspaceError("distill_failed", 502);
-            return scripted;
-          }
-          return this.completeBackgroundText({
-            systemPrompt,
-            userPrompt,
-            signal: sig,
-            maxTokens,
-            telemetry: this.ledger.telemetry.resolvePrAttribution(prUrl, "pr_review"),
-          });
-        },
-        audit: (reason, detail) => this.logChannel(reason, detail),
-      },
-      snapshot,
-      prUrl,
-      signal,
-    );
-  }
-
-  private buildDiagnosisResponse(
-    watch: ReturnType<PrWatchService["get"]> & object,
-    targetHead: string | null,
-  ): PrWatchDiagnosisResponse {
-    const record = targetHead ? this.prWatches.getDiagnosis(watch.id, targetHead) : null;
-    const fb = this.prWatches.getFeedback(watch.id);
-    const activeFb = fb && (!targetHead || fb.head === targetHead) ? fb : null;
-    const combined = this.prWatches.buildCombinedAction(watch, targetHead);
-    const actionPrompt = combined.prompt ?? record?.repairPrompt ?? null;
-    return {
-      ok: true,
-      watch,
-      head: targetHead ?? activeFb?.head ?? null,
-      snapshot: record?.snapshot ?? null,
-      diagnosis: record?.diagnosis ?? null,
-      diagnosisStatus: record?.diagnosisStatus ?? (activeFb ? activeFb.triageStatus : null),
-      effectiveDiagnosis: record?.effectiveDiagnosis ?? null,
-      feedback: activeFb
-        ? {
-            head: activeFb.head,
-            baseRef: activeFb.baseRef,
-            baseSha: activeFb.baseSha,
-            headRef: activeFb.headRef,
-            mergeState: activeFb.mergeState,
-            reviewDecision: activeFb.reviewDecision,
-            reviewCursor: activeFb.reviewCursor,
-            snapshot: activeFb.snapshot,
-            triage: activeFb.triage,
-            triageStatus: activeFb.triageStatus,
-            effectiveTriage: activeFb.effectiveTriage,
-          }
-        : null,
-      actionKind: combined.kind ?? (record?.repairPrompt ? "fix_ci" : null),
-      actionPrompt,
-      repairPrompt: actionPrompt,
-    };
+    return this.prIntelSvc.diagnosePrFeedback(snapshot, prUrl, signal);
   }
 
   private async diagnosePrWatchForWorkspace(
     input: PrWatchDiagnosisInput,
     signal: AbortSignal,
   ): Promise<PrWatchDiagnosisResponse> {
-    const watch = this.prWatches.get(input.watchId);
-    if (!watch) throw new WorkspaceError("not_found", 404);
-    const targetHead = input.head ?? watch.head;
-    if (input.refreshDiagnosis !== true) {
-      return this.buildDiagnosisResponse(watch, targetHead);
-    }
-
-    if (!input.id) throw new WorkspaceError("bad_request", 400);
-    const key = `prdiag:${input.id}`;
-    const reqSig = JSON.stringify({ watchId: watch.id, head: targetHead ?? null });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous) {
-      const parsedPrev = JSON.parse(previous.payload) as { req?: string; res?: PrWatchDiagnosisResponse };
-      if (parsedPrev.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-      if (previous.status === "done" && parsedPrev.res !== undefined) return parsedPrev.res;
-    }
-
-    const existingDiag = targetHead ? this.prWatches.getDiagnosis(watch.id, targetHead) : null;
-    const existingFb = this.prWatches.getFeedback(watch.id);
-    const hasFb = Boolean(existingFb && (!targetHead || existingFb.head === targetHead));
-    if (!existingDiag && !hasFb) throw new WorkspaceError("no_failure_snapshot", 404);
-    if (signal.aborted) throw new WorkspaceError("aborted", 499);
-
-    const refreshed = await this.prWatches.refreshDiagnosis(watch.id, targetHead);
-    if (!refreshed.ok) {
-      if (refreshed.code === "not_found") throw new WorkspaceError("not_found", 404);
-      if (refreshed.code === "no_snapshot") throw new WorkspaceError("no_failure_snapshot", 404);
-      if (refreshed.code === "over_budget") throw new WorkspaceError("over_budget", 409);
-      if (refreshed.code === "no_model") throw new WorkspaceError("model_not_configured", 409);
-      throw new WorkspaceError("distill_failed", 502);
-    }
-
-    const latestWatch = this.prWatches.get(watch.id) ?? watch;
-    const effectiveHead = refreshed.record?.head ?? refreshed.feedback?.head ?? targetHead;
-    const res = this.buildDiagnosisResponse(latestWatch, effectiveHead);
-    this.ctx.storage.transactionSync(() => {
-      this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-      this.ledger.webRequests.complete(key);
-    });
-    this.logChannel("web_pr_watch_diagnosed", `${watch.id}:${(effectiveHead ?? "none").slice(0, 12)}`);
-    this.notifyWorkspaces();
-    return res;
+    return this.prIntelSvc.diagnosePrWatchForWorkspace(input, signal);
   }
 
   private async completeBackgroundText(input: {
@@ -3853,114 +3152,7 @@ export class Steward extends Agent<Env> {
   }
 
   private maybeOfferRepoSkill(workerId: string): Promise<void> {
-    const existing = this.skillTriageInFlight.get(workerId);
-    if (existing) return existing;
-    const work = this.runAmbientSkillTriage(workerId)
-      .catch((err) => this.logChannel("ambient_skill_error", `${workerId} ${errorText(err)}`))
-      .finally(() => {
-        this.skillTriageInFlight.delete(workerId);
-      });
-    this.skillTriageInFlight.set(workerId, work);
-    return work;
-  }
-
-  private async runAmbientSkillTriage(workerId: string): Promise<void> {
-    await this.syncUsageQuietly();
-    const candidate = await triageRepoSkillCandidate(
-      {
-        ledger: this.ledger,
-        budget: () => this.budgetState(),
-        canSyncRepoSkills: (deviceId) => this.connectorProto.canSyncRepoSkills(deviceId),
-        readCheckpoint: (wid, sig) => this.connectorProto.checkpointWorker(wid, sig),
-        readRepoSkill: async (deviceId, repoId, target, slug, sig) => {
-          const res = await this.connectorProto.repoSkillOp(
-            deviceId,
-            { action: "read", scope: { kind: "repo", repoId }, target, slug },
-            AbortSignal.any([sig, AbortSignal.timeout(4_000)]),
-          );
-          return res.action === "read" ? { markdown: res.markdown, sha256: res.summary.sha256 } : null;
-        },
-        completeText: async ({ systemPrompt, userPrompt, signal }) => {
-          if (this.ambientSkillRepliesForTest !== null) {
-            const scripted = this.ambientSkillRepliesForTest.shift();
-            if (scripted === undefined) throw new WorkspaceError("distill_failed", 502);
-            return scripted;
-          }
-          const targetWorker = this.ledger.workers.get(workerId);
-          return this.completeBackgroundText({
-            systemPrompt,
-            userPrompt,
-            signal,
-            telemetry: {
-              category: "memory_skill",
-              kind: "skill_triage",
-              threadId: targetWorker?.threadId ?? null,
-              repoId: targetWorker?.repoId ?? null,
-              workerId,
-            },
-          });
-        },
-        audit: (reason, detail) => this.logChannel(reason, detail),
-      },
-      workerId,
-      AbortSignal.timeout(60_000),
-    );
-    if (!candidate) return;
-    const worker = this.ledger.workers.get(workerId);
-    if (!worker || !worker.repoId) return;
-    if (!this.ledger.skillOffers.cooldownStatus(worker.threadId, worker.repoId).allowed) {
-      this.logChannel("ambient_skill_skipped", `${workerId}:cooldown_race`);
-      return;
-    }
-    const offer = this.ledger.skillOffers.create({
-      workerId,
-      threadId: worker.threadId,
-      deviceId: worker.deviceId,
-      repoId: worker.repoId,
-      target: "agents-skill",
-      offerKind: candidate.offerKind,
-      slug: candidate.slug,
-      name: candidate.name,
-      description: candidate.description,
-      summaryBullets: candidate.summaryBullets,
-      markdown: candidate.markdown,
-      evidenceCount: candidate.evidenceCount,
-      evidenceSummary: candidate.evidenceSummary,
-      baseSha256: candidate.baseSha256,
-    });
-    if (!offer) return;
-    const thread = this.ledger.threads.get(worker.threadId);
-    const repo = this.ledger.repos.get(worker.repoId, worker.deviceId);
-    const ctx = this.ledger.repos.contextFor(worker.repoId, worker.deviceId);
-    const relativePath = `.agents/skills/${offer.slug}/SKILL.md`;
-    await this.enqueueOutbound({
-      id: `skilloffer:${offer.id}`,
-      kind: "card",
-      to: OWNER_ID,
-      threadId: worker.threadId,
-      urgency: "push",
-      card: skillOfferCard({
-        repoName: repo?.name ?? worker.repoId,
-        name: offer.name,
-        slug: offer.slug,
-        relativePath,
-        description: offer.description,
-        summaryBullets: offer.summaryBullets,
-        projectApproved: ctx.projectApproved,
-        offerKind: offer.offerKind,
-        evidenceCount: offer.evidenceCount,
-        evidenceSummary: offer.evidenceSummary,
-        ...(thread ? { threadTitle: thread.title } : {}),
-      }),
-    });
-    const verb = offer.offerKind === "update" ? "仓库技能更新提议" : "高摩擦排障技能提议";
-    this.ledger.timeline.add(
-      worker.threadId,
-      "note",
-      `已生成${verb}：${offer.name}（${relativePath}，待确认写入）`,
-      { offerId: offer.id, workerId, slug: offer.slug, offerKind: offer.offerKind, evidenceCount: offer.evidenceCount, friction: candidate.frictionReason },
-    );
-    this.logChannel("ambient_skill_offered", `${workerId}:${offer.id}:${offer.offerKind}:${offer.slug}:${candidate.frictionReason}`);
+    return this.prIntelSvc.maybeOfferRepoSkill(workerId);
   }
 
   async setWorkerDiffTimeoutForTest(ms: number): Promise<void> {
@@ -3975,434 +3167,26 @@ export class Steward extends Agent<Env> {
     input: { deviceId: string; staleDays: number; repoId?: string },
     signal: AbortSignal,
   ): Promise<MachineWorktreeAuditResponse> {
-    const devRow = this.sql<{ name: string | null; revoked: number }>`
-      SELECT name, revoked FROM device WHERE deviceId = ${input.deviceId}
-    `[0];
-    if (!devRow || devRow.revoked) throw new WorkspaceError("not_found", 404);
-    const audit = await this.connectorProto.auditMachineWorktrees(
-      input.deviceId,
-      { ...(input.repoId !== undefined ? { repoId: input.repoId } : {}) },
-      signal,
-    );
-    const machine = this.ledger.machines.get(input.deviceId);
-    return buildMachineWorktreeAuditResponse({
-      ledger: this.ledger,
-      deviceId: input.deviceId,
-      machineName: machine?.name ?? devRow.name ?? input.deviceId,
-      audit,
-      staleDays: input.staleDays,
-      now: Date.now(),
-    });
+    return this.prIntelSvc.auditWorktreesForWorkspace(input, signal);
   }
 
   private async cleanupWorktreesForWorkspace(
     input: { id: string; deviceId: string; op: WorktreeCleanupArgs },
     signal: AbortSignal,
   ): Promise<ReconciledWorktreeCleanupResponse> {
-    const key = `worktree-cleanup:${input.id}`;
-    const reqSig = JSON.stringify({ deviceId: input.deviceId, op: input.op });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous) {
-      const parsedPrev = JSON.parse(previous.payload) as { req?: string; res?: ReconciledWorktreeCleanupResponse };
-      if (parsedPrev.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-      if (previous.status === "done" && parsedPrev.res !== undefined) return parsedPrev.res;
-    }
-    if (input.op.targets.some((t) => t.force) && input.op.confirmedRisks !== true) {
-      throw new WorkspaceError("risk_confirmation_required", 400);
-    }
-    for (const target of input.op.targets) {
-      if (target.kind === "worker") {
-        const worker = this.ledger.workers.get(target.workerId);
-        if (worker && (ACTIVE_WORKER_STATES as readonly string[]).includes(worker.state)) {
-          throw new WorkspaceError("worker_active", 409, { workerId: worker.workerId });
-        }
-      }
-    }
-    const payload = await this.connectorProto.cleanupMachineWorktrees(input.deviceId, input.op, signal);
-    const res = this.ctx.storage.transactionSync(() => {
-      const reconciled = reconcileWorktreeCleanupOutcomes(this.ledger, input.deviceId, input.id, payload);
-      for (const item of payload.items) {
-        if ((item.status === "cleaned" || item.status === "already_gone") && item.workerId) {
-          this.sql`
-            UPDATE outbox SET state = 'expired', held = 0
-            WHERE deviceId = ${input.deviceId}
-              AND workerId = ${item.workerId}
-              AND kind = 'cleanup_worktree'
-              AND state = 'queued'
-          `;
-        }
-      }
-      this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res: reconciled }));
-      this.ledger.webRequests.complete(key);
-      return reconciled;
-    });
-    this.logChannel(
-      "web_worktrees_cleaned",
-      `${input.deviceId} cleaned=${res.cleanedCount} pruned=${res.prunedRepoIds.length}`,
-    );
-    this.notifyWorkspaces();
-    return res;
+    return this.prIntelSvc.cleanupWorktreesForWorkspace(input, signal);
   }
 
   async archiveThread(input: ThreadArchiveInput): Promise<ThreadArchiveResult> {
-    const key = `archive:${input.id}`;
-    const policy: ThreadCleanupPolicy = input.cleanupPolicy ?? "auto";
-    const reqSig = JSON.stringify({
-      threadId: input.threadId,
-      archived: input.archived,
-      cleanupPolicy: policy,
-    });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous) {
-      const parsed = JSON.parse(previous.payload) as { req?: string; res?: ThreadArchiveResult };
-      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-      if (previous.status === "done" && parsed.res) return parsed.res;
-    }
-
-    const thread = this.ledger.threads.get(input.threadId);
-    if (!thread) throw new WorkspaceError("thread_not_found", 404);
-
-    if (!input.archived) {
-      if (thread.archived) {
-        this.ledger.threads.setArchived(thread.threadId, false);
-        this.ledger.timeline.add(
-          thread.threadId,
-          "note",
-          "Thread 已取消归档（后续派发将自动开启新棒会话）",
-          { unarchived: true },
-        );
-      }
-      const res: ThreadArchiveResult = {
-        id: input.id,
-        threadId: thread.threadId,
-        archived: false,
-        cleanedWorkers: [],
-        queuedWorkers: [],
-        keptWorkers: [],
-      };
-      this.ctx.storage.transactionSync(() => {
-        this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-        this.ledger.webRequests.complete(key);
-      });
-      this.logChannel("thread_unarchived", thread.threadId);
-      return res;
-    }
-
-    const workers = this.ledger.workers.listByThread(thread.threadId);
-    const activeWorkers = workers.filter(
-      (w) =>
-        (ACTIVE_WORKER_STATES as readonly string[]).includes(w.state) ||
-        w.gateStatus === "checking_local" ||
-        w.gateStatus === "pending_review" ||
-        w.gateStatus === "repairing",
-    );
-    const activeGroups = this.ledger.parallelGroups
-      .listByThread(thread.threadId)
-      .filter((g) => g.status === "awaiting_architect" || g.status === "running" || g.status === "premerging");
-    if (activeWorkers.length > 0 || activeGroups.length > 0) {
-      throw new WorkspaceError("thread_active", 409, {
-        activeWorkers: activeWorkers.map((w) => w.workerId),
-        ...(activeGroups.length > 0 ? { activeParallelGroups: activeGroups.map((g) => g.groupId) } : {}),
-      });
-    }
-
-    const toClean: Array<{ worker: WorkerRow; force: boolean }> = [];
-    const keptWorkers: string[] = [];
-    const alreadyQueued: string[] = [];
-    const unmergedWorkers: Array<{
-      workerId: string;
-      branch: string | null;
-      ahead: number | null;
-      dirty: number | null;
-      cleanupBlocked: boolean;
-    }> = [];
-
-    for (const w of workers) {
-      const repo = w.repoId ? this.ledger.repos.get(w.repoId, w.deviceId) : null;
-      if (!w.repoId || repo?.capabilityKind === "plain") {
-        if (w.worktreeStatus !== "none") this.ledger.workers.setWorktreeStatus(w.workerId, "none");
-        continue;
-      }
-      const status = w.worktreeStatus ?? "active";
-      if (status === "cleaned" || status === "none") continue;
-      if (status === "cleaning") {
-        alreadyQueued.push(w.workerId);
-        continue;
-      }
-      if (w.mode === "readonly") {
-        toClean.push({ worker: w, force: false });
-        continue;
-      }
-      if (w.sessionId === null && w.branch === null) {
-        this.ledger.workers.setWorktreeStatus(w.workerId, "none");
-        continue;
-      }
-      const latestGit = this.ledger.reports.latestForWorker(w.workerId)?.git ?? null;
-      const prUrl = this.ledger.prConsent.branchState(w.workerId).url;
-      const isPushedClean =
-        (latestGit?.pushed === true && latestGit.dirty === 0) ||
-        (prUrl !== null && (latestGit?.dirty ?? 0) === 0);
-      const isZeroChanges = latestGit !== null && latestGit.ahead === 0 && latestGit.dirty === 0;
-      if (status !== "cleanup_blocked" && (isPushedClean || isZeroChanges)) {
-        toClean.push({ worker: w, force: false });
-        continue;
-      }
-      if (policy === "auto") {
-        unmergedWorkers.push({
-          workerId: w.workerId,
-          branch: w.branch,
-          ahead: latestGit?.ahead ?? null,
-          dirty: latestGit?.dirty ?? null,
-          cleanupBlocked: status === "cleanup_blocked",
-        });
-      } else if (policy === "force") {
-        toClean.push({ worker: w, force: true });
-      } else {
-        keptWorkers.push(w.workerId);
-      }
-    }
-
-    if (unmergedWorkers.length > 0) {
-      throw new WorkspaceError("worktree_unmerged", 409, { unmergedWorkers });
-    }
-
-    const cleanedWorkers: string[] = [];
-    const queuedWorkers: string[] = [...alreadyQueued];
-    for (const item of toClean) {
-      this.ledger.workers.setWorktreeStatus(item.worker.workerId, "cleaning");
-      const cmdId = `cleanup:${thread.threadId}:${item.worker.workerId}:${input.id}`;
-      const { state } = await this.enqueue(
-        item.worker.deviceId,
-        "cleanup_worktree",
-        { workerId: item.worker.workerId, ...(item.force ? { force: true } : {}) },
-        { workerId: item.worker.workerId, notAfter: null, cmdId },
-      );
-      if (state === "queued") queuedWorkers.push(item.worker.workerId);
-      else cleanedWorkers.push(item.worker.workerId);
-    }
-
-    const cancelledFollowups: string[] = [];
-    for (const f of this.ledger.followups.listByThread(thread.threadId)) {
-      if (f.status !== "open") continue;
-      const cancelled = await this.routineService.cancel(f.followupId);
-      if (cancelled.ok) cancelledFollowups.push(f.followupId);
-    }
-    const cancelledPrWatches: string[] = [];
-    for (const w of this.prWatches.list()) {
-      if (w.threadId !== thread.threadId || w.status !== "active") continue;
-      if (this.prWatches.cancel(w.id)) cancelledPrWatches.push(w.id);
-    }
-    const expiredProposals = this.ledger.proposals.cancelOpenForThread(
-      thread.threadId,
-      "Thread 已归档",
-      "user:thread_archive",
-    );
-
-    this.ledger.questions.closeOpen(thread.threadId, "Thread 已归档");
-    this.ledger.threads.setArchived(thread.threadId, true);
-    const notes: string[] = [];
-    if (cleanedWorkers.length > 0) notes.push(`下发清理 ${cleanedWorkers.length} 个工作树`);
-    if (queuedWorkers.length > 0) notes.push(`离线排队清理 ${queuedWorkers.length} 个工作树`);
-    if (keptWorkers.length > 0) notes.push(`保留 ${keptWorkers.length} 个工作树`);
-    if (cancelledFollowups.length > 0) notes.push(`取消 ${cancelledFollowups.length} 条挂起跟进`);
-    if (cancelledPrWatches.length > 0) notes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
-    if (expiredProposals.length > 0) notes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
-    this.ledger.timeline.add(
-      thread.threadId,
-      "note",
-      `Thread 已归档${notes.length > 0 ? `（${notes.join("，")}）` : ""}`,
-      {
-        archived: true,
-        policy,
-        cleanedWorkers,
-        queuedWorkers,
-        keptWorkers,
-        cancelledFollowups,
-        cancelledPrWatches,
-        expiredProposals,
-      },
-    );
-
-    const res: ThreadArchiveResult = {
-      id: input.id,
-      threadId: thread.threadId,
-      archived: true,
-      cleanedWorkers,
-      queuedWorkers,
-      keptWorkers,
-      ...(cancelledFollowups.length > 0 ? { cancelledFollowups } : {}),
-      ...(cancelledPrWatches.length > 0 ? { cancelledPrWatches } : {}),
-      ...(expiredProposals.length > 0 ? { expiredProposals } : {}),
-    };
-    this.ctx.storage.transactionSync(() => {
-      this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-      this.ledger.webRequests.complete(key);
-    });
-    this.logChannel("thread_archived", `${thread.threadId} policy=${policy}`);
-    this.notifyWorkspaces();
-    return res;
-  }
-
-  private async stopWorkerCore(worker: WorkerRow, cmdId: string): Promise<WorkerStopOutcome> {
-    if (worker.state === "idle" || worker.state === "broken") return "already_stopped";
-    if (worker.state === "lost") return "unreachable";
-    const outcome = await this.dispatcher.interruptWorker({
-      workerId: worker.workerId,
-      provenance: "web_direct",
-      cmdId,
-    });
-    if (outcome.kind === "refused") return "already_stopped";
-    if (outcome.withdrawn) return "withdrawn";
-    return outcome.machineOffline ? "interrupt_queued_offline" : "interrupt_sent";
+    return this.lifecycleSvc.archiveThread(input);
   }
 
   async stopWorkerByOwner(input: WorkerStopInput): Promise<WorkerStopResult> {
-    const key = `wstop:${input.id}`;
-    const reqSig = JSON.stringify({ workerId: input.workerId });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous) {
-      const parsed = JSON.parse(previous.payload) as { req?: string; res?: WorkerStopResult };
-      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-      if (previous.status === "done" && parsed.res) return parsed.res;
-    }
-    const worker = this.ledger.workers.get(input.workerId);
-    if (!worker) throw new WorkspaceError("worker_not_found", 404);
-    const outcome = await this.stopWorkerCore(worker, key);
-    const res: WorkerStopResult = {
-      ok: true,
-      id: input.id,
-      workerId: worker.workerId,
-      threadId: worker.threadId,
-      outcome,
-    };
-    this.ctx.storage.transactionSync(() => {
-      this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-      this.ledger.webRequests.complete(key);
-    });
-    this.logChannel("web_worker_stopped", `${worker.workerId}:${outcome}`);
-    this.notifyWorkspaces();
-    return res;
+    return this.lifecycleSvc.stopWorkerByOwner(input);
   }
 
   async stopThreadByOwner(input: ThreadStopInput): Promise<ThreadStopResult> {
-    const key = `tstop:${input.id}`;
-    const reqSig = JSON.stringify({
-      threadId: input.threadId,
-      stopWorkers: Boolean(input.stopWorkers),
-      cancelFollowups: Boolean(input.cancelFollowups),
-      cancelPrWatches: Boolean(input.cancelPrWatches),
-      expireProposals: Boolean(input.expireProposals),
-      pauseRoutines: Boolean(input.pauseRoutines),
-      ...(input.cancelOrchestration !== undefined ? { cancelOrchestration: Boolean(input.cancelOrchestration) } : {}),
-    });
-    const previous = this.ledger.webRequests.get(key);
-    if (previous) {
-      const parsed = JSON.parse(previous.payload) as { req?: string; res?: ThreadStopResult };
-      if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-      if (previous.status === "done" && parsed.res) return parsed.res;
-    }
-    const thread = this.ledger.threads.get(input.threadId);
-    if (!thread) throw new WorkspaceError("thread_not_found", 404);
-
-    const workers: Array<{ workerId: string; outcome: WorkerStopOutcome }> = [];
-    if (input.stopWorkers) {
-      for (const w of this.ledger.workers.listByThread(thread.threadId)) {
-        if (!(ACTIVE_WORKER_STATES as readonly string[]).includes(w.state)) continue;
-        const outcome = await this.stopWorkerCore(w, `${key}:${w.workerId}`);
-        workers.push({ workerId: w.workerId, outcome });
-      }
-    }
-
-    const cancelledFollowups: string[] = [];
-    if (input.cancelFollowups) {
-      for (const f of this.ledger.followups.listByThread(thread.threadId)) {
-        if (f.status !== "open") continue;
-        const cancelled = await this.routineService.cancel(f.followupId);
-        if (cancelled.ok) cancelledFollowups.push(f.followupId);
-      }
-    }
-
-    const cancelledPrWatches: string[] = [];
-    if (input.cancelPrWatches) {
-      for (const w of this.prWatches.list()) {
-        if (w.threadId !== thread.threadId || w.status !== "active") continue;
-        if (this.prWatches.cancel(w.id)) cancelledPrWatches.push(w.id);
-      }
-    }
-
-    const expiredProposals = input.expireProposals
-      ? this.ledger.proposals.cancelOpenForThread(thread.threadId, "已手动取消挂起探针确认", "user:thread_stop")
-      : [];
-
-    const pausedRoutines: string[] = [];
-    if (input.pauseRoutines) {
-      for (const r of this.ledger.routines.list()) {
-        if (r.threadId !== thread.threadId || r.status !== "active") continue;
-        const paused = await this.routineService.pause(r.routineId, true);
-        if (paused.ok) pausedRoutines.push(r.routineId);
-      }
-    }
-
-    const cancelledGates: string[] = [];
-    const cancelledParallelGroups: string[] = [];
-    const cancelledCommittees: string[] = [];
-    if (input.cancelOrchestration) {
-      for (const w of this.ledger.workers.listByThread(thread.threadId)) {
-        if (isWarmGateActive(w.gateStatus) || w.gateStatus === "escalated") {
-          this.ledger.workers.setGateState(w.workerId, { gateStatus: "none" });
-          this.ledger.questions.close(`gate:${w.workerId}`, "owner_cancelled");
-          cancelledGates.push(w.workerId);
-        }
-      }
-      this.ledger.qualityGates.cancelForThread(thread.threadId);
-      for (const gid of this.ledger.parallelGroups.cancelActiveForThread(thread.threadId)) {
-        this.ledger.questions.close(`race:${gid}`, "owner_cancelled");
-        cancelledParallelGroups.push(gid);
-      }
-      for (const cid of this.ledger.committees.cancelActiveForThread(thread.threadId)) {
-        cancelledCommittees.push(cid);
-      }
-      this.ledger.recomputeThreadState(thread.threadId);
-    }
-
-    const planNotes: string[] = [];
-    if (cancelledGates.length > 0) planNotes.push(`强制结束 ${cancelledGates.length} 项质量门禁`);
-    if (cancelledParallelGroups.length > 0) planNotes.push(`强制结束 ${cancelledParallelGroups.length} 个并行编排组`);
-    if (cancelledCommittees.length > 0) planNotes.push(`结束 ${cancelledCommittees.length} 项会诊`);
-    if (cancelledFollowups.length > 0) planNotes.push(`取消 ${cancelledFollowups.length} 条待触发跟进`);
-    if (cancelledPrWatches.length > 0) planNotes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
-    if (expiredProposals.length > 0) planNotes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
-    if (pausedRoutines.length > 0) planNotes.push(`暂停 ${pausedRoutines.length} 项关联例行任务`);
-    if (planNotes.length > 0) {
-      this.ledger.timeline.add(thread.threadId, "note", `已手动收口事项计划：${planNotes.join("，")}`, {
-        cancelledFollowups,
-        cancelledPrWatches,
-        expiredProposals,
-        pausedRoutines,
-      });
-    }
-
-    const res: ThreadStopResult = {
-      ok: true,
-      id: input.id,
-      threadId: thread.threadId,
-      workers,
-      cancelledFollowups,
-      cancelledPrWatches,
-      expiredProposals,
-      pausedRoutines,
-      ...(input.cancelOrchestration ? { cancelledGates, cancelledParallelGroups, cancelledCommittees } : {}),
-    };
-    this.ctx.storage.transactionSync(() => {
-      this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-      this.ledger.webRequests.complete(key);
-    });
-    this.logChannel(
-      "web_thread_stopped",
-      `${thread.threadId} workers=${workers.length} followups=${cancelledFollowups.length} watches=${cancelledPrWatches.length} routines=${pausedRoutines.length}`,
-    );
-    this.notifyWorkspaces();
-    return res;
+    return this.lifecycleSvc.stopThreadByOwner(input);
   }
 
   /** A boot-time replay of workspace message requests the crash interrupted mid-way (the
@@ -4913,129 +3697,11 @@ export class Steward extends Agent<Env> {
   }
 
   private async handleInboundWebhook(source: InboundWebhookSource, request: Request): Promise<Response> {
-    let rawBody = "";
-    try {
-      rawBody = await request.text();
-    } catch {
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    if (rawBody.length > 256 * 1024) {
-      return Response.json({ error: "too_large" }, { status: 413 });
-    }
-    const cfg = this.ledger.inboundSources.get(source);
-    const secret = cfg?.secretEnc ?? "";
-    if (!secret) {
-      return Response.json({ error: "source_not_configured" }, { status: 401 });
-    }
-    const verified =
-      source === "github"
-        ? await verifyGitHubSignature256(secret, rawBody, request.headers.get("x-hub-signature-256"))
-        : verifyGitLabToken(secret, request.headers.get("x-gitlab-token"));
-    if (!verified) {
-      this.logChannel("inbound_webhook_rejected", source);
-      return Response.json({ error: "invalid_signature" }, { status: 401 });
-    }
-
-    let payload: Record<string, unknown>;
-    try {
-      const parsed = JSON.parse(rawBody) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return Response.json({ error: "invalid_json" }, { status: 400 });
-      }
-      payload = parsed as Record<string, unknown>;
-    } catch {
-      return Response.json({ error: "invalid_json" }, { status: 400 });
-    }
-
-    const normalized =
-      source === "github"
-        ? normalizeGitHubWebhook(
-            request.headers.get("x-github-event"),
-            request.headers.get("x-github-delivery"),
-            payload,
-          )
-        : normalizeGitLabWebhook(request.headers.get("x-gitlab-event"), payload);
-
-    if (!normalized.actionable) {
-      return Response.json({ ok: true, status: "ignored", eventKey: normalized.eventKey });
-    }
-
-    const nowMs = Date.now();
-    if (cfg && cfg.pausedUntil !== null) {
-      if (cfg.pausedUntil > nowMs) {
-        const saved = this.ledger.skippedEvents.record({
-          source,
-          eventKey: normalized.eventKey,
-          summary: normalized.summary,
-          payloadJson: JSON.stringify(normalized.payloadSummary),
-        });
-        return Response.json(
-          { ok: true, status: "paused_recorded", id: saved.id, duplicate: saved.duplicate, eventKey: normalized.eventKey },
-          { status: 202 },
-        );
-      }
-      this.ledger.inboundSources.setPausedUntil(source, null);
-    }
-
-    const wakeText = `⟦event webhook⟧\n来源：${escapeMarkers(source)}\n仓库：${escapeMarkers(normalized.repoFullName)}\n事件：${escapeMarkers(normalized.eventType)}\n摘要：${escapeMarkers(normalized.summary)}${normalized.url ? `\n链接：${escapeMarkers(normalized.url)}` : ""}`;
-    this.ledger.wakes.queue("event", `webhook:${normalized.eventKey}`, wakeText, {
-      operationId: `webhook:${normalized.eventKey}`,
-      priority: "normal",
-      autoHops: 1,
-    });
-    this.ledger.timeline.add(null, "note", `收到已验签外部事件：${normalized.summary}`, {
-      source,
-      eventKey: normalized.eventKey,
-      eventType: normalized.eventType,
-    });
-    void this.drainWakes();
-    return Response.json({ ok: true, status: "queued", eventKey: normalized.eventKey }, { status: 202 });
+    return this.ownerApiSvc.handleInboundWebhook(source, request);
   }
 
   private async handleApiInboundSources(request: Request): Promise<Response> {
-    if (request.method === "GET") {
-      return Response.json({
-        sources: this.ledger.inboundSources.list(),
-        skippedPending: this.ledger.skippedEvents.listPending(undefined, 50).map(({ id, source, eventKey, summary, receivedAt }) => ({
-          id,
-          source,
-          eventKey,
-          summary,
-          receivedAt,
-        })),
-      });
-    }
-    let body: Record<string, unknown>;
-    try {
-      body = await readJsonObject(request, 16 * 1024);
-    } catch {
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    const action = typeof body.action === "string" ? body.action : "";
-    const source = body.source === "github" || body.source === "gitlab" ? body.source : undefined;
-    if (action === "configure") {
-      if (!source || typeof body.secret !== "string" || body.secret.trim().length < 8) {
-        return Response.json({ error: "invalid_source_or_secret" }, { status: 400 });
-      }
-      const pausedUntil = typeof body.pausedUntil === "number" ? body.pausedUntil : undefined;
-      this.configureInboundSource(source, body.secret, pausedUntil);
-      return Response.json({ ok: true, source });
-    }
-    if (action === "pause") {
-      if (!source) return Response.json({ error: "invalid_source" }, { status: 400 });
-      const pausedUntil = body.pausedUntil === null ? null : typeof body.pausedUntil === "number" ? body.pausedUntil : NaN;
-      if (pausedUntil !== null && (!Number.isFinite(pausedUntil) || pausedUntil <= Date.now())) {
-        return Response.json({ error: "invalid_paused_until" }, { status: 400 });
-      }
-      const ok = this.pauseInboundSource(source, pausedUntil);
-      return Response.json({ ok, source, pausedUntil }, { status: ok ? 200 : 404 });
-    }
-    if (action === "replay") {
-      const limit = typeof body.limit === "number" ? body.limit : 50;
-      const res = await this.replaySkippedEvents({ ...(source ? { source } : {}), limit });
-      return Response.json({ ok: true, ...res });
-    }
-    return Response.json({ error: "unknown_action" }, { status: 400 });
+    return this.ownerApiSvc.handleApiInboundSources(request);
   }
 
   // ---- Stage 4 PR Watch Stuck Action & Zero-Checkout Blind Review --------------------------------
@@ -5048,151 +3714,9 @@ export class Steward extends Agent<Env> {
     watchId: string,
     opts?: { dispatchReadonlyWorker?: boolean; provenanceMsgId?: string },
   ): Promise<PrepareBlindReviewOutcome & { dispatchedWorkerId?: string }> {
-    const watch = this.prWatches.get(watchId);
-    if (!watch) {
-      return { ok: false, code: "git_failed", message: `未找到 PR 跟进记录 ${watchId}` };
-    }
-    const target = parsePrUrl(watch.url);
-    const latestWorker = this.ledger.workers.latestOnThread(watch.threadId);
-    const threadRepos = this.sql<{ repoId: string; deviceId: string }>`
-      SELECT tr.repoId, r.deviceId
-      FROM sh_thread_repo tr
-      JOIN sh_repo r ON r.repoId = tr.repoId
-      WHERE tr.threadId = ${watch.threadId}
-      LIMIT 1
-    `;
-    const deviceId = latestWorker?.deviceId ?? threadRepos[0]?.deviceId ?? null;
-    const repoId = latestWorker?.repoId ?? threadRepos[0]?.repoId ?? null;
-    if (!deviceId || !repoId) {
-      return { ok: false, code: "git_failed", message: "该 Thread 未关联本地机器仓库，无法执行零检出盲审。" };
-    }
-    const machine = this.ledger.machines.get(deviceId);
-    const availableAgents = machine?.agents ?? [];
-    const fb = this.prWatches.getFeedback(watchId);
-
-    const prepared = await prepareZeroCheckoutBlindReview({
-      sql: this.sql.bind(this),
-      watchId,
-      prUrl: watch.url,
-      ...(target ? { prNumber: target.number } : {}),
-      ...(watch.head ? { headSha: watch.head } : {}),
-      ...(fb?.baseRef ? { baseRef: fb.baseRef } : {}),
-      deviceId,
-      repoId,
-      authorAgent: latestWorker?.agent ?? null,
-      availableAgents,
-      readGitPrDiff: (dev, args) => this.connectorProto.readGitPrDiff(dev, args),
-    });
-    if (!prepared.ok) return prepared;
-
-    if (opts?.dispatchReadonlyWorker && opts.provenanceMsgId) {
-      const cmdId = `blindreview:${watchId}:${prepared.diff.headSha.slice(0, 12)}`;
-      const existingWorker = this.ledger.workers.byCommand(cmdId);
-      if (existingWorker) {
-        return { ...prepared, dispatchedWorkerId: existingWorker.workerId };
-      }
-      const spawnedWorkerId = `w_${ulid()}`;
-      this.ledger.workers.register({
-        workerId: spawnedWorkerId,
-        threadId: watch.threadId,
-        deviceId,
-        repoId,
-        agent: prepared.reviewer.agent,
-        mode: "readonly",
-        hasWorktree: false,
-        workerRelation: "sibling",
-        proposalDepth: 1,
-        parentWorker: latestWorker?.workerId,
-      });
-      this.ledger.workers.setCmdId(spawnedWorkerId, cmdId);
-      await this.enqueue(
-        deviceId,
-        "start_worker",
-        {
-          workerId: spawnedWorkerId,
-          threadId: watch.threadId,
-          repoId,
-          mode: "readonly",
-          prompt: prepared.prompt,
-          ...(prepared.reviewer.agent !== "pi" ? { agent: prepared.reviewer.agent } : {}),
-        },
-        {
-          workerId: spawnedWorkerId,
-          cmdId,
-        },
-      );
-      this.ledger.timeline.add(
-        watch.threadId,
-        "dispatch",
-        `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`}）`,
-        {
-          workerId: spawnedWorkerId,
-          cmdId,
-          watchId,
-          head: prepared.diff.headSha,
-          provenance: `user:${opts.provenanceMsgId}`,
-          blindReview: true,
-        },
-      );
-      this.sql`
-        UPDATE sh_pr_blind_review SET status = 'dispatched', updatedAt = ${Date.now()}
-        WHERE watchId = ${watchId} AND head = ${prepared.diff.headSha}
-      `;
-      this.sql`UPDATE sh_pr_watch SET blindReviewStatus = 'dispatched' WHERE id = ${watchId}`;
-      return { ...prepared, dispatchedWorkerId: spawnedWorkerId };
-    }
-    return prepared;
+    return this.prIntelSvc.runBlindPrReviewForWatch(watchId, opts);
   }
 
-  private async handlePrWatchStuckAction(msgId: string, action: string, cardMsgId: string): Promise<void> {
-    const match = /^prstuck:([A-Za-z0-9_-]+):(probe|wait|cancel)$/.exec(action);
-    const inbound = this.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
-    if (!match || inbound.length !== 1) return;
-    const watchId = match[1]!;
-    const choice = match[2] as "probe" | "wait" | "cancel";
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    if (!row || !row.id.startsWith(`prstuck:${watchId}:`)) return;
-    const watch = this.prWatches.get(watchId);
-    const threadId = watch?.threadId ?? row.threadId ?? null;
-
-    if (choice === "cancel") {
-      const ok = this.prWatches.cancel(watchId);
-      this.ledger.ownerInputs.record("local", msgId, "取消停滞的 PR 跟进", threadId);
-      await this.dispatcher.replyToCard(
-        cardMsgId,
-        ok ? `已取消 PR 跟进（${watchId}）；远端 PR 未做任何修改。` : `PR 跟进（${watchId}）已结束或不存在。`,
-        threadId,
-      );
-      return;
-    }
-    if (choice === "wait") {
-      this.ledger.ownerInputs.record("local", msgId, "继续等待 PR 状态变化", threadId);
-      await this.dispatcher.replyToCard(
-        cardMsgId,
-        `好的，继续保持只读跟进（同一提交不会重复发送停滞提醒）。`,
-        threadId,
-      );
-      return;
-    }
-    // `choice === "probe"`: explicit owner consent -> run zero-checkout blind review / readonly probe
-    this.ledger.ownerInputs.record("local", msgId, "派发零检出只读探针诊断 PR", threadId);
-    const res = await this.runBlindPrReviewForWatch(watchId, {
-      dispatchReadonlyWorker: true,
-      provenanceMsgId: msgId,
-    });
-    if (!res.ok) {
-      await this.dispatcher.replyToCard(cardMsgId, `未能启动零检出探针诊断：${res.message}`, threadId);
-      return;
-    }
-    const engineNote = res.reviewer.crossEngine ? `跨引擎 ${res.reviewer.agent}` : `净空会话 ${res.reviewer.agent}`;
-    await this.dispatcher.replyToCard(
-      cardMsgId,
-      res.dispatchedWorkerId
-        ? `已派发零检出只读探针（${engineNote}，worker ${res.dispatchedWorkerId}），完成后向你汇报；未改动本地工作树或远端 PR。`
-        : `已完成零检出 PR Diff 提取（${engineNote}，共 ${res.diff.filesChanged} 个文件），盲审提示词已就绪。`,
-      threadId,
-    );
-  }
 
   // ---- Stage 5 Multi-Channel Signed Outbound Webhooks --------------------------------------------
 
@@ -5200,98 +3724,23 @@ export class Steward extends Agent<Env> {
   get outboundWebhooks(): OutboundWebhookStore {
     return (this.outboundWebhooks_ ??= new OutboundWebhookStore(this.sql.bind(this)));
   }
-  private recordedWebhookDeliveriesForTest: Array<{ url: string; headers: Record<string, string>; body: string }> | null = null;
   async setOutboundWebhookCaptureForTest(enabled: boolean): Promise<void> {
-    this.recordedWebhookDeliveriesForTest = enabled ? [] : null;
+    this.notificationsSvc.setOutboundWebhookCaptureForTest(enabled);
   }
   async recordedOutboundWebhooksForTest(): Promise<Array<{ url: string; headers: Record<string, string>; body: string }>> {
-    return this.recordedWebhookDeliveriesForTest ? [...this.recordedWebhookDeliveriesForTest] : [];
+    return this.notificationsSvc.recordedOutboundWebhooksForTest();
   }
 
   private async handleApiOutboundWebhooks(request: Request): Promise<Response> {
-    if (request.method === "GET") {
-      return Response.json({ webhooks: this.outboundWebhooks.list() });
-    }
-    let body: Record<string, unknown>;
-    try {
-      body = await readJsonObject(request, 16 * 1024);
-    } catch {
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    const action = typeof body.action === "string" ? body.action : "upsert";
-    if (action === "delete" || action === "remove") {
-      const id = typeof body.id === "string" ? body.id : "";
-      const removed = this.outboundWebhooks.remove(id);
-      return Response.json({ ok: removed, id }, { status: removed ? 200 : 404 });
-    }
-    const id = typeof body.id === "string" ? body.id : "";
-    const kind = typeof body.kind === "string" ? (body.kind as OutboundWebhookKind) : ("" as OutboundWebhookKind);
-    const url = typeof body.url === "string" ? body.url : "";
-    const secret = body.secret === null ? null : typeof body.secret === "string" ? body.secret : undefined;
-    const events = Array.isArray(body.events) ? body.events.filter((e): e is string => typeof e === "string") : undefined;
-    const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
-    const [primaryKey] = await this.serverKeys();
-    const upserted = await this.outboundWebhooks.upsertSealed(
-      {
-        id,
-        kind,
-        url,
-        ...(secret !== undefined ? { secret } : {}),
-        ...(events !== undefined ? { events } : {}),
-        ...(enabled !== undefined ? { enabled } : {}),
-      },
-      primaryKey!,
-    );
-    if (!upserted.ok) {
-      return Response.json({ error: upserted.reason }, { status: 400 });
-    }
-    this.logChannel("outbound_webhook_upserted", `${id} (${kind})`);
-    return Response.json({ ok: true, webhook: upserted.view });
+    return this.ownerApiSvc.handleApiOutboundWebhooks(request);
   }
 
   private async handleApiProfiles(request: Request): Promise<Response> {
-    if (request.method === "GET") {
-      return Response.json({ profiles: this.ledger.profiles.list() });
-    }
-    let body: Record<string, unknown>;
-    try {
-      body = await readJsonObject(request, 32 * 1024);
-    } catch {
-      return Response.json({ error: "bad_request" }, { status: 400 });
-    }
-    const action = typeof body.action === "string" ? body.action : "upsert";
-    if (action === "seed_defaults") {
-      const profiles = this.ledger.profiles.seedDefaultsFromMachines();
-      return Response.json({ ok: true, profiles });
-    }
-    if (action === "delete" || action === "remove") {
-      const profileId = typeof body.profileId === "string" ? body.profileId : "";
-      const removed = this.ledger.profiles.remove(profileId);
-      return Response.json({ ok: removed, profileId }, { status: removed ? 200 : 404 });
-    }
-    const candidate = typeof body.profile === "object" && body.profile !== null ? body.profile : body;
-    const parsed = AgentProfileSchema.safeParse(candidate);
-    if (!parsed.success) {
-      return Response.json({ error: "invalid_profile", issues: parsed.error.issues.map((i) => i.message) }, { status: 400 });
-    }
-    const saved = this.ledger.profiles.upsert(parsed.data);
-    return Response.json({ ok: true, profile: saved });
+    return this.ownerApiSvc.handleApiProfiles(request);
   }
 
   private handleApiArtifacts(url: URL): Response {
-    const artifactId = url.searchParams.get("artifactId")?.trim();
-    if (artifactId) {
-      const art = this.ledger.artifacts.get(artifactId);
-      if (!art) return Response.json({ error: "not_found" }, { status: 404 });
-      return Response.json({ artifact: art });
-    }
-    const threadId = url.searchParams.get("threadId")?.trim();
-    if (!threadId) {
-      return Response.json({ error: "missing_thread_or_artifact_id" }, { status: 400 });
-    }
-    const rawKind = url.searchParams.get("kind")?.trim();
-    const kind = rawKind && (ARTIFACT_KINDS as readonly string[]).includes(rawKind) ? (rawKind as ArtifactKind) : undefined;
-    return Response.json({ artifacts: this.ledger.artifacts.listByThread(threadId, kind) });
+    return this.ownerApiSvc.handleApiArtifacts(url);
   }
 
   /**
@@ -5325,40 +3774,7 @@ export class Steward extends Agent<Env> {
    *  pending for the next pass or the next reply — never dropped, never a burst. Durable
    *  and idempotent: stable outbound ids, marked only in this delivery class. */
   private async deliverNotesChanges(): Promise<void> {
-    const owner = this.ownerOpenIdSync();
-    if (owner === null) return; // nobody to tell yet: rows stay pending for the first reply
-    const batch = this.ledger.notes.pendingMaintenance();
-    if (batch.length === 0) return;
-    // Finding 8: a suggestion whose note sank since the pass (an eviction at commit time,
-    // an owner archive on another card) gets no card — the ask settles as gone instead of
-    // asking the owner to keep something that no longer exists.
-    const actionable: typeof batch = [];
-    for (const item of batch) {
-      if (item.op !== "suggest_demote" || item.noteId === null) continue;
-      const note = this.ledger.notes.get(item.noteId);
-      if (note && note.status === "active" && note.layer === "resident") actionable.push(item);
-      else this.ledger.notes.abandonAsk(item.id, item.noteId);
-    }
-    const bookkeeping = batch.filter((p) => p.op !== "suggest_demote");
-    if (bookkeeping.length > 0) {
-      await this.enqueueOutbound({
-        id: `notechg:${bookkeeping[bookkeeping.length - 1]!.id}`,
-        kind: "text",
-        to: owner,
-        urgency: "quiet",
-        text: renderChangeReports(bookkeeping.map((p) => ({ op: p.op, noteId: p.noteId ?? "", text: p.text, reason: p.reason }))),
-      });
-    }
-    for (const item of actionable) {
-      await this.enqueueOutbound({
-        id: `noteask:${item.noteId}:${item.id}`,
-        kind: "card",
-        to: owner,
-        card: noteDecisionCard({ noteId: item.noteId!, text: item.text }),
-        urgency: "push",
-      });
-    }
-    this.ledger.notes.markPendingMaintenanceReported(batch[batch.length - 1]!.id);
+    return this.notificationsSvc.deliverNotesChanges();
   }
 
   // Card button callbacks (issue #5): the Thread is resolved from the card's providerMsgId —
@@ -5368,445 +3784,7 @@ export class Steward extends Agent<Env> {
   /** A button callback (ADR-0003: POST /api/actions), already deduped; the Thread comes from
    *  the card's providerMsgId — in the local channel, the outbound row / merged-group id. */
   private async dispatchCardAction(input: { msgId: string; action: string; cardMsgId: string }): Promise<void> {
-    const action = input.action;
-    if (action.startsWith('prwatch:')) {
-      await this.handlePrWatchApprovalAction(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action.startsWith('prstuck:')) {
-      await this.handlePrWatchStuckAction(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action.startsWith("proposal:")) {
-      await this.handleProposalApprovalAction(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action.startsWith("ask:") || action.startsWith("asknew:")) {
-      await this.handleAskCardAction(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action === "note_archive" || action === "note_keep") {
-      await this.handleNoteDecisionCard(action, input.cardMsgId);
-      return;
-    }
-    if (action === "note_confirm" || action === "note_remove") {
-      await this.handleNoteConfirmCard(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action === "skill_offer_accept" || action === "skill_offer_decline") {
-      await this.handleSkillOfferCard(input.msgId, action, input.cardMsgId);
-      return;
-    }
-    if (action === "pr_approve" || action === "pr_decline") {
-      await this.handlePrConsentCard(action, input.cardMsgId);
-      return;
-    }
-    await this.dispatcher.handleCardAction({ operatorId: OWNER_ID, action, cardMsgId: input.cardMsgId });
-  }
-
-  /**
-   * A resident-note suggestion card's button (issue #19, spec §10.2): the outbound row id
-   * is `noteask:<noteId>:<logId>` — resolved via providerMsgId, never button data (the
-   * §3.1 rule). The tap is the owner's own decision; the module keeps its invariants
-   * (archive is refused on a pinned note; the state settles the ask either way).
-   */
-  private async handleNoteDecisionCard(action: string, cardMsgId: string): Promise<void> {
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    const ask = row !== null && row.id.startsWith("noteask:") ? /^noteask:(n_[^:]+):(\d+)$/.exec(row.id) : null;
-    let reply: string;
-    if (!ask) {
-      reply = "这张记忆卡片已失效（没有待决定的建议）。";
-    } else {
-      const [, noteId, logIdRaw] = ask;
-      if (action === "note_archive") {
-        const note = this.ledger.notes.get(noteId!);
-        if (!note || note.status !== "active" || note.layer !== "resident") {
-          reply = "这条建议已处理过（或记忆已不在常驻层）。";
-        } else if (note.pinned) {
-          reply = "这条记忆已置顶，不会自动腾挪；先取消置顶才能归档。";
-        } else {
-          this.ledger.notes.demote(noteId!, Number(logIdRaw), "note_archive");
-          reply = "已归档；需要时可随时搜索找回。";
-        }
-      } else {
-        // note_keep: the 90-day clock restarts (a renewal, not a pin — the pin exemption is
-        // the owner's explicit call); a later maintenance pass may re-ask after another 90d.
-        // A note sunk since the card went out cannot be kept — say so instead of promising
-        // a renewal that will never fire (PR #53 review finding 8); the ask settles either way.
-        const kept = this.ledger.notes.renew(noteId!, Number(logIdRaw));
-        reply = kept.ok
-          ? "好的，保留这条记忆；90 天未再提及会再问你一次。"
-          : "这条记忆已经不在常驻层了（可能已被归档或腾挪），无需保留。";
-      }
-    }
-    // The tap's ack is a direct response to the owner's action (issue #11): push.
-    await this.enqueueOutbound({ kind: "text", to: OWNER_ID, text: reply, urgency: "push" });
-  }
-
-  private async handleNoteConfirmCard(
-    msgId: string,
-    action: "note_confirm" | "note_remove",
-    cardMsgId: string,
-  ): Promise<void> {
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    const match = row !== null && row.id.startsWith("noteconfirm:") ? /^noteconfirm:(n_[^:]+)$/.exec(row.id) : null;
-    const threadId = row?.threadId ?? null;
-    if (threadId) this.ledger.threads.markRead(threadId);
-    if (!match) {
-      await this.enqueueOutbound({ kind: "text", to: OWNER_ID, text: "这张记忆确认卡片已失效。", threadId, urgency: "push" });
-      return;
-    }
-    const noteId = match[1]!;
-    let reply: string;
-    if (action === "note_confirm") {
-      const evidence = this.ownerMessageRef(msgId) ?? `user:${msgId}`;
-      const res = this.ledger.notes.confirm(noteId, evidence, { reported: true });
-      this.ledger.ownerInputs.record("local", msgId, "确认项目记忆有效", threadId);
-      if (res.ok) {
-        reply = "✅ 已确认这条项目记忆，后续新任务派发与总管代答都会按已验证约定采用。";
-      } else if (res.reason === "already") {
-        reply = "这条项目记忆此前已经确认过了。";
-      } else if (res.reason === "superseded") {
-        reply = "这条项目记忆已被更新的记录取代，无需再确认旧版本。";
-      } else {
-        reply = "这条项目记忆已被移除，无需再确认。";
-      }
-    } else {
-      const res = this.ledger.notes.remove(noteId, { reported: true });
-      this.ledger.ownerInputs.record("local", msgId, "删除待确认项目观察", threadId);
-      reply = res.ok ? "🗑️ 已移除这条项目观察，后续不会再注入。" : "这条项目观察此前已移除。";
-    }
-    await this.enqueueOutbound({ kind: "text", to: OWNER_ID, text: reply, threadId, urgency: "push" });
-  }
-
-  private async handleSkillOfferCard(
-    msgId: string,
-    action: "skill_offer_accept" | "skill_offer_decline",
-    cardMsgId: string,
-  ): Promise<void> {
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    const offerId = row !== null && row.id.startsWith("skilloffer:") ? row.id.slice("skilloffer:".length) : "";
-    const offer = offerId ? this.ledger.skillOffers.get(offerId) : null;
-    const threadId = offer?.threadId ?? row?.threadId ?? null;
-    if (threadId) this.ledger.threads.markRead(threadId);
-    if (!offer) {
-      await this.enqueueOutbound({ kind: "text", to: OWNER_ID, text: "这张技能提议卡片已失效。", threadId, urgency: "push" });
-      return;
-    }
-    const fallbackPath = `.agents/skills/${offer.slug}/SKILL.md`;
-    if (action === "skill_offer_decline") {
-      if (offer.status === "saved") {
-        await this.enqueueOutbound({
-          kind: "text",
-          to: OWNER_ID,
-          threadId,
-          urgency: "push",
-          text: `该技能此前已写入 \`${offer.savedPath ?? fallbackPath}\`；如需移除可在「记忆与调度 → 仓库技能」中删除。`,
-        });
-        return;
-      }
-      this.ledger.skillOffers.dismiss(offer.id);
-      this.ledger.ownerInputs.record("local", msgId, `忽略技能提议 ${offer.slug}`, threadId);
-      this.ledger.timeline.add(offer.threadId, "note", `用户忽略技能提议：${offer.slug}`, {
-        offerId: offer.id,
-        slug: offer.slug,
-      });
-      await this.enqueueOutbound({
-        kind: "text",
-        to: OWNER_ID,
-        threadId,
-        urgency: "push",
-        text: "好的，已忽略这次技能提议，未改动仓库文件。",
-      });
-      return;
-    }
-
-    if (offer.status === "saved") {
-      await this.enqueueOutbound({
-        kind: "text",
-        to: OWNER_ID,
-        threadId,
-        urgency: "push",
-        text: `该技能此前已写入 \`${offer.savedPath ?? fallbackPath}\`，不会重复写入。`,
-      });
-      return;
-    }
-    const claimed = this.ledger.skillOffers.beginSave(offer.id);
-    if (!claimed) {
-      await this.enqueueOutbound({
-        kind: "text",
-        to: OWNER_ID,
-        threadId,
-        urgency: "push",
-        text: offer.status === "saving" ? "正在写入仓库技能，请稍候。" : "这张技能提议已处理过。",
-      });
-      return;
-    }
-    const isUpdate = offer.offerKind === "update";
-    this.ledger.ownerInputs.record("local", msgId, `${isUpdate ? "更新" : "写入"}仓库技能 ${offer.slug}`, threadId);
-    try {
-      const writeRes = await this.connectorProto.repoSkillOp(
-        offer.deviceId,
-        {
-          action: "write",
-          scope: { kind: "repo", repoId: offer.repoId },
-          target: offer.target,
-          slug: offer.slug,
-          markdown: offer.markdown,
-          overwrite: isUpdate,
-        },
-        AbortSignal.timeout(8_000),
-      );
-      if (writeRes.action !== "write") throw new WorkspaceError("io_failed", 502);
-      this.ledger.skillOffers.markSaved(offer.id, writeRes.summary.relativePath, writeRes.summary.sha256);
-      this.ledger.timeline.add(
-        offer.threadId,
-        "note",
-        `用户确认${isUpdate ? "更新" : "写入"}仓库技能：${writeRes.summary.relativePath}`,
-        { offerId: offer.id, offerKind: offer.offerKind, slug: offer.slug, path: writeRes.summary.relativePath },
-      );
-      await this.enqueueOutbound({
-        kind: "text",
-        to: OWNER_ID,
-        threadId,
-        urgency: "push",
-        text: `✅ 已${isUpdate ? "更新" : "写入"}仓库技能 \`${writeRes.summary.relativePath}\`（后续新任务派发将自动纳入索引；可在「记忆与调度 → 仓库技能」中查看或编辑）。`,
-      });
-    } catch (err) {
-      const code = err instanceof WorkspaceError ? err.code : "io_failed";
-      this.ledger.skillOffers.markFailed(offer.id, code);
-      if (code === "already_exists") {
-        await this.enqueueOutbound({
-          kind: "text",
-          to: OWNER_ID,
-          threadId,
-          urgency: "push",
-          text: `⚠️ 目标仓库已存在同名技能 \`${fallbackPath}\`，核心未做静默覆盖。可点击卡片上的「预览与编辑」修改标识名或手动确认覆盖。`,
-        });
-        return;
-      }
-      const hint =
-        code === "machine_offline"
-          ? "目标机器当前离线；等机器上线后回到这张卡片再点一次「写入仓库技能」即可重试。"
-          : `错误码：${code}；稍后可回到这张卡片重试，或打开「预览与编辑」手动保存。`;
-      await this.enqueueOutbound({
-        kind: "text",
-        to: OWNER_ID,
-        threadId,
-        urgency: "push",
-        text: `⚠️ 仓库技能写入未完成（${hint}）`,
-      });
-    }
-  }
-
-  /**
-   * The consent gate's chat half (issue #21, spike-conclusions §2): the done card's
-   * [同意] / [先不要]. The tap resolves through the card's providerMsgId → outbound row id
-   * `notify:report:<workerId>:<seq>` — identity never rides in the button (§3.1).
-   *
-   * - [同意] sends the `pr_worker` command (push + `gh pr create` on the machine); the
-   *   result lands back asynchronously as a pr_created / pr_failed card. A re-tap after a
-   *   failure is a retry: a fresh command id, the failure marker cleared.
-   * - [先不要] records the decision and does nothing else — the commits stay on the machine.
-   */
-  private async handlePrConsentCard(action: string, cardMsgId: string): Promise<void> {
-    const row = this.ledger.outbound.rowForProviderMsg(cardMsgId);
-    const parsed = row !== null && row.id.startsWith("notify:report:") ? /^notify:report:([^:]+):(\d+)$/.exec(row.id) : null;
-    const reply = async (text: string): Promise<void> => {
-      await this.enqueueOutbound({ kind: "text", to: OWNER_ID, text, threadId: row?.threadId ?? null, urgency: "push" });
-    };
-    if (!parsed || !row?.threadId) {
-      await reply("这张汇报卡片已经失效（找不到对应的汇报）；直接回复文字说明想做什么即可。");
-      return;
-    }
-    const workerId = parsed[1]!;
-    const seq = Number(parsed[2]);
-    const worker = this.ledger.workers.get(workerId);
-    if (!worker) {
-      await reply("这个 worker 已经不在了；重新描述一下要做什么即可。");
-      return;
-    }
-    this.ledger.threads.markRead(worker.threadId); // a click is both read and a reply (§6.5)
-    const consent = this.ledger.prConsent.get(workerId, seq);
-    // Cross-card truth (review finding 5): rows are per report, the PR is per worker/branch —
-    // any of this worker's cards' outcomes answers for this tap, so two done cards can never
-    // race two pr_worker commands onto one branch.
-    const branch = this.ledger.prConsent.branchState(workerId);
-
-    if (action === "pr_decline") {
-      if (branch.url) {
-        await reply(`PR 已经创建过了：${branch.url}；这次就不再动了。`);
-        return;
-      }
-      if (branch.pending && this.commandInFlight(branch.pendingCmdId)) {
-        // An approve is already in flight; the honest answer is that it cannot be recalled.
-        await reply("已经在推送并创建 PR 了，停不下来；结果稍后回到这里。不想要的话可以去仓库关掉它。");
-        return;
-      }
-      this.ledger.prConsent.record({ workerId, seq, threadId: worker.threadId, decision: "declined" });
-      this.ledger.timeline.add(worker.threadId, "note", "用户选择先不推送/创建 PR（consent gate）", { workerId, seq });
-      await reply("好的，先不推送；提交都还在机器上。想创建 PR 时回到这张卡片点「同意」，或直接跟我说。");
-      return;
-    }
-
-    // pr_approve
-    if (branch.url) {
-      await reply(`PR 已经创建过了：${branch.url}`);
-      return;
-    }
-    if (branch.pending && this.commandInFlight(branch.pendingCmdId)) {
-      await reply("正在推送并创建 PR，稍等结果回到这里。");
-      return;
-    }
-    // A pending row whose command is provably dead (crash between the consent record and the
-    // enqueue, or an ambiguous that never reached us) is a wedge, not an in-flight run — fall
-    // through: this tap becomes the retry, and the attempt counter keeps the history honest.
-    if (!worker.branch) {
-      await reply("这个 worker 没有分支（可能是只读任务），无法创建 PR；重新描述一下需求即可。");
-      return;
-    }
-    if (!this.ledger.machines.get(worker.deviceId)) {
-      await reply("找不到当初那台机器；等它上线后回到这张卡片再点一次「同意」即可。");
-      return;
-    }
-    const attempt = (consent?.attempts ?? 0) + 1;
-    const cmdId = `pr:${workerId}:${seq}:${attempt}`;
-    const report = (this.ledger.workers.reportsForWorker(workerId) ?? []).find((r) => r.seq === seq) ?? null;
-    const thread = this.ledger.threads.get(worker.threadId);
-    const { title, body } = prCommandArgs({ report, threadTitle: thread?.title ?? worker.threadId, branch: worker.branch });
-    // notAfter null: an offline machine gets the command at its next hello — the user's tap
-    // is the same "queue until online" consent as the offline-ask card's 排队等上线.
-    // Record BEFORE enqueueing: the consent row is the event handlers' anchor (pr_created /
-    // pr_failed resolve through cmdId), and no async gap may precede its existence.
-    this.ledger.prConsent.record({ workerId, seq, threadId: worker.threadId, decision: "approved", cmdId, attempts: attempt });
-    await this.enqueue(worker.deviceId, "pr_worker", { workerId, title, body }, { workerId, notAfter: null, cmdId });
-    const retryNote = attempt > 1 ? `（第 ${attempt} 次尝试）` : "";
-    this.ledger.timeline.add(worker.threadId, "note", `用户同意推送 ${worker.branch} 并创建 PR${retryNote}`, {
-      workerId,
-      seq,
-      cmdId,
-    });
-    await this.enqueueOutbound({
-      kind: "text",
-      to: OWNER_ID,
-      text: `好的，正在推送 ${worker.branch} 并创建 PR${retryNote}；结果稍后回到这里。`,
-      threadId: worker.threadId,
-      urgency: "push",
-    });
-  }
-
-  /** Whether a consent-pending command is still deliverable (review finding 2): queued,
-   *  sent, or accepted. Terminal states (done/failed/ambiguous/expired) and rows that never
-   *  came to exist (the record-then-enqueue crash window) are "dead" — the pending consent
-   *  row they left behind is a wedge this tap is allowed to break by retrying.
-   *  done-with-url rows never read as pending (branchState saw the url), so a done row here
-   *  means its result carried no url — dead for our purposes. */
-  private commandInFlight(cmdId: string | null): boolean {
-    if (cmdId === null) return false;
-    const state = this.sql<{ state: string }>`SELECT state FROM outbox WHERE cmdId = ${cmdId}`[0]?.state;
-    return state === "queued" || state === "sent" || state === "accepted";
-  }
-
-  /**
-   * An ask-card button click (#7, steward.md §9.1): the action string is `ask:<qid>:<idx>`
-   * (a candidate or plain option) or `asknew:<qid>`. The click closes the question, then
-   * becomes one steward input — a routing candidate submits already-routed to that Thread
-   * (basis=user_reply_to; start_worker attaches without further confidence), 「新开一件事」
-   * submits unrouted, and a plain option submits the chosen text as the answer. The steward
-   * conversation remembers its own question; the note gives it everything else.
-   */
-  private async handleAskCardAction(msgId: string, action: string, cardMsgId: string): Promise<void> {
-    const [verb, qid, idxRaw] = action.split(":");
-    const question = this.ledger.questions.get(qid ?? "");
-    if (qid && this.prWatchApprovals.get(qid)) {
-      await this.dispatcher.replyToCard(cardMsgId, '此操作只能使用专用 PR 确认按钮，普通选项不能授权执行。');
-      return;
-    }
-    if (qid && this.ledger.proposals.get(qid)) {
-      await this.dispatcher.replyToCard(cardMsgId, "此操作只能使用确认卡上的专用审批按钮，普通选项不能授权启动跨机探针。");
-      return;
-    }
-    if (!question) {
-      await this.dispatcher.replyToCard(cardMsgId, "这张提问卡片关联的问题已不存在。");
-      return;
-    }
-    const payload = this.ledger.questions.payload(question.qid);
-    const isNew = verb === "asknew";
-    const idx = Number(idxRaw);
-    const candidate = !isNew && payload ? payload.candidates[idx] ?? null : null;
-    const option = !isNew && !candidate && payload ? payload.options[idx] ?? null : null;
-    if (!isNew && !candidate && !option) {
-      await this.dispatcher.replyToCard(cardMsgId, "这个选项已经失效，直接回复文字说明即可。");
-      return;
-    }
-
-    const chosenThread = candidate ? this.ledger.threads.get(candidate.threadId) : null;
-    // Answered already (a racing click or a quote-reply got here first): say so, no second run.
-    if (question.status === "answered") {
-      await this.dispatcher.replyToCard(cardMsgId, "这个问题已经回答过了。", chosenThread?.threadId);
-      return;
-    }
-
-    // An option click on a WORKER's own question (kind 'report', review finding 1) is that
-    // worker's answer (issue #10): relay it before any steward run — a refusal/failure keeps
-    // the question open and tells the user. Failure/unreported questions fall through to the
-    // plain click flow: the decision goes to the steward, not into a broken/idle worker.
-    if (!isNew && !candidate && question.workerId !== null && question.kind === "report") {
-      if (option === null) {
-        await this.dispatcher.replyToCard(cardMsgId, "这个选项已经失效，直接回复文字说明即可。", question.threadId);
-        return;
-      }
-      const ref = this.ownerMessageRef(msgId);
-      if (ref === null) {
-        await this.dispatcher.replyToCard(cardMsgId, "无法确认这次点击的来源，直接回复这张卡片即可。", question.threadId);
-        return;
-      }
-      try {
-        const relayed = await this.answerWorkerQuestion({ question, answer: option, ref });
-        if (relayed !== null) return; // answered and relayed; no steward run for the click
-      } catch {
-        return; // the failure was already told to the user; the question stays open
-      }
-      // The race path (close() lost to a concurrent answer): fall through to the plain click
-      // flow below — the question is answered, the run notes it.
-    }
-
-    this.ledger.questions.close(question.qid, candidate?.label ?? option ?? "新开一件事");
-
-    if (candidate && chosenThread) {
-      this.ledger.threads.markRead(chosenThread.threadId); // a click is both read and a reply (§6.5)
-      this.ledger.timeline.add(chosenThread.threadId, "note", `用户在提问卡片上选择了它（${question.text.slice(0, 80)}）`, {
-        qid: question.qid,
-        eventId: msgId,
-      });
-    }
-
-    const label = candidate?.label ?? option ?? "新开一件事";
-    // Review #48 finding 5: every model/user-authored fragment embedded in a system note is
-    // marker-escaped (only input.text was before) — a question or option containing ⟦…⟧
-    // must never smuggle a fake system wake into the input the model reads.
-    const q = escapeMarkers(question.text.slice(0, 80));
-    const picked = escapeMarkers(label);
-    // Review #48 finding 4: an option click answers that Thread's question — route the run
-    // there (question.threadId), symmetric with quote-replying the same card, which the
-    // outbound row's threadId already routes. Candidate clicks route to the picked thread;
-    // 「新开一件事」 stays unrouted.
-    const routedThreadId = candidate ? (chosenThread?.threadId ?? null) : isNew ? null : question.threadId;
-    const note = candidate
-      ? chosenThread
-        ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——归属已定为 Thread「${escapeMarkers(chosenThread.title)}」（${chosenThread.threadId}），basis=user_reply_to，可直接接续派发。）\n`
-        : `（系统注：用户在提问卡片上选择的 Thread 已不存在，请如实告知并用 ask_user 重新确认。）\n`
-      : isNew
-        ? `（系统注：用户在提问卡片「${q}」上选择了「新开一件事」——请按之前的话语新建 Thread 继续处理。）\n`
-        : question.threadId
-          ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答，已确定归属该 Thread（${question.threadId}）。）\n`
-          : `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答。）\n`;
-    await this.submitUserMessage({
-      msgId: msgId,
-      text: label,
-      prefilledNote: note,
-      routedThreadId,
-    });
+    return this.cardActionsSvc.dispatchCardAction(input);
   }
 
   private logChannel(reason: string, detail: string): void {
@@ -6167,149 +4145,7 @@ export class Steward extends Agent<Env> {
   }
 
   private async deliverOutboundPass(): Promise<void> {
-    // Reclaim rows whose delivery pass died mid-send (claim expired): back to queued.
-    this.ledger.outbound.reclaimExpiredClaims(Date.now());
-    // Issue #11: due QUIET rows for one channel+receiver fold into a single merged message —
-    // everything else (push) goes out on its own, in arrival order.
-    const due = this.ledger.outbound.dueRows(Date.now(), OUTBOUND_BATCH);
-    const grouped = new Set<string>();
-    for (const row of due) {
-      if (grouped.has(row.id)) continue;
-      if (row.urgency !== "quiet") {
-        await this.deliverOneOutbound(row.id);
-        continue;
-      }
-      const group = due.filter(
-        (r) => r.urgency === "quiet" && r.channel === row.channel && r.receiveId === row.receiveId && !grouped.has(r.id),
-      );
-      for (const member of group) grouped.add(member.id);
-      if (group.length === 1) await this.deliverOneOutbound(row.id);
-      else await this.deliverMergedGroup(group.map((r) => r.id));
-    }
-    this.rearmDeliveryAlarm();
-  }
-
-  /** The merged settle (issue #11, ADR-0003): claim every sibling row, render ONE text message
-   *  from their sections, and settle all rows against the same providerMsgId — so a quote
-   *  reply marks every bound thread read while routing to the conversation (the steward
-   *  decides which matter the reply belongs to). GET /api/messages groups on that shared id
-   *  and re-renders the same merged text for the group. */
-  private async deliverMergedGroup(ids: string[]): Promise<void> {
-    const claimed: Array<{ row: OutboundDeliveryRow }> = [];
-    for (const id of ids) {
-      const row = this.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
-      if (row) claimed.push({ row });
-    }
-    if (claimed.length === 0) return;
-    if (claimed.length === 1) return this.deliverClaimed(claimed[0]!.row); // siblings got stolen mid-claim
-
-    const sections = claimed
-      .map(({ row }) => sectionFromPayload(JSON.parse(row.payload) as { text?: string; card?: unknown; part?: QuietSection }))
-      .filter((section): section is QuietSection => section !== null);
-    if (sections.length === 0) {
-      // Nothing mergeable (unreachable with today's producers, but merging must never emit
-      // an empty message on their behalf): fail the rows loudly and permanently.
-      for (const { row } of claimed) {
-        this.ledger.outbound.settleFailure(row.id, row.claim, row.attempts + 1, "no_mergeable_sections", null, Date.now());
-      }
-      return;
-    }
-    mergeQuietOutbound(sections); // validates the budget path; the read side re-renders it
-    const providerMsgId = mergedSendUuid(claimed.map(({ row }) => row.id));
-    for (const { row } of claimed) {
-      this.ledger.outbound.settleSent(row.id, row.claim, providerMsgId, Date.now());
-      await this.queuePushForOutbound(row);
-    }
-  }
-
-  private async deliverOneOutbound(id: string): Promise<void> {
-    // The claim: only a queued row (or one whose claim has expired) can be taken, so two
-    // concurrent passes never both settle it.
-    const row = this.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
-    if (!row) return; // another pass owns this row
-    await this.deliverClaimed(row);
-  }
-
-  /** ADR-0003: "delivery" is local — the row IS the message (providerMsgId = row id), read
-   *  back through GET /api/messages. Malformed payloads fail loudly instead of "sending". */
-  private async deliverClaimed(row: OutboundDeliveryRow): Promise<void> {
-    const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage };
-    this.ledger.outbound.settleSent(row.id, row.claim, row.id, Date.now());
-    await this.queuePushForOutbound(row);
-    await this.fanOutOutboundWebhookForRow(row, parsed);
-  }
-
-  private async fanOutOutboundWebhookForRow(
-    row: OutboundDeliveryRow,
-    parsed: { text?: string; card?: LocalMessage },
-  ): Promise<void> {
-    const eventType = row.id.startsWith("notify:report:")
-      ? "worker_report"
-      : row.id.startsWith("notify:quota_hold:")
-        ? "quota_hold"
-        : row.id.startsWith("prstuck:")
-          ? "pr_watch_stuck"
-          : row.id.startsWith("proposalapproval:")
-            ? "proposal_approval"
-            : row.id.startsWith("digest:")
-              ? "digest"
-              : row.kind === "card"
-                ? "card"
-                : "message";
-    const hooks = this.outboundWebhooks.listEnabledForEvent(eventType);
-    if (hooks.length === 0) return;
-    const localCard: LocalMessage =
-      row.kind === "card" && parsed.card && typeof parsed.card.text === "string"
-        ? parsed.card
-        : { text: typeof parsed.text === "string" ? parsed.text : "" };
-    if (!localCard.text.trim()) return;
-
-    const target = row.threadId ? linkTargetForThread(row.threadId) : "home";
-    // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token).
-    const workspaceUrl = this.web.appUrl(target);
-    const threadTitle = row.threadId ? (this.ledger.threads.get(row.threadId)?.title ?? undefined) : undefined;
-    const testCapture = this.recordedWebhookDeliveriesForTest;
-    const captureFetch: typeof fetch | undefined = testCapture
-      ? ((async (input: RequestInfo | URL, init?: RequestInit) => {
-          const headersObj: Record<string, string> = {};
-          if (init?.headers && typeof init.headers === "object") {
-            for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-              headersObj[k.toLowerCase()] = String(v);
-            }
-          }
-          testCapture.push({
-            url: String(input),
-            headers: headersObj,
-            body: String(init?.body ?? ""),
-          });
-          return new Response("ok", { status: 200 });
-        }) as typeof fetch)
-      : undefined;
-    const keys = await this.serverKeys();
-    await fanOutOutboundWebhooks({
-      hooks,
-      event: {
-        id: row.id,
-        eventType,
-        threadId: row.threadId,
-        ...(threadTitle ? { threadTitle } : {}),
-        card: localCard,
-        workspaceUrl,
-      },
-      secretKeys: keys,
-      onReseal: (id, sealed) => this.outboundWebhooks.updateSealedSecret(id, sealed),
-      ...(captureFetch ? { fetchImpl: captureFetch } : {}),
-      onLog: (reason, detail) => this.logChannel(reason, detail),
-    });
-  }
-
-  private async queuePushForOutbound(row: OutboundDeliveryRow): Promise<void> {
-    // Only durable cards needing the owner's input and worker reports; not LLM replies,
-    // machine presence, routine chatter or private card text. No message content leaves here.
-    if (!this.push.settings().available || row.kind !== "card" ||
-        (row.questionId === null && !row.id.startsWith("notify:report:"))) return;
-    this.push.queue(row.id, row.questionId ? "attention" : "done");
-    await this.schedule(1, "drainPush");
+    return this.notificationsSvc.deliverOutboundPass();
   }
 
     private rearmDeliveryAlarm(): void {

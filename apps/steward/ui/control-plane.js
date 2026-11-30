@@ -7,8 +7,9 @@ import { nextRovingItem } from './model.js';
 import { PROFILES_I18N_KEYS, createProfilesPane } from './profiles.js';
 import { TELEMETRY_I18N_KEYS, createTelemetryPane, renderSchedulesBudgetCard } from './telemetry.js';
 import { WORKTREE_AUDIT_I18N_KEYS, createWorktreeAuditPane } from './worktree-audit.js';
+import { OPS_I18N_KEYS, createOpsPane } from './ops.js';
 
-export const CONTROL_PLANE_TABS = ['memory', 'profiles', 'schedules', 'telemetry', 'skills', 'worktrees'];
+export const CONTROL_PLANE_TABS = ['memory', 'profiles', 'schedules', 'telemetry', 'skills', 'worktrees', 'ops'];
 
 export const SKILL_ERROR_KEYS = {
   invalid_slug: 'skErr_invalid_slug',
@@ -49,6 +50,7 @@ export const CONTROL_PLANE_I18N_KEYS = [
   ...PROFILES_I18N_KEYS,
   ...TELEMETRY_I18N_KEYS,
   ...WORKTREE_AUDIT_I18N_KEYS,
+  ...OPS_I18N_KEYS,
 ];
 
 const LAYERS = ['active', 'resident', 'project', 'archive'];
@@ -129,6 +131,7 @@ export function createControlPlane(deps) {
   const profilesPane = createProfilesPane({ request, uuid, toast, touch, refreshWorkspace });
   const telemetryPane = createTelemetryPane({ request, touch, openThread });
   const worktreePane = createWorktreeAuditPane({ request, uuid, toast, touch, refreshWorkspace, getMachines, openThread });
+  const opsPane = createOpsPane({ request, uuid, toast, touch, openThread, refreshWorkspace });
 
   const formatStamp = (ts) => {
     if (!ts || !Number.isFinite(ts)) return '–';
@@ -1202,7 +1205,9 @@ export function createControlPlane(deps) {
               ? 'telemetry'
               : initialTab === 'worktrees'
                 ? 'worktrees'
-                : 'memory';
+                : initialTab === 'ops'
+                  ? 'ops'
+                  : 'memory';
       cp.memory.formOpen = false;
       cp.memory.draftText = '';
       cp.memory.draftPinned = false;
@@ -1230,6 +1235,7 @@ export function createControlPlane(deps) {
       void loadSchedules();
       if (cp.tab === 'profiles') profilesPane.open();
       if (cp.tab === 'telemetry') telemetryPane.open();
+      if (cp.tab === 'ops') opsPane.open();
       if (cp.tab === 'skills' && cp.memory.repos.length > 0) {
         applyPendingSkillRepo();
         void loadRepoSkills();
@@ -1242,7 +1248,7 @@ export function createControlPlane(deps) {
       return cp.tab === 'worktrees' ? worktreePane.dismissRiskModal() : false;
     },
     isBusy() {
-      return Boolean(cp.memory.busyKey || cp.schedules.busyKey || cp.skills.busyKey || profilesPane.isBusy());
+      return Boolean(cp.memory.busyKey || cp.schedules.busyKey || cp.skills.busyKey || profilesPane.isBusy() || opsPane.isBusy());
     },
     hasUnsavedChanges() {
       const newSkillDirty = cp.skills.createOpen && (
@@ -1278,6 +1284,7 @@ export function createControlPlane(deps) {
         if (next === 'telemetry') telemetryPane.ensureLoaded();
         if (next === 'skills' && cp.skills.status === 'idle') void loadRepoSkills();
         if (next === 'worktrees') worktreePane.ensureLoaded();
+        if (next === 'ops') opsPane.ensureLoaded();
         touch();
         if (focusBtn) {
           const btn = document.getElementById(`cp-tab-${next}`);
@@ -1308,7 +1315,9 @@ export function createControlPlane(deps) {
               ? telemetryPane.render()
               : cp.tab === 'worktrees'
                 ? worktreePane.render()
-                : renderSkillsTab();
+                : cp.tab === 'ops'
+                  ? opsPane.render()
+                  : renderSkillsTab();
       return h('div', { class: 'cp-root' },
         h('div', { class: 'cp-tabs-bar' },
           h('div', {
@@ -1327,7 +1336,8 @@ export function createControlPlane(deps) {
             h('button', tabProps('schedules'), icon('repeat'), t('cpTabSchedules'), counts.activeAuto > 0 ? h('span', { class: 'cp-tab-badge' }, String(counts.activeAuto)) : null),
             h('button', tabProps('telemetry'), icon('signal'), t('cpTabTelemetry')),
             h('button', tabProps('skills'), icon('sparkle'), t('cpTabSkills')),
-            h('button', tabProps('worktrees'), icon('branch'), t('cpTabWorktrees'))),
+            h('button', tabProps('worktrees'), icon('branch'), t('cpTabWorktrees')),
+            h('button', tabProps('ops'), icon('layers'), t('cpTabOps'))),
           h('button', {
             type: 'button',
             class: 'cp-mini-btn',
@@ -1338,6 +1348,7 @@ export function createControlPlane(deps) {
               if (cp.tab === 'telemetry') telemetryPane.reload();
               if (cp.tab === 'skills') void loadRepoSkills();
               if (cp.tab === 'worktrees') worktreePane.reload();
+              if (cp.tab === 'ops') opsPane.reload();
             },
           }, t('cpRefresh'))),
         h('div', {

@@ -1927,4 +1927,50 @@ export const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    id: "060_machine_and_worker_diagnostics",
+    up(sql) {
+      if (hasTable(sql, "sh_machine")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_machine ADD COLUMN lastDiagnosticJson TEXT`;
+        });
+      }
+      if (hasTable(sql, "sh_worker")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_worker ADD COLUMN lastEventGapJson TEXT`;
+        });
+      }
+    },
+  },
+  {
+    id: "061_gate_review_verifier_reuse",
+    up(sql) {
+      // Allow a warm verifier worker session to conduct multiple incremental blind re-review rounds (Feature F8).
+      if (!hasTable(sql, "sh_gate_review")) return;
+      sql`CREATE TABLE sh_gate_review_v2 (
+        reviewId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        builderWorkerId TEXT NOT NULL,
+        builderSeq INTEGER NOT NULL,
+        verifierWorkerId TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'running',
+        verdictJson TEXT,
+        createdAt INTEGER NOT NULL,
+        completedAt INTEGER
+      )`;
+      sql`INSERT INTO sh_gate_review_v2 (
+        reviewId, threadId, builderWorkerId, builderSeq, verifierWorkerId,
+        round, status, verdictJson, createdAt, completedAt
+      )
+      SELECT reviewId, threadId, builderWorkerId, builderSeq, verifierWorkerId,
+             round, status, verdictJson, createdAt, completedAt
+      FROM sh_gate_review`;
+      sql`DROP TABLE sh_gate_review`;
+      sql`ALTER TABLE sh_gate_review_v2 RENAME TO sh_gate_review`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_builder ON sh_gate_review (builderWorkerId, builderSeq)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_thread ON sh_gate_review (threadId, status)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_verifier ON sh_gate_review (verifierWorkerId, createdAt DESC)`;
+    },
+  },
 ];

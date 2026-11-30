@@ -1,0 +1,1077 @@
+// Deterministic worker event reducer (steward.md §5.1-5.3, protocol §4.3).
+import {
+  ulid,
+  GateReceiptSchema,
+  MAX_GLOBAL_AUTO_SIBLINGS,
+  MAX_IN_FLIGHT_SIBLINGS_PER_THREAD,
+  MAX_PENDING_OWNER_PROPOSALS,
+  MAX_PROPOSAL_DEPTH,
+  MAX_PROPOSALS_PER_WORKER,
+  normalizeReportLabels,
+  PROPOSAL_CONFIRM_TTL_MS,
+  ProposalEventSchema,
+  type ProposalRejectCode,
+} from "@isaac2ingrid/protocol";
+import { extractWorkerLiveTelemetry, updateWorkerTelemetryColumns, type createTelemetry } from "./telemetry.ts";
+import { requiresQualityGateHold, type createQualityGates } from "./quality-gates.ts";
+import type { createCommitteesAndAdvisor } from "./committee.ts";
+import type { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
+import type { createParallelGroups } from "./parallel-groups.ts";
+import type { MachineRepoStores } from "./ledger-machines.ts";
+import { escapeMarkers, eventWakeText, externalActivityWakeText, queueReturnedWakeText } from "./wake-text.ts";
+import {
+  EXTERNAL_ACTIVITY_MERGE_MS,
+  QUESTION_WINDOW_MS,
+  lostResumedText,
+  selectReadonlyAgent,
+  settledQuestionText,
+  str,
+  type AskCandidates,
+  type InboxEventRow,
+  type LedgerSql,
+  type MachineRow,
+  type NewWorkerInput,
+  type NotifyRow,
+  type PrConsentRow,
+  type ProposalRow,
+  type QuestionRow,
+  type ReportRow,
+  type ThreadRow,
+  type WakeRow,
+  type WorkerRow,
+} from "./ledger-types.ts";
+
+export interface LedgerEventReducerDeps {
+  sql: LedgerSql;
+  tx: <T>(fn: () => T) => T;
+  now: () => number;
+  machines: MachineRepoStores["machines"];
+  repos: MachineRepoStores["repos"];
+  cooldowns: MachineRepoStores["cooldowns"];
+  telemetry: ReturnType<typeof createTelemetry>;
+  committeesAndAdvisor: ReturnType<typeof createCommitteesAndAdvisor>;
+  profilesAndArtifacts: ReturnType<typeof createProfilesAndArtifacts>;
+  qualityGates: ReturnType<typeof createQualityGates>;
+  parallelGroups: ReturnType<typeof createParallelGroups>;
+  threads: {
+    get: (threadId: string) => ThreadRow | null;
+    summaryStatus: (threadId: string) => { updates: number; rewriteDue: boolean };
+  };
+  workers: {
+    get: (workerId: string) => WorkerRow | null;
+    register: (input: NewWorkerInput) => WorkerRow;
+    resolveReapPending: () => number;
+  };
+  proposals: {
+    byDedupeKey: (dedupeKey: string) => ProposalRow | null;
+  };
+  questions: {
+    insert: (input: {
+      qid: string;
+      threadId: string | null;
+      workerId?: string | null;
+      text: string;
+      options?: string[];
+      candidates?: AskCandidates["candidates"];
+      kind?: QuestionRow["kind"];
+      fallbackDueAt?: number;
+    }) => void;
+  };
+  timeline: {
+    add: (threadId: string | null, kind: string, text: string, refs: Record<string, unknown> | null) => void;
+  };
+  notifications: {
+    queue: (
+      dedupeKey: string,
+      kind: NotifyRow["kind"],
+      threadId: string,
+      workerId: string | null,
+      questionId?: string | null,
+      payload?: string | null,
+      dueAt?: number,
+    ) => void;
+  };
+  wakes: {
+    queue: (
+      kind: WakeRow["kind"],
+      dedupeKey: string,
+      text: string,
+      opts?: { priority?: WakeRow["priority"]; mergeMs?: number; operationId?: string; dueAt?: number; autoHops?: number },
+    ) => void;
+  };
+  prConsent: {
+    byCmd: (cmdId: string) => PrConsentRow | null;
+    latestForWorker: (workerId: string) => PrConsentRow | null;
+    settleUrl: (workerId: string, seq: number, url: string) => void;
+    fail: (input: { workerId: string; cmdId?: string | null; stage: string; message: string }) => boolean;
+  };
+  recordModelObservations: (workerId: string, values: { launchObservedModel?: unknown; lastObservedModel?: unknown }) => void;
+  recordBrokenQuestion: (worker: WorkerRow, qid: string, text: string) => void;
+  recomputeThreadState: (threadId: string) => void;
+}
+
+export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
+  const {
+    sql,
+    tx,
+    now,
+    machines,
+    repos,
+    cooldowns,
+    telemetry,
+    committeesAndAdvisor,
+    profilesAndArtifacts,
+    qualityGates,
+    parallelGroups,
+    threads,
+    workers,
+    proposals,
+    questions,
+    timeline,
+    notifications,
+    wakes,
+    prConsent,
+    recordModelObservations,
+    recordBrokenQuestion,
+    recomputeThreadState,
+  } = deps;
+
+  /**
+   * Applies every contiguous, unprocessed event from the protocol layer's inbox to the
+   * ledger — one transaction, idempotent per (workerId, seq) via worker_ack.processedUpTo
+   * (protocol §4.3: persistence and processing are decoupled; a crash between the events_ack
+   * and this call leaves the rows pending, and the next wake drains them again).
+   */
+  function applyPendingEvents(): {
+    applied: number;
+    completedRelayWorkers: string[];
+    completedAdvisorWorkers: string[];
+    completedGatedBuilders: Array<{ workerId: string; seq: number }>;
+    completedGateVerifiers: string[];
+    settledParallelGroupWorkers: string[];
+  } {
+    let applied = 0;
+    const completedRelaySet = new Set<string>();
+    const completedAdvisorSet = new Set<string>();
+    const completedGatedMap = new Map<string, number>();
+    const completedVerifierSet = new Set<string>();
+    const settledGroupSet = new Set<string>();
+    // Narrow scan to workers with a ready next-in-order event (uses event_inbox PK (workerId, seq)).
+    const tracked = sql<{ workerId: string }>`
+      SELECT wa.workerId
+      FROM worker_ack wa
+      JOIN event_inbox ei
+        ON ei.workerId = wa.workerId AND ei.seq = wa.processedUpTo + 1
+    `;
+    for (const { workerId } of tracked) {
+      for (;;) {
+        const next = nextInboxRow(workerId);
+        if (!next) break; // gap or fully drained: stop in order (resync fills gaps later)
+        // Isolate each event in its own transaction so one corrupt/poison event cannot roll back
+        // other workers or permanently wedge this worker's inbox.
+        try {
+          const outcome = tx(() => {
+            const parsedPayload = JSON.parse(next.payload) as Record<string, unknown>;
+            const evType = String(parsedPayload.type ?? "");
+            const tag = applyEvent(parsedPayload);
+            const isParallelSettled =
+              (evType === "settled" || evType === "broken") && Boolean(parallelGroups.findActiveByWorker(workerId));
+            return { tag, isParallelSettled };
+          });
+          if (outcome.tag === "relay_done") {
+            completedRelaySet.add(workerId);
+          } else if (outcome.tag === "advisor_done") {
+            completedAdvisorSet.add(workerId);
+          } else if (outcome.tag === "gate_verifier_settled") {
+            completedVerifierSet.add(workerId);
+          } else if (outcome.tag && typeof outcome.tag === "object" && outcome.tag.kind === "gated_builder_done") {
+            completedGatedMap.set(workerId, outcome.tag.seq);
+          }
+          if (outcome.isParallelSettled) {
+            settledGroupSet.add(workerId);
+          }
+          applied += 1;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          tx(() => {
+            sql`UPDATE worker_ack SET processedUpTo = ${next.seq} WHERE workerId = ${workerId} AND processedUpTo < ${next.seq}`;
+            const w = workers.get(workerId);
+            if (w) {
+              timeline.add(
+                w.threadId,
+                "note",
+                `已隔离并跳过损坏的 worker 事件（${workerId} seq=${next.seq}）：${detail.slice(0, 160)}`,
+                { workerId, seq: next.seq, corruptEvent: true },
+              );
+            }
+          });
+        }
+      }
+    }
+    return {
+      applied,
+      completedRelayWorkers: [...completedRelaySet],
+      completedAdvisorWorkers: [...completedAdvisorSet],
+      completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),
+      completedGateVerifiers: [...completedVerifierSet],
+      settledParallelGroupWorkers: [...settledGroupSet],
+    };
+  }
+
+  function nextInboxRow(workerId: string): InboxEventRow | null {
+    const row = sql<{ processedUpTo: number }>`SELECT processedUpTo FROM worker_ack WHERE workerId = ${workerId}`[0];
+    if (!row) return null;
+    return (
+      sql<InboxEventRow>`
+        SELECT workerId, seq, payload FROM event_inbox WHERE workerId = ${workerId} AND seq = ${row.processedUpTo + 1}
+      `[0] ?? null
+    );
+  }
+
+  /** One event, already committed to the inbox. Deterministic; no LLM anywhere in here. */
+  function applyEvent(
+    event: Record<string, unknown>,
+  ): "relay_done" | "advisor_done" | "gate_verifier_settled" | { kind: "gated_builder_done"; seq: number } | void {
+    const workerId = String(event.workerId ?? "");
+    const seq = Number(event.seq ?? 0);
+    const type = String(event.type ?? "");
+    const ts = Number(event.ts ?? 0) || now();
+    const worker = workers.get(workerId);
+    if (!worker) {
+      // Events for a worker this deployment never dispatched (stale device, other owner):
+      // advance the watermark so the row never re-blocks the queue, and touch nothing else.
+      sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+      return;
+    }
+
+    // Issue #13 review finding 2: a worker reaped by the DO that produces an event is alive.
+    // If a hello-snapshot verdict is parked for this worker (its stream was behind at
+    // reconnect), that verdict — not this event, which may predate the reap — decides once
+    // the stream catches up (workers.resolveReapPending).
+    const resurrectable =
+      worker.state === "lost" &&
+      worker.lastOutcome === "reaped" &&
+      sql`SELECT 1 AS one FROM sh_reap_pending WHERE workerId = ${workerId}`.length === 0;
+
+    // Issue #14: an event from the machine is contact, whatever the DO believed during the
+    // drop — the unreachable mark dies with the first real news.
+    sql`UPDATE sh_worker SET unreachable = 0 WHERE workerId = ${workerId}`;
+    if (type === 'started' || type === 'resumed') {
+      recordModelObservations(workerId, event);
+    }
+    switch (type) {
+      case "queued": {
+        // §8.2 serial repos (issue #16): the connector parked this write worker behind the
+        // repo's current one; `started` follows when the slot frees. Not a failure — the
+        // Thread stays running-shaped. A reaped worker that re-parks is provably alive:
+        // clear the marker like every other resume path.
+        sql`
+          UPDATE sh_worker SET state = 'queued',
+                              lastOutcome = CASE WHEN lastOutcome = 'reaped' THEN NULL ELSE lastOutcome END,
+                              lastEventAt = ${ts}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        timeline.add(worker.threadId, "note", "排队中：等同一仓库的前一个写任务结束（serial 模式）", {
+          workerId,
+          seq,
+          behind: event.behind ?? null,
+        });
+        break;
+      }
+      case "started": {
+        // branch COALESCEs: a resumed session's started event carries no branch (the hot
+        // prompt path, connector-pi.md §6.2) and must not erase the branch the ledger
+        // already holds — it is the relay base for the next leg (issue #8).
+        sql`
+          UPDATE sh_worker SET state = 'running', sessionId = ${str(event.sessionId)},
+                              branch = COALESCE(${str(event.branch)}, branch),
+                              worktreeStatus = CASE WHEN ${str(event.branch)} IS NOT NULL AND worktreeStatus = 'none' THEN 'active' ELSE worktreeStatus END,
+                              lastOutcome = CASE WHEN lastOutcome IN ('reaped', 'error:rate_limited') THEN NULL ELSE lastOutcome END,
+                              lastEventAt = ${ts}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        const refreshedStarted = workers.get(workerId) ?? worker;
+        const startedScope = cooldowns.scopeFor({
+          agent: refreshedStarted.agent,
+          model: refreshedStarted.requestedModel,
+          observedModelId: refreshedStarted.lastObservedModel?.id ?? refreshedStarted.launchObservedModel?.id,
+        });
+        cooldowns.clear(refreshedStarted.deviceId, startedScope.scopeKey);
+        if (refreshedStarted.agent === "pi" && startedScope.provider !== "default") {
+          cooldowns.clear(refreshedStarted.deviceId, "pi:default");
+        }
+        timeline.add(worker.threadId, "started", `worker 开始运行${event.branch ? `（分支 ${String(event.branch)}）` : ""}`, {
+          workerId,
+          seq,
+        });
+        break;
+      }
+      case "progress": {
+        // Coarse progress only updates the worker; it never reaches the timeline (§5.3) —
+        // except when it proves a reaped worker is alive (issue #13 review finding 2).
+        const lastProgress = JSON.stringify({ phase: event.phase, tool: event.tool ?? null, target: event.target ?? null, turn: event.turn ?? null });
+        if (resurrectable) {
+          sql`
+            UPDATE sh_worker SET state = 'running', lastOutcome = NULL, lastEventAt = ${ts},
+                                lastProgress = ${lastProgress}, updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+          `;
+          timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+          recomputeThreadState(worker.threadId);
+        } else {
+          sql`
+            UPDATE sh_worker SET lastEventAt = ${ts}, lastProgress = ${lastProgress}, updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+          `;
+        }
+        updateWorkerTelemetryColumns(sql, workerId, extractWorkerLiveTelemetry(event));
+        sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+        return; // no further state change
+      }
+      case "report": {
+        if (resurrectable) {
+          // A report from a worker the DO reaped: it is alive (issue #13 review finding 2).
+          sql`UPDATE sh_worker SET state = 'running', lastOutcome = NULL, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+        }
+        const isSibling = worker.workerRelation === "sibling";
+        const isParallelLeg = worker.workerRelation === "parallel_leg";
+        const status = (event.status === "blocked" || event.status === "needs_decision" ? event.status : "done") as ReportRow["status"];
+        const normalizedLabels = normalizeReportLabels(event.labels);
+        if (normalizedLabels.dropped.length > 0) {
+          sql`
+            INSERT INTO sh_channel_log (ts, channel, reason, detail)
+            VALUES (${now()}, 'local', 'report_labels_dropped', ${`${workerId}:${seq} dropped=${normalizedLabels.dropped.join(",")}`})
+          `;
+        }
+        const storedLabels = normalizedLabels.labels;
+        const parsedGateReceipt = event.gateReceipt ? GateReceiptSchema.safeParse(event.gateReceipt) : null;
+        const gateReceipt = parsedGateReceipt?.success ? parsedGateReceipt.data : null;
+        sql`
+          INSERT OR IGNORE INTO sh_report (workerId, seq, threadId, status, summary, changes, decisions, leftovers, labels, tests, question, next, git, answer, gateReceiptJson, receivedAt)
+          VALUES (${workerId}, ${seq}, ${worker.threadId}, ${status}, ${str(event.summary) ?? ""},
+                  ${event.changes ? JSON.stringify(event.changes) : null},
+                  ${event.decisions ? JSON.stringify(event.decisions) : null},
+                  ${event.leftovers ? JSON.stringify(event.leftovers) : null},
+                  ${storedLabels !== undefined ? JSON.stringify(storedLabels) : null},
+                  ${event.tests ? JSON.stringify(event.tests) : null},
+                  ${str(event.question)}, ${str(event.next)},
+                  ${event.git ? JSON.stringify(event.git) : null}, ${str(event.answer)},
+                  ${gateReceipt ? JSON.stringify(gateReceipt) : null}, ${now()})
+        `;
+        sql`
+          UPDATE sh_worker SET lastOutcome = ${`reported:${status}`}, lastEventAt = ${ts}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        const gateReviewRow = qualityGates.getByVerifier(workerId);
+        const freshWorker = workers.get(workerId)!;
+        const holdForGate =
+          status === "done" &&
+          !isSibling &&
+          gateReviewRow === null &&
+          requiresQualityGateHold(freshWorker, gateReceipt);
+        if (!isSibling && !holdForGate) {
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        } else if (isSibling && status !== "done" && gateReviewRow === null) {
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        }
+        const labelSuffix = storedLabels && storedLabels.length > 0 ? `\n标签：${storedLabels.join(", ")}` : "";
+        timeline.add(
+          worker.threadId,
+          "report",
+          `${isSibling ? "只读探针汇报" : "汇报"}（${status}）：${str(event.summary) ?? ""}${labelSuffix}`,
+          {
+            workerId,
+            seq,
+            ...(isSibling ? { workerRelation: "sibling" } : {}),
+            ...(storedLabels && storedLabels.length > 0 ? { labels: storedLabels } : {}),
+            ...(gateReceipt ? { gatePassed: gateReceipt.passed } : {}),
+          },
+        );
+        let relayDone = false;
+        if (status === "done") {
+          const capturedBp = profilesAndArtifacts.artifacts.captureBlueprintFromReport({
+            worker: freshWorker,
+            status,
+            summary: str(event.summary) ?? "",
+            answer: str(event.answer),
+            decisions: Array.isArray(event.decisions) ? (event.decisions as string[]) : null,
+            changes: Array.isArray(event.changes) ? (event.changes as string[]) : null,
+            git: (event.git as { commit?: string } | null) ?? null,
+          });
+          if (capturedBp) {
+            timeline.add(
+              worker.threadId,
+              "note",
+              `已归档云端蓝图 ${capturedBp.artifactId}（${capturedBp.byteLength}B）`,
+              { workerId, artifactId: capturedBp.artifactId },
+            );
+          }
+          if (holdForGate) {
+            sql`
+              UPDATE sh_worker SET gateStatus = 'pending_review', updatedAt = ${now()}
+              WHERE workerId = ${workerId}
+            `;
+            timeline.add(
+              worker.threadId,
+              "note",
+              `汇报已进入质量门禁待审状态（pending_review），保留温备会话等待独立裁决`,
+              { workerId, seq, gateReceiptPassed: gateReceipt?.passed ?? null },
+            );
+            sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+            recomputeThreadState(worker.threadId);
+            return { kind: "gated_builder_done", seq };
+          }
+          // ADR-0022 Decision 8 & Stage 4: `sibling` probes and `parallel_leg` workers
+          // converge through their barriers rather than spamming standalone done cards.
+          if (!isSibling && !isParallelLeg) {
+            if (freshWorker.gateStatus !== "none") {
+              sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+            }
+            notifications.queue(`report:${workerId}:${seq}`, "done_report", worker.threadId, workerId);
+            relayDone = true;
+          } else if (isParallelLeg && freshWorker.gateStatus !== "none") {
+            sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          }
+        } else {
+          if (freshWorker.gateStatus === "pending_review" || freshWorker.gateStatus === "repairing") {
+            sql`UPDATE sh_worker SET gateStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          }
+          if (gateReviewRow === null) {
+            questions.insert({
+              qid: `q_${workerId}_${seq}`, threadId: worker.threadId, workerId,
+              text: str(event.question) ?? str(event.summary) ?? '', kind: 'report',
+              fallbackDueAt: now() + QUESTION_WINDOW_MS,
+            });
+          }
+        }
+        const advisorMeta = status === "done" ? committeesAndAdvisor.advisorProposalForSpawnedWorker(workerId) : null;
+        const inActiveCommittee = committeesAndAdvisor.committees.activeForWorker(workerId) !== null;
+        const inActiveParallelGroup = parallelGroups.findActiveByWorker(workerId) !== null;
+        if (
+          !advisorMeta &&
+          !gateReviewRow &&
+          !(status === "done" && inActiveCommittee) &&
+          !(status === "done" && inActiveParallelGroup)
+        ) {
+          // §5.3: report events wake the steward for bookkeeping (summary, notes). Committee
+          // members suppress individual wakes until the barrier settles; advisor consults and
+          // gate verifiers are adjudicated deterministically.
+          const currentThreadRow = threads.get(worker.threadId);
+          const nextReportAutoHops = (currentThreadRow?.autoHops ?? 0) + 1;
+          wakes.queue(
+            "event",
+            `report:${workerId}:${seq}`,
+            eventWakeText({
+              thread: currentThreadRow,
+              worker: workers.get(workerId)!,
+              machine: machines.get(worker.deviceId),
+              report: {
+                status,
+                summary: str(event.summary) ?? "",
+                changes: Array.isArray(event.changes) ? (event.changes as string[]) : null,
+                decisions: Array.isArray(event.decisions) ? (event.decisions as string[]) : null,
+                leftovers: Array.isArray(event.leftovers) ? (event.leftovers as string[]) : null,
+                labels: storedLabels ?? null,
+                tests: (event.tests as ReportRow["tests"]) ?? null,
+                question: str(event.question),
+                answer: str(event.answer),
+                git: (event.git as ReportRow["git"]) ?? null,
+              },
+              notified: status === "done" && !isSibling,
+              ...(status === "done" && !isSibling && threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
+              ...(status !== "done" ? { questionId: `q_${workerId}_${seq}` } : {}),
+            }),
+            { priority: status === "done" ? "normal" : "high", autoHops: nextReportAutoHops },
+          );
+        }
+        if (advisorMeta) {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "advisor_done";
+        }
+        if (relayDone) {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "relay_done";
+        }
+        break;
+      }
+      case "settled": {
+        const outcome = String(event.outcome ?? "");
+        const errorClass = event.errorClass ? String(event.errorClass) : null;
+        const nowMs = now();
+        const rawLimitedUntil = typeof event.limitedUntil === "number" ? event.limitedUntil : null;
+        const validCooldownUntil =
+          outcome === "error" && errorClass === "rate_limited"
+            ? rawLimitedUntil === null
+              ? nowMs + 60 * 60_000
+              : rawLimitedUntil > nowMs && rawLimitedUntil <= nowMs + 8 * 86_400_000
+                ? Math.round(rawLimitedUntil)
+                : null
+            : null;
+        if (outcome === "reported" || outcome === "aborted") {
+          if (outcome === "reported") {
+            const repScope = cooldowns.scopeFor({
+              agent: worker.agent,
+              model: worker.requestedModel,
+              observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+            });
+            cooldowns.clear(worker.deviceId, repScope.scopeKey);
+          }
+          sql`
+            UPDATE sh_worker SET state = 'idle', lastOutcome = ${worker.lastOutcome ?? `settled:${outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
+            WHERE workerId = ${workerId}
+          `;
+          timeline.add(worker.threadId, "settled", outcome === "aborted" ? "运行被中断" : "运行结束", { workerId, seq });
+        } else if (outcome === "error" && errorClass === "transient") {
+          // The connector auto-resumes (connector-pi §9.2): the run is still in flight from
+          // the Thread's point of view — state stays, nothing is sent.
+          timeline.add(worker.threadId, "settled", "瞬时错误，连接器将自动重试", { workerId, seq, errorClass });
+        } else if (validCooldownUntil !== null) {
+          const scope = cooldowns.scopeFor({
+            agent: worker.agent,
+            model: worker.requestedModel,
+            observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+          });
+          const { row: cdRow, shouldNotify } = cooldowns.record({
+            deviceId: worker.deviceId,
+            agent: worker.agent,
+            provider: scope.provider,
+            scopeKey: scope.scopeKey,
+            limitedUntil: validCooldownUntil,
+            reason: str(event.errorMessage) ?? str(event.lastText),
+            workerId,
+          });
+          sql`
+            UPDATE sh_worker SET state = 'idle', lastOutcome = 'error:rate_limited', lastEventAt = ${ts}, updatedAt = ${nowMs}
+            WHERE workerId = ${workerId}
+          `;
+          const alt = cooldowns.alternativesFor(worker.deviceId, scope.scopeKey, nowMs);
+          const resetIso = new Date(cdRow.limitedUntil).toISOString();
+          const altHint = alt.length > 0 ? `；也可直接切到同机未限流的 ${alt.join("、")} 继续` : "";
+          const noteText = `${scope.label} 额度已达窗口上限，原会话已挂起保留，将于 ${resetIso} 到期后自动恢复${altHint}`;
+          const bucket = Math.floor(cdRow.limitedUntil / 60_000);
+          if (shouldNotify) {
+            timeline.add(worker.threadId, "note", noteText, {
+              workerId,
+              seq,
+              errorClass: "rate_limited",
+              scopeKey: scope.scopeKey,
+              limitedUntil: cdRow.limitedUntil,
+              alternatives: alt,
+            });
+            sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+            notifications.queue(
+              `cooldown:${worker.deviceId}:${scope.scopeKey}:${bucket}`,
+              "quota_hold",
+              worker.threadId,
+              workerId,
+              null,
+              JSON.stringify({
+                scopeLabel: scope.label,
+                limitedUntil: cdRow.limitedUntil,
+                resetIso,
+                alternatives: alt,
+                detail: str(event.errorMessage) ?? "",
+              }),
+            );
+          }
+          const machineName = machines.get(worker.deviceId)?.name ?? worker.deviceId;
+          wakes.queue(
+            "followup",
+            `cooldown_due:${worker.deviceId}:${scope.scopeKey}:${bucket}`,
+            `【额度冷却恢复】机器 ${machineName} 上的 ${scope.label} 冷却窗口已到期，挂起会话：${cdRow.parkedWorkerIds.join(", ")}`,
+            {
+              operationId: `cooldown:${worker.deviceId}:${scope.scopeKey}:${bucket}`,
+              dueAt: cdRow.limitedUntil,
+              priority: "normal",
+            },
+          );
+        } else {
+          const effectiveErrorClass = errorClass === "rate_limited" ? "unknown" : errorClass;
+          const text = settledQuestionText(outcome, effectiveErrorClass, event);
+          const qid = `q_${workerId}_${seq}`;
+          const unreported = outcome === 'unreported';
+          questions.insert({ qid, threadId: worker.threadId, workerId, text, kind: unreported ? 'unreported' : 'failure' });
+          sql`
+            UPDATE sh_worker SET state = ${unreported || effectiveErrorClass === 'context' ? 'idle' : 'broken'},
+              lastOutcome = ${unreported ? 'unreported' : `error:${effectiveErrorClass ?? outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
+            WHERE workerId = ${workerId}
+          `;
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          timeline.add(worker.threadId, "question", text, { workerId, seq, errorClass: effectiveErrorClass });
+          if (!unreported) notifications.queue(`settled:${workerId}:${seq}`, "failure_push", worker.threadId, workerId, qid);
+          // §5.3: failure-class settles wake the steward (it may classify, note, or add
+          // context on top of the deterministic push the user already received).
+          const settledThreadRow = threads.get(worker.threadId);
+          wakes.queue(
+            "event",
+            `settled:${workerId}:${seq}`,
+            eventWakeText({
+              thread: settledThreadRow,
+              worker: workers.get(workerId)!,
+              machine: machines.get(worker.deviceId),
+              report: null,
+              settled: { outcome, errorClass: effectiveErrorClass, text },
+              notified: !unreported,
+              questionId: qid,
+            }),
+            { priority: "high", autoHops: (settledThreadRow?.autoHops ?? 0) + 1 },
+          );
+        }
+        if (event.usage) {
+          sql`UPDATE sh_worker SET lastProgress = ${JSON.stringify({ usage: event.usage })} WHERE workerId = ${workerId}`;
+        }
+        telemetry.recordWorkerSettled({
+          workerId,
+          seq,
+          at: ts,
+          threadId: worker.threadId,
+          deviceId: worker.deviceId,
+          repoId: worker.repoId,
+          agent: worker.agent,
+          outcome,
+          event,
+        });
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        if (readyCommittee) {
+          const cmtThread = threads.get(readyCommittee.threadId);
+          wakes.queue(
+            "event",
+            `committee:${readyCommittee.committeeId}`,
+            readyCommittee.wakeText,
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+          );
+          timeline.add(
+            readyCommittee.threadId,
+            "note",
+            `会诊委员会 ${readyCommittee.committeeId} 全部成员已完结，已汇总结果唤醒 Steward`,
+            { committeeId: readyCommittee.committeeId },
+          );
+        }
+        if (qualityGates.getByVerifier(workerId)?.status === "running") {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "gate_verifier_settled";
+        }
+        break;
+      }
+      case "broken": {
+        sql`UPDATE sh_worker SET state = 'broken', lastOutcome = 'broken', lastEventAt = ${ts}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        if (qualityGates.getByVerifier(workerId)?.status === "running") {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return "gate_verifier_settled";
+        }
+        recordBrokenQuestion(worker, `q_${workerId}_${seq}`, str(event.reason) ?? '自动恢复未成功，需要你决定下一步。');
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        if (readyCommittee) {
+          const cmtThread = threads.get(readyCommittee.threadId);
+          wakes.queue(
+            "event",
+            `committee:${readyCommittee.committeeId}`,
+            readyCommittee.wakeText,
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+          );
+        }
+        break;
+      }
+      case "lost":
+      case "resumed": {
+        // lost: not failed — the steward waits (spec §9). resumed: back to running (and a
+        // resumed worker is by definition no longer reaped).
+        sql`
+          UPDATE sh_worker SET state = ${type === "lost" ? "lost" : "running"},
+                              lastOutcome = CASE WHEN lastOutcome = 'reaped' THEN NULL ELSE lastOutcome END,
+                              lastEventAt = ${ts}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        timeline.add(worker.threadId, type, lostResumedText(type, event), { workerId, seq });
+        break;
+      }
+      case "queue_returned": {
+        // §6.2: texts `clear_queue` handed back at interrupt time — they never reached the
+        // worker. Recorded on the timeline, and the steward is woken to decide their fate
+        // (resend with authorization, tell the user, or drop).
+        const texts = (Array.isArray(event.texts) ? event.texts : []).map((t) => String(t).slice(0, 200));
+        timeline.add(worker.threadId, "note", `中断时取回 ${texts.length} 条未送达消息：${texts.join("；") || "（空）"}`, {
+          workerId,
+          seq,
+          texts,
+        });
+        if (texts.length > 0) {
+          wakes.queue(
+            "event",
+            `queue_returned:${workerId}:${seq}`,
+            queueReturnedWakeText({
+              thread: threads.get(worker.threadId),
+              worker: workers.get(workerId)!,
+              machine: machines.get(worker.deviceId),
+              texts,
+            }),
+          );
+        }
+        break;
+      }
+      case "external_activity": {
+        // §10: the connector compared the session tail against lastKnownEntryId before a
+        // relaunch and found entries it did not write — the owner used the session at the
+        // keyboard. Deterministic timeline note (counts, window, coarse summary); the steward
+        // is woken at low priority to fold the summary into the Thread (steward.md §5.3),
+        // merging over the §5.4 10-minute window.
+        const count = Number(event.entries ?? 0);
+        const changedFiles = (Array.isArray(event.changedFiles) ? event.changedFiles : []).map((f) => String(f));
+        const summary = str(event.summary) ?? "";
+        const window = [str(event.firstAt), str(event.lastAt)].filter((v) => v !== null).join(" ~ ");
+        timeline.add(
+          worker.threadId,
+          "note",
+          `会话在机器上被直接使用过：新增 ${count} 条记录${window ? `（${window}）` : ""}${changedFiles.length ? `，改动文件：${changedFiles.join("、")}` : ""}${summary ? `。${summary}` : ""}`,
+          { workerId, seq, entries: count, firstAt: event.firstAt ?? null, lastAt: event.lastAt ?? null, changedFiles },
+        );
+        wakes.queue(
+          "event",
+          `external_activity:${workerId}:${seq}`,
+          externalActivityWakeText({
+            thread: threads.get(worker.threadId),
+            worker: workers.get(workerId)!,
+            machine: machines.get(worker.deviceId),
+            count,
+            window: window || null,
+            changedFiles,
+            summary,
+          }),
+          { priority: "low", mergeMs: EXTERNAL_ACTIVITY_MERGE_MS, autoHops: (threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
+        );
+        break;
+      }
+      case "pr_created": {
+        // The consent gate's async answer (issue #21 AC2): the connector pushed the branch
+        // and gh opened the PR. Deterministic card, no wake — there is nothing for the model
+        // to decide; the URL is recorded on the consent row so a repeated [同意] answers
+        // honestly instead of opening a second PR.
+        const url = str(event.url) ?? "";
+        const branch = str(event.branch);
+        const consentRow = (str(event.cmdId) ? prConsent.byCmd(str(event.cmdId)!) : null) ?? prConsent.latestForWorker(workerId);
+        // Review finding 4: the cmd_result(ok) backstop may have settled this URL already
+        // (the event was lost once and replayed, or the two simply raced) — one card per PR.
+        if (consentRow && url !== "" && consentRow.url === url) break;
+        if (consentRow) prConsent.settleUrl(consentRow.workerId, consentRow.seq, url);
+        timeline.add(
+          worker.threadId,
+          "note",
+          `PR 已创建${url ? `：${url}` : ""}${branch ? `（分支 ${branch}）` : ""}`,
+          { workerId, seq, url },
+        );
+        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        notifications.queue(
+          `pr_created:${workerId}:${seq}`,
+          "pr_created",
+          worker.threadId,
+          workerId,
+          null,
+          JSON.stringify({ url, branch: branch ?? "" }),
+        );
+        break;
+      }
+      case "pr_failed": {
+        // The failure half (issue #21 AC4): the classified stage rides the payload so the
+        // card can tell the owner what to fix on the machine. prConsent.fail owns the
+        // timeline/unread/notify — it is shared with the failed-command path and dedupes
+        // between the two.
+        prConsent.fail({
+          workerId,
+          cmdId: str(event.cmdId) || null,
+          stage: str(event.stage) ?? "unknown",
+          message: str(event.message) ?? "",
+        });
+        break;
+      }
+      case "proposal": {
+        if (resurrectable) {
+          sql`UPDATE sh_worker SET state = 'running', lastOutcome = NULL, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+        }
+        sql`UPDATE sh_worker SET lastEventAt = ${ts}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        const parsedProposal = ProposalEventSchema.safeParse(event);
+        if (!parsedProposal.success) {
+          sql`
+            INSERT INTO sh_channel_log (ts, channel, reason, detail)
+            VALUES (${now()}, 'local', 'invalid_proposal_event', ${`${workerId}:${seq}`})
+          `;
+          break;
+        }
+        const p = parsedProposal.data;
+        const dedupeKey = `${workerId}:${p.proposalKey}`;
+        if (proposals.byDedupeKey(dedupeKey) !== null) {
+          // Replay or duplicate proposalKey from the same worker: idempotent no-op.
+          break;
+        }
+        if (p.kind === "advisor_consult") {
+          committeesAndAdvisor.adjudicateAdvisorConsult({
+            workerId,
+            seq,
+            proposalKey: p.proposalKey,
+            dedupeKey,
+            question: p.question,
+            triedAndRuledOut: p.triedAndRuledOut,
+            relevantFiles: p.relevantFiles,
+          });
+          break;
+        }
+        const safePrompt = escapeMarkers(p.prompt);
+        const safeReason = escapeMarkers(p.reason);
+        const safeTarget = escapeMarkers(p.targetRepoRef);
+        const tsNow = now();
+        const existingWorkerProposalCount =
+          sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_proposal WHERE workerId = ${workerId}`[0]!.n;
+        const recordRejected = (
+          rejectCode: ProposalRejectCode,
+          noteText: string,
+          targetDeviceId: string | null = null,
+          targetRepoId: string | null = null,
+        ): void => {
+          if (existingWorkerProposalCount >= 20) {
+            sql`
+              INSERT INTO sh_channel_log (ts, channel, reason, detail)
+              VALUES (${tsNow}, 'local', 'proposal_spam_dropped', ${`${workerId}:${seq} code=${rejectCode}`})
+            `;
+            return;
+          }
+          const proposalId = `prop_${ulid()}`;
+          sql`
+            INSERT INTO sh_proposal (
+              id, workerId, seq, threadId, kind, proposalKey, dedupeKey, targetRepoRef,
+              targetRepoId, targetDeviceId, selectedAgent, prompt, reason, status, rejectCode,
+              spawnedWorkerId, cmdId, createdAt, expiresAt, decidedBy, decidedAt
+            )
+            VALUES (
+              ${proposalId}, ${workerId}, ${seq}, ${worker.threadId}, ${p.kind}, ${p.proposalKey}, ${dedupeKey}, ${safeTarget},
+              ${targetRepoId}, ${targetDeviceId}, NULL, ${safePrompt}, ${safeReason}, 'rejected', ${rejectCode},
+              NULL, NULL, ${tsNow}, NULL, 'steward_core', ${tsNow}
+            )
+          `;
+          timeline.add(worker.threadId, "note", noteText, {
+            workerId,
+            seq,
+            proposalId,
+            proposalKey: p.proposalKey,
+            rejectCode,
+          });
+        };
+
+        if ((worker.proposalDepth ?? 0) >= MAX_PROPOSAL_DEPTH || worker.workerRelation === "sibling") {
+          recordRejected("depth_exceeded", `拒绝只读探针提案（depth_exceeded）：子探针不可级联发起提案（${safeTarget}）`);
+          break;
+        }
+        const activeThreadSiblings = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM sh_worker
+          WHERE threadId = ${worker.threadId} AND workerRelation = 'sibling'
+            AND state IN ('queued', 'starting', 'running', 'recovering')
+        `[0]!.n;
+        const pendingThreadProposals = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM sh_proposal
+          WHERE threadId = ${worker.threadId} AND status = 'pending_owner' AND expiresAt > ${tsNow}
+        `[0]!.n;
+        if (
+          existingWorkerProposalCount >= MAX_PROPOSALS_PER_WORKER ||
+          activeThreadSiblings + pendingThreadProposals >= MAX_IN_FLIGHT_SIBLINGS_PER_THREAD
+        ) {
+          recordRejected("quota_exceeded", `拒绝只读探针提案（quota_exceeded）：超出配额上限（${safeTarget}）`);
+          break;
+        }
+        const matches = repos.machinesHaving(p.targetRepoRef);
+        if (matches.length === 0) {
+          recordRejected("repo_not_found", `拒绝只读探针提案（repo_not_found）：未找到已登记仓库「${safeTarget}」`);
+          break;
+        }
+        const sameMachineRepo = matches.find((m) => m.deviceId === worker.deviceId);
+        if (!sameMachineRepo) {
+          // ADR-0022 Stage 4 (v2): cross-machine `readonly_probe` NEVER auto-approves; verify an
+          // online remote machine with a `readonly: true` agent exists, then enter `pending_owner`
+          // and deliver a bound owner confirmation card to Needs you.
+          const remoteMatches = matches.filter((m) => m.deviceId !== worker.deviceId);
+          const onlineCandidates = remoteMatches
+            .map((rm) => ({ repo: rm, machine: machines.get(rm.deviceId) }))
+            .filter((c): c is { repo: (typeof remoteMatches)[number]; machine: MachineRow } =>
+              c.machine !== null && c.machine.online,
+            );
+          if (onlineCandidates.length === 0) {
+            recordRejected(
+              "machine_offline",
+              `拒绝跨机只读探针提案（machine_offline）：目标仓库「${safeTarget}」所在远端机器不在线`,
+              remoteMatches[0]!.deviceId,
+              remoteMatches[0]!.repoId,
+            );
+            break;
+          }
+          const readonlyCandidates = onlineCandidates
+            .map((c) => ({
+              ...c,
+              agent: selectReadonlyAgent(c.machine, worker.agent),
+              freeSlots: Math.max(0, c.machine.maxWorkers - machines.runningCount(c.machine.deviceId)),
+            }))
+            .filter((c): c is typeof c & { agent: string } => c.agent !== null);
+          if (readonlyCandidates.length === 0) {
+            recordRejected(
+              "no_readonly_agent",
+              `拒绝跨机只读探针提案（no_readonly_agent）：远端在线机器上没有支持严格只读模式的代理（${safeTarget}）`,
+              onlineCandidates[0]!.repo.deviceId,
+              onlineCandidates[0]!.repo.repoId,
+            );
+            break;
+          }
+          const thread = threads.get(worker.threadId);
+          if (!thread || thread.archived) {
+            recordRejected(
+              "thread_archived",
+              `拒绝跨机只读探针提案（thread_archived）：所属 Thread 已归档`,
+              readonlyCandidates[0]!.repo.deviceId,
+              readonlyCandidates[0]!.repo.repoId,
+            );
+            break;
+          }
+          const pendingGlobalOwner = sql<{ n: number }>`
+            SELECT COUNT(*) AS n FROM sh_proposal WHERE status = 'pending_owner' AND expiresAt > ${tsNow}
+          `[0]!.n;
+          if (pendingGlobalOwner >= MAX_PENDING_OWNER_PROPOSALS) {
+            recordRejected(
+              "quota_exceeded",
+              `拒绝跨机只读探针提案（quota_exceeded）：待确认跨机探针已达全局上限（${safeTarget}）`,
+              readonlyCandidates[0]!.repo.deviceId,
+              readonlyCandidates[0]!.repo.repoId,
+            );
+            break;
+          }
+          readonlyCandidates.sort(
+            (a, b) =>
+              b.freeSlots - a.freeSlots ||
+              a.repo.deviceId.localeCompare(b.repo.deviceId) ||
+              a.repo.repoId.localeCompare(b.repo.repoId),
+          );
+          const chosen = readonlyCandidates[0]!;
+          const proposalId = `prop_${ulid()}`;
+          const expiresAt = tsNow + PROPOSAL_CONFIRM_TTL_MS;
+          sql`
+            INSERT INTO sh_proposal (
+              id, workerId, seq, threadId, kind, proposalKey, dedupeKey, targetRepoRef,
+              targetRepoId, targetDeviceId, selectedAgent, prompt, reason, status, rejectCode,
+              spawnedWorkerId, cmdId, createdAt, expiresAt, decidedBy, decidedAt
+            )
+            VALUES (
+              ${proposalId}, ${workerId}, ${seq}, ${worker.threadId}, ${p.kind}, ${p.proposalKey}, ${dedupeKey}, ${safeTarget},
+              ${chosen.repo.repoId}, ${chosen.repo.deviceId}, ${chosen.agent}, ${safePrompt}, ${safeReason}, 'pending_owner', NULL,
+              NULL, NULL, ${tsNow}, ${expiresAt}, NULL, NULL
+            )
+          `;
+          questions.insert({
+            qid: proposalId,
+            threadId: null,
+            workerId: null,
+            text: `确认在 ${chosen.machine.name} 启动只读探针查看 ${escapeMarkers(chosen.repo.repoName)}？原因：${safeReason}`,
+            options: ["批准只读探针", "暂不探测"],
+          });
+          notifications.queue(`proposal:${proposalId}`, "proposal_confirm", worker.threadId, workerId, proposalId);
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          timeline.add(
+            worker.threadId,
+            "question",
+            `等待确认跨机只读探针（${chosen.agent}@${chosen.machine.name}，仓库 ${escapeMarkers(chosen.repo.repoName)}）：${safeReason}`,
+            {
+              workerId,
+              seq,
+              proposalId,
+              proposalKey: p.proposalKey,
+              targetDeviceId: chosen.repo.deviceId,
+              targetRepoId: chosen.repo.repoId,
+            },
+          );
+          break;
+        }
+        const activeGlobalAutoSiblings = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM sh_worker w
+          JOIN sh_proposal pr ON pr.spawnedWorkerId = w.workerId
+          WHERE w.workerRelation = 'sibling'
+            AND w.state IN ('queued', 'starting', 'running', 'recovering')
+            AND pr.decidedBy = 'auto_same_machine'
+        `[0]!.n;
+        if (activeGlobalAutoSiblings >= MAX_GLOBAL_AUTO_SIBLINGS) {
+          recordRejected("quota_exceeded", `拒绝只读探针提案（quota_exceeded）：超出配额上限（${safeTarget}）`);
+          break;
+        }
+        const machine = machines.get(worker.deviceId);
+        if (!machine || !machine.online) {
+          recordRejected(
+            "machine_offline",
+            `拒绝只读探针提案（machine_offline）：同机不在线，无法启动只读探针（${safeTarget}）`,
+            worker.deviceId,
+            sameMachineRepo.repoId,
+          );
+          break;
+        }
+        const selectedAgent = selectReadonlyAgent(machine, worker.agent);
+        if (!selectedAgent) {
+          recordRejected(
+            "no_readonly_agent",
+            `拒绝只读探针提案（no_readonly_agent）：机器 ${machine.name} 上没有支持严格只读模式的代理`,
+            worker.deviceId,
+            sameMachineRepo.repoId,
+          );
+          break;
+        }
+
+        const proposalId = `prop_${ulid()}`;
+        const spawnedWorkerId = `w_${ulid()}`;
+        const cmdId = `proposal:${proposalId}`;
+        workers.register({
+          workerId: spawnedWorkerId,
+          threadId: worker.threadId,
+          deviceId: worker.deviceId,
+          repoId: sameMachineRepo.repoId,
+          agent: selectedAgent,
+          mode: "readonly",
+          cmdId,
+          parentWorker: worker.workerId,
+          workerRelation: "sibling",
+          proposalDepth: (worker.proposalDepth ?? 0) + 1,
+        });
+        sql`
+          INSERT INTO sh_proposal (
+            id, workerId, seq, threadId, kind, proposalKey, dedupeKey, targetRepoRef,
+            targetRepoId, targetDeviceId, selectedAgent, prompt, reason, status, rejectCode,
+            spawnedWorkerId, cmdId, createdAt, expiresAt, decidedBy, decidedAt
+          )
+          VALUES (
+            ${proposalId}, ${workerId}, ${seq}, ${worker.threadId}, ${p.kind}, ${p.proposalKey}, ${dedupeKey}, ${safeTarget},
+            ${sameMachineRepo.repoId}, ${worker.deviceId}, ${selectedAgent}, ${safePrompt}, ${safeReason}, 'auto_approved', NULL,
+            ${spawnedWorkerId}, ${cmdId}, ${tsNow}, NULL, 'auto_same_machine', ${tsNow}
+          )
+        `;
+        timeline.add(
+          worker.threadId,
+          "dispatch",
+          `自动批准同机只读探针 ${spawnedWorkerId}（${selectedAgent}@${machine.name}，仓库 ${escapeMarkers(sameMachineRepo.repoName)}）：${safeReason}`,
+          {
+            workerId: spawnedWorkerId,
+            parentWorker: worker.workerId,
+            proposalId,
+            proposalKey: p.proposalKey,
+            cmdId,
+            repoId: sameMachineRepo.repoId,
+            workerRelation: "sibling",
+          },
+        );
+        break;
+      }
+      default:
+        // process_exit and future event types carry no ledger semantics yet.
+        break;
+    }
+
+    sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+    recomputeThreadState(worker.threadId);
+  }
+
+  return { applyPendingEvents };
+}

@@ -111,8 +111,8 @@ try {
   failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-// 3. SQLite migrations (050–059) & machine state
-section("3/4 Cloud SQLite Migrations (050–059) & Machine Snapshot");
+// 3. SQLite migrations (050–061) & machine state
+section("3/4 Cloud SQLite Migrations (050–061) & Machine Snapshot");
 try {
   const expectedTables = [
     "sh_agent_cooldown",
@@ -131,7 +131,10 @@ try {
     "set -euo pipefail",
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${inClause}) ORDER BY name;"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL:' || name FROM pragma_table_info('sh_web_session') WHERE name='authMethod';"`,
-    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name='idx_sh_report_thread_received';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL_M:' || name FROM pragma_table_info('sh_machine') WHERE name='lastDiagnosticJson';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN ('idx_sh_report_thread_received','idx_sh_gate_review_verifier') ORDER BY name;"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'FTS:' || (SELECT COUNT(*) FROM sh_thread_fts) || '/' || (SELECT COUNT(*) FROM sh_thread);"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'STORAGE:inbox=' || (SELECT COUNT(*) FROM event_inbox) || '|outbox=' || (SELECT COUNT(*) FROM outbox) || '|outbound=' || (SELECT COUNT(*) FROM sh_outbound);"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;"`,
   ].join("\n");
   const sqlOut = execFileSync("bash", [remoteSh, sqlScript], {
@@ -140,24 +143,46 @@ try {
   });
   const foundTables = [];
   let hasAuthMethod = false;
+  let hasDiagCol = false;
   let hasReportIndex = false;
+  let hasGateVerifierIndex = false;
+  let ftsRatio = null;
   for (const line of sqlOut.split("\n").map((l) => l.trim()).filter(Boolean)) {
     if (line.startsWith("TABLE:")) {
       foundTables.push(line.slice("TABLE:".length));
     } else if (line === "COL:authMethod") {
       hasAuthMethod = true;
+    } else if (line === "COL_M:lastDiagnosticJson") {
+      hasDiagCol = true;
     } else if (line === "IDX:idx_sh_report_thread_received") {
       hasReportIndex = true;
+    } else if (line === "IDX:idx_sh_gate_review_verifier") {
+      hasGateVerifierIndex = true;
+    } else if (line.startsWith("FTS:")) {
+      ftsRatio = line.slice("FTS:".length);
+    } else if (line.startsWith("STORAGE:")) {
+      console.log(`    storage ${line.slice("STORAGE:".length)}`);
     } else if (line.startsWith("MACHINE:")) {
       console.log(`    ${line.slice("MACHINE:".length)}`);
     }
   }
   const missing = expectedTables.filter((t) => !foundTables.includes(t));
-  if (missing.length === 0 && hasAuthMethod && hasReportIndex) {
-    pass(`All ${expectedTables.length} SQLite tables + 058 authMethod + 059 report index present`);
+  if (missing.length === 0 && hasAuthMethod && hasReportIndex && hasDiagCol && hasGateVerifierIndex) {
+    pass(`All ${expectedTables.length} SQLite tables + 058–061 schema columns/indexes present`);
   } else {
-    const gaps = [...missing, ...(hasAuthMethod ? [] : ['sh_web_session.authMethod']), ...(hasReportIndex ? [] : ['idx_sh_report_thread_received'])];
-    failCheck(`Missing SQLite schema items on VPS: ${gaps.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–059)`);
+    const gaps = [
+      ...missing,
+      ...(hasAuthMethod ? [] : ["sh_web_session.authMethod"]),
+      ...(hasReportIndex ? [] : ["idx_sh_report_thread_received"]),
+      ...(hasDiagCol ? [] : ["sh_machine.lastDiagnosticJson"]),
+      ...(hasGateVerifierIndex ? [] : ["idx_sh_gate_review_verifier"]),
+    ];
+    failCheck(`Missing SQLite schema items on VPS: ${gaps.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–061)`);
+  }
+  if (ftsRatio) {
+    const [ftsCount, threadCount] = ftsRatio.split("/");
+    if (ftsCount === threadCount) pass(`FTS5 thread index parity OK (${ftsRatio})`);
+    else failCheck(`FTS5 thread index drift detected (${ftsRatio}) — run rebuild_fts in Ops control plane`);
   }
 } catch (err) {
   failCheck(`Remote SQLite inspection failed: ${err instanceof Error ? err.message : String(err)}`);
