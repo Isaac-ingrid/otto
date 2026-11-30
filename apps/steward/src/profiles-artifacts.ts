@@ -525,6 +525,24 @@ export function createProfilesAndArtifacts(deps: {
     },
   };
 
+  const ARTIFACT_SECRET_PATTERNS: Array<[RegExp, string]> = [
+    [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
+    [/\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_GH_TOKEN]"],
+    [/\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})\b/g, "[REDACTED_API_KEY]"],
+    [/\b(AIza[0-9A-Za-z_-]{30,})\b/g, "[REDACTED_GOOGLE_KEY]"],
+    [/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED_SLACK_TOKEN]"],
+    [/\b(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, "$1[REDACTED]"],
+    [/https?:\/\/[^\s/@]+:[^\s/@]+@/gi, "https://[REDACTED]@"],
+    [/\/link\/wl1\.[A-Za-z0-9._-]+/g, "/link/[REDACTED]"],
+  ];
+  const redactArtifactText = (raw: string): string => {
+    let out = raw;
+    for (const [re, replacement] of ARTIFACT_SECRET_PATTERNS) {
+      out = out.replace(re, replacement);
+    }
+    return out;
+  };
+
   const artifacts = {
     store(input: StoreArtifactInput): StoredArtifact {
       const maxBytes =
@@ -533,14 +551,15 @@ export function createProfilesAndArtifacts(deps: {
           : input.kind === "patch"
             ? ARTIFACT_PATCH_MAX_BYTES
             : ARTIFACT_BLUEPRINT_MAX_BYTES;
-      const byteLength = utf8ByteLength(input.content);
+      const safeContent = redactArtifactText(input.content);
+      const byteLength = utf8ByteLength(safeContent);
       if (byteLength > maxBytes) {
         throw new Error(`artifact '${input.kind}' (${byteLength} bytes) exceeds limit of ${maxBytes} bytes`);
       }
       const artifactId = input.artifactId ?? `art_${ulid()}`;
-      const sha256 = sha256Hex(input.content);
+      const sha256 = sha256Hex(safeContent);
       const ts = now();
-      const summary = input.summary.trim().slice(0, 600) || input.kind;
+      const summary = redactArtifactText(input.summary.trim()).slice(0, 600) || input.kind;
       const files = (input.files ?? []).slice(0, 500);
 
       sql`
@@ -551,7 +570,7 @@ export function createProfilesAndArtifacts(deps: {
         VALUES (
           ${artifactId}, ${input.threadId}, ${input.workerId ?? null}, ${input.kind},
           ${input.baseSha ?? null}, ${input.headSha ?? null},
-          ${summary}, ${JSON.stringify(files)}, ${input.content}, ${byteLength}, ${sha256}, ${ts}
+          ${summary}, ${JSON.stringify(files)}, ${safeContent}, ${byteLength}, ${sha256}, ${ts}
         )
       `;
       return artifacts.get(artifactId)!;

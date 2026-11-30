@@ -137,6 +137,9 @@ export async function exportWorkerPatch(opts: {
   if (!inside.ok || inside.stdout.trim() !== "true") {
     return { ok: false, code: "not_git_repo", message: "Worker directory is not a git worktree" };
   }
+  if (!opts.base || opts.base.startsWith("-")) {
+    return { ok: false, code: "diff_failed", message: "Invalid base commit reference" };
+  }
   const baseRes = await runGit(opts.workDir, ["rev-parse", "--verify", `${opts.base}^{commit}`]);
   if (!baseRes.ok || !baseRes.stdout.trim()) {
     return { ok: false, code: "diff_failed", message: `Cannot resolve base commit '${opts.base}'` };
@@ -146,10 +149,20 @@ export async function exportWorkerPatch(opts: {
   const headSha = headRes.ok && headRes.stdout.trim() ? headRes.stdout.trim() : baseSha;
 
   const [nameStatusRes, numstatRes, untrackedRes, trackedDiffRes] = await Promise.all([
-    runGit(opts.workDir, ["diff", "--name-status", "-M", "-z", baseSha]),
-    runGit(opts.workDir, ["diff", "--numstat", "-M", "-z", baseSha]),
+    runGit(opts.workDir, ["diff", "--no-color", "--no-textconv", "--name-status", "-M", "-z", baseSha]),
+    runGit(opts.workDir, ["diff", "--no-color", "--no-textconv", "--numstat", "-M", "-z", baseSha]),
     runGit(opts.workDir, ["ls-files", "--others", "--exclude-standard", "-z"]),
-    runGit(opts.workDir, ["diff", "--no-ext-diff", "--unified=3", "-M", baseSha]),
+    runGit(opts.workDir, [
+      "diff",
+      "--no-ext-diff",
+      "--no-color",
+      "--no-textconv",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--unified=3",
+      "-M",
+      baseSha,
+    ]),
   ]);
 
   if (!trackedDiffRes.ok) {

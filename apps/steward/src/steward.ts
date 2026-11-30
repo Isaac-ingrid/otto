@@ -3179,7 +3179,11 @@ export class Steward extends Agent<Env> {
         VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text})
       `;
       this.logChannel("owner_command", `${id} ${command.kind}`);
-      await this.dispatcher.handleOwnerCommand(command);
+      if (command.kind === "stop") {
+        await this.handleInlineStopCommand(id, null);
+      } else {
+        await this.dispatcher.handleOwnerCommand(command);
+      }
       return Response.json({ id });
     }
     try {
@@ -3433,6 +3437,18 @@ export class Steward extends Agent<Env> {
     if (input.replyTo && !quoted) throw new WorkspaceError("reply_target_not_found", 404);
     const parentId = typeof quoted?.providerMsgId === "string" ? quoted.providerMsgId : undefined;
     const msgId = `web:${input.id}`;
+    // ADR-0017 (Feature F9): deterministic inline `/停止` / `/stop` bypasses the user-turn queue
+    // and stops the active Steward turn with zero LLM tokens.
+    const inlineCmd = parseOwnerCommand(input.text);
+    if (inlineCmd?.kind === "stop") {
+      this.ctx.storage.transactionSync(() => {
+        this.ledger.webRequests.start(input.id, payload);
+        this.ledger.ownerInputs.record("local", msgId, input.text, thread?.threadId ?? null);
+      });
+      await this.handleInlineStopCommand(input.id, thread?.threadId ?? null);
+      this.ledger.webRequests.complete(input.id);
+      return;
+    }
     this.admitMessageRequest(input.id, payload);
     const work = this.submitUserMessage({
       msgId, text: input.text, ...(parentId ? { parentId } : {}),
@@ -3453,6 +3469,29 @@ export class Steward extends Agent<Env> {
    * Idempotent on the browser's request id, and the answer is kept, so a retried tap replays the
    * verdict instead of aborting a turn the owner has since started.
    */
+  /** Deterministic inline `/停止` / `/stop` handler (ADR-0017 / Feature F9): zero LLM tokens. */
+  private async handleInlineStopCommand(reqId: string, threadId: string | null): Promise<void> {
+    const res = await this.stopTurn({ id: `cmd:${reqId}` });
+    const notice =
+      res.stopped === "running"
+        ? "已停止当前回复与排队任务。运行中的本地 Agent 不受影响，如需中断请在右侧面板操作。"
+        : res.stopped === "queued"
+          ? `已取消 ${res.cancelled.length} 条排队中的回复。运行中的本地 Agent 不受影响。`
+          : "当前没有正在进行的回复或排队任务。";
+    const owner = this.ownerOpenIdSync();
+    if (owner) {
+      await this.enqueueOutbound({
+        id: `cmd-stop:${reqId}`,
+        kind: "text",
+        to: owner,
+        text: notice,
+        threadId,
+        urgency: "push",
+      });
+    }
+    this.notifyWorkspaces();
+  }
+
   async stopTurn(input: { id: string }): Promise<TurnStopResult> {
     const key = `stop:${input.id}`;
     const previous = this.ledger.webRequests.get(key);
@@ -5267,8 +5306,10 @@ export class Steward extends Agent<Env> {
    */
   async notesMaintenance(_payload?: unknown): Promise<void> {
     try {
-      this.ledger.notes.maintenance(Date.now());
+      const ts = Date.now();
+      this.ledger.notes.maintenance(ts);
       this.ledger.artifacts.pruneArchivedPatches();
+      this.ledger.retention.prune(ts);
     } catch (err) {
       this.logChannel("notes_maintenance_failed", errorText(err));
       return;

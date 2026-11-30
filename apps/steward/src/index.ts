@@ -178,6 +178,8 @@ export default {
     }
 
     if ((url.pathname === "/owner/in/github" || url.pathname === "/owner/in/gitlab") && request.method === "POST") {
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      if (!(await edgeAuthBudget(env, "inbound_webhook", ip))) return rateLimited();
       const len = Number(request.headers.get("content-length"));
       if (Number.isFinite(len) && len > 256 * 1024) return json({ error: "too_large" }, 413);
       const stub = await getAgentByName(env.Steward, "owner");

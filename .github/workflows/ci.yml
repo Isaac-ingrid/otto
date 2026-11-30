@@ -67,7 +67,7 @@ jobs:
         run: |
           cd apps/connector
           npm pack --dry-run 2>&1 | tee /tmp/pack.log
-          for f in dist/cli.js dist/ext/otto-pi.ts bin/otto.js; do
+          for f in dist/cli.js dist/ext/otto-pi.ts dist/mcp/report-server.mjs bin/otto.js; do
             grep -q " $f$" /tmp/pack.log || { echo "tarball is missing $f"; exit 1; }
           done
           node -e "const p=require('./package.json'); \
@@ -97,7 +97,7 @@ jobs:
         working-directory: apps/connector
       - name: platform tests
         working-directory: apps/connector
-        run: pnpm vitest run test/pi-launch.test.ts test/win32.test.ts test/kill.test.ts test/watchdog.test.ts test/daemon-lock.test.ts test/service.test.ts test/install-service.test.ts test/install-command.test.ts test/supervisor.test.ts test/supervise-cli.test.ts test/connect-preflight.test.ts
+        run: pnpm vitest run test/pi-launch.test.ts test/win32.test.ts test/kill.test.ts test/watchdog.test.ts test/daemon-lock.test.ts test/service.test.ts test/install-service.test.ts test/install-command.test.ts test/supervisor.test.ts test/supervise-cli.test.ts test/connect-preflight.test.ts test/bounded-child.test.ts
       # test/windows-live.test.ts is deliberately not run here: it writes the runner's real Run
       # key and starts a hidden process. It is the real-machine acceptance test, run with
       # OTTO_WIN_LIVE_INSTALL=1 (ADR-0018 decision 11).
@@ -113,4 +113,4 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @isaac2ingrid/steward typecheck:node-host
-      - run: pnpm --filter @isaac2ingrid/steward exec vitest run --config vitest.node.config.ts test/e2e-loop.test.ts test/turn-stop.test.ts test/crash-window.test.ts test/owner-api-boundaries.test.ts test/event-ack-contract.test.ts node-host/testing/public-origin.test.ts test/node-host-client-ip.test.ts node-host/testing/tcp.test.ts node-host/testing/body-limit.test.ts node-host/testing/browser-network.test.ts
+      - run: pnpm --filter @isaac2ingrid/steward exec vitest run --config vitest.node.config.ts test/e2e-loop.test.ts test/turn-stop.test.ts test/crash-window.test.ts test/owner-api-boundaries.test.ts test/event-ack-contract.test.ts test/orchestration-watchdog.test.ts test/hardening-round3.test.ts node-host/testing/public-origin.test.ts test/node-host-client-ip.test.ts node-host/testing/tcp.test.ts node-host/testing/body-limit.test.ts node-host/testing/browser-network.test.ts

@@ -44,15 +44,17 @@ import { offlineAskCard, askUserCard } from "./report-template.ts";
 
 const ADD_MACHINE_RE = /^\/(?:加机器|添加机器|add-machine|addmachine)\s*$/;
 const WEB_RE = /^\/(?:网页|web|login)\s*$/;
+const STOP_RE = /^\/(?:停止|stop)\s*$/i;
 
-export type OwnerCommand = { kind: "add_machine" } | { kind: "web_link" } | { kind: "spend" };
+export type OwnerCommand = { kind: "add_machine" } | { kind: "web_link" } | { kind: "spend" } | { kind: "stop" };
 
-/** Parses `/加机器`, `/网页` (exact phrases), and the spend query (budget.ts — `/花费` plus
+/** Parses `/加机器`, `/网页`, `/停止`/`/stop` (exact phrases), and the spend query (budget.ts — `/花费` plus
  *  whole-message natural forms). Everything else → null, i.e. the LLM's. */
 export function parseOwnerCommand(text: string): OwnerCommand | null {
   const trimmed = text.trim();
   if (ADD_MACHINE_RE.test(trimmed)) return { kind: "add_machine" };
   if (WEB_RE.test(trimmed)) return { kind: "web_link" };
+  if (STOP_RE.test(trimmed)) return { kind: "stop" };
   if (isSpendQuery(trimmed)) return { kind: "spend" };
   return null;
 }
@@ -804,6 +806,10 @@ export class Dispatcher {
       // Counter readout, no LLM (steward.md §0.2/§12): free to ask, exact by construction,
       // and it answers even when the model is unreachable or the day is capped.
       await this.#deps.sendText(await this.#deps.spendStatusText());
+      return;
+    }
+    if (command.kind === "stop") {
+      // Handled directly by Steward.handleInlineStopCommand (ADR-0017).
       return;
     }
     const url = await this.#deps.webLinkUrl("home");

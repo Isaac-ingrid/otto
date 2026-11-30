@@ -7,7 +7,7 @@
  *    notification state (`otto notify status`).
  * 2. Local vs. remote `steward-node.mjs` SHA-256 bundle alignment.
  * 3. Remote VPS `/opt/otto/doctor.sh` health check (systemd services, TLS cert window, SQLite backup, outbox).
- * 4. Remote SQLite migrations (`050`–`053` tables) and connected machine snapshot (`sh_machine`).
+ * 4. Remote SQLite migrations (`050`–`059` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
  * 5. Zero-secret loopback route liveness checks (`/api/inbound-sources`, `/api/outbound-webhooks`,
  *    and `/owner/in/github` returning 401 auth/signature gates rather than 404).
  */
@@ -111,8 +111,8 @@ try {
   failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-// 3. SQLite migrations (050–057) & machine state
-section("3/4 Cloud SQLite Migrations (050–057) & Machine Snapshot");
+// 3. SQLite migrations (050–059) & machine state
+section("3/4 Cloud SQLite Migrations (050–059) & Machine Snapshot");
 try {
   const expectedTables = [
     "sh_agent_cooldown",
@@ -130,6 +130,8 @@ try {
   const sqlScript = [
     "set -euo pipefail",
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${inClause}) ORDER BY name;"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL:' || name FROM pragma_table_info('sh_web_session') WHERE name='authMethod';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name='idx_sh_report_thread_received';"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;"`,
   ].join("\n");
   const sqlOut = execFileSync("bash", [remoteSh, sqlScript], {
@@ -137,18 +139,25 @@ try {
     encoding: "utf8",
   });
   const foundTables = [];
+  let hasAuthMethod = false;
+  let hasReportIndex = false;
   for (const line of sqlOut.split("\n").map((l) => l.trim()).filter(Boolean)) {
     if (line.startsWith("TABLE:")) {
       foundTables.push(line.slice("TABLE:".length));
+    } else if (line === "COL:authMethod") {
+      hasAuthMethod = true;
+    } else if (line === "IDX:idx_sh_report_thread_received") {
+      hasReportIndex = true;
     } else if (line.startsWith("MACHINE:")) {
       console.log(`    ${line.slice("MACHINE:".length)}`);
     }
   }
   const missing = expectedTables.filter((t) => !foundTables.includes(t));
-  if (missing.length === 0) {
-    pass(`All ${expectedTables.length} SQLite tables (050–057) present (${expectedTables.join(", ")})`);
+  if (missing.length === 0 && hasAuthMethod && hasReportIndex) {
+    pass(`All ${expectedTables.length} SQLite tables + 058 authMethod + 059 report index present`);
   } else {
-    failCheck(`Missing SQLite tables on VPS: ${missing.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–057)`);
+    const gaps = [...missing, ...(hasAuthMethod ? [] : ['sh_web_session.authMethod']), ...(hasReportIndex ? [] : ['idx_sh_report_thread_received'])];
+    failCheck(`Missing SQLite schema items on VPS: ${gaps.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–059)`);
   }
 } catch (err) {
   failCheck(`Remote SQLite inspection failed: ${err instanceof Error ? err.message : String(err)}`);

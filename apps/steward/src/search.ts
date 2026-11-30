@@ -602,36 +602,62 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
       } else {
         if (parsed.ftsMatch !== null) {
           try {
-            const ftsRows = sql<{ threadId: string }>`
-              SELECT threadId FROM sh_thread_fts
-              WHERE sh_thread_fts MATCH ${parsed.ftsMatch}
-              ORDER BY bm25(sh_thread_fts) LIMIT 80
-            `;
+            const ftsRows = includeArchived
+              ? sql<{ threadId: string }>`
+                  SELECT threadId FROM sh_thread_fts
+                  WHERE sh_thread_fts MATCH ${parsed.ftsMatch}
+                  ORDER BY bm25(sh_thread_fts) LIMIT 80
+                `
+              : sql<{ threadId: string }>`
+                  SELECT f.threadId FROM sh_thread_fts f
+                  JOIN sh_thread t ON t.threadId = f.threadId
+                  WHERE sh_thread_fts MATCH ${parsed.ftsMatch}
+                    AND t.archived = 0
+                  ORDER BY bm25(sh_thread_fts) LIMIT 80
+                `;
             if (ftsRows.length >= 80) hitInternalCap = true;
             for (const r of ftsRows) threadIds.add(r.threadId);
           } catch {
             // Fallback to parameterized LIKE below if FTS expression cannot execute.
             for (const term of parsed.longTerms) {
               const pat = escapeLikePattern(term);
-              const likeRows = sql<{ threadId: string }>`
-                SELECT threadId FROM sh_thread
-                WHERE title LIKE ${pat} ESCAPE '!'
-                   OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
-                   OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!'
-                ORDER BY lastActivityAt DESC LIMIT 80
-              `;
+              const likeRows = includeArchived
+                ? sql<{ threadId: string }>`
+                    SELECT threadId FROM sh_thread
+                    WHERE title LIKE ${pat} ESCAPE '!'
+                       OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
+                       OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!'
+                    ORDER BY lastActivityAt DESC LIMIT 80
+                  `
+                : sql<{ threadId: string }>`
+                    SELECT threadId FROM sh_thread
+                    WHERE archived = 0
+                      AND (title LIKE ${pat} ESCAPE '!'
+                        OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
+                        OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!')
+                    ORDER BY lastActivityAt DESC LIMIT 80
+                  `;
               for (const r of likeRows) threadIds.add(r.threadId);
             }
           }
         }
         for (const pat of parsed.likePatterns) {
-          const likeRows = sql<{ threadId: string }>`
-            SELECT threadId FROM sh_thread
-            WHERE title LIKE ${pat} ESCAPE '!'
-               OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
-               OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!'
-            ORDER BY lastActivityAt DESC LIMIT 150
-          `;
+          const likeRows = includeArchived
+            ? sql<{ threadId: string }>`
+                SELECT threadId FROM sh_thread
+                WHERE title LIKE ${pat} ESCAPE '!'
+                   OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
+                   OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!'
+                ORDER BY lastActivityAt DESC LIMIT 150
+              `
+            : sql<{ threadId: string }>`
+                SELECT threadId FROM sh_thread
+                WHERE archived = 0
+                  AND (title LIKE ${pat} ESCAPE '!'
+                    OR COALESCE(goal, '') LIKE ${pat} ESCAPE '!'
+                    OR COALESCE(summary, '') LIKE ${pat} ESCAPE '!')
+                ORDER BY lastActivityAt DESC LIMIT 150
+              `;
           if (likeRows.length >= 150) hitInternalCap = true;
           for (const r of likeRows) threadIds.add(r.threadId);
         }

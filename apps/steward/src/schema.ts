@@ -1868,4 +1868,63 @@ export const MIGRATIONS: readonly Migration[] = [
       });
     },
   },
+  {
+    id: "059_retention_and_search_perf",
+    up(sql) {
+      // Indexes for retention pruning and latest-report lookup by thread.
+      if (hasTable(sql, "sh_report")) {
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_report_thread_received ON sh_report (threadId, receivedAt DESC, seq DESC)`;
+      }
+      if (hasTable(sql, "event_inbox")) {
+        sql`CREATE INDEX IF NOT EXISTS idx_event_inbox_received ON event_inbox (receivedAt)`;
+      }
+      if (hasTable(sql, "outbox")) {
+        sql`CREATE INDEX IF NOT EXISTS idx_outbox_state_created ON outbox (state, createdAt)`;
+      }
+      if (hasTable(sql, "sh_channel_log")) {
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_channel_log_ts ON sh_channel_log (ts)`;
+      }
+      // Rebuild sh_thread_fts triggers to key deletes/inserts on sh_thread.rowid so
+      // updates and new reports delete in O(log N) instead of full-scanning UNINDEXED threadId.
+      if (hasTable(sql, "sh_thread_fts") && hasTable(sql, "sh_thread") && hasTable(sql, "sh_report")) {
+        sql`DROP TRIGGER IF EXISTS sh_thread_fts_ai`;
+        sql`DROP TRIGGER IF EXISTS sh_thread_fts_au`;
+        sql`DROP TRIGGER IF EXISTS sh_thread_fts_ad`;
+        sql`DROP TRIGGER IF EXISTS sh_thread_fts_report`;
+        sql`DELETE FROM sh_thread_fts`;
+        sql`INSERT INTO sh_thread_fts (rowid, threadId, body)
+          SELECT th.rowid, th.threadId,
+            COALESCE(th.title, '') || ' ' || COALESCE(th.goal, '') || ' ' || COALESCE(th.summary, '') || ' ' ||
+              COALESCE((SELECT r.summary FROM sh_report r WHERE r.threadId = th.threadId ORDER BY r.receivedAt DESC, r.seq DESC LIMIT 1), '')
+          FROM sh_thread th`;
+        sql`CREATE TRIGGER sh_thread_fts_ai AFTER INSERT ON sh_thread BEGIN
+          INSERT INTO sh_thread_fts (rowid, threadId, body) VALUES (
+            new.rowid,
+            new.threadId,
+            COALESCE(new.title, '') || ' ' || COALESCE(new.goal, '') || ' ' || COALESCE(new.summary, '')
+          );
+        END`;
+        sql`CREATE TRIGGER sh_thread_fts_au AFTER UPDATE OF title, goal, summary ON sh_thread BEGIN
+          DELETE FROM sh_thread_fts WHERE rowid = old.rowid;
+          INSERT INTO sh_thread_fts (rowid, threadId, body) VALUES (
+            new.rowid,
+            new.threadId,
+            COALESCE(new.title, '') || ' ' || COALESCE(new.goal, '') || ' ' || COALESCE(new.summary, '') || ' ' ||
+              COALESCE((SELECT r.summary FROM sh_report r WHERE r.threadId = new.threadId ORDER BY r.receivedAt DESC, r.seq DESC LIMIT 1), '')
+          );
+        END`;
+        sql`CREATE TRIGGER sh_thread_fts_ad AFTER DELETE ON sh_thread BEGIN
+          DELETE FROM sh_thread_fts WHERE rowid = old.rowid;
+        END`;
+        sql`CREATE TRIGGER sh_thread_fts_report AFTER INSERT ON sh_report BEGIN
+          DELETE FROM sh_thread_fts WHERE rowid = (SELECT rowid FROM sh_thread WHERE threadId = new.threadId);
+          INSERT INTO sh_thread_fts (rowid, threadId, body) SELECT
+            t.rowid,
+            new.threadId,
+            COALESCE(t.title, '') || ' ' || COALESCE(t.goal, '') || ' ' || COALESCE(t.summary, '') || ' ' || COALESCE(new.summary, '')
+            FROM sh_thread t WHERE t.threadId = new.threadId;
+        END`;
+      }
+    },
+  },
 ];

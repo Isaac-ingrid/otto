@@ -4957,8 +4957,72 @@ export function createLedger(deps: LedgerDeps) {
     },
   };
 
+  const DAY_MS = 86_400_000;
+  const retention = {
+    /**
+     * Watermark-safe periodic cleanup for high-churn operational tables (Feature F3).
+     * Never removes unprocessed inbox events, in-flight outbox commands, open questions, or active runs.
+     */
+    prune(nowMs = now()): {
+      eventInbox: number;
+      outbox: number;
+      channelLog: number;
+      inbound: number;
+      outbound: number;
+      webRequests: number;
+    } {
+      const inboxCutoff = nowMs - 14 * DAY_MS;
+      const outboxCutoff = nowMs - 30 * DAY_MS;
+      const logCutoff = nowMs - 30 * DAY_MS;
+      const msgCutoff = nowMs - 90 * DAY_MS;
+      const webReqCutoff = nowMs - 14 * DAY_MS;
+      return tx(() => {
+        sql`
+          DELETE FROM event_inbox
+          WHERE receivedAt < ${inboxCutoff}
+            AND seq <= COALESCE((SELECT wa.processedUpTo FROM worker_ack wa WHERE wa.workerId = event_inbox.workerId), 0)
+        `;
+        const eventInbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        sql`
+          DELETE FROM outbox
+          WHERE createdAt < ${outboxCutoff}
+            AND state IN ('acked', 'done', 'failed', 'cancelled')
+        `;
+        const outbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        sql`DELETE FROM sh_channel_log WHERE ts < ${logCutoff}`;
+        const channelLog = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        sql`
+          DELETE FROM sh_inbound
+          WHERE receivedAt < ${msgCutoff}
+            AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
+        `;
+        const inbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        sql`
+          DELETE FROM sh_outbound
+          WHERE createdAt < ${msgCutoff}
+            AND status IN ('sent', 'failed')
+            AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
+        `;
+        const outbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        sql`
+          DELETE FROM sh_web_request
+          WHERE createdAt < ${webReqCutoff}
+            AND status = 'done'
+        `;
+        const webRequests = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+
+        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests };
+      });
+    },
+  };
+
   return {
-    machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound,
+    machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound, retention,
     runs, ownerInputs, webRequests, wakes, notes, budget, telemetry, routines, followups, offers, skillOffers, handoff, proposals, cooldowns, inboundSources, skippedEvents, views, applyPendingEvents, recomputeThreadState, debug,
     prConsent, search,
     profiles: profilesAndArtifacts.profiles,

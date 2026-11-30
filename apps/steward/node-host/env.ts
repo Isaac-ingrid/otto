@@ -149,13 +149,30 @@ export interface RateLimitBinding {
 }
 
 /** `ratelimits` in `wrangler.jsonc`: 10 requests per 60s per key. */
-export function createRateLimiter(options: { limit?: number; periodMs?: number } = {}): RateLimitBinding {
+export function createRateLimiter(options: { limit?: number; periodMs?: number; maxEntries?: number } = {}): RateLimitBinding {
   const limit = options.limit ?? 10;
   const periodMs = options.periodMs ?? 60_000;
+  const maxEntries = options.maxEntries ?? 4_096;
   const windows = new Map<string, { count: number; resetAt: number }>();
+  let nextSweepAt = Date.now() + periodMs;
+  const sweep = (now: number): void => {
+    for (const [k, entry] of windows) {
+      if (entry.resetAt <= now) windows.delete(k);
+    }
+    // Hard cap safety net against distributed spoofed keys within one window.
+    while (windows.size >= maxEntries) {
+      const oldestKey = windows.keys().next().value;
+      if (oldestKey === undefined) break;
+      windows.delete(oldestKey);
+    }
+    nextSweepAt = now + periodMs;
+  };
   return {
     async limit({ key }) {
       const now = Date.now();
+      if (now >= nextSweepAt || windows.size >= maxEntries) {
+        sweep(now);
+      }
       const window = windows.get(key);
       if (!window || window.resetAt <= now) {
         windows.set(key, { count: 1, resetAt: now + periodMs });

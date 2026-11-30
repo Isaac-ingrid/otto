@@ -12,8 +12,7 @@
 // and an unreadable lock is *held*, never free. This file deliberately lives in the state-dir root
 // and not in locks/: the worker sweep (`removeStaleLocks`) and the test helper that fakes a crash
 // rewrite every `*.lock` in that directory, and neither should ever touch the daemon's own lock.
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { lockVerdict, pidAlive, processStartTime } from "./locks.ts";
 
@@ -109,31 +108,7 @@ export function daemonLockHeld(content: DaemonLockContent, deps: DaemonLockDeps 
  *  lock (dead pid, or a reused pid) is replaced, atomically, via tmp + rename. */
 export function acquireDaemonLock(stateDir: string, version: string, deps: DaemonLockDeps = {}): DaemonLockResult {
   const path = daemonLockPath(stateDir);
-  const existing = readDaemonLock(stateDir);
-  if (existing.state === "held" && daemonLockHeld(existing.content, deps)) {
-    return {
-      ok: false,
-      error: "daemon_running",
-      reason: "held",
-      pid: existing.content.pid,
-      startedAt: existing.content.startedAt || null,
-      version: existing.content.version,
-      path,
-    };
-  }
-  if (existing.state === "unreadable") {
-    return {
-      ok: false,
-      error: "daemon_running",
-      reason: "unreadable",
-      pid: null,
-      startedAt: null,
-      version: null,
-      path,
-      detail: existing.reason,
-    };
-  }
-
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
   const self = selfIdentity(deps);
   const content: DaemonLockContent = {
     pid: self.pid,
@@ -141,11 +116,60 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
     startedAt: (deps.now ?? Date.now)(),
     version,
   };
-  mkdirSync(stateDir, { recursive: true });
-  const tmp = join(stateDir, `.daemon.${randomUUID()}.tmp`);
-  writeFileSync(tmp, JSON.stringify(content) + "\n", { mode: 0o600 });
-  renameSync(tmp, path);
-  return { ok: true, path, content };
+  const serialized = JSON.stringify(content) + "\n";
+
+  // Attempt atomic O_CREAT|O_EXCL ('wx') creation up to twice (once immediately, once after
+  // clearing a confirmed stale lock) so two concurrent startups can never both win the lock.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(path, serialized, { flag: "wx", mode: 0o600 });
+      return { ok: true, path, content };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
+
+    const existing = readDaemonLock(stateDir);
+    if (existing.state === "held" && daemonLockHeld(existing.content, deps)) {
+      return {
+        ok: false,
+        error: "daemon_running",
+        reason: "held",
+        pid: existing.content.pid,
+        startedAt: existing.content.startedAt || null,
+        version: existing.content.version,
+        path,
+      };
+    }
+    if (existing.state === "unreadable") {
+      return {
+        ok: false,
+        error: "daemon_running",
+        reason: "unreadable",
+        pid: null,
+        startedAt: null,
+        version: null,
+        path,
+        detail: existing.reason,
+      };
+    }
+    if (existing.state === "held") {
+      // Confirmed stale (dead or reused pid): remove and race once more with 'wx'.
+      rmSync(path, { force: true });
+    }
+  }
+
+  // Lost the race after stale cleanup: re-read winner and fail closed.
+  const winner = readDaemonLock(stateDir);
+  return {
+    ok: false,
+    error: "daemon_running",
+    reason: winner.state === "held" ? "held" : "unreadable",
+    pid: winner.state === "held" ? winner.content.pid : null,
+    startedAt: winner.state === "held" ? winner.content.startedAt || null : null,
+    version: winner.state === "held" ? winner.content.version : null,
+    path,
+    ...(winner.state === "unreadable" ? { detail: winner.reason } : {}),
+  };
 }
 
 /** Releases the lock, but only while it is still *ours*: a daemon that lost a race (or was
