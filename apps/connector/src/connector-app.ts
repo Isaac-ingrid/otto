@@ -288,16 +288,16 @@ export class ConnectorApp {
         return this.manager.history(workerId, since, maxBytes, format);
       },
       onWelcome: (welcome) => {
-        this.store.setLastConnectionError(null);
+        if (!this.stopped && this.store.isOpen) this.store.setLastConnectionError(null);
         options.onWelcome?.(welcome);
       },
       onProtocolError: (err) => {
         this.log?.("steward_error", err);
-        this.store.setLastConnectionError(`${err.code}: ${err.message}`);
+        if (!this.stopped && this.store.isOpen) this.store.setLastConnectionError(`${err.code}: ${err.message}`);
         options.onProtocolError?.(err);
       },
       onClose: (code, reason) => {
-        if (code !== 1000 && code !== 1001) {
+        if (!this.stopped && this.store.isOpen && code !== 1000 && code !== 1001) {
           const summary = reason ? `closed (${code}): ${reason}` : `closed (${code})`;
           this.store.setLastConnectionError(summary);
         }
@@ -332,6 +332,7 @@ export class ConnectorApp {
 
   /** Test support: emulate a connector crash (issue #12 fault injection). */
   simulateCrash(): void {
+    this.stopped = true;
     this.manager.simulateCrash();
     this.client.stop();
   }

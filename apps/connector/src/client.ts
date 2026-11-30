@@ -282,10 +282,13 @@ export class ConnectorClient {
       this.clearConnectionTimers();
       this.sendQueue = []; // unsent events stay in the durable log and are replayed after welcome
       this.history?.reset(); // §6.6: history requests are not re-sent; the browser retries
+      // Intentional stop() closes the socket asynchronously; a trailing TCP close after
+      // shutdown (and store.close()) must never invoke onClose or write diagnostics to a closed DB.
+      if (this.stopped) return;
       const reason = reasonBuf ? String(reasonBuf) : "";
       this.options.onClose?.(code, reason);
       if (CREDENTIALS_CLEARING_CODES.has(code)) this.store.clearCredentials();
-      if (this.stopped || !reconnectOn(code)) return;
+      if (!reconnectOn(code)) return;
       // Protocol §3.5 says 4429 should back off per `retryAfterMs` rather than the generic
       // backoff; the doc doesn't specify where that value lives in the close frame, so this
       // falls back to the standard jittered backoff until the wire encoding is settled.

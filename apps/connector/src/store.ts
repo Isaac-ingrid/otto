@@ -35,6 +35,11 @@ export class WritePolicyError extends Error {}
 
 export class LocalStore {
   private readonly db: DatabaseSync;
+  private closed = false;
+
+  get isOpen(): boolean {
+    return !this.closed;
+  }
 
   constructor(path: string) {
     const dir = dirname(path);
@@ -204,16 +209,22 @@ export class LocalStore {
   }
 
   setLastConnectionError(message: string | null, at = Date.now()): void {
-    if (!message || !message.trim()) {
-      this.db.prepare("DELETE FROM config WHERE key = 'last_connection_error'").run();
-      return;
+    if (this.closed) return;
+    try {
+      if (!message || !message.trim()) {
+        this.db.prepare("DELETE FROM config WHERE key = 'last_connection_error'").run();
+        return;
+      }
+      const payload = JSON.stringify({ message: message.trim().slice(0, 300), at });
+      this.db
+        .prepare(
+          "INSERT INTO config (key, value) VALUES ('last_connection_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .run(payload);
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ERR_INVALID_STATE") return;
+      throw err;
     }
-    const payload = JSON.stringify({ message: message.trim().slice(0, 300), at });
-    this.db
-      .prepare(
-        "INSERT INTO config (key, value) VALUES ('last_connection_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      )
-      .run(payload);
   }
 
   getLastConnectionError(): { message: string; at: number } | null {
@@ -371,6 +382,8 @@ export class LocalStore {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
     this.db.close();
   }
 

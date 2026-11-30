@@ -283,4 +283,27 @@ describe("ConnectorClient", () => {
     vi.advanceTimersByTime(1000);
     expect(FakeWebSocket.instances).toHaveLength(1);
   });
+
+  it("suppresses trailing socket close callbacks and tolerates closed LocalStore during shutdown", () => {
+    vi.useFakeTimers();
+    let closeCalls = 0;
+    const client = new ConnectorClient({
+      store,
+      WebSocketImpl: FakeWebSocket as never,
+      minBackoffMs: 10,
+      onClose: () => {
+        closeCalls += 1;
+        store.setLastConnectionError("should not run after stop");
+      },
+    });
+    client.start();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    client.stop();
+    store.close();
+    // Trailing async TCP close (e.g. 1006) after store.close() must not throw ERR_INVALID_STATE
+    expect(() => ws.simulateClose(1006, "")).not.toThrow();
+    expect(closeCalls).toBe(0);
+    expect(() => store.setLastConnectionError("late error")).not.toThrow();
+  });
 });
