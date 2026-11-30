@@ -150,6 +150,8 @@ import { ModelConfigStore } from "./model-config.ts";
 import { AgentModelConfig } from './agent-model-config.ts';
 import { HistorySubscriptions, type ConnState } from "./history-subscriptions.ts";
 import { ConnectorProtocol } from "./connector-protocol.ts";
+import { isPremergeInFlight } from "./parallel-groups.ts";
+import { isWarmGateActive } from "./quality-gates.ts";
 import {
   normalizeGitHubWebhook,
   normalizeGitLabWebhook,
@@ -399,6 +401,7 @@ export class Steward extends Agent<Env> {
       onGatedBuilderReportedDone: (workerId, seq) => this.dispatcher.runBuilderQualityGate(workerId, seq),
       onGateVerifierSettled: (verifierWorkerId) => this.dispatcher.adjudicateGateVerifier(verifierWorkerId),
       onParallelGroupWorkerSettled: (workerId) => this.dispatcher.onParallelGroupWorkerSettled(workerId),
+      onWorkerStartFailed: () => this.sweepOrchestration(),
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
     }));
@@ -444,6 +447,8 @@ export class Steward extends Agent<Env> {
     // chain, ever — resetWorkerSweepChain drops the rows the last isolate left behind first,
     // then arms (the block also keeps the SDK's startup warning at bay by arming late).
     this.resetWorkerSweepChain();
+    // F4: recover any in-flight gate/premerge/committee barriers interrupted by DO restart.
+    void this.sweepOrchestration();
     // Crash-window machine-status intents (created, never drained) get their due-date wake.
     this.rearmNoticeDrain();
     // Crash-window auto-approved proposals (reduced, never enqueued) dispatch now.
@@ -2339,6 +2344,8 @@ export class Steward extends Agent<Env> {
   protected reapOfflineMs = REAP_OFFLINE_MS;
   protected reapSilentMs = REAP_SILENT_MS;
   protected workerSweepIntervalS = WORKER_SWEEP_INTERVAL_S;
+  /** Watchdog timeout for stuck orchestration barriers (gates / parallel groups / committees). */
+  protected orchestrationStuckMs = 15 * 60_000;
   /** Issue #3: ask the model for a re-plan at the stall alarm (env WATCHDOG_LLM). `undefined`
    *  means "read the deploy var"; tests set it directly, like the thresholds above. */
   protected watchdogLlm: boolean | undefined;
@@ -2358,9 +2365,17 @@ export class Steward extends Agent<Env> {
     // call had just created, and the chain would be gone until some later event re-armed it.
     if (this.sweepChainReset !== undefined) return;
     const active = this.sql<{ n: number }>`
-      SELECT COUNT(*) AS n FROM sh_worker WHERE state IN ('queued', 'starting', 'running', 'recovering')
+      SELECT COUNT(*) AS n FROM sh_worker
+      WHERE state IN ('queued', 'starting', 'running', 'recovering')
+         OR gateStatus IN ('checking_local', 'pending_review', 'repairing')
     `[0]!.n;
-    if (active === 0) return;
+    const activeGroups = active > 0 ? 0 : this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM sh_parallel_group WHERE status IN ('awaiting_architect', 'running', 'premerging')
+    `[0]!.n;
+    const activeCommittees = active > 0 || activeGroups > 0 ? 0 : this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM sh_committee_run WHERE status = 'running'
+    `[0]!.n;
+    if (active === 0 && activeGroups === 0 && activeCommittees === 0) return;
     // schedule() rows each fire once: without this guard every wake that touches a worker
     // would add another row and the alarm would fan out. A DO reset clears the flag — the
     // cost is at most one redundant no-op pass. The window is interval − 1s, the SHORTEST
@@ -2521,6 +2536,8 @@ export class Steward extends Agent<Env> {
           }
         }
       }
+      // F3/F4: advance or recover any quality gates, parallel groups, and committees after worker sweeps.
+      await this.sweepOrchestration(now);
       // A settled queue-timeout queues a failure push (markStartFailed); drain for reaps too.
       if (stalled > 0 || reaped > 0) void this.drainNotifications();
     } finally {
@@ -2528,6 +2545,135 @@ export class Steward extends Agent<Env> {
       this.armWorkerSweeps();
     }
     return { stalled, reaped };
+  }
+
+  /**
+   * F3/F4 Orchestration Watchdog: idempotently advances or escalates quality gates, parallel groups,
+   * and committees whose workers hit start-failure/reap (never producing inbox events) or whose
+   * async continuation was interrupted by a Durable Object restart.
+   */
+  async sweepOrchestration(now = Date.now()): Promise<{ committees: number; gates: number; parallelGroups: number }> {
+    let committeesAdvanced = 0;
+    let gatesAdvanced = 0;
+    let parallelGroupsAdvanced = 0;
+    const isTerminal = (state: string | null | undefined): boolean =>
+      state === "idle" || state === "broken" || state === "lost";
+
+    // 1. Committees: settle whenever all members are terminal (idle/broken/lost).
+    for (const cmt of this.ledger.committees.listRunning()) {
+      const firstMember = cmt.memberWorkerIds[0];
+      if (!firstMember) continue;
+      const ready = this.ledger.committees.onMemberSettled(firstMember);
+      if (ready) {
+        committeesAdvanced += 1;
+        const cmtThread = this.ledger.threads.get(ready.threadId);
+        this.ledger.wakes.queue("event", `committee:${ready.committeeId}`, ready.wakeText, {
+          priority: "normal",
+          autoHops: (cmtThread?.autoHops ?? 0) + 1,
+        });
+        this.ledger.timeline.add(
+          ready.threadId,
+          "note",
+          `会诊委员会 ${ready.committeeId} 全部成员已完结（看门狗巡检推进），已汇总结果唤醒 Steward`,
+          { committeeId: ready.committeeId, watchdog: true },
+        );
+        void this.drainWakes();
+      }
+    }
+
+    // 2. Running gate reviews whose verifier died/failed-start/reaped/settled without adjudicating.
+    for (const review of this.ledger.qualityGates.listRunning()) {
+      const verifier = this.ledger.workers.get(review.verifierWorkerId);
+      if (!verifier || isTerminal(verifier.state)) {
+        await this.dispatcher.adjudicateGateVerifier(review.verifierWorkerId);
+        gatesAdvanced += 1;
+      }
+    }
+
+    // 3. Gated builders stranded in pending_review / repairing / checking_local.
+    for (const builder of this.ledger.workers.listGatedActive()) {
+      if (builder.gateStatus === "pending_review") {
+        if (this.dispatcher.isGateInFlight(builder.workerId)) continue;
+        const latestReview = this.ledger.qualityGates.latestForBuilder(builder.workerId);
+        if (latestReview?.status === "running") continue;
+        const latestDone = this.ledger.workers.reportsForWorker(builder.workerId).filter((r) => r.status === "done").at(-1);
+        if (latestDone && !this.ledger.qualityGates.getByBuilderSeq(builder.workerId, latestDone.seq)) {
+          await this.dispatcher.runBuilderQualityGate(builder.workerId, latestDone.seq);
+          gatesAdvanced += 1;
+        } else if (
+          builder.state === "broken" ||
+          builder.state === "lost" ||
+          now - (builder.lastEventAt ?? builder.createdAt) >= this.orchestrationStuckMs
+        ) {
+          await this.dispatcher.escalateStuckGate(
+            builder.workerId,
+            `质量门禁处于 pending_review 但无活跃盲审任务（builder=${builder.state}），已由编排看门狗升级裁决`,
+          );
+          gatesAdvanced += 1;
+        }
+        continue;
+      }
+      if (builder.gateStatus === "repairing" || builder.gateStatus === "checking_local") {
+        const pendingOutbox = this.sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM outbox WHERE workerId = ${builder.workerId} AND state IN ('queued', 'sent')
+        `[0]!.n;
+        const dead = builder.state === "broken" || builder.state === "lost";
+        const stalledIdle =
+          builder.state === "idle" &&
+          pendingOutbox === 0 &&
+          now - (builder.lastEventAt ?? builder.createdAt) >= Math.min(this.orchestrationStuckMs, 60_000);
+        if (dead || stalledIdle) {
+          await this.dispatcher.escalateStuckGate(
+            builder.workerId,
+            `门禁阶段 ${builder.gateStatus} 已失去活跃施工进程（builder=${builder.state}），已由编排看门狗升级裁决`,
+          );
+          gatesAdvanced += 1;
+        }
+      }
+    }
+
+    // 4. Active parallel groups: architect failure, leg start-fail/reap, or DO-restart mid-premerging.
+    for (const group of this.ledger.parallelGroups.listActive()) {
+      if (group.status === "awaiting_architect") {
+        if (!group.architectWorkerId) continue;
+        const arch = this.ledger.workers.get(group.architectWorkerId);
+        if (!arch || isTerminal(arch.state)) {
+          await this.dispatcher.onParallelGroupWorkerSettled(group.architectWorkerId);
+          parallelGroupsAdvanced += 1;
+        }
+        continue;
+      }
+      if (group.status === "premerging") {
+        if (isPremergeInFlight(group.groupId)) continue;
+        if (group.integrationAttempts <= 2 && group.legWorkerIds.length > 0) {
+          if (this.ledger.parallelGroups.reopenStalePremerge(group.groupId)) {
+            await this.dispatcher.onParallelGroupWorkerSettled(group.legWorkerIds[0]!);
+            parallelGroupsAdvanced += 1;
+          }
+        } else {
+          this.ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
+          this.ledger.recomputeThreadState(group.threadId);
+          this.ledger.timeline.add(
+            group.threadId,
+            "question",
+            `并行预合并 ${group.groupId} 多次中断未能完成，已由编排看门狗升级人工处理`,
+            { groupId: group.groupId, watchdog: true },
+          );
+          parallelGroupsAdvanced += 1;
+        }
+        continue;
+      }
+      if (group.status === "running" && group.legWorkerIds.length > 0) {
+        const legs = group.legWorkerIds.map((id) => this.ledger.workers.get(id));
+        const allTerminal = legs.every((w) => w !== null && isTerminal(w.state) && !isWarmGateActive(w.gateStatus));
+        if (allTerminal) {
+          await this.dispatcher.onParallelGroupWorkerSettled(group.legWorkerIds[0]!);
+          parallelGroupsAdvanced += 1;
+        }
+      }
+    }
+
+    return { committees: committeesAdvanced, gates: gatesAdvanced, parallelGroups: parallelGroupsAdvanced };
   }
 
   /** Whether the watchdog ask is enabled for this deployment (env WATCHDOG_LLM, issue #3). */
@@ -3915,9 +4061,13 @@ export class Steward extends Agent<Env> {
         w.gateStatus === "pending_review" ||
         w.gateStatus === "repairing",
     );
-    if (activeWorkers.length > 0) {
+    const activeGroups = this.ledger.parallelGroups
+      .listByThread(thread.threadId)
+      .filter((g) => g.status === "awaiting_architect" || g.status === "running" || g.status === "premerging");
+    if (activeWorkers.length > 0 || activeGroups.length > 0) {
       throw new WorkspaceError("thread_active", 409, {
         activeWorkers: activeWorkers.map((w) => w.workerId),
+        ...(activeGroups.length > 0 ? { activeParallelGroups: activeGroups.map((g) => g.groupId) } : {}),
       });
     }
 
@@ -4108,6 +4258,7 @@ export class Steward extends Agent<Env> {
       cancelPrWatches: Boolean(input.cancelPrWatches),
       expireProposals: Boolean(input.expireProposals),
       pauseRoutines: Boolean(input.pauseRoutines),
+      ...(input.cancelOrchestration !== undefined ? { cancelOrchestration: Boolean(input.cancelOrchestration) } : {}),
     });
     const previous = this.ledger.webRequests.get(key);
     if (previous) {
@@ -4157,7 +4308,32 @@ export class Steward extends Agent<Env> {
       }
     }
 
+    const cancelledGates: string[] = [];
+    const cancelledParallelGroups: string[] = [];
+    const cancelledCommittees: string[] = [];
+    if (input.cancelOrchestration) {
+      for (const w of this.ledger.workers.listByThread(thread.threadId)) {
+        if (isWarmGateActive(w.gateStatus) || w.gateStatus === "escalated") {
+          this.ledger.workers.setGateState(w.workerId, { gateStatus: "none" });
+          this.ledger.questions.close(`gate:${w.workerId}`, "owner_cancelled");
+          cancelledGates.push(w.workerId);
+        }
+      }
+      this.ledger.qualityGates.cancelForThread(thread.threadId);
+      for (const gid of this.ledger.parallelGroups.cancelActiveForThread(thread.threadId)) {
+        this.ledger.questions.close(`race:${gid}`, "owner_cancelled");
+        cancelledParallelGroups.push(gid);
+      }
+      for (const cid of this.ledger.committees.cancelActiveForThread(thread.threadId)) {
+        cancelledCommittees.push(cid);
+      }
+      this.ledger.recomputeThreadState(thread.threadId);
+    }
+
     const planNotes: string[] = [];
+    if (cancelledGates.length > 0) planNotes.push(`强制结束 ${cancelledGates.length} 项质量门禁`);
+    if (cancelledParallelGroups.length > 0) planNotes.push(`强制结束 ${cancelledParallelGroups.length} 个并行编排组`);
+    if (cancelledCommittees.length > 0) planNotes.push(`结束 ${cancelledCommittees.length} 项会诊`);
     if (cancelledFollowups.length > 0) planNotes.push(`取消 ${cancelledFollowups.length} 条待触发跟进`);
     if (cancelledPrWatches.length > 0) planNotes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
     if (expiredProposals.length > 0) planNotes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
@@ -4180,6 +4356,7 @@ export class Steward extends Agent<Env> {
       cancelledPrWatches,
       expiredProposals,
       pausedRoutines,
+      ...(input.cancelOrchestration ? { cancelledGates, cancelledParallelGroups, cancelledCommittees } : {}),
     };
     this.ctx.storage.transactionSync(() => {
       this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));

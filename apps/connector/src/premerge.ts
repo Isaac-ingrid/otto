@@ -46,6 +46,7 @@ export async function runPremergeVerify(opts: {
   keepBranchName?: string;
   timeoutMs?: number;
   extraSecrets?: readonly string[];
+  allowedVerifyCommands?: readonly string[] | null;
 }): Promise<PremergeVerifyOutcome> {
   const keepBranchName = opts.keepBranchName?.trim();
   if (opts.keepBranchName !== undefined && (!keepBranchName || !isSafeOttoBranchName(keepBranchName))) {
@@ -141,6 +142,7 @@ export async function runPremergeVerify(opts: {
         command: cmd,
         timeoutMs: opts.timeoutMs,
         extraSecrets: opts.extraSecrets,
+        allowedVerifyCommands: opts.allowedVerifyCommands,
       });
       receipts.push(receipt);
       if (!receipt.passed) {

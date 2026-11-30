@@ -74,8 +74,11 @@ describe("report cards carry the one-time 查看详情 link", () => {
     const linkUrl = cardJson.card.text.match(/https:\/\/example\.com\/link\/\S+/)![0]!;
     expect(linkUrl).toMatch(/^https:\/\/example\.com\/link\/wl1\.t\/t_\w+\.\d+\.[0-9a-f]{32}\.[0-9a-f]{64}$/);
 
-    // Opening the link logs in and lands directly on that Thread.
-    const open = await SELF.fetch(linkUrl, { redirect: "manual" });
+    // Opening the link via GET renders the non-consuming confirmation page (S4); POST consumes it and lands directly on that Thread.
+    const preview = await SELF.fetch(linkUrl, { redirect: "manual" });
+    expect(preview.status).toBe(200);
+    expect(await preview.text()).toContain('method="POST"');
+    const open = await SELF.fetch(linkUrl, { method: "POST", redirect: "manual" });
     expect(open.status).toBe(303);
     const threadId = await ownerStub().debugSnapshot().then((s) => s.threads[0]!.threadId);
     expect(open.headers.get("location")).toBe(`/app/threads/${threadId}`);

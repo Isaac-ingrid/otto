@@ -256,6 +256,7 @@ export class ConnectorApp {
           config: cfg,
           cwd,
           proxy: this.store.getProxyConfig(),
+          secrets: this.manager.redactionSecrets(),
         });
       },
       gitPrDiff: async (args) => {

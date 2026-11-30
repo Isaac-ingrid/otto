@@ -12,8 +12,8 @@ import {
   type GateVerifyCommandReceipt,
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
+import { runBoundedChild } from "./bounded-child.ts";
 import { childEnv } from "./pi-adapter.ts";
-import { redactText } from "./redact.ts";
 
 const BLOCKED_SHELL_BINS = new Set([
   "sh",
@@ -101,6 +101,29 @@ export function parseVerifyArgv(raw: string): { ok: true; argv: string[] } | { o
   return { ok: true, argv: out };
 }
 
+/**
+ * Checks whether a parsed verifyCommand argv matches at least one locally approved argv prefix
+ * configured via `otto repo-config <path> --allow-verify "<prefix>"`.
+ * An empty allowlist denies all verifyCommands. Invalid rules in the allowlist are ignored (fail-closed).
+ */
+export function matchesVerifyAllowlist(argv: readonly string[], allowlist: readonly string[]): boolean {
+  if (argv.length === 0 || allowlist.length === 0) return false;
+  for (const rule of allowlist) {
+    const parsed = parseVerifyArgv(rule.trim());
+    if (!parsed.ok || parsed.argv.length === 0) continue;
+    if (argv.length < parsed.argv.length) continue;
+    let matched = true;
+    for (let i = 0; i < parsed.argv.length; i++) {
+      if (argv[i] !== parsed.argv[i]) {
+        matched = false;
+        break;
+      }
+    }
+    if (matched) return true;
+  }
+  return false;
+}
+
 async function listChangedFiles(workDir: string, baseSha: string): Promise<{ ok: true; files: string[] } | { ok: false; error: string }> {
   const files = new Set<string>();
   try {
@@ -139,9 +162,10 @@ export async function runVerifyCommand(opts: {
   command: string;
   timeoutMs?: number;
   extraSecrets?: readonly string[];
+  /** When non-null, enforces local machine-only argv-prefix allowlist (empty array denies all). */
+  allowedVerifyCommands?: readonly string[] | null;
 }): Promise<GateVerifyCommandReceipt & { invalidCommand?: boolean }> {
   const raw = opts.command.trim();
-  const startedAt = Date.now();
   const parsed = parseVerifyArgv(raw);
   if (!parsed.ok) {
     return {
@@ -153,38 +177,48 @@ export async function runVerifyCommand(opts: {
       outputTail: parsed.reason,
     };
   }
+  if (opts.allowedVerifyCommands !== undefined && opts.allowedVerifyCommands !== null) {
+    if (!matchesVerifyAllowlist(parsed.argv, opts.allowedVerifyCommands)) {
+      return {
+        command: raw,
+        exitCode: 126,
+        durationMs: 0,
+        passed: false,
+        invalidCommand: true,
+        outputTail:
+          'Refused verifyCommand not permitted by local repo allowlist; approve its prefix with `otto repo-config <path> --allow-verify "<prefix>"`.',
+      };
+    }
+  }
   const [bin, ...args] = parsed.argv as [string, ...string[]];
-  try {
-    const { stdout, stderr } = await exec(bin, args, {
-      cwd: opts.cwd,
-      env: childEnv(process.env),
-      timeout: opts.timeoutMs ?? 90_000,
-      maxBuffer: 8 * 1024 * 1024,
-      windowsHide: true,
-    });
-    const combined = redactText(`${stdout}${stderr ? `\n${stderr}` : ""}`.trim(), opts.extraSecrets ?? []);
+  const timeoutMs = opts.timeoutMs ?? 90_000;
+  const res = await runBoundedChild({
+    command: bin,
+    args,
+    cwd: opts.cwd,
+    timeoutMs,
+    maxOutputBytes: 8 * 1024 * 1024,
+    ensureNodeInPath: true,
+    extraSecrets: opts.extraSecrets,
+  });
+  if (res.ok) {
     return {
       command: raw,
       exitCode: 0,
-      durationMs: Math.max(0, Date.now() - startedAt),
+      durationMs: res.durationMs,
       passed: true,
-      ...(combined ? { outputTail: combined.slice(-4096) } : {}),
-    };
-  } catch (err) {
-    const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string; killed?: boolean };
-    const exitCode = typeof e.code === "number" ? e.code : e.killed ? 124 : 1;
-    const rawOut = [e.stdout, e.stderr, typeof e.code === "string" ? e.message : ""]
-      .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
-      .join("\n");
-    const tail = redactText(rawOut, opts.extraSecrets ?? []).slice(-4096);
-    return {
-      command: raw,
-      exitCode,
-      durationMs: Math.max(0, Date.now() - startedAt),
-      passed: false,
-      outputTail: tail || "Command failed",
+      ...(res.combined ? { outputTail: res.combined.slice(-4096) } : {}),
     };
   }
+  const tail = (res.combined || res.errorMessage || "").slice(-4096);
+  return {
+    command: raw,
+    exitCode: res.exitCode,
+    durationMs: res.durationMs,
+    passed: false,
+    ...(res.exitCode === 126 && res.errorMessage ? { invalidCommand: true } : {}),
+    outputTail: tail || (res.timedOut ? `Command timed out after ${timeoutMs}ms` : "Command failed"),
+  };
 }
 
 export async function runLocalGateCheck(opts: {
@@ -194,6 +228,7 @@ export async function runLocalGateCheck(opts: {
   attempt?: number;
   timeoutMs?: number;
   extraSecrets?: readonly string[];
+  allowedVerifyCommands?: readonly string[] | null;
 }): Promise<GateReceipt> {
   const attempt = Math.max(1, Math.trunc(opts.attempt ?? 1));
   const checkedAt = Date.now();
@@ -258,6 +293,7 @@ export async function runLocalGateCheck(opts: {
       command: cmd,
       timeoutMs: opts.timeoutMs,
       extraSecrets: opts.extraSecrets,
+      allowedVerifyCommands: opts.allowedVerifyCommands,
     });
     commands.push(receipt);
     if (!receipt.passed) {

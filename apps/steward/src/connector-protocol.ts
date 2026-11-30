@@ -161,6 +161,7 @@ export interface ConnectorProtocolDeps {
   onGatedBuilderReportedDone?: (workerId: string, seq: number) => Promise<unknown> | void;
   onGateVerifierSettled?: (verifierWorkerId: string) => Promise<unknown> | void;
   onParallelGroupWorkerSettled?: (workerId: string) => Promise<unknown> | void;
+  onWorkerStartFailed?: (workerId: string) => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
 }
@@ -649,6 +650,7 @@ export class ConnectorProtocol {
     if (row.kind !== "start_worker") return;
     if (this.deps.ledger.workers.markStartFailed(row.workerId, cmdId, reason)) {
       void this.deps.drainNotifications();
+      void this.deps.onWorkerStartFailed?.(row.workerId);
     }
   }
 

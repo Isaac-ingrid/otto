@@ -107,6 +107,8 @@ export function formatBlindVerifierPrompt(args: {
   contract?: WorkerContract | null;
   gateReceipt?: GateReceipt | null;
   changedFiles?: string[] | null;
+  baseSha?: string | null;
+  patchExcerpt?: string | null;
 }): string {
   const sections: string[] = [
     "【独立盲审门禁（Context-Blind Verifier）】",
@@ -146,6 +148,20 @@ export function formatBlindVerifierPrompt(args: {
     );
   } else if (args.changedFiles && args.changedFiles.length > 0) {
     sections.push(`## 申报变更文件\n${args.changedFiles.map((f) => `- ${f}`).join("\n")}`);
+  }
+
+  if (args.baseSha || (args.patchExcerpt && args.patchExcerpt.trim().length > 0)) {
+    const diffLines: string[] = ["## 待审基准与差异快照"];
+    if (args.baseSha) {
+      diffLines.push(`- 基准提交 (baseSha): \`${args.baseSha}\`（请相对该基准核查 \`git diff ${args.baseSha}\` 与未跟踪文件）`);
+    }
+    if (args.patchExcerpt && args.patchExcerpt.trim().length > 0) {
+      const MAX_EXCERPT = 12_000;
+      const trimmed = args.patchExcerpt.trim();
+      const clipped = trimmed.length > MAX_EXCERPT ? `${trimmed.slice(0, MAX_EXCERPT)}\n... [diff truncated, inspect full worktree]` : trimmed;
+      diffLines.push(`\`\`\`diff\n${clipped}\n\`\`\``);
+    }
+    sections.push(diffLines.join("\n"));
   }
 
   sections.push(
@@ -295,6 +311,22 @@ export function createQualityGates(deps: { sql: SqlExecutor; now: () => number }
         SELECT * FROM sh_gate_review WHERE verifierWorkerId = ${verifierWorkerId} LIMIT 1
       `[0];
       return row ? viewGateReview(row) : null;
+    },
+
+    listRunning(): GateReviewRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_gate_review WHERE status = 'running' ORDER BY createdAt ASC, reviewId ASC
+      `.map(viewGateReview);
+    },
+
+    cancelForThread(threadId: string): number {
+      const ts = now();
+      sql`
+        UPDATE sh_gate_review
+        SET status = 'cancelled', completedAt = ${ts}
+        WHERE threadId = ${threadId} AND status = 'running'
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
     },
 
     getByBuilderSeq(builderWorkerId: string, builderSeq: number): GateReviewRow | null {

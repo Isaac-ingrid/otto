@@ -9,13 +9,12 @@
 //   before running `execFile(scriptPath, [])` (`shell: false`, stdin closed, `OTTO_*` stripped).
 // - Stdout is parsed into `ProbeOutput` (`{ triggered: boolean, summary?, data? }`); when
 //   `triggered === false`, Steward finishes the routine fire with zero LLM tokens.
-import { execFile } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { ProbeNameSchema, ProbeOutputSchema, type ProbeOutput, type ProbeResult } from "@isaac2ingrid/protocol";
-import { childEnv } from "./pi-adapter.ts";
-import { proxyEnvFor, type ProxyConfig } from "./proxy.ts";
+import { redactValue, runBoundedChild } from "./bounded-child.ts";
+import type { ProxyConfig } from "./proxy.ts";
 import { redactText } from "./redact.ts";
 
 export const DEFAULT_PROBE_TIMEOUT_MS = 25_000;
@@ -192,86 +191,50 @@ export async function runApprovedProbe(options: {
   }
 
   const probeName = options.config!.probeName;
-  const startMs = Date.now();
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS;
   const probeStateDir = join(options.stateDir, "probe-state", probeName);
   mkdirSync(probeStateDir, { recursive: true });
   const cwd = options.cwd ?? probeStateDir;
-  const nodeBinDir = dirname(process.execPath);
-  const currentPath = process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin";
-  const mergedPath = currentPath.split(delimiter).includes(nodeBinDir)
-    ? currentPath
-    : `${nodeBinDir}${delimiter}${currentPath}`;
-  const env = childEnv(process.env, {
-    PATH: mergedPath,
-    ...(options.proxy ? proxyEnvFor(options.proxy) : {}),
-    PROBE_STATE_DIR: probeStateDir,
+
+  const res = await runBoundedChild({
+    command: verified.realPath,
+    args: [],
+    cwd,
+    timeoutMs,
+    maxOutputBytes: MAX_PROBE_BUFFER_BYTES,
+    proxy: options.proxy,
+    extraEnv: { PROBE_STATE_DIR: probeStateDir },
+    ensureNodeInPath: true,
+    extraSecrets: secrets,
   });
-  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(verified.realPath);
-  const execTarget = isNodeScript ? process.execPath : verified.realPath;
-  const execArgs = isNodeScript ? [verified.realPath] : [];
 
-  return new Promise<ProbeResult>((resolveResult) => {
-    let settled = false;
-    let timedOut = false;
-
-    const child = execFile(
-      execTarget,
-      execArgs,
-      {
-        cwd,
-        env,
-        maxBuffer: MAX_PROBE_BUFFER_BYTES,
-        windowsHide: true,
-      },
-      (err, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        const durationMs = Math.max(0, Date.now() - startMs);
-        if (timedOut) {
-          resolveResult({
-            ok: false,
-            code: "probe_timeout",
-            message: `probe '${probeName}' timed out after ${timeoutMs}ms`,
-          });
-          return;
-        }
-        if (err) {
-          const detail = redactText((stderr || stdout || err.message || "").trim(), secrets)
-            .replace(/\s+/g, " ")
-            .slice(0, 300);
-          resolveResult({
-            ok: false,
-            code: "probe_failed",
-            message: detail || `probe '${probeName}' exited non-zero`,
-          });
-          return;
-        }
-        const output = parseProbeStdout(String(stdout ?? ""));
-        resolveResult({
-          ok: true,
-          probeName,
-          output: {
-            triggered: output.triggered,
-            ...(output.summary !== undefined ? { summary: redactText(output.summary, secrets).slice(0, 1000) } : {}),
-            ...(output.data !== undefined ? { data: output.data } : {}),
-          },
-          durationMs,
-        });
-      },
-    );
-
-    child.stdin?.end();
-    const timer = setTimeout(() => {
-      if (settled) return;
-      timedOut = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // already gone
-      }
-    }, timeoutMs);
-    timer.unref?.();
-  });
+  if (res.timedOut) {
+    return {
+      ok: false,
+      code: "probe_timeout",
+      message: `probe '${probeName}' timed out after ${timeoutMs}ms`,
+    };
+  }
+  if (!res.ok) {
+    const detail = (res.stderr || res.stdout || res.errorMessage || "")
+      .trim()
+      .replace(/\s+/g, " ")
+      .slice(0, 300);
+    return {
+      ok: false,
+      code: "probe_failed",
+      message: detail || `probe '${probeName}' exited non-zero`,
+    };
+  }
+  const output = parseProbeStdout(res.stdout);
+  return {
+    ok: true,
+    probeName,
+    output: {
+      triggered: output.triggered,
+      ...(output.summary !== undefined ? { summary: redactText(output.summary, secrets).slice(0, 1000) } : {}),
+      ...(output.data !== undefined ? { data: redactValue(output.data, secrets) } : {}),
+    },
+    durationMs: res.durationMs,
+  };
 }

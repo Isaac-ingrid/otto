@@ -1579,6 +1579,9 @@ export function createLedger(deps: LedgerDeps) {
       return true;
     },
     hasSurvivingBranch,
+    markOutcome(workerId: string, outcome: string): void {
+      sql`UPDATE sh_worker SET lastOutcome = ${outcome}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+    },
     setWorktreeStatus(workerId: string, status: WorktreeStatus): boolean {
       sql`UPDATE sh_worker SET worktreeStatus = ${status}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
@@ -1586,6 +1589,13 @@ export function createLedger(deps: LedgerDeps) {
     get(workerId: string): WorkerRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_worker WHERE workerId = ${workerId}`[0];
       return row ? viewWorker(row) : null;
+    },
+    listGatedActive(): WorkerRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_worker
+        WHERE gateStatus IN ('checking_local', 'pending_review', 'repairing')
+        ORDER BY updatedAt ASC, workerId ASC
+      `.map(viewWorker);
     },
     listByThread(threadId: string): WorkerRow[] {
       return sql<Record<string, unknown>>`

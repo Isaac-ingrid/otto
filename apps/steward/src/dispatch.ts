@@ -1656,9 +1656,32 @@ export class Dispatcher {
       thread.threadId,
       `${qid}:${round}:${ulid().slice(-6)}`,
     );
+    this.#deps.onGatedBuilderPassed?.(builder.workerId);
+  }
+
+  readonly #inFlightGates = new Set<string>();
+
+  isGateInFlight(builderWorkerId: string): boolean {
+    return this.#inFlightGates.has(builderWorkerId);
+  }
+
+  async escalateStuckGate(builderWorkerId: string, reasonSummary: string): Promise<void> {
+    const builder = this.ledger.workers.get(builderWorkerId);
+    if (!builder) return;
+    await this.escalateQualityGate(builder, reasonSummary, builder.repairRound ?? 0);
   }
 
   async runBuilderQualityGate(builderWorkerId: string, builderSeq: number): Promise<void> {
+    if (this.#inFlightGates.has(builderWorkerId)) return;
+    this.#inFlightGates.add(builderWorkerId);
+    try {
+      await this.runBuilderQualityGateInner(builderWorkerId, builderSeq);
+    } finally {
+      this.#inFlightGates.delete(builderWorkerId);
+    }
+  }
+
+  private async runBuilderQualityGateInner(builderWorkerId: string, builderSeq: number): Promise<void> {
     if (this.ledger.qualityGates.getByBuilderSeq(builderWorkerId, builderSeq)) return;
     const builder = this.ledger.workers.get(builderWorkerId);
     if (!builder || builder.mode !== "write") return;
@@ -1673,7 +1696,7 @@ export class Dispatcher {
     if (report.gateReceipt && !report.gateReceipt.passed) {
       const repairCmdId = `gate-local-repair:${builderWorkerId}:${builderSeq}`;
       if (this.#deps.commandExists(repairCmdId)) return;
-      if (curRound < maxRounds && builder.state !== "broken") {
+      if (curRound < maxRounds && builder.state !== "broken" && builder.state !== "lost") {
         const nextRound = curRound + 1;
         this.ledger.workers.setGateState(builderWorkerId, {
           gateStatus: "repairing",
@@ -1685,13 +1708,20 @@ export class Dispatcher {
           maxRounds,
           gateReceipt: report.gateReceipt,
         });
-        await this.sendToWorker({
+        const repairRes = await this.sendToWorker({
           workerId: builderWorkerId,
           text: envelope,
           intent: "after",
           provenance: `evt:gate_local:${builderWorkerId}:${builderSeq}`,
           cmdId: repairCmdId,
         });
+        if (repairRes.kind === "refused") {
+          await this.escalateQualityGate(
+            builder,
+            `本地门禁自动返修投递被拒（${repairRes.reason}）：${report.gateReceipt.summary}`,
+            nextRound,
+          );
+        }
         return;
       }
       await this.escalateQualityGate(builder, `本地确定性门禁未通过：${report.gateReceipt.summary}`, curRound);
@@ -1723,6 +1753,8 @@ export class Dispatcher {
     const hasDirtyEdits = (report.git?.dirty ?? 0) > 0;
     const needsPatch = crossMachine || hasDirtyEdits || !builder.branch;
     let initialPatch: InitialPatch | undefined;
+    let reviewBaseSha: string | null = report.git?.base ?? null;
+    let reviewPatchExcerpt: string | null = null;
 
     if (needsPatch && this.#deps.exportWorkerPatch) {
       const exported = await this.#deps.exportWorkerPatch(builder.deviceId, { workerId: builderWorkerId });
@@ -1743,18 +1775,22 @@ export class Dispatcher {
           sha256: stored.sha256,
           artifactId: stored.artifactId,
         };
-      } else if (crossMachine || !builder.branch) {
+        reviewBaseSha = exported.export.baseSha;
+        reviewPatchExcerpt = stored.content;
+      } else {
         await this.escalateQualityGate(
           builder,
-          `无法导出待审工作区补丁（${exported.code}${exported.message ? `：${exported.message}` : ""}）`,
+          `无法导出待审工作区补丁（${exported.code}${exported.message ? `：${exported.message}` : ""}），拒绝在可能过期的分支快照上执行盲审`,
           curRound,
         );
         return;
       }
-    } else if (crossMachine && !initialPatch) {
+    } else if (needsPatch && !initialPatch) {
       await this.escalateQualityGate(
         builder,
-        "跨机盲审需要补丁导出能力（patchRelay），当前原机器未提供",
+        crossMachine
+          ? "跨机盲审需要补丁导出能力（patchRelay），当前原机器未提供"
+          : "工作区存在未提交改动但当前环境未启用补丁导出（patchRelay），拒绝在旧快照上盲审",
         curRound,
       );
       return;
@@ -1772,6 +1808,8 @@ export class Dispatcher {
       contract: builder.contract,
       gateReceipt: report.gateReceipt,
       changedFiles: report.changes,
+      baseSha: reviewBaseSha,
+      patchExcerpt: reviewPatchExcerpt,
     });
     const verifierPrompt = repoContext ? `${repoContext}\n\n${rawVerifierPrompt}` : rawVerifierPrompt;
 
@@ -1836,14 +1874,37 @@ export class Dispatcher {
     if (!completed || !builder) return;
 
     if (verdict) {
-      this.ledger.artifacts.store({
-        threadId: review.threadId,
-        workerId: verifierWorkerId,
-        kind: "review_verdict",
-        summary: `[${verdict.verdict}] ${verdict.summary}`.slice(0, 500),
-        files: verdict.findings.map((f) => ({ path: f.file, status: f.severity })),
-        content: JSON.stringify(verdict, null, 2),
-      });
+      const rawJson = JSON.stringify(verdict, null, 2);
+      const boundedJson =
+        new TextEncoder().encode(rawJson).byteLength <= 60_000
+          ? rawJson
+          : JSON.stringify(
+              {
+                verdict: verdict.verdict,
+                summary: verdict.summary.slice(0, 1000),
+                downgradedFromPass: verdict.downgradedFromPass,
+                findings: verdict.findings.slice(0, 20).map((f) => ({
+                  ...f,
+                  problem: f.problem.slice(0, 400),
+                  requiredFix: f.requiredFix.slice(0, 400),
+                })),
+                truncated: true,
+              },
+              null,
+              2,
+            );
+      try {
+        this.ledger.artifacts.store({
+          threadId: review.threadId,
+          workerId: verifierWorkerId,
+          kind: "review_verdict",
+          summary: `[${verdict.verdict}] ${verdict.summary}`.slice(0, 500),
+          files: verdict.findings.map((f) => ({ path: f.file, status: f.severity })),
+          content: boundedJson,
+        });
+      } catch {
+        // Never let artifact size limits wedge gate adjudication.
+      }
     }
 
     const curRound = builder.repairRound ?? 0;
@@ -1875,7 +1936,7 @@ export class Dispatcher {
 
     // `needs_revision`
     const maxRounds = maxRepairRoundsFor(builder.contract);
-    if (curRound < maxRounds && builder.state !== "broken") {
+    if (curRound < maxRounds && builder.state !== "broken" && builder.state !== "lost") {
       const nextRound = curRound + 1;
       this.ledger.workers.setGateState(builder.workerId, {
         gateStatus: "repairing",
@@ -1888,13 +1949,21 @@ export class Dispatcher {
         fromLabel: `${verifier?.agent ?? "verifier"} (${verifierWorkerId})`,
         verdict,
       });
-      await this.sendToWorker({
+      const repairRes = await this.sendToWorker({
         workerId: builder.workerId,
         text: envelope,
         intent: "after",
         provenance: `evt:gate_review:${review.reviewId}`,
         cmdId: `gate-repair:${review.reviewId}`,
       });
+      if (repairRes.kind === "refused") {
+        await this.escalateQualityGate(
+          builder,
+          `独立盲审自动返修投递被拒（${repairRes.reason}）：${verdict.summary}`,
+          nextRound,
+        );
+        return;
+      }
       this.ledger.timeline.add(
         builder.threadId,
         "note",
@@ -1945,6 +2014,7 @@ export class Dispatcher {
 
     if (op === "abort") {
       this.ledger.workers.setGateState(builderWorkerId, { gateStatus: "none" });
+      this.ledger.workers.markOutcome(builderWorkerId, "gate_aborted");
       await this.#deps.enqueueCommand(
         builder.deviceId,
         "stop_process",
@@ -1955,6 +2025,7 @@ export class Dispatcher {
         workerId: builderWorkerId,
         decision: op,
       });
+      this.#deps.onGatedBuilderPassed?.(builderWorkerId);
       await this.#deps.sendText(
         `已中止 ${builderWorkerId} 的温备返修，工作树与分支${builder.branch ? `（${builder.branch}）` : ""}已原样保留。`,
         threadId,

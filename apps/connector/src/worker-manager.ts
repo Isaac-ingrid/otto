@@ -1156,6 +1156,7 @@ export class WorkerManager {
       verifyCommands: args.verifyCommands,
       keepBranchName: args.keepBranchName,
       extraSecrets: this.redactionSecrets(),
+      allowedVerifyCommands: repo.verifyAllowlist,
     });
   }
 
@@ -2541,12 +2542,14 @@ export class WorkerManager {
           gateWorkDir &&
           gateBaseSha
         ) {
+          const gateRepo = storedWorker ? this.store.getRepo(storedWorker.repoId) : null;
           gateReceipt = await runLocalGateCheck({
             workDir: gateWorkDir,
             baseSha: gateBaseSha,
             contract,
             attempt: alreadyRetried ? 2 : 1,
             extraSecrets: this.redactionSecrets(),
+            allowedVerifyCommands: gateRepo?.verifyAllowlist ?? null,
           });
           if (!gateReceipt.passed && !alreadyRetried) {
             this.localGateRetried.add(event.workerId);
@@ -2748,7 +2751,7 @@ export class WorkerManager {
     this.store.setSessionObservation(worker.workerId, worker.sessionFile, observation.lastEntryId);
   }
 
-  private redactionSecrets(): string[] {
+  redactionSecrets(): string[] {
     const out: string[] = [];
     const creds = this.store.getCredentials();
     if (creds?.token) out.push(creds.token);

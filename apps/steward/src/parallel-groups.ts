@@ -297,16 +297,43 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
       `.map(viewParallelGroup);
     },
 
-    findActiveByWorker(workerId: string): ParallelGroupRow | null {
-      const active = sql<Record<string, unknown>>`
+    listActive(): ParallelGroupRow[] {
+      return sql<Record<string, unknown>>`
         SELECT * FROM sh_parallel_group
         WHERE status IN ('awaiting_architect', 'running', 'premerging')
+        ORDER BY createdAt ASC, groupId ASC
       `.map(viewParallelGroup);
+    },
+
+    findActiveByWorker(workerId: string): ParallelGroupRow | null {
       return (
-        active.find(
+        this.listActive().find(
           (g) => g.architectWorkerId === workerId || g.legWorkerIds.includes(workerId),
         ) ?? null
       );
+    },
+
+    reopenStalePremerge(groupId: string): boolean {
+      sql`
+        UPDATE sh_parallel_group
+        SET status = 'running'
+        WHERE groupId = ${groupId} AND status = 'premerging'
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+
+    cancelActiveForThread(threadId: string): string[] {
+      const active = this.listByThread(threadId).filter(
+        (g) => g.status === "awaiting_architect" || g.status === "running" || g.status === "premerging",
+      );
+      if (active.length === 0) return [];
+      const ts = now();
+      sql`
+        UPDATE sh_parallel_group
+        SET status = 'failed', completedAt = ${ts}
+        WHERE threadId = ${threadId} AND status IN ('awaiting_architect', 'running', 'premerging')
+      `;
+      return active.map((g) => g.groupId);
     },
 
     activatePipelineLegs(groupId: string, legWorkerIds: string[]): ParallelGroupRow | null {
@@ -857,6 +884,12 @@ function updateGroupLegWorkerIds(ledger: Ledger, groupId: string, legWorkerIds: 
   grp.setLegWorkerIds?.(groupId, legWorkerIds);
 }
 
+const inFlightPremerges = new Set<string>();
+
+export function isPremergeInFlight(groupId: string): boolean {
+  return inFlightPremerges.has(groupId);
+}
+
 export async function settleParallelGroupWorker(
   deps: ParallelOrchestratorDeps,
   workerId: string,
@@ -923,7 +956,7 @@ export async function settleParallelGroupWorker(
     legWorkers.every(
       (w) =>
         w !== null &&
-        (w.state === "idle" || w.state === "broken") &&
+        (w.state === "idle" || w.state === "broken" || w.state === "lost") &&
         !isWarmGateActive(w.gateStatus),
     );
   if (!allReady) return;
@@ -1004,7 +1037,56 @@ export async function settleParallelGroupWorker(
     return;
   }
 
+  const blockedLegs = legSummaries.filter(
+    (l) =>
+      l.worker.state === "broken" ||
+      l.worker.state === "lost" ||
+      l.worker.gateStatus === "escalated" ||
+      l.worker.lastOutcome === "gate_aborted",
+  );
+  if (blockedLegs.length > 0) {
+    const escGroup = ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
+    if (!escGroup) return;
+    ledger.recomputeThreadState(group.threadId);
+    const detail = blockedLegs
+      .map((l) => `${l.workerId}(${l.worker.gateStatus === "escalated" ? "gate_escalated" : l.worker.lastOutcome ?? l.worker.state})`)
+      .join("、");
+    const headline = `并行分片存在异常/中止终态（${detail}），已跳过自动预合并并升级处理。`;
+    ledger.timeline.add(group.threadId, "note", headline, { groupId: group.groupId, blockedLegs: blockedLegs.map((l) => l.workerId) });
+    ledger.wakes.queue(
+      "event",
+      `pgroup:${group.groupId}:legs_blocked`,
+      formatParallelGroupWake({ group: escGroup, threadTitle: thread.title, headline, legSummaries }),
+      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+    );
+    deps.drainWakesAndNotices?.();
+    return;
+  }
+
   if (!ledger.parallelGroups.claimPremerge(group.groupId)) return;
+  inFlightPremerges.add(group.groupId);
+  try {
+    await runClaimedPremerge(deps, group, thread, legSummaries);
+  } finally {
+    inFlightPremerges.delete(group.groupId);
+  }
+}
+
+async function runClaimedPremerge(
+  deps: ParallelOrchestratorDeps,
+  group: ParallelGroupRow,
+  thread: NonNullable<ReturnType<Ledger["threads"]["get"]>>,
+  legSummaries: Array<{
+    worker: NonNullable<ReturnType<Ledger["workers"]["get"]>>;
+    workerId: string;
+    agent: string;
+    machineName: string;
+    status: string;
+    summary: string;
+    branch: string | null;
+  }>,
+): Promise<void> {
+  const { ledger } = deps;
   const refreshedGroup = ledger.parallelGroups.get(group.groupId)!;
 
   if (!deps.exportWorkerPatch || !deps.premergeVerify) {
@@ -1140,21 +1222,29 @@ export async function settleParallelGroupWorker(
       commandOutputTail: payload.commandOutputTail,
       summary: payload.summary,
     });
-    await deps.sendToWorker({
+    const repairSend = await deps.sendToWorker({
       workerId: targetWorkerId,
       text: envelope,
       intent: "after",
       provenance: `evt:premerge:${group.groupId}:${refreshedGroup.integrationAttempts}`,
       cmdId: `premerge-repair:${group.groupId}:${refreshedGroup.integrationAttempts}:${targetWorkerId}`,
     });
-    ledger.recomputeThreadState(group.threadId);
+    if (repairSend.kind !== "refused") {
+      ledger.recomputeThreadState(group.threadId);
+      ledger.timeline.add(
+        group.threadId,
+        "note",
+        `预合并未通过（${payload.summary}），已向分片 ${targetWorkerId} 下发单轮温备集成返修指令`,
+        { groupId: group.groupId, targetWorkerId },
+      );
+      return;
+    }
     ledger.timeline.add(
       group.threadId,
       "note",
-      `预合并未通过（${payload.summary}），已向分片 ${targetWorkerId} 下发单轮温备集成返修指令`,
+      `预合并自动返修投递被拒（${targetWorkerId}：${repairSend.reason}），直接升级人工处理`,
       { groupId: group.groupId, targetWorkerId },
     );
-    return;
   }
 
   const escGroup = ledger.parallelGroups.complete(group.groupId, {

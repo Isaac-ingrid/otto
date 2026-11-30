@@ -219,11 +219,26 @@ export function createCommitteesAndAdvisor(deps: {
       `.map(viewCommitteeRow);
     },
 
-    activeForWorker(workerId: string): CommitteeRunRow | null {
-      const running = sql<Record<string, unknown>>`
-        SELECT * FROM sh_committee_run WHERE status = 'running'
+    listRunning(): CommitteeRunRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_committee_run WHERE status = 'running' ORDER BY createdAt ASC, committeeId ASC
       `.map(viewCommitteeRow);
-      return running.find((c) => c.memberWorkerIds.includes(workerId)) ?? null;
+    },
+
+    activeForWorker(workerId: string): CommitteeRunRow | null {
+      return committees.listRunning().find((c) => c.memberWorkerIds.includes(workerId)) ?? null;
+    },
+
+    cancelActiveForThread(threadId: string): string[] {
+      const active = committees.listByThread(threadId).filter((c) => c.status === "running");
+      if (active.length === 0) return [];
+      const ts = now();
+      sql`
+        UPDATE sh_committee_run
+        SET status = 'completed', completedAt = ${ts}
+        WHERE threadId = ${threadId} AND status = 'running'
+      `;
+      return active.map((c) => c.committeeId);
     },
 
     /** Checks whether `workerId` completes all members of a running committee; if so, marks
@@ -233,7 +248,7 @@ export function createCommitteesAndAdvisor(deps: {
       if (!active) return null;
       const memberRows = active.memberWorkerIds.map((id) => deps.workers.get(id));
       const allSettled = memberRows.every(
-        (w) => w !== null && (w.state === "idle" || w.state === "broken"),
+        (w) => w !== null && (w.state === "idle" || w.state === "broken" || w.state === "lost"),
       );
       if (!allSettled) return null;
 

@@ -10,14 +10,11 @@
 // - Execution uses `execFile` with argument array `[]` (never `shell: true`), immediate stdin
 //   EOF, `childEnv` credential scrubbing (`OTTO_*` stripped), bounded timeout, and redacted
 //   tails written to `<stateDir>/logs/hook-<workerId>.log`.
-import { execFile } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { killOrphans, listDescendants } from "./descendants.ts";
-import { terminateProcess } from "./kill.ts";
-import { childEnv } from "./pi-adapter.ts";
-import { proxyEnvFor, type ProxyConfig } from "./proxy.ts";
+import { runBoundedChild } from "./bounded-child.ts";
+import type { ProxyConfig } from "./proxy.ts";
 import { redactText } from "./redact.ts";
 
 export const DEFAULT_HOOK_TIMEOUT_MS = 180_000;
@@ -313,91 +310,37 @@ export async function runWorktreeHook(options: RunWorktreeHookOptions): Promise<
   if (!scriptPath) return;
 
   const timeoutMs = options.timeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
-  const env = childEnv(process.env, options.proxy ? proxyEnvFor(options.proxy) : undefined);
-
-  await new Promise<void>((resolvePromise, rejectPromise) => {
-    let settled = false;
-    let timedOut = false;
-    let aborted = false;
-
-    const killChildTree = async (pid: number | undefined): Promise<void> => {
-      if (!pid) return;
-      const descendants = await listDescendants(pid).catch(() => []);
-      try {
-        terminateProcess(pid, "SIGKILL");
-      } catch {
-        // already exited
-      }
-      if (descendants.length > 0) {
-        await killOrphans(descendants).catch(() => []);
-      }
-    };
-
-    const child = execFile(
-      scriptPath,
-      [],
-      {
-        cwd: options.worktreePath,
-        env,
-        maxBuffer: MAX_HOOK_BUFFER_BYTES,
-        windowsHide: true,
-      },
-      (err, stdout, stderr) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        options.abortSignal?.removeEventListener("abort", onAbort);
-        const durationMs = Date.now() - startMs;
-        const combined = [stdout ? `stdout:\n${stdout}` : "", stderr ? `stderr:\n${stderr}` : ""]
-          .filter(Boolean)
-          .join("\n");
-
-        if (!err && !timedOut && !aborted) {
-          appendHookLog(options.stateDir, options.workerId, options.phase, "ok", durationMs, combined, secrets);
-          resolvePromise();
-          return;
-        }
-
-        const status = timedOut ? "timeout" : aborted ? "aborted" : "failed";
-        appendHookLog(options.stateDir, options.workerId, options.phase, status, durationMs, combined, secrets);
-        const errTail = redactText((stderr || stdout || err?.message || "").trim(), secrets)
-          .replace(/\s+/g, " ")
-          .slice(0, 180);
-        const reason = timedOut
-          ? `${options.phase} hook timed out after ${timeoutMs}ms`
-          : aborted
-            ? `${options.phase} hook aborted`
-            : `${options.phase} hook failed${errTail ? `: ${errTail}` : ""}`;
-        rejectPromise(new HookExecutionError(errorCode, reason.slice(0, MAX_HOOK_ERROR_CHARS)));
-      },
-    );
-
-    // Non-interactive contract: close stdin immediately so any read hits EOF instead of hanging.
-    child.stdin?.end();
-
-    const forceFinish = (why: "timeout" | "abort"): void => {
-      if (settled) return;
-      if (why === "timeout") timedOut = true;
-      else aborted = true;
-      const pid = child.pid;
-      void killChildTree(pid).finally(() => {
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // already gone
-        }
-      });
-    };
-
-    const timer = setTimeout(() => forceFinish("timeout"), timeoutMs);
-    timer.unref?.();
-
-    const onAbort = (): void => forceFinish("abort");
-    if (options.abortSignal) {
-      if (options.abortSignal.aborted) onAbort();
-      else options.abortSignal.addEventListener("abort", onAbort, { once: true });
-    }
+  const res = await runBoundedChild({
+    command: scriptPath,
+    args: [],
+    cwd: options.worktreePath,
+    timeoutMs,
+    maxOutputBytes: MAX_HOOK_BUFFER_BYTES,
+    proxy: options.proxy,
+    ensureNodeInPath: true,
+    extraSecrets: secrets,
+    abortSignal: options.abortSignal,
   });
+
+  const combined = [res.stdout ? `stdout:\n${res.stdout}` : "", res.stderr ? `stderr:\n${res.stderr}` : ""]
+    .filter(Boolean)
+    .join("\n");
+
+  if (res.ok) {
+    appendHookLog(options.stateDir, options.workerId, options.phase, "ok", res.durationMs, combined, secrets);
+    return;
+  }
+
+  const status = res.timedOut ? "timeout" : res.aborted ? "aborted" : "failed";
+  appendHookLog(options.stateDir, options.workerId, options.phase, status, res.durationMs, combined, secrets);
+  const errTail = (res.stderr || res.stdout || res.errorMessage || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 180);
+  const reason = res.timedOut
+    ? `${options.phase} hook timed out after ${timeoutMs}ms`
+    : res.aborted
+      ? `${options.phase} hook aborted`
+      : `${options.phase} hook failed${errTail ? `: ${errTail}` : ""}`;
+  throw new HookExecutionError(errorCode, reason.slice(0, MAX_HOOK_ERROR_CHARS));
 }

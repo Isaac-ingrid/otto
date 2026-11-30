@@ -67,6 +67,7 @@ import {
 import { getServiceInstaller, installService, OTTO_LABEL, type ServiceInstaller, type ServiceSpec } from "./service.ts";
 import { CLAUDE_COMMAND_ENV, claudeCommandFromEnv, detectClaude } from "./claude-adapter.ts";
 import { CODEX_COMMAND_ENV, codexCommandFromEnv, detectCodex } from "./codex-adapter.ts";
+import { parseVerifyArgv } from "./gate-check.ts";
 import {
   computeHooksApprovalDigest,
   HookConfigError,
@@ -128,8 +129,8 @@ usage:
   otto uninstall                              remove the service (keeps ~/.otto data)
   otto upgrade [--version <version>]          replace the package and restart the service
   otto repo-config <path> [options]           per-repo local settings (write isolation,
-                                                  concurrency, project trust, worktree hooks);
-                                                  never settable remotely
+                                                  concurrency, project trust, worktree hooks,
+                                                  verify command allowlist); never settable remotely
   otto probe [list | approve <name> [--script <file>] | clear <name>]
                                           manage local SHA-256-approved zero-token probes
                                           under ~/.otto/probes/ (never settable remotely)
@@ -164,6 +165,32 @@ function takeFlag(argv: string[], flag: string): { present: boolean; value?: str
   const value = argv[index + 1];
   const rest = [...argv.slice(0, index), ...(value === undefined ? [] : argv.slice(index + 2))];
   return { present: true, value, rest };
+}
+
+function takeRepeatedFlag(
+  argv: string[],
+  flag: string,
+): { present: boolean; values: string[]; missingValue: boolean; rest: string[] } {
+  const values: string[] = [];
+  const rest: string[] = [];
+  let present = false;
+  let missingValue = false;
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === flag) {
+      present = true;
+      const next = argv[i + 1];
+      if (next === undefined || next.startsWith("--")) {
+        missingValue = true;
+      } else {
+        values.push(next);
+        i++;
+      }
+    } else {
+      rest.push(token);
+    }
+  }
+  return { present, values, missingValue, rest };
 }
 
 /** Fails when this machine cannot run the background service at all, or cannot reach the
@@ -1028,12 +1055,16 @@ interface RepoConfigFlags {
   archiveHook?: string | null;
   approveHooks?: boolean;
   clearHooks?: boolean;
+  /** undefined = unchanged, null = clear allowlist, [] = deny all verifyCommands, non-empty = prefix allowlist. */
+  verifyAllowlist?: string[] | null;
 }
 
 /** Parses repo-config argv: positional path + `--isolation worktree|in-place` +
  * `--concurrency parallel|serial` + `--approve|--no-approve` + Stage 2 hook flags
  * (`--setup-hook <script>|--no-setup-hook`, `--archive-hook <script>|--no-archive-hook`,
- * `--approve-hooks`, `--clear-hooks`). Unknown flags fail loudly. */
+ * `--approve-hooks`, `--clear-hooks`) + local verify command allowlist flags
+ * (`--allow-verify "<prefix>"` [repeatable], `--deny-verify`, `--clear-verify`).
+ * Unknown flags fail loudly. */
 function parseRepoConfigArgv(argv: string[]): RepoConfigFlags {
   const expanded: string[] = [];
   for (const token of argv) {
@@ -1053,9 +1084,18 @@ function parseRepoConfigArgv(argv: string[]): RepoConfigFlags {
   if (setupPresent && (setupVal === undefined || setupVal.startsWith("--"))) {
     fail("--setup-hook requires a script path under ~/.otto/hooks (or use --no-setup-hook / --clear-hooks)");
   }
-  const { present: archivePresent, value: archiveVal, rest } = takeFlag(r3, "--archive-hook");
+  const { present: archivePresent, value: archiveVal, rest: r4 } = takeFlag(r3, "--archive-hook");
   if (archivePresent && (archiveVal === undefined || archiveVal.startsWith("--"))) {
     fail("--archive-hook requires a script path under ~/.otto/hooks (or use --no-archive-hook / --clear-hooks)");
+  }
+  const {
+    present: allowVerifyPresent,
+    values: allowVerifyValues,
+    missingValue: allowVerifyMissing,
+    rest,
+  } = takeRepeatedFlag(r4, "--allow-verify");
+  if (allowVerifyPresent && (allowVerifyMissing || allowVerifyValues.length === 0)) {
+    fail('--allow-verify requires a command prefix (e.g. --allow-verify "pnpm test")');
   }
 
   if (rest.includes("--approve") && rest.includes("--no-approve")) {
@@ -1072,6 +1112,24 @@ function parseRepoConfigArgv(argv: string[]): RepoConfigFlags {
   if (clearHooks && (setupPresent || archivePresent || rest.includes("--no-setup-hook") || rest.includes("--no-archive-hook") || approveHooks)) {
     fail("--clear-hooks cannot be combined with --setup-hook, --archive-hook, or --approve-hooks");
   }
+  const denyVerify = rest.includes("--deny-verify");
+  const clearVerify = rest.includes("--clear-verify");
+  const verifyModeCount = [allowVerifyPresent, denyVerify, clearVerify].filter(Boolean).length;
+  if (verifyModeCount > 1) {
+    fail("--allow-verify, --deny-verify, and --clear-verify are mutually exclusive");
+  }
+  let verifyAllowlist: string[] | null | undefined;
+  if (allowVerifyPresent) {
+    for (const cmd of allowVerifyValues) {
+      const parsed = parseVerifyArgv(cmd.trim());
+      if (!parsed.ok) fail(`invalid --allow-verify entry '${cmd}': ${parsed.reason}`);
+    }
+    verifyAllowlist = allowVerifyValues.map((c) => c.trim());
+  } else if (denyVerify) {
+    verifyAllowlist = [];
+  } else if (clearVerify) {
+    verifyAllowlist = null;
+  }
 
   const approve = rest.includes("--approve") ? true : rest.includes("--no-approve") ? false : undefined;
   const setupHook = setupPresent ? setupVal! : rest.includes("--no-setup-hook") ? null : undefined;
@@ -1084,14 +1142,16 @@ function parseRepoConfigArgv(argv: string[]): RepoConfigFlags {
     "--no-archive-hook",
     "--approve-hooks",
     "--clear-hooks",
+    "--deny-verify",
+    "--clear-verify",
   ]);
   const unknown = rest.filter((token) => token.startsWith("--") && !knownBooleans.has(token));
   if (unknown.length > 0) {
     fail(
-      `unknown option(s): ${unknown.join(" ")} (expected --isolation, --concurrency, --approve, --no-approve, --setup-hook, --archive-hook, --approve-hooks, or --clear-hooks)`,
+      `unknown option(s): ${unknown.join(" ")} (expected --isolation, --concurrency, --approve, --no-approve, --setup-hook, --archive-hook, --approve-hooks, --clear-hooks, --allow-verify, --deny-verify, or --clear-verify)`,
     );
   }
-  return { path: positional[0], isolation, concurrency, approve, setupHook, archiveHook, approveHooks, clearHooks };
+  return { path: positional[0], isolation, concurrency, approve, setupHook, archiveHook, approveHooks, clearHooks, verifyAllowlist };
 }
 
 function describeRepoHooks(dir: string, hooks: import("./hooks.ts").RepoHooksConfig): string {
@@ -1102,12 +1162,18 @@ function describeRepoHooks(dir: string, hooks: import("./hooks.ts").RepoHooksCon
   return `${spec} (NOT approved: ${check.reason ?? "unapproved"} — run --approve-hooks)`;
 }
 
+function describeVerifyAllowlist(allowlist: readonly string[] | null): string {
+  if (allowlist === null) return "unrestricted (shell-free & scrubbed env; use --allow-verify or --deny-verify to restrict)";
+  if (allowlist.length === 0) return "deny-all (no verifyCommands permitted)";
+  return allowlist.map((c) => JSON.stringify(c)).join(", ");
+}
+
 /** `otto repo-config <path> [--isolation worktree|in-place] [--concurrency parallel|serial]
  * [--approve|--no-approve] [--setup-hook <script>] [--archive-hook <script>]
- * [--approve-hooks | --clear-hooks]` (§8.2/§13, ADR-0022 Stage 2): local-only per-repo
- * settings stored in `connector.sqlite`. */
+ * [--approve-hooks | --clear-hooks] [--allow-verify "<prefix>" | --deny-verify | --clear-verify]`
+ * (§8.2/§13, ADR-0022 Stage 2): local-only per-repo settings stored in `connector.sqlite`. */
 async function repoConfig(argv: string[]): Promise<void> {
-  const { path, isolation, concurrency, approve, setupHook, archiveHook, approveHooks, clearHooks } =
+  const { path, isolation, concurrency, approve, setupHook, archiveHook, approveHooks, clearHooks, verifyAllowlist } =
     parseRepoConfigArgv(argv);
   if (!path) usage();
   if (isolation !== undefined && !isIsolation(isolation)) {
@@ -1126,7 +1192,8 @@ async function repoConfig(argv: string[]): Promise<void> {
     setupHook === undefined &&
     archiveHook === undefined &&
     approveHooks === undefined &&
-    clearHooks === undefined;
+    clearHooks === undefined &&
+    verifyAllowlist === undefined;
 
   const store = new LocalStore(join(dir, "connector.sqlite"));
   try {
@@ -1141,6 +1208,7 @@ async function repoConfig(argv: string[]): Promise<void> {
       console.log(`concurrency: ${repo.writePolicy.concurrency}`);
       console.log(`approved:    ${repo.approved ? "yes (pi runs with --approve)" : "no (pi runs with --no-approve)"}`);
       console.log(`hooks:       ${describeRepoHooks(dir, repo.hooks)}`);
+      console.log(`verify:      ${describeVerifyAllowlist(repo.verifyAllowlist)}`);
       return;
     }
     try {
@@ -1165,6 +1233,9 @@ async function repoConfig(argv: string[]): Promise<void> {
           store.approveRepoHooks(identity.repoId, digest.sha256);
         }
       }
+      if (verifyAllowlist !== undefined) {
+        store.setRepoVerifyAllowlist(identity.repoId, verifyAllowlist);
+      }
     } catch (err) {
       if (err instanceof HookConfigError) fail(err.message);
       fail(err instanceof Error ? err.message : String(err));
@@ -1176,8 +1247,16 @@ async function repoConfig(argv: string[]): Promise<void> {
       : clearHooks
         ? ", hooks=cleared"
         : "";
+    const verifyNote =
+      verifyAllowlist !== undefined
+        ? updated.verifyAllowlist === null
+          ? ", verify=unrestricted"
+          : updated.verifyAllowlist.length === 0
+            ? ", verify=deny-all"
+            : `, verify=[${updated.verifyAllowlist.join(", ")}]`
+        : "";
     console.log(
-      `${updated.name}: isolation=${updated.writePolicy.isolation}, concurrency=${updated.writePolicy.concurrency}, approved=${updated.approved ? "yes" : "no"}${hookNote}`,
+      `${updated.name}: isolation=${updated.writePolicy.isolation}, concurrency=${updated.writePolicy.concurrency}, approved=${updated.approved ? "yes" : "no"}${hookNote}${verifyNote}`,
     );
   } finally {
     store.close();

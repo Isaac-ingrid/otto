@@ -128,6 +128,8 @@ export class LocalStore {
     this.addColumnIfMissing("repo", "archiveHook", "TEXT");
     this.addColumnIfMissing("repo", "hookApprovedSha256", "TEXT");
     this.addColumnIfMissing("repo", "hookApprovedAt", "INTEGER");
+    // Feature F5: machine-local argv-prefix allowlist for verifyCommands (CLI-only, NULL = unrestricted beyond S8).
+    this.addColumnIfMissing("repo", "verifyAllowlistJson", "TEXT");
     // Backfill from the legacy `workspace` column, if it still exists on this database, into the
     // new isolation/concurrency pair — exact mapping, not best-effort, since only 3 legacy values
     // ever existed. Then drop the legacy column; nothing reads it after this point (local SQLite
@@ -400,7 +402,28 @@ export class LocalStore {
       hookApprovedSha256: row.hookApprovedSha256 ?? null,
       hookApprovedAt: row.hookApprovedAt ?? null,
     };
-    const base = { repoId: row.repoId, name: row.name, path: row.path, approved: row.approved === 1, hooks };
+    let verifyAllowlist: string[] | null = null;
+    if (typeof row.verifyAllowlistJson === "string") {
+      try {
+        const parsed = JSON.parse(row.verifyAllowlistJson);
+        if (Array.isArray(parsed) && parsed.every((item) => typeof item === "string")) {
+          verifyAllowlist = parsed;
+        } else {
+          verifyAllowlist = [];
+        }
+      } catch {
+        // Corrupt allowlist JSON fails closed (deny all) rather than opening unrestricted execution.
+        verifyAllowlist = [];
+      }
+    }
+    const base = {
+      repoId: row.repoId,
+      name: row.name,
+      path: row.path,
+      approved: row.approved === 1,
+      hooks,
+      verifyAllowlist,
+    };
     const concurrency = row.concurrency as Concurrency; // validated at the one write boundary, setWritePolicy; trusted here
     if (row.kind === "git") {
       return {
@@ -416,7 +439,7 @@ export class LocalStore {
     const row = this.db
       .prepare(
         `SELECT repoId, name, path, kind, defaultBranch, remote, isolation, concurrency, approved,
-                setupHook, archiveHook, hookApprovedSha256, hookApprovedAt
+                setupHook, archiveHook, hookApprovedSha256, hookApprovedAt, verifyAllowlistJson
          FROM repo WHERE repoId = ?`,
       )
       .get(repoId) as RepoRow | undefined;
@@ -428,7 +451,7 @@ export class LocalStore {
       this.db
         .prepare(
           `SELECT repoId, name, path, kind, defaultBranch, remote, isolation, concurrency, approved,
-                  setupHook, archiveHook, hookApprovedSha256, hookApprovedAt
+                  setupHook, archiveHook, hookApprovedSha256, hookApprovedAt, verifyAllowlistJson
            FROM repo ORDER BY repoId`,
         )
         .all() as unknown as RepoRow[]
@@ -454,6 +477,17 @@ export class LocalStore {
   setApproved(repoId: string, approved: boolean): boolean {
     if (!this.getRepo(repoId)) return false;
     this.db.prepare("UPDATE repo SET approved = ? WHERE repoId = ?").run(approved ? 1 : 0, repoId);
+    return true;
+  }
+
+  /**
+   * Updates the local-only per-repo verifyCommands argv-prefix allowlist (CLI-only).
+   * Pass `null` to clear the allowlist; pass `[]` to deny all verifyCommands.
+   */
+  setRepoVerifyAllowlist(repoId: string, allowlist: readonly string[] | null): boolean {
+    if (!this.getRepo(repoId)) return false;
+    const json = allowlist === null ? null : JSON.stringify(allowlist.map((s) => s.trim()).filter(Boolean));
+    this.db.prepare("UPDATE repo SET verifyAllowlistJson = ? WHERE repoId = ?").run(json, repoId);
     return true;
   }
 
@@ -721,6 +755,7 @@ interface RepoRow {
   archiveHook: string | null;
   hookApprovedSha256: string | null;
   hookApprovedAt: number | null;
+  verifyAllowlistJson: string | null;
 }
 
 interface RegisteredRepoBase {
@@ -731,6 +766,8 @@ interface RegisteredRepoBase {
   readonly approved: boolean;
   /** Worktree lifecycle hooks (ADR-0022 Stage 2): local-only, SHA-256 approved. */
   readonly hooks: RepoHooksConfig;
+  /** Local-only verifyCommands argv-prefix allowlist (null = unrestricted beyond shell-free/childEnv guards; [] = deny all). */
+  readonly verifyAllowlist: readonly string[] | null;
 }
 
 /** A registered directory's identity plus its detected Git capability and write policy

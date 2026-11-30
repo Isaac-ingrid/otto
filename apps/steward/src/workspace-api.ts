@@ -161,6 +161,7 @@ export interface ThreadStopInput {
   cancelPrWatches?: boolean;
   expireProposals?: boolean;
   pauseRoutines?: boolean;
+  cancelOrchestration?: boolean;
 }
 
 export interface ThreadStopResult {
@@ -172,6 +173,9 @@ export interface ThreadStopResult {
   cancelledPrWatches: string[];
   expiredProposals: string[];
   pausedRoutines: string[];
+  cancelledGates?: string[];
+  cancelledParallelGroups?: string[];
+  cancelledCommittees?: string[];
 }
 
 export interface WorkspaceApiDeps {
@@ -737,11 +741,11 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     const threadStopMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/stop$/.exec(url.pathname);
     if (threadStopMatch && deps.stopThread) {
       const body = await readJson(request);
-      const { id, stopWorkers, cancelFollowups, cancelPrWatches, expireProposals, pauseRoutines } = body;
+      const { id, stopWorkers, cancelFollowups, cancelPrWatches, expireProposals, pauseRoutines, cancelOrchestration } = body;
       if (typeof id !== "string" || !REQUEST_ID.test(id)) {
         throw new WorkspaceError("bad_request", 400);
       }
-      for (const flag of [stopWorkers, cancelFollowups, cancelPrWatches, expireProposals, pauseRoutines]) {
+      for (const flag of [stopWorkers, cancelFollowups, cancelPrWatches, expireProposals, pauseRoutines, cancelOrchestration]) {
         if (flag !== undefined && typeof flag !== "boolean") {
           throw new WorkspaceError("bad_request", 400);
         }
@@ -755,6 +759,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
           ...(typeof cancelPrWatches === "boolean" ? { cancelPrWatches } : {}),
           ...(typeof expireProposals === "boolean" ? { expireProposals } : {}),
           ...(typeof pauseRoutines === "boolean" ? { pauseRoutines } : {}),
+          ...(typeof cancelOrchestration === "boolean" ? { cancelOrchestration } : {}),
         }),
       );
     }
