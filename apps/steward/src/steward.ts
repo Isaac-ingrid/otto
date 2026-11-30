@@ -30,6 +30,7 @@ import {
   AgentProfileSchema,
   ARTIFACT_KINDS,
   CloseCode,
+  DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   EventsGapMessageSchema,
   HISTORY_RELAY_TTL_MS,
   generatePairingCode,
@@ -160,7 +161,6 @@ import {
   prepareZeroCheckoutBlindReview,
   type PrepareBlindReviewOutcome,
 } from "./pr-blind-review.ts";
-import { CARD_LINK_TTL_MS } from "./channel/feishu-card-v2.ts";
 import {
   fanOutOutboundWebhooks,
   OutboundWebhookStore,
@@ -196,7 +196,7 @@ import { WebApp, linkTargetForThread, loginLinkPolicyFromEnv, parseSessionCookie
 const MAX_OPEN_USER_RUNS = 10;
 /** Browser sockets stay capped at 256 KiB; Connector sockets match welcome.limits.maxMessageBytes (512 KiB for patch relay). */
 const MAX_WEB_WS_MESSAGE_BYTES = 262_144;
-const MAX_CONNECTOR_WS_MESSAGE_BYTES = 524_288;
+const MAX_CONNECTOR_WS_MESSAGE_BYTES = DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES;
 /** ADR-0017: what the workspace is told after the owner stops a turn. `cancelled` lists the run
  *  operation ids that ended cancelled, so the caller can tell "nothing was running" from "one turn
  *  and its queue went away". */
@@ -996,7 +996,7 @@ export class Steward extends Agent<Env> {
         if (ref.startsWith("user:")) {
           const msgId = ref.slice("user:".length);
           if (msgId.length === 0) return false;
-          return this.sql`SELECT 1 AS one FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId}`.length > 0;
+          return this.sql`SELECT 1 AS one FROM sh_inbound WHERE channel = 'local' AND ownerAuthorized = 1 AND msgId = ${msgId}`.length > 0;
         }
         if (ref.startsWith("routine:")) {
           const routineId = ref.slice("routine:".length);
@@ -1031,25 +1031,15 @@ export class Steward extends Agent<Env> {
         if (msgId.length === 0) return null;
         return (
           this.sql<{ receivedAt: number }>`
-            SELECT receivedAt FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId}
+            SELECT receivedAt FROM sh_inbound WHERE channel = 'local' AND ownerAuthorized = 1 AND msgId = ${msgId}
           `[0]?.receivedAt ?? null
         );
       },
       startWorker: async (input) => {
         const run = await this.currentRunBinding();
         const outcome = await this.dispatcher.startWorker(input);
-        // Review #8: a dispatch in this run picks/creates the Thread the conversation is now
-        // about — backfill it onto the run so the run's reply (and quote-replies to it)
-        // route to that Thread, exactly like an explicit quote-route does.
         if (outcome.kind === "dispatched" || outcome.kind === "asked_offline") {
-          if (run && run.routedThreadId === null) {
-            this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
-          }
-          if (run) {
-            this.ledger.runs.countDispatch(run.operationId);
-            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
-            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
-          }
+          this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
@@ -1057,14 +1047,7 @@ export class Steward extends Agent<Env> {
         const run = await this.currentRunBinding();
         const outcome = await this.dispatcher.spawnCommittee(input);
         if (outcome.kind === "spawned") {
-          if (run && run.routedThreadId === null) {
-            this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
-          }
-          if (run) {
-            this.ledger.runs.countDispatch(run.operationId);
-            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
-            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
-          }
+          this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
@@ -1072,14 +1055,7 @@ export class Steward extends Agent<Env> {
         const run = await this.currentRunBinding();
         const outcome = await this.dispatcher.dispatchPlan(input);
         if (outcome.kind === "dispatched") {
-          if (run && run.routedThreadId === null) {
-            this.sql`UPDATE sh_run SET routedThreadId = ${outcome.threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
-          }
-          if (run) {
-            this.ledger.runs.countDispatch(run.operationId);
-            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
-            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
-          }
+          this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
@@ -1088,10 +1064,7 @@ export class Steward extends Agent<Env> {
         const outcome = await this.dispatcher.sendToWorker(input);
         if (outcome.kind === "sent") {
           await this.backfillRunThread(outcome.threadId);
-          if (run) {
-            if (run.kind === "user") this.ledger.threads.resetAutoHops(outcome.threadId);
-            else this.ledger.threads.setAutoHops(outcome.threadId, Math.max(1, run.autoHops ?? 1));
-          }
+          this.recordRunDispatch(run, outcome.threadId, false);
         }
         return outcome;
       },
@@ -1287,6 +1260,25 @@ export class Steward extends Agent<Env> {
     return this.runBindingOf(open);
   }
 
+  /** Backfills routedThreadId, increments dispatchCount, and advances (never regresses) autoHops (F7). */
+  private recordRunDispatch(
+    run: { operationId: string; kind: string; routedThreadId: string | null; autoHops: number } | null,
+    threadId: string,
+    countDispatch: boolean,
+  ): void {
+    if (!run) return;
+    if (run.routedThreadId === null) {
+      this.sql`UPDATE sh_run SET routedThreadId = ${threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
+    }
+    if (countDispatch) this.ledger.runs.countDispatch(run.operationId);
+    if (run.kind === "user") {
+      this.ledger.threads.resetAutoHops(threadId);
+      return;
+    }
+    const currentHops = this.ledger.threads.get(threadId)?.autoHops ?? 0;
+    this.ledger.threads.setAutoHops(threadId, Math.max(currentHops + 1, run.autoHops ?? 1));
+  }
+
   private runBindingOf(row: RunRow): {
     operationId: string;
     kind: string;
@@ -1426,11 +1418,14 @@ export class Steward extends Agent<Env> {
       return new Response("not found", { status: 404 });
     }
     if (url.pathname === "/auth/password" && request.method === "POST") return this.handlePasswordLogin(request, url);
-    if (url.pathname.startsWith("/link/") && request.method === "GET") {
+    if (url.pathname.startsWith("/link/") && (request.method === "GET" || request.method === "POST")) {
       await this.deploymentAuth.ready();
       const token = url.pathname.slice("/link/".length);
       if (!(await verifyLinkToken(this.deploymentKeySecrets(), token))) {
         return loginPage("This sign-in link is invalid or expired. / 登录链接无效或已过期。", 410);
+      }
+      if (request.method === "GET") {
+        return this.web.previewLink(token);
       }
       const secure = url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1";
       return this.web.openLink(token, secure);
@@ -1495,7 +1490,7 @@ export class Steward extends Agent<Env> {
       return Response.json({ error: "invalid_password" }, { status: 401, headers: { "cache-control": "no-store" } });
     }
     const secure = url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1";
-    const { cookie } = await this.web.openSession(secure);
+    const { cookie } = await this.web.openSession(secure, "password");
     this.logChannel("browser_password_verified", "session_opened");
     return Response.json({ ok: true }, { headers: { "set-cookie": cookie, "cache-control": "no-store" } });
   }
@@ -2568,7 +2563,7 @@ export class Steward extends Agent<Env> {
         verdictMinutes: Math.max(0, Math.round((this.reapSilentMs - silentMs) / 60_000)),
         provenanceRef: origin === null || origin === undefined ? null : `user:${origin}`,
       }),
-      { mergeMs: 0 },
+      { mergeMs: 0, autoHops: (thread.autoHops ?? 0) + 1 },
     );
     this.logChannel("watchdog_asked", `${worker.workerId} silent=${Math.round(silentMs / 60_000)}m thread=${thread.threadId}`);
     void this.drainWakes();
@@ -3327,23 +3322,36 @@ export class Steward extends Agent<Env> {
     const open = this.ledger.runs.openRows();
     if (open.length === 0) return this.recordTurnStop(key, { stopped: "none", cancelled: [] });
     const known = new Map((await this.piHarness.pending()).map((entry) => [entry.operationId, entry.status]));
-    // A row pi never saw can only be settled here: no abort reaches it.
-    for (const run of open) if (!known.has(run.operationId)) this.cancelRun(run, "stopped");
-    const wasRunning = open.some((run) => known.get(run.operationId) === "running");
-    this.logChannel("turn_stop", `${wasRunning ? "running" : "queued"} ${open.map((run) => run.operationId).join(",")}`);
-    if (known.size > 0) {
+    // F8 (ADR-0017 stop race): a non-pending open row may have ALREADY finished before the
+    // 2s poll settled it. Check wait() first — only cancel when pi truly never saw it.
+    for (const run of open) {
+      if (known.has(run.operationId)) continue;
+      const result = await this.piHarness.wait(run.operationId);
+      if (result.status === "unanswered" && result.reason === "not_found") {
+        this.cancelRun(run, "stopped");
+      } else {
+        await this.finalizePolledRun(run, result);
+      }
+    }
+    const remainingOpen = open.filter((run) => this.ledger.runs.get(run.operationId)?.status === "open");
+    const wasRunning = remainingOpen.some((run) => known.get(run.operationId) === "running");
+    if (known.size > 0 && remainingOpen.length > 0) {
+      this.logChannel("turn_stop", `${wasRunning ? "running" : "queued"} ${remainingOpen.map((run) => run.operationId).join(",")}`);
       try {
         await this.piHarness.session().abort();
       } catch (err) {
         this.logChannel("turn_stop_failed", errorText(err));
       }
       await this.pollRuns();
+    } else if (open.some((run) => this.ledger.runs.get(run.operationId)?.status === "cancelled")) {
+      this.logChannel("turn_stop", `queued ${open.map((run) => run.operationId).join(",")}`);
     }
     // Anything the abort did not settle (a wait that timed out, an op pi dropped) is still a turn
     // the owner stopped: no reply arrives for it, so no row may stay open waiting for one.
     for (const run of open) this.cancelRun(run, "stopped");
     const cancelled = open.map((run) => run.operationId).filter((operationId) => this.ledger.runs.get(operationId)?.status === "cancelled");
-    return this.recordTurnStop(key, { stopped: wasRunning ? "running" : "queued", cancelled });
+    const stopped: TurnStopResult["stopped"] = cancelled.length === 0 ? "none" : wasRunning ? "running" : "queued";
+    return this.recordTurnStop(key, { stopped, cancelled });
   }
 
   private recordTurnStop(key: string, answer: TurnStopResult): TurnStopResult {
@@ -4247,17 +4255,7 @@ export class Steward extends Agent<Env> {
           }
           continue;
         }
-        // The provider's own error text (401 invalid key, rate limit, …) is the one thing
-        // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
-        // recovered from the transcript tail and pinned in the channel log.
-        const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail()) ?? undefined) : undefined;
-        if (modelErrorDetail) this.logChannel("model_call_error", modelErrorDetail.slice(0, 300));
-        // Issue #28: bring the counter current before the over-budget note reads it — the
-        // run that just settled is the spend that may tip today over the cap.
-        const freshRun = this.ledger.runs.get(run.operationId) ?? run;
-        await this.syncUsageQuietly("budget_sync_failed", this.ledger.telemetry.resolveRunAttribution(freshRun));
-        const failedNotice = run.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
-        this.settleRun(run, result, failedNotice);
+        await this.finalizePolledRun(run, result);
       }
     } catch (err) {
       this.logChannel("poll_runs_failed", errorText(err));
@@ -4301,7 +4299,21 @@ export class Steward extends Agent<Env> {
     return null;
   }
 
-  private settleRun(run: RunRow, result: { status: string; reason?: string; text?: string }, failedNotice: string = FAILED_RUN_NOTICE): void {
+  private async finalizePolledRun(run: RunRow, result: Awaited<ReturnType<PiHarness["wait"]>>): Promise<void> {
+    // The provider's own error text (401 invalid key, rate limit, …) is the one thing
+    // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
+    // recovered from the transcript tail and pinned in the channel log.
+    const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail()) ?? undefined) : undefined;
+    if (modelErrorDetail) this.logChannel("model_call_error", modelErrorDetail.slice(0, 300));
+    // Issue #28: bring the counter current before the over-budget note reads it — the
+    // run that just settled is the spend that may tip today over the cap.
+    const freshRun = this.ledger.runs.get(run.operationId) ?? run;
+    await this.syncUsageQuietly("budget_sync_failed", this.ledger.telemetry.resolveRunAttribution(freshRun));
+    const failedNotice = run.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
+    await this.settleRun(run, result, failedNotice);
+  }
+
+  private async settleRun(run: RunRow, result: { status: string; reason?: string; text?: string }, failedNotice: string = FAILED_RUN_NOTICE): Promise<void> {
     // §8.6: every fire leaves a result. An explicit in-run outcome (no_action) was recorded
     // during the run; the settle summary is the fallback for everything else.
     this.recordSettledProactiveOutcome(run, result);
@@ -4366,7 +4378,7 @@ export class Steward extends Agent<Env> {
         // module's pending ChangeReport rides on it (spec §10.3), and the outbound id is
         // keyed to the run (review #6) so concurrent polls and interrupted settle windows
         // converge on one message.
-        void reply(withRelay(result.text!));
+        await reply(withRelay(result.text!));
         // Settle-time dispatch verification (issue #7, spike-conclusions §2): the reply
         // claims a dispatch but dispatchCount says none happened — a corrective follow-up
         // makes the steward actually dispatch or visibly correct itself. The claim phrase
@@ -4380,12 +4392,12 @@ export class Steward extends Agent<Env> {
       if (owner && result.status !== "done") {
         // No template exists for user replies; a one-line notice beats silence (the budget
         // cap and its degradation behavior are #28's to refine).
-        void reply(withRelay(failedNotice));
+        await reply(withRelay(failedNotice));
         return;
       }
       if (owner && result.status === "done" && !hasText && !alreadyNotified) {
         // Review #9: done, empty, and nothing reached the user — say so instead of silence.
-        void reply(withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"));
+        await reply(withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"));
         return;
       }
 
@@ -4538,9 +4550,20 @@ export class Steward extends Agent<Env> {
           this.skipWake(wake, budget);
           continue;
         }
-        this.ledger.runs.open(wake.operationId, wake.kind, wake.text, { autoHops: wake.autoHops ?? 1 });
+        const opened = this.ledger.runs.open(wake.operationId, wake.kind, wake.text, { autoHops: Math.max(1, wake.autoHops ?? 1) });
+        if (!opened) {
+          const existing = this.ledger.runs.get(wake.operationId);
+          if (existing && existing.status !== "open") {
+            this.ledger.wakes.markSkipped(wake.id);
+            continue;
+          }
+        }
         try {
           await this.ensureRootModel();
+          if (this.ledger.runs.get(wake.operationId)?.status !== "open") {
+            this.ledger.wakes.markSkipped(wake.id);
+            continue;
+          }
           await this.piHarness.submit(wake.text, { operationId: wake.operationId, whenBusy: "followUp" });
           this.ledger.wakes.markSubmitted(wake.id);
           submitted = true;
@@ -4660,6 +4683,7 @@ export class Steward extends Agent<Env> {
       eventKeys.push(row.eventKey);
       const wakeText = `⟦event webhook_replay⟧\n来源：${escapeMarkers(row.source)}（暂停窗口结束后补放）\n事件键：${escapeMarkers(row.eventKey)}\n摘要：${escapeMarkers(row.summary)}\n结构化载荷：${escapeMarkers(row.payloadJson.slice(0, 4_000))}`;
       this.ledger.wakes.queue("event", `webhook:${row.eventKey}`, wakeText, {
+        operationId: `webhook:${row.eventKey}`,
         priority: "normal",
         autoHops: 1,
       });
@@ -4741,8 +4765,9 @@ export class Steward extends Agent<Env> {
       this.ledger.inboundSources.setPausedUntil(source, null);
     }
 
-    const wakeText = `⟦event webhook⟧\n来源：${source}\n仓库：${normalized.repoFullName}\n事件：${normalized.eventType}\n摘要：${normalized.summary}${normalized.url ? `\n链接：${normalized.url}` : ""}`;
+    const wakeText = `⟦event webhook⟧\n来源：${escapeMarkers(source)}\n仓库：${escapeMarkers(normalized.repoFullName)}\n事件：${escapeMarkers(normalized.eventType)}\n摘要：${escapeMarkers(normalized.summary)}${normalized.url ? `\n链接：${escapeMarkers(normalized.url)}` : ""}`;
     this.ledger.wakes.queue("event", `webhook:${normalized.eventKey}`, wakeText, {
+      operationId: `webhook:${normalized.eventKey}`,
       priority: "normal",
       autoHops: 1,
     });
@@ -6021,9 +6046,9 @@ export class Steward extends Agent<Env> {
         : { text: typeof parsed.text === "string" ? parsed.text : "" };
     if (!localCard.text.trim()) return;
 
-    await this.deploymentAuth.ready();
     const target = row.threadId ? linkTargetForThread(row.threadId) : "home";
-    const workspaceUrl = await this.web.linkUrl(target, CARD_LINK_TTL_MS);
+    // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token).
+    const workspaceUrl = this.web.appUrl(target);
     const threadTitle = row.threadId ? (this.ledger.threads.get(row.threadId)?.title ?? undefined) : undefined;
     const testCapture = this.recordedWebhookDeliveriesForTest;
     const captureFetch: typeof fetch | undefined = testCapture

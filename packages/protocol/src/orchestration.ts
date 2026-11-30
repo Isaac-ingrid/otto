@@ -426,6 +426,34 @@ export type ParallelTopology = (typeof PARALLEL_TOPOLOGIES)[number];
 export const MAX_PARALLEL_LEGS = 4;
 export const MAX_RACE_LEGS = 3;
 
+export const OTTO_BRANCH_PREFIX = "otto/";
+const OTTO_BRANCH_RE = /^otto\/[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$/;
+
+/**
+ * Validates that a premerge/managed branch name stays strictly under `otto/` and obeys
+ * `git check-ref-format --branch` safety rules (no `..`, `//`, `@{`, hidden/dot-bounded
+ * segments, or `.lock` components) so remote input can never force-reset user branches.
+ */
+export function isSafeOttoBranchName(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!OTTO_BRANCH_RE.test(trimmed)) return false;
+  if (trimmed.includes("..") || trimmed.includes("//") || trimmed.includes("@{")) return false;
+  if (trimmed.endsWith("/") || trimmed.endsWith(".")) return false;
+  const segments = trimmed.split("/");
+  if (segments.length < 2 || segments[0] !== "otto") return false;
+  for (const seg of segments.slice(1)) {
+    if (!seg || seg.startsWith(".") || seg.endsWith(".") || seg.endsWith(".lock")) return false;
+  }
+  return true;
+}
+
+export const OttoBranchNameSchema = z
+  .string()
+  .trim()
+  .refine(isSafeOttoBranchName, {
+    message: "Branch name must start with 'otto/' and be a valid, safe Git branch name",
+  });
+
 export const PremergePatchLegSchema = z.strictObject({
   legWorkerId: z.string().min(1).max(128),
   artifactId: z.string().min(1).max(128).optional(),
@@ -441,11 +469,7 @@ export const PremergeVerifyMessageSchema = z.strictObject({
   baseSha: z.string().regex(GIT_SHA_RE),
   legs: z.array(PremergePatchLegSchema).min(1).max(MAX_PARALLEL_LEGS),
   verifyCommands: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
-  keepBranchName: z
-    .string()
-    .trim()
-    .regex(/^[a-zA-Z0-9][a-zA-Z0-9._/-]{0,120}$/)
-    .optional(),
+  keepBranchName: OttoBranchNameSchema.optional(),
 });
 export type PremergeVerifyMessage = z.infer<typeof PremergeVerifyMessageSchema>;
 

@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import {
   ARTIFACT_PATCH_MAX_BYTES,
+  isSafeOttoBranchName,
   ulid,
   type GateVerifyCommandReceipt,
   type PremergePatchLeg,
@@ -46,6 +47,15 @@ export async function runPremergeVerify(opts: {
   timeoutMs?: number;
   extraSecrets?: readonly string[];
 }): Promise<PremergeVerifyOutcome> {
+  const keepBranchName = opts.keepBranchName?.trim();
+  if (opts.keepBranchName !== undefined && (!keepBranchName || !isSafeOttoBranchName(keepBranchName))) {
+    return {
+      ok: false,
+      code: "premerge_failed",
+      message: "Refused unsafe keepBranchName: branch name must start with 'otto/' and be a valid Git branch name.",
+    };
+  }
+
   let resolvedBase: string;
   try {
     const { stdout } = await exec("git", ["rev-parse", "--verify", `${opts.baseSha}^{commit}`], {
@@ -164,8 +174,8 @@ export async function runPremergeVerify(opts: {
 
     let headSha = resolvedBase;
     let keptBranch: string | undefined;
-    if (opts.keepBranchName) {
-      await exec("git", ["checkout", "-B", opts.keepBranchName], { cwd: wtPath, timeout: 15_000 });
+    if (keepBranchName) {
+      await exec("git", ["checkout", "-B", keepBranchName], { cwd: wtPath, timeout: 15_000 });
       await exec("git", ["add", "-A"], { cwd: wtPath, timeout: 15_000 });
       const { stdout: statusOut } = await exec("git", ["status", "--porcelain"], { cwd: wtPath, timeout: 15_000 });
       if (statusOut.trim().length > 0) {
@@ -177,6 +187,7 @@ export async function runPremergeVerify(opts: {
             "-c",
             "user.email=otto@local",
             "commit",
+            "--no-verify",
             "-m",
             `chore(otto): premerge integration ${opts.groupId}`,
           ],
@@ -185,7 +196,7 @@ export async function runPremergeVerify(opts: {
       }
       const { stdout: revOut } = await exec("git", ["rev-parse", "HEAD"], { cwd: wtPath, timeout: 10_000 });
       headSha = revOut.trim();
-      keptBranch = opts.keepBranchName;
+      keptBranch = keepBranchName;
     }
 
     return {

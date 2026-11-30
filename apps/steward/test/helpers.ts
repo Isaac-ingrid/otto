@@ -908,7 +908,11 @@ export async function ownerDm(text: string): Promise<void> {
 /** Logs in via POST /api/login-link and returns the session cookie header value. */
 export async function webLogin(): Promise<string> {
   const linkUrl = await mintLoginLink();
-  const res = await SELF.fetch(linkUrl, { redirect: "manual" });
+  const res = await SELF.fetch(linkUrl, {
+    method: "POST",
+    headers: { origin: new URL(linkUrl).origin },
+    redirect: "manual",
+  });
   if (res.status !== 303) throw new Error(`link did not log in: ${res.status}`);
   return res.headers.get("set-cookie")!.split(";")[0]!;
 }

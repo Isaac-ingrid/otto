@@ -4,9 +4,8 @@
 // `proposal`, `pr_watch_stuck`, `digest`) into structured Feishu Card Schema 2.0 payloads:
 // - Semantic header color template (`green`, `orange`, `red`, `blue`).
 // - Markdown primary content + automatic `collapsible_panel` fold when details exceed 600 chars.
-// - Action & approval buttons mapped to 7-day (`7 * 86_400_000` ms) single-use `sh_web_link`
-//   URLs so owners on mobile/desktop Feishu open the exact Thread or approval view in one tap
-//   without exposing public unauthenticated callback endpoints.
+// - Action & approval buttons open non-authenticated workspace deep links (`/app/threads/<id>`)
+//   so third-party IM channels and webhook logs never receive owner sign-in tokens.
 import type { LocalMessage, MessageButton, Tone } from "../report-template.ts";
 
 export const CARD_LINK_TTL_MS = 7 * 86_400_000;

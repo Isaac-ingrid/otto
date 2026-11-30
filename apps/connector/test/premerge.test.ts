@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -185,5 +185,76 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.result.passed).toBe(true);
+  });
+
+  it("refuses keepBranchName outside otto/ without touching existing local branches", async () => {
+    const { repoDir, stateDir, baseSha } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    // Create a local 'develop' branch pointing at a distinct commit.
+    execFileSync("git", ["checkout", "-b", "develop"], { cwd: repoDir });
+    writeFileSync(join(repoDir, "develop-only.txt"), "important\n", "utf8");
+    execFileSync("git", ["add", "develop-only.txt"], { cwd: repoDir });
+    execFileSync("git", ["commit", "-m", "develop commit"], { cwd: repoDir });
+    const developShaBefore = execFileSync("git", ["rev-parse", "develop"], { cwd: repoDir, encoding: "utf8" }).trim();
+    execFileSync("git", ["checkout", "main"], { cwd: repoDir });
+
+    writeFileSync(join(repoDir, "leg1.ts"), "export const x = 1;\n", "utf8");
+    const exp1 = await exportWorkerPatch({ workerId: "w-leg-1", workDir: repoDir, base: baseSha });
+    rmSync(join(repoDir, "leg1.ts"));
+    expect(exp1.ok).toBe(true);
+    if (!exp1.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_bad_branch",
+      baseSha,
+      legs: [{ legWorkerId: "w-leg-1", patch: exp1.export.patch }],
+      keepBranchName: "develop",
+    });
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe("premerge_failed");
+      expect(outcome.message).toContain("otto/");
+    }
+    const developShaAfter = execFileSync("git", ["rev-parse", "develop"], { cwd: repoDir, encoding: "utf8" }).trim();
+    expect(developShaAfter).toBe(developShaBefore);
+  });
+
+  it("passes --no-verify when committing keepBranchName so repo pre-commit hooks never execute", async () => {
+    const { repoDir, stateDir, baseSha } = initPremergeRepo();
+    cleanups.push(repoDir, stateDir);
+
+    const hooksDir = join(repoDir, ".git", "hooks");
+    mkdirSync(hooksDir, { recursive: true });
+    const marker = join(stateDir, "hook-ran.marker");
+    const hookPath = join(hooksDir, "pre-commit");
+    writeFileSync(
+      hookPath,
+      `#!/bin/sh\necho RAN > "${marker.replace(/\\/g, "/")}"\nexit 1\n`,
+      "utf8",
+    );
+    chmodSync(hookPath, 0o755);
+
+    writeFileSync(join(repoDir, "hooked.ts"), "export const ok = true;\n", "utf8");
+    const exp = await exportWorkerPatch({ workerId: "w-hook", workDir: repoDir, base: baseSha });
+    rmSync(join(repoDir, "hooked.ts"));
+    expect(exp.ok).toBe(true);
+    if (!exp.ok) return;
+
+    const outcome = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_no_verify",
+      baseSha,
+      legs: [{ legWorkerId: "w-hook", patch: exp.export.patch }],
+      keepBranchName: "otto/integrated/no-verify-check",
+    });
+    expect(outcome.ok).toBe(true);
+    if (!outcome.ok) return;
+    expect(outcome.result.passed).toBe(true);
+    expect(outcome.result.keptBranch).toBe("otto/integrated/no-verify-check");
+    expect(existsSync(marker)).toBe(false);
   });
 });

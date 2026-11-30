@@ -7,6 +7,7 @@
  */
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { Readable } from "node:stream";
+import { DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES } from "@isaac2ingrid/protocol";
 import { WebSocketServer, type WebSocket } from "ws";
 import { clientIp } from "./client-ip.ts";
 import { bindPair, peerOf, type HostSocket } from "./websocket.ts";
@@ -14,8 +15,8 @@ import type { HostRuntime } from "./runtime.ts";
 
 /** Hard ceiling on Node HTTP request bodies before routing/auth (route-specific limits stay stricter). */
 export const MAX_NODE_HTTP_BODY_BYTES = 256 * 1024;
-/** Matches welcome.limits.maxMessageBytes (protocol §3.6 / §6.6). */
-export const MAX_NODE_WS_PAYLOAD_BYTES = 262_144;
+/** Matches welcome.limits.maxMessageBytes (protocol §3.6 / §6.6, 512 KiB for patch relay). */
+export const MAX_NODE_WS_PAYLOAD_BYTES = DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES;
 
 export class BodyTooLargeError extends Error {
   readonly status = 413;

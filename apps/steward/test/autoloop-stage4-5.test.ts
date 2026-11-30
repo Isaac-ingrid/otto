@@ -304,7 +304,7 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
     expect(parsedBody.card.header.template).toBe("orange");
   });
 
-  it("blocks SSRF private/loopback webhook targets and fans out signed webhooks with 7-day link tokens on outbound delivery", async () => {
+  it("blocks SSRF private/loopback webhook targets and fans out signed webhooks with non-authenticated deep links (S2)", async () => {
     const httpUrl = ["http:", "", "hooks.public.example", "hook"].join("/");
     const loopbackUrl = ["https:", "", "127.0.0.1", "hook"].join("/");
     const metadataUrl = ["https:", "", "169.254.169.254", "latest"].join("/");
@@ -377,21 +377,15 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
     expect(genericReq.headers["x-otto-event"]).toBe("worker_report");
     expect(genericReq.headers["x-otto-signature-256"]?.startsWith("sha256=")).toBe(true);
     const genericPayload = JSON.parse(genericReq.body) as { workspaceUrl: string };
-    expect(genericPayload.workspaceUrl).toContain("/link/wl1.");
+    // S2: external IM/webhook cards MUST NOT leak owner /link/wl1.* login tokens; they emit a plain deep link.
+    expect(genericPayload.workspaceUrl).toMatch(/^https:\/\/example\.com\/app\/threads\/t_/);
+    expect(genericPayload.workspaceUrl).not.toContain("/link/wl1.");
+    expect(feishuReq.body).not.toContain("/link/wl1.");
 
-    // Verify the minted link token in `workspaceUrl` has ~7-day expiry (`expiresAt - now > 6.9 days`)
-    // AND opening it via Worker `/link/*` exchanges for a live session redirecting straight to the Thread (`303`),
-    // while a 2nd tap is rejected (`410`)!
-    const tokenPart = genericPayload.workspaceUrl.split("/link/")[1]!;
-    const expiresAtMs = Number(tokenPart.split(".")[2]);
-    expect(expiresAtMs - Date.now()).toBeGreaterThan(6.9 * 86_400_000);
-
-    const open1 = await SELF.fetch(genericPayload.workspaceUrl, { redirect: "manual" });
-    expect(open1.status).toBe(303);
-    expect(open1.headers.get("location")?.startsWith("/app/threads/t_")).toBe(true);
-    expect(open1.headers.get("set-cookie")?.includes("otto_session=")).toBe(true);
-
-    const open2 = await SELF.fetch(genericPayload.workspaceUrl, { redirect: "manual" });
-    expect(open2.status).toBe(410);
+    // Opening the deep link without a session renders the login page and never mints a session cookie.
+    const anon = await SELF.fetch(genericPayload.workspaceUrl, { redirect: "manual" });
+    expect(anon.status).toBe(200);
+    expect(anon.headers.get("set-cookie")).toBeNull();
+    expect(await anon.text()).toContain('id="password-form"');
   });
 });

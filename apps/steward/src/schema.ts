@@ -1858,4 +1858,14 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX IF NOT EXISTS idx_sh_parallel_group_thread ON sh_parallel_group (threadId, status)`;
     },
   },
+  {
+    id: "058_session_auth_method",
+    up(sql) {
+      // S3: track how each browser session authenticated so one-time link exchanges
+      // are never treated as recent password/passkey re-authentication for WebAuthn changes.
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_web_session ADD COLUMN authMethod TEXT NOT NULL DEFAULT 'link'`;
+      });
+    },
+  },
 ];

@@ -3816,7 +3816,7 @@ export function createLedger(deps: LedgerDeps) {
             changedFiles,
             summary,
           }),
-          { priority: "low", mergeMs: EXTERNAL_ACTIVITY_MERGE_MS },
+          { priority: "low", mergeMs: EXTERNAL_ACTIVITY_MERGE_MS, autoHops: (threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
         );
         break;
       }

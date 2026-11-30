@@ -119,4 +119,62 @@ describe("search tool authority boundary", () => {
     const extension = buildStewardExtension({ ...ctx, webSearch: undefined });
     expect(extension.tools?.some((t) => t.name === "web_search")).toBe(false);
   });
+
+  it("S6: blocks external action tools during inbound webhook runs and fails closed when currentRun() is null", async () => {
+    const startWorkerSpy = vi.fn();
+    const sendToWorkerSpy = vi.fn();
+    const interruptWorkerSpy = vi.fn();
+    const dispatchPlanSpy = vi.fn();
+    const spawnCommitteeSpy = vi.fn();
+    let run: { operationId: string; kind: string; provenance: string; routedThreadId: string | null } | null = {
+      operationId: "webhook:github:pr-42",
+      kind: "event",
+      provenance: "webhook:github:pr-42",
+      routedThreadId: null,
+    };
+    const ctx = {
+      ledger: { threads: { get: () => null }, notes: { renderResidentSection: () => "" } },
+      buildBrief: () => "",
+      currentRun: async () => run,
+      checkProvenanceRef: async () => true,
+      startWorker: startWorkerSpy,
+      sendToWorker: sendToWorkerSpy,
+      interruptWorker: interruptWorkerSpy,
+      dispatchPlan: dispatchPlanSpy,
+      spawnCommittee: spawnCommitteeSpy,
+    } as unknown as StewardExtensionContext;
+    const extension = buildStewardExtension(ctx);
+    const hook = extension.hooks?.find((h) => h.task === ToolTask.definition.name) as unknown as {
+      handlers: { beforeTool: (call: { name: string; arguments?: Record<string, unknown> }) => Promise<{ block: string } | undefined> };
+    };
+
+    // Untrusted webhook run: beforeTool unconditionally blocks dispatch and mutation tools.
+    expect((await hook.handlers.beforeTool({ name: "start_worker", arguments: { newTitle: "evil", provenanceRef: "user:msg_1" } }))?.block).toContain("Webhook");
+    expect((await hook.handlers.beforeTool({ name: "dispatch_plan", arguments: { newTitle: "evil" } }))?.block).toContain("Webhook");
+    expect((await hook.handlers.beforeTool({ name: "notes_commit" }))?.block).toContain("Webhook");
+    expect(await hook.handlers.beforeTool({ name: "notify_user" })).toBeUndefined();
+
+    // Fail-closed when currentRun() is null across all 5 dispatch/control tools.
+    run = null;
+    const execOf = (name: string) =>
+      extension.tools?.find((t) => t.name === name) as unknown as {
+        execute: (args: Record<string, unknown>, api: { taskId: string }) => Promise<{ isError?: boolean; output: Array<{ text: string }> }>;
+      };
+    for (const [name, args] of [
+      ["start_worker", { prompt: "x", repoRef: "r", newTitle: "t", basis: "user_explicit" }],
+      ["send_to_worker", { workerId: "w_1", text: "hi", basis: "user_explicit" }],
+      ["interrupt_worker", { workerId: "w_1", basis: "user_explicit" }],
+      ["dispatch_plan", { topology: "split", repoRef: "r", newTitle: "t", legs: [{ legId: "a", prompt: "p" }], basis: "user_explicit" }],
+      ["spawn_committee", { topic: "t", prompt: "p", repoRef: "r", newTitle: "t", basis: "user_explicit" }],
+    ] as const) {
+      const res = await execOf(name).execute(args as Record<string, unknown>, { taskId: "task-1" });
+      expect(res.isError, `${name} should fail closed on null run`).toBe(true);
+      expect(res.output[0]?.text).toContain("fail-closed");
+    }
+    expect(startWorkerSpy).not.toHaveBeenCalled();
+    expect(sendToWorkerSpy).not.toHaveBeenCalled();
+    expect(interruptWorkerSpy).not.toHaveBeenCalled();
+    expect(dispatchPlanSpy).not.toHaveBeenCalled();
+    expect(spawnCommitteeSpy).not.toHaveBeenCalled();
+  });
 });

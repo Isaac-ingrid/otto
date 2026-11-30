@@ -1679,6 +1679,7 @@ export class Dispatcher {
           gateStatus: "repairing",
           repairRound: nextRound,
         });
+        this.ledger.threads.setAutoHops(builder.threadId, (this.ledger.threads.get(builder.threadId)?.autoHops ?? 0) + 1);
         const envelope = formatGateFailureRepairEnvelope({
           round: nextRound,
           maxRounds,
@@ -1880,6 +1881,7 @@ export class Dispatcher {
         gateStatus: "repairing",
         repairRound: nextRound,
       });
+      this.ledger.threads.setAutoHops(builder.threadId, (this.ledger.threads.get(builder.threadId)?.autoHops ?? 0) + 1);
       const envelope = formatGateFailureRepairEnvelope({
         round: nextRound,
         maxRounds,

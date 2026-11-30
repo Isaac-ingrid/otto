@@ -2,7 +2,8 @@
 // queue behind it and each still gets its own reply, in order — and the debug button that stops
 // the turn a person is watching actually stops it, without turning the withdrawal into the
 // failure path the model gets blamed for.
-import { SELF } from "cloudflare:test";
+import { runInDurableObject, SELF } from "cloudflare:test";
+import type { Steward } from "../src/steward.ts";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import { TURN_STOPPED_NOTICE } from "../src/owner-notices.ts";
@@ -156,5 +157,52 @@ describe("stopping a turn", () => {
     await until(async () => (await snapshot()).busy, "the snapshot is busy");
     await post("turn/stop", { id: "stop-request-0005" });
     await until(async () => !(await snapshot()).busy, "the snapshot is idle again");
+  });
+
+  it("F8: settles an already-finished run instead of cancelling it, and never resubmits a cancelled wake", async () => {
+    await scriptModel(fauxAssistantMessage([fauxText("already finished reply")]));
+    const { post } = await browser();
+    // Deterministic race window: open sh_run + submit directly to piHarness and wait until pi finishes,
+    // while pollRuns has not yet settled sh_run (so sh_run is still 'open' and piHarness.pending() is empty).
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const internal = instance as unknown as {
+        ledger: import("../src/ledger.ts").Ledger;
+        ensureRootModel: () => Promise<void>;
+      };
+      const opId = "user:web:turn-done-race";
+      internal.ledger.runs.open(opId, "user", "quick question", { replyTo: "web:turn-done-race", channel: "local" });
+      await internal.ensureRootModel();
+      await instance.piHarness.submit("quick question", { operationId: opId, whenBusy: "followUp" });
+    });
+    await until(async () => {
+      return runInDurableObject(ownerStub(), async (instance: Steward) => {
+        const pending = await instance.piHarness.pending();
+        const msgs = JSON.stringify(await instance.piHarness.messages());
+        return pending.length === 0 && msgs.includes("already finished reply");
+      });
+    }, "piHarness produced the reply without pollRuns settling sh_run");
+
+    const stopRes = await post("turn/stop", { id: "stop-race-0001" });
+    expect(stopRes.status).toBe(200);
+    expect(await stopRes.json()).toEqual({ stopped: "none", cancelled: [] });
+    expect((await runOf("user:web:turn-done-race"))?.status).toBe("settled");
+    await waitRunsSettled();
+    expect(await sentTexts()).toEqual([{ id: "reply:user:web:turn-done-race", text: "already finished reply" }]);
+
+    // F8 ②: a pending wake whose sh_run row is already cancelled must be retired by drainWakes without resubmitting.
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: import("../src/ledger.ts").Ledger }).ledger;
+      const opId = "evt:cancelled-wake-race";
+      ledger.wakes.queue("event", opId, "⟦event⟧ cancelled wake", { operationId: opId, dueAt: Date.now() - 10, autoHops: 1 });
+      ledger.runs.open(opId, "event", "⟦event⟧ cancelled wake", { autoHops: 1 });
+      ledger.runs.cancel(opId, "stopped");
+      await instance.drainWakes();
+      const pendingAfter = await instance.piHarness.pending();
+      expect(pendingAfter.some((p) => p.operationId === opId)).toBe(false);
+      const wakeRow = (instance as unknown as { sql: import("../src/schema.ts").SqlExecutor }).sql<{ status: string }>`
+        SELECT status FROM sh_wake WHERE operationId = ${opId}
+      `[0];
+      expect(wakeRow?.status).toBe("skipped");
+    });
   });
 });

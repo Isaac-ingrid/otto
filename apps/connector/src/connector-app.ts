@@ -72,6 +72,7 @@ export interface ConnectorAppOptions {
   /** Connection lifecycle hooks, forwarded to the client (the daemon logs these). */
   onWelcome?: ClientOptions["onWelcome"];
   onClose?: ClientOptions["onClose"];
+  onProtocolError?: ClientOptions["onProtocolError"];
 }
 
 /** §12: clamp(floor(0.5 × total memory MB / 250 MB), 1, 8), configurable later. */
@@ -285,8 +286,22 @@ export class ConnectorApp {
         this.log?.("history_requested", { workerId, since: since ?? null, maxBytes, format: format ?? "summary" });
         return this.manager.history(workerId, since, maxBytes, format);
       },
-      onWelcome: options.onWelcome,
-      onClose: options.onClose,
+      onWelcome: (welcome) => {
+        this.store.setLastConnectionError(null);
+        options.onWelcome?.(welcome);
+      },
+      onProtocolError: (err) => {
+        this.log?.("steward_error", err);
+        this.store.setLastConnectionError(`${err.code}: ${err.message}`);
+        options.onProtocolError?.(err);
+      },
+      onClose: (code, reason) => {
+        if (code !== 1000 && code !== 1001) {
+          const summary = reason ? `closed (${code}): ${reason}` : `closed (${code})`;
+          this.store.setLastConnectionError(summary);
+        }
+        options.onClose?.(code, reason);
+      },
     });
   }
 

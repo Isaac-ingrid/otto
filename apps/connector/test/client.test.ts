@@ -253,6 +253,27 @@ describe("ConnectorClient", () => {
     client.stop();
   });
 
+  it("F10: surfaces steward protocol error frames via onProtocolError and persists last connection error in LocalStore", () => {
+    vi.useFakeTimers();
+    const received: Array<{ code: string; message: string; re?: string }> = [];
+    const client = new ConnectorClient({
+      store,
+      WebSocketImpl: FakeWebSocket as never,
+      minBackoffMs: 10,
+      onProtocolError: (err) => received.push(err),
+    });
+    client.start();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    ws.simulateMessage({ t: "error", re: "h1", code: "bad_request", message: "invalid hello (agents: bad enum)", retriable: false });
+    expect(received).toEqual([{ code: "bad_request", message: "invalid hello (agents: bad enum)", re: "h1", retriable: false }]);
+    store.setLastConnectionError("bad_request: invalid hello");
+    expect(store.getLastConnectionError()?.message).toBe("bad_request: invalid hello");
+    store.setLastConnectionError(null);
+    expect(store.getLastConnectionError()).toBeNull();
+    client.stop();
+  });
+
   it("stop() closes the socket and suppresses reconnection", () => {
     vi.useFakeTimers();
     const client = new ConnectorClient({ store, WebSocketImpl: FakeWebSocket as never, minBackoffMs: 10 });

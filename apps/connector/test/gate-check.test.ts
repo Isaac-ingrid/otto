@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../src/events.ts";
@@ -89,7 +89,7 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
 
     rmSync(join(repo, "secret.env"));
     rmSync(join(repo, "outside.txt"));
-    execFileSync("mkdir", ["-p", join(repo, "src")]);
+    mkdirSync(join(repo, "src"), { recursive: true });
     writeFileSync(join(repo, "src/feature.ts"), "export const ok = 1;\n", "utf8");
 
     const shellMetaRejected = await runLocalGateCheck({
@@ -117,6 +117,40 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
     expect(verifyPass.commands[0]?.exitCode).toBe(0);
     expect(verifyPass.commands[0]?.outputTail).toContain("[redacted]");
     expect(verifyPass.commands[0]?.outputTail).not.toContain("MY_SECRET_VAL");
+
+    // S8: explicit shell wrappers and control chars are rejected even inside quotes, and OTTO_* env is scrubbed.
+    for (const cmd of [
+      "bash -c 'echo pwned'",
+      "/bin/sh -c 'echo pwned'",
+      "cmd.exe /c echo pwned",
+      "powershell -Command echo",
+      "node -e '1'\necho 2",
+    ]) {
+      const res = await runLocalGateCheck({
+        workDir: repo,
+        baseSha,
+        contract: { inScope: ["src/**"], verifyCommands: [cmd] },
+      });
+      expect(res.passed, `should reject ${cmd}`).toBe(false);
+      expect(res.commands[0]?.exitCode).toBe(126);
+    }
+
+    process.env.OTTO_TEST_GATE_SECRET = "leaked-env-token";
+    try {
+      const scrubbed = await runLocalGateCheck({
+        workDir: repo,
+        baseSha,
+        contract: {
+          inScope: ["src/**"],
+          verifyCommands: ['node -e "console.log(process.env.OTTO_TEST_GATE_SECRET ?? \'SCRUBBED\')"'],
+        },
+      });
+      expect(scrubbed.passed).toBe(true);
+      expect(scrubbed.commands[0]?.outputTail).toContain("SCRUBBED");
+      expect(scrubbed.commands[0]?.outputTail).not.toContain("leaked-env-token");
+    } finally {
+      delete process.env.OTTO_TEST_GATE_SECRET;
+    }
   });
 
   it("holds report(done) for 1 local self-repair turn when contract fails, then attaches passing gateReceipt", async () => {

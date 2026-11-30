@@ -202,7 +202,11 @@ export default {
       return stub.fetch(request);
     }
 
-    if (url.pathname.startsWith("/link/") && request.method === "GET") {
+    if (url.pathname.startsWith("/link/") && (request.method === "GET" || request.method === "POST")) {
+      if (request.method === "POST") {
+        const origin = request.headers.get("origin");
+        if (origin !== null && origin !== url.origin) return json({ error: "forbidden" }, 403);
+      }
       const stub = await getAgentByName(env.Steward, "owner");
       return stub.fetch(request);
     }

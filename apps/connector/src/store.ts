@@ -201,6 +201,35 @@ export class LocalStore {
     return row ?? null;
   }
 
+  setLastConnectionError(message: string | null, at = Date.now()): void {
+    if (!message || !message.trim()) {
+      this.db.prepare("DELETE FROM config WHERE key = 'last_connection_error'").run();
+      return;
+    }
+    const payload = JSON.stringify({ message: message.trim().slice(0, 300), at });
+    this.db
+      .prepare(
+        "INSERT INTO config (key, value) VALUES ('last_connection_error', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(payload);
+  }
+
+  getLastConnectionError(): { message: string; at: number } | null {
+    const row = this.db.prepare("SELECT value FROM config WHERE key = 'last_connection_error'").get() as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as { message?: unknown; at?: unknown };
+      if (typeof parsed.message === "string" && typeof parsed.at === "number") {
+        return { message: parsed.message, at: parsed.at };
+      }
+    } catch {
+      // ignore corrupted diagnostic entry
+    }
+    return null;
+  }
+
   // Increments and persists connEpoch, then returns the new value. Called once per connection
   // attempt (protocol §3.4): the DO supersedes any live connection with a lower connEpoch.
   nextConnEpoch(): number {

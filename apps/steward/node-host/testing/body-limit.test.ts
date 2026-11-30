@@ -1,7 +1,17 @@
 import { request, type IncomingMessage } from "node:http";
 import { PassThrough } from "node:stream";
+import { DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES } from "@isaac2ingrid/protocol";
 import { describe, expect, it } from "vitest";
-import { BodyTooLargeError, MAX_NODE_HTTP_BODY_BYTES, readBody, startServer, toRequest } from "../server.ts";
+import WebSocket from "ws";
+import {
+  BodyTooLargeError,
+  MAX_NODE_HTTP_BODY_BYTES,
+  MAX_NODE_WS_PAYLOAD_BYTES,
+  readBody,
+  startServer,
+  toRequest,
+} from "../server.ts";
+import { HostWebSocketPair } from "../websocket.ts";
 
 function mockIncoming(
   chunks: Buffer[],
@@ -91,5 +101,69 @@ describe("Node host HTTP body limit", () => {
     const req = mockIncoming([payload], { "content-type": "application/json" });
     const parsed = await toRequest(req);
     expect(await parsed.json()).toEqual({ text: "你好 Otto" });
+  });
+});
+
+describe("Node host WebSocket payload limit", () => {
+  it("matches welcome.limits.maxMessageBytes (512 KiB) and accepts 256-512 KiB frames while rejecting >512 KiB", async () => {
+    expect(MAX_NODE_WS_PAYLOAD_BYTES).toBe(DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES);
+    expect(MAX_NODE_WS_PAYLOAD_BYTES).toBe(524_288);
+
+    const received: number[] = [];
+    const server = await startServer({
+      runtime: {
+        deliverMessage(_socket: unknown, data: string | Uint8Array) {
+          received.push(typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.byteLength);
+        },
+        deliverClose() {},
+        deliverError() {},
+      } as never,
+      handler: async () => {
+        const pair = new HostWebSocketPair();
+        return { status: 101, webSocket: pair[0] } as unknown as Response;
+      },
+      port: 0,
+      hostname: "127.0.0.1",
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing TCP address");
+      const url = `ws://127.0.0.1:${address.port}/agents/steward/owner`;
+
+      // A 350 KiB frame (between the old 256 KiB ceiling and the 512 KiB protocol limit) succeeds.
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(url);
+        ws.on("error", reject);
+        ws.on("open", () => {
+          ws.send("x".repeat(350_000), (err) => {
+            if (err) {
+              reject(err);
+              return;
+            }
+            setTimeout(() => {
+              ws.close(1000);
+              resolve();
+            }, 30);
+          });
+        });
+      });
+      expect(received).toEqual([350_000]);
+
+      // A frame exceeding 512 KiB is closed with 1009 (Message Too Big).
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(url);
+        ws.on("error", () => {});
+        ws.on("open", () => {
+          ws.send("y".repeat(MAX_NODE_WS_PAYLOAD_BYTES + 1024));
+        });
+        ws.on("close", (code) => resolve(code));
+        setTimeout(() => reject(new Error("timed out waiting for 1009 close")), 3000);
+      });
+      expect(closeCode).toBe(1009);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

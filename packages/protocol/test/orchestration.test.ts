@@ -3,6 +3,7 @@ import {
   AgentProfileSchema,
   detectInScopeOverlaps,
   ExportWorkerPatchResultMessageSchema,
+  isSafeOttoBranchName,
   isSafeRepoRelativePath,
   matchesScopeEntry,
   normalizeScopePrefix,
@@ -180,5 +181,48 @@ describe("orchestration & proposal protocol contracts (054-057)", () => {
       verifyCommands: ["pnpm typecheck"],
     });
     expect(pre.legs).toHaveLength(1);
+  });
+
+  it("enforces otto/ prefix and safe Git ref format for PremergeVerify keepBranchName", () => {
+    expect(isSafeOttoBranchName("otto/integrated/feat-1")).toBe(true);
+    expect(isSafeOttoBranchName("otto/fix_2.0")).toBe(true);
+    for (const bad of [
+      "main",
+      "develop",
+      "release/1.0",
+      "HEAD",
+      "otto/",
+      "otto/a..b",
+      "otto/a//b",
+      "otto/a@{0}",
+      "otto/.hidden",
+      "otto/sub/.hidden",
+      "otto/foo.lock",
+      "otto/foo.lock/bar",
+      "otto/trailing/",
+      "otto/trailing.",
+    ]) {
+      expect(isSafeOttoBranchName(bad), `should reject ${bad}`).toBe(false);
+      const parsed = PremergeVerifyMessageSchema.safeParse({
+        t: "premerge_verify",
+        id: "pm-bad",
+        repoId: "repo_1",
+        groupId: "grp_1",
+        baseSha: "abcdef1234567",
+        legs: [{ legWorkerId: "w_a", patch: "" }],
+        keepBranchName: bad,
+      });
+      expect(parsed.success, `schema should reject ${bad}`).toBe(false);
+    }
+    const okParsed = PremergeVerifyMessageSchema.safeParse({
+      t: "premerge_verify",
+      id: "pm-ok",
+      repoId: "repo_1",
+      groupId: "grp_1",
+      baseSha: "abcdef1234567",
+      legs: [{ legWorkerId: "w_a", patch: "" }],
+      keepBranchName: "otto/integrated/grp-1",
+    });
+    expect(okParsed.success).toBe(true);
   });
 });

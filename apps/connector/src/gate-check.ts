@@ -12,7 +12,26 @@ import {
   type GateVerifyCommandReceipt,
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
+import { childEnv } from "./pi-adapter.ts";
 import { redactText } from "./redact.ts";
+
+const BLOCKED_SHELL_BINS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "fish",
+  "ksh",
+  "csh",
+  "tcsh",
+  "ash",
+  "cmd",
+  "powershell",
+  "pwsh",
+  "wsl",
+  "eval",
+  "exec",
+]);
 
 const exec = promisify(execFile);
 
@@ -21,6 +40,12 @@ const exec = promisify(execFile);
  * quotes while rejecting unquoted shell operators (`|`, `;`, `&`, `` ` ``, `<`, `>`, `$(`).
  */
 export function parseVerifyArgv(raw: string): { ok: true; argv: string[] } | { ok: false; reason: string } {
+  if (/[\r\n\0]/.test(raw)) {
+    return {
+      ok: false,
+      reason: "Refused verifyCommand containing newline or NUL control characters.",
+    };
+  }
   const out: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
@@ -66,6 +91,13 @@ export function parseVerifyArgv(raw: string): { ok: true; argv: string[] } | { o
   if (out.length === 0) {
     return { ok: false, reason: "Empty verifyCommand." };
   }
+  const binBase = (out[0]!.split(/[\\/]/).pop() ?? "").toLowerCase().replace(/\.(?:exe|cmd|bat|com)$/i, "");
+  if (BLOCKED_SHELL_BINS.has(binBase)) {
+    return {
+      ok: false,
+      reason: `Refused shell wrapper '${out[0]}' in verifyCommand; invoke the test or lint executable directly.`,
+    };
+  }
   return { ok: true, argv: out };
 }
 
@@ -74,8 +106,10 @@ async function listChangedFiles(workDir: string, baseSha: string): Promise<{ ok:
   try {
     const { stdout: tracked } = await exec("git", ["diff", "--name-only", "-z", baseSha], {
       cwd: workDir,
+      env: childEnv(process.env),
       timeout: 15_000,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     });
     for (const p of tracked.split("\0")) {
       if (p.trim()) files.add(p.trim());
@@ -86,8 +120,10 @@ async function listChangedFiles(workDir: string, baseSha: string): Promise<{ ok:
   try {
     const { stdout: untracked } = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z"], {
       cwd: workDir,
+      env: childEnv(process.env),
       timeout: 15_000,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     });
     for (const p of untracked.split("\0")) {
       if (p.trim()) files.add(p.trim());
@@ -121,8 +157,10 @@ export async function runVerifyCommand(opts: {
   try {
     const { stdout, stderr } = await exec(bin, args, {
       cwd: opts.cwd,
+      env: childEnv(process.env),
       timeout: opts.timeoutMs ?? 90_000,
       maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
     });
     const combined = redactText(`${stdout}${stderr ? `\n${stderr}` : ""}`.trim(), opts.extraSecrets ?? []);
     return {

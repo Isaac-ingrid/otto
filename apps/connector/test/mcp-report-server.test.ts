@@ -58,13 +58,17 @@ describe("otto MCP report + propose server (issue #17, ADR-0022 Stage 3)", () =>
     expect(tools.tools[0]!.inputSchema.required).toContain("summary");
     expect(tools.tools[0]!.inputSchema.properties).toHaveProperty("answer");
     expect(tools.tools[0]!.inputSchema.properties).toHaveProperty("labels");
-    expect(tools.tools[1]!.inputSchema.required).toEqual([
-      "kind",
-      "targetRepoRef",
-      "prompt",
-      "reason",
-      "proposalKey",
-    ]);
+    expect(tools.tools[1]!.inputSchema.required).toEqual(["kind", "proposalKey"]);
+    expect(tools.tools[1]!.inputSchema.properties).toMatchObject({
+      kind: { enum: ["readonly_probe", "advisor_consult"] },
+      targetRepoRef: { type: "string" },
+      prompt: { type: "string" },
+      reason: { type: "string" },
+      question: { type: "string" },
+      triedAndRuledOut: { type: "string" },
+      relevantFiles: { type: "array" },
+      proposalKey: { type: "string" },
+    });
     expect(tools.tools[1]!.inputSchema.additionalProperties).toBe(false);
     expect(replies[2]).toMatchObject({ id: 3, result: {} });
   });
@@ -203,6 +207,72 @@ describe("otto MCP report + propose server (issue #17, ADR-0022 Stage 3)", () =>
         prompt: "Check webhook payload schema",
         reason: "Confirm invoice id field",
         proposalKey: "probe-billing-2",
+      },
+    ]);
+  });
+
+  it("accepts valid advisor_consult proposals and rejects missing per-kind required fields", () => {
+    workDir = mkdtempSync(join(tmpdir(), "otto-mcp-"));
+    const reportAudit = join(workDir, "report.json");
+    const proposalsAudit = join(workDir, "proposals.jsonl");
+    const { stdout } = drive(
+      [
+        {
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: {
+            name: "propose",
+            arguments: {
+              kind: "advisor_consult",
+              question: "Is this state transition re-entrant across restarts?",
+              triedAndRuledOut: "Checked local lock only",
+              relevantFiles: ["apps/steward/src/parallel-groups.ts"],
+              proposalKey: "advisor-1",
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "propose",
+            arguments: {
+              kind: "advisor_consult",
+              proposalKey: "advisor-missing-q",
+            },
+          },
+        },
+        {
+          jsonrpc: "2.0",
+          id: 3,
+          method: "tools/call",
+          params: {
+            name: "propose",
+            arguments: {
+              kind: "readonly_probe",
+              proposalKey: "probe-missing-fields",
+            },
+          },
+        },
+      ],
+      [reportAudit, proposalsAudit],
+    );
+    const replies = lines(stdout);
+    expect(replies[0]).toMatchObject({ id: 1, result: { isError: false } });
+    expect(replies[1]).toMatchObject({ id: 2, result: { isError: true } });
+    expect(JSON.stringify(replies[1])).toContain("question");
+    expect(replies[2]).toMatchObject({ id: 3, result: { isError: true } });
+    expect(JSON.stringify(replies[2])).toContain("targetRepoRef");
+    const persisted = readFileSync(proposalsAudit, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(persisted).toEqual([
+      {
+        kind: "advisor_consult",
+        question: "Is this state transition re-entrant across restarts?",
+        triedAndRuledOut: "Checked local lock only",
+        relevantFiles: ["apps/steward/src/parallel-groups.ts"],
+        proposalKey: "advisor-1",
       },
     ]);
   });

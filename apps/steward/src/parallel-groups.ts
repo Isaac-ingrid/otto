@@ -4,6 +4,7 @@ import {
   acceptsAgentModel,
   agentModelCatalogFor,
   detectInScopeOverlaps,
+  isSafeOttoBranchName,
   MAX_PARALLEL_LEGS,
   MAX_RACE_LEGS,
   normalizeSquadRecipe,
@@ -621,6 +622,13 @@ export async function executeDispatchPlan(
   if (!attach && !input.newTitle) {
     return { kind: "refused", reason: "需要提供 threadId（挂靠已有事项）或 newTitle（新建事项）。" };
   }
+  const normalizedKeepBranch = input.keepBranchName?.trim();
+  if (input.keepBranchName !== undefined && (!normalizedKeepBranch || !isSafeOttoBranchName(normalizedKeepBranch))) {
+    return {
+      kind: "refused",
+      reason: "keepBranchName 必须以 otto/ 开头且为合法安全的 Git 分支名（例如 otto/integrated/feat）。",
+    };
+  }
 
   // Topology-specific structural & scope-overlap guards
   if (input.topology === "race") {
@@ -744,7 +752,7 @@ export async function executeDispatchPlan(
       architectWorkerId: archWorkerId,
       pendingLegs: resolvedLegs,
       verifyCommands: input.verifyCommands,
-      keepBranchName: input.keepBranchName ?? null,
+      keepBranchName: normalizedKeepBranch ?? null,
       integrationDeviceId,
       integrationRepoId,
     });
@@ -805,7 +813,7 @@ export async function executeDispatchPlan(
     topology: input.topology,
     status: "running",
     verifyCommands: input.verifyCommands,
-    keepBranchName: input.keepBranchName ?? null,
+    keepBranchName: normalizedKeepBranch ?? null,
     integrationDeviceId,
     integrationRepoId,
   });
@@ -1124,6 +1132,7 @@ export async function settleParallelGroupWorker(
   const targetWorker = ledger.workers.get(targetWorkerId);
   if (refreshedGroup.integrationAttempts <= 1 && targetWorker && targetWorker.state !== "broken") {
     ledger.parallelGroups.reopenRunningAfterRepair(group.groupId, payload);
+    ledger.threads.setAutoHops(group.threadId, (ledger.threads.get(group.threadId)?.autoHops ?? 0) + 1);
     const envelope = formatIntegrationRepairEnvelope({
       groupId: group.groupId,
       conflictFiles: payload.conflictFiles,

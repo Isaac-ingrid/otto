@@ -13,7 +13,7 @@
 // logged to the audit trail like every other management action.
 import type { Ledger } from "./ledger.ts";
 import type { SqlExecutor } from "./schema.ts";
-import { loginPage } from "./login-page.ts";
+import { linkConfirmPage, loginPage } from "./login-page.ts";
 import { verifyAssertionResponse, verifyRegistrationResponse, WebauthnVerifyError } from "./webauthn.ts";
 import { handleWorkspaceApi, type WorkspaceApiDeps } from "./workspace-api.ts";
 import { WorkspaceError } from "./workspace.ts";
@@ -302,6 +302,8 @@ export interface WebDeps {
   now?(): number;
 }
 
+export type SessionAuthMethod = "password" | "passkey" | "link";
+
 interface SessionRow {
   sid: string;
   csrf: string;
@@ -355,6 +357,14 @@ export class WebApp {
   /** Absolute login URL for a message card's 查看详情 button, or null before any origin is known.
    *  Optional `ttlMsOverride` lets external Feishu/webhook cards mint 7-day (`7 * 86_400_000` ms)
    *  single-use links while keeping default local links at policy TTL. */
+  /** Non-authenticated workspace deep link for external IM/webhook cards (never embeds a login token). */
+  appUrl(target: string): string | null {
+    const origin = this.origin();
+    if (!origin) return null;
+    const path = target === "home" ? "/app" : `/app/threads/${target.replace(/^t\//, "")}`;
+    return `${origin}${path}`;
+  }
+
   async linkUrl(target: string, ttlMsOverride?: number): Promise<string | null> {
     const origin = this.origin();
     if (!origin) return null;
@@ -370,7 +380,24 @@ export class WebApp {
 
   // ---- the link → session exchange ----------------------------------------------------------------
 
-  /** Consumes a verified link token and mints the owner session. */
+  /** Validates a sign-in link on GET without consuming it, returning a POST confirmation page (S4). */
+  async previewLink(token: string): Promise<Response> {
+    const hash = await sha256Hex(token);
+    const row = this.#sql<{ target: string; usedAt: number | null; expiresAt: number }>`
+      SELECT target, usedAt, expiresAt FROM sh_web_link WHERE tokenHash = ${hash}
+    `[0];
+    const policy = this.#deps.loginLinkPolicy ?? DEFAULT_LOGIN_LINK_POLICY;
+    if (!row) return loginPromptPage("This sign-in link is invalid. / 登录链接无效。", 403);
+    if (row.expiresAt <= this.#now()) {
+      return loginPromptPage("This sign-in link has expired. / 登录链接已过期。", 410);
+    }
+    if (policy.singleUse && row.usedAt !== null) {
+      return loginPromptPage("This sign-in link has already been used. / 链接已使用过，只能打开一次。", 410);
+    }
+    return linkConfirmPage(`/link/${token}`);
+  }
+
+  /** Consumes a verified link token (POST only) and mints a link-authenticated session. */
   async openLink(token: string, secure: boolean): Promise<Response> {
     const hash = await sha256Hex(token);
     const row = this.#sql<{ target: string; usedAt: number | null; expiresAt: number }>`
@@ -394,7 +421,7 @@ export class WebApp {
       }
     }
     const location = row.target === "home" ? "/app" : `/app/threads/${row.target.replace(/^t\//, "")}`;
-    const { cookie } = await this.openSession(secure);
+    const { cookie } = await this.openSession(secure, "link");
     return new Response(null, { status: 303, headers: { location, "set-cookie": cookie } });
   }
 
@@ -513,7 +540,7 @@ export class WebApp {
     const now = this.#now();
     this.#sql`UPDATE sh_web_credential SET signCount = ${result.newSignCount}, lastUsedAt = ${now} WHERE credentialId = ${credentialId}`;
     this.#deps.audit("webauthn_login_verified", credentialId);
-    const { cookie } = await this.openSession(secure);
+    const { cookie } = await this.openSession(secure, "passkey");
     return new Response(JSON.stringify({ ok: true }), {
       status: 200,
       headers: { "content-type": "application/json", "set-cookie": cookie, "cache-control": "no-store" },
@@ -552,12 +579,12 @@ export class WebApp {
    * Opens an application session outright (the one-time-link exchange does this via
    * openLink; kept as its own step so the cookie shape lives in exactly one place).
    */
-  async openSession(secure: boolean): Promise<{ sid: string; csrf: string; cookie: string }> {
+  async openSession(secure: boolean, authMethod: SessionAuthMethod = "link"): Promise<{ sid: string; csrf: string; cookie: string }> {
     const sid = randomHex(32);
     const csrf = randomHex(32);
     const now = this.#now();
-    this.#sql`INSERT INTO sh_web_session (sid, csrf, createdAt, expiresAt, lastSeenAt)
-      VALUES (${sid}, ${csrf}, ${now}, ${now + SESSION_TTL_MS}, ${now})`;
+    this.#sql`INSERT INTO sh_web_session (sid, csrf, authMethod, createdAt, expiresAt, lastSeenAt)
+      VALUES (${sid}, ${csrf}, ${authMethod}, ${now}, ${now + SESSION_TTL_MS}, ${now})`;
     this.#purgeExpiredWebRows(now);
     const cookie = [
       `${SESSION_COOKIE}=${await sessionCookieValue(this.#deps.secrets[0]!, sid)}`,
@@ -576,12 +603,13 @@ export class WebApp {
     const sid = await parseSessionCookie(this.#deps.secrets, raw);
     if (!sid) return null;
     const now = this.#now();
-    const row = this.#sql<{ csrf: string; createdAt: number }>`
-      SELECT csrf, createdAt FROM sh_web_session WHERE sid = ${sid} AND expiresAt > ${now}
+    const row = this.#sql<{ csrf: string; authMethod: string | null; createdAt: number }>`
+      SELECT csrf, authMethod, createdAt FROM sh_web_session WHERE sid = ${sid} AND expiresAt > ${now}
     `[0];
     if (!row) return null;
     this.#sql`UPDATE sh_web_session SET lastSeenAt = ${now} WHERE sid = ${sid}`;
-    return { sid, csrf: row.csrf, recent: now - row.createdAt <= 10 * 60_000 };
+    const strongAuth = row.authMethod === "password" || row.authMethod === "passkey";
+    return { sid, csrf: row.csrf, recent: strongAuth && now - row.createdAt <= 10 * 60_000 };
   }
 
   // ---- the app pages -------------------------------------------------------------------------------

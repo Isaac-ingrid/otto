@@ -108,6 +108,9 @@ export const HelloMessageSchema = z.object({
 
 export type HelloMessage = z.infer<typeof HelloMessageSchema>;
 
+/** Default maximum WebSocket payload size for Connector ↔ Steward frames (512 KiB, protocol §3.6 / §6.6). */
+export const DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES = 524_288;
+
 export const WelcomeMessageSchema = z.object({
   t: z.literal("welcome"),
   re: z.string(),

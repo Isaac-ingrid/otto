@@ -157,6 +157,28 @@ describe("051_probes_autohops_and_replay — Stage 3 Steward capabilities", () =
 
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = ledgerOf(instance);
+      // F7: an uncounted/low-hop autonomous run must NEVER reset thread.autoHops downward.
+      ledger.threads.setAutoHops(threadId, 5);
+      const internal = instance as unknown as {
+        recordRunDispatch: (run: { operationId: string; kind: string; routedThreadId: string | null; autoHops: number } | null, tid: string, count: boolean) => void;
+        queueWatchdogWake: (worker: import("../src/ledger.ts").WorkerRow, silentMs: number) => void;
+      };
+      internal.recordRunDispatch({ operationId: "watchdog:w_x:0", kind: "watchdog", routedThreadId: threadId, autoHops: 0 }, threadId, false);
+      expect(ledger.threads.get(threadId)?.autoHops).toBe(6);
+
+      const w = ledger.workers.register({
+        workerId: "w_wd_hops",
+        threadId,
+        deviceId: "dev_wd",
+        repoId: "/srv/repo-a",
+        agent: "pi",
+        mode: "write",
+        cmdId: "cmd_wd_hops",
+      });
+      internal.queueWatchdogWake(w, 15 * 60_000);
+      const wdWake = ledger.wakes.due(Date.now() + 60_000).find((wk) => wk.dedupeKey.startsWith("watchdog:w_wd_hops:"));
+      expect(wdWake?.autoHops).toBe(7);
+
       ledger.threads.resetAutoHops(threadId);
       expect(ledger.threads.get(threadId)?.autoHops).toBe(0);
     });

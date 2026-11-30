@@ -7,6 +7,7 @@ import os from "node:os";
 import WebSocket from "ws";
 import {
   CloseCode,
+  DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   AgentModelsRequestSchema,
   AgentModelCatalogSchema,
   type AgentModelCatalog,
@@ -73,6 +74,7 @@ export interface ClientOptions {
   wsAgent?: (url: string) => Agent | undefined;
   onWelcome?: (welcome: WelcomeMessage) => void;
   onClose?: (code: number, reason: string) => void;
+  onProtocolError?: (error: { code: string; message: string; re?: string; retriable?: boolean }) => void;
   minBackoffMs?: number;
   maxBackoffMs?: number;
   // Real command execution arrives with the connector-pi integration; without a handler the
@@ -116,7 +118,7 @@ const DEFAULT_DEAD_AFTER_MS = 90_000;
 const DEFAULT_BATCH_MS = 250;
 const DEFAULT_BATCH_EVENTS = 50;
 const DEFAULT_BATCH_BYTES = 64 * 1024;
-const DEFAULT_MAX_MESSAGE_BYTES = 524_288;
+const DEFAULT_MAX_MESSAGE_BYTES = DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES;
 
 export class ConnectorClient {
   private readonly store: LocalStore;
@@ -578,6 +580,17 @@ export class ConnectorClient {
       }
       case "history_ack": {
         if (typeof message.re === "string" && typeof message.n === "number") this.history?.onAck(message.re, message.n);
+        return;
+      }
+      case "error": {
+        const code = typeof message.code === "string" ? message.code : "unknown";
+        const msg = typeof message.message === "string" ? message.message : "protocol error";
+        this.options.onProtocolError?.({
+          code,
+          message: msg,
+          ...(typeof message.re === "string" ? { re: message.re } : {}),
+          ...(typeof message.retriable === "boolean" ? { retriable: message.retriable } : {}),
+        });
         return;
       }
       default:

@@ -44,7 +44,16 @@ async function loginViaChat(): Promise<{ cookie: string; linkUrl: string }> {
   await ownerDm("/网页");
   const linkUrl = (await sentTexts()).flatMap((t) => [...t.matchAll(/https:\/\/example\.com\/link\/(\S+)/g)].map((m) => m[0])).find(Boolean);
   if (!linkUrl) throw new Error(`no link in replies: ${JSON.stringify(await sentTexts())}`);
-  const open = await SELF.fetch(linkUrl, { redirect: "manual" });
+  // S4: GET shows confirmation page without consuming the token or setting a cookie.
+  const preview = await SELF.fetch(linkUrl, { redirect: "manual" });
+  expect(preview.status).toBe(200);
+  expect(preview.headers.get("set-cookie")).toBeNull();
+  expect(await preview.text()).toContain('id="link-confirm-form"');
+  const open = await SELF.fetch(linkUrl, {
+    method: "POST",
+    headers: { origin: "https://example.com" },
+    redirect: "manual",
+  });
   expect(open.status).toBe(303);
   expect(open.headers.get("location")).toBe("/app");
   const setCookie = open.headers.get("set-cookie")!;
@@ -125,7 +134,7 @@ describe("/网页 → one-time link → session cookie → /app", () => {
   it("marks the cookie HttpOnly, SameSite=Lax, Secure, 7-day Max-Age", async () => {
     await ownerDm("/网页");
     const linkUrl = (await sentTexts()).join(" ").match(/https:\/\/example\.com\/link\/\S+/)![0]!;
-    const res = await SELF.fetch(linkUrl, { redirect: "manual" });
+    const res = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://example.com" }, redirect: "manual" });
     const setCookie = res.headers.get("set-cookie") ?? "";
     expect(setCookie).toContain("HttpOnly");
     expect(setCookie).toContain("SameSite=Lax");
@@ -133,11 +142,28 @@ describe("/网页 → one-time link → session cookie → /app", () => {
     expect(setCookie).toContain(`Max-Age=${Math.floor(7 * 24 * 3600)}`);
   });
 
-  it("a link opens exactly once: the second open is spent", async () => {
-    const { linkUrl } = await loginViaChat();
-    const again = await SELF.fetch(linkUrl, { redirect: "manual" });
-    expect(again.status).toBe(410);
-    expect(await again.text()).toContain("只能打开一次");
+  it("a link opens exactly once on POST while repeated GET previews do not consume it", async () => {
+    await ownerDm("/网页");
+    const linkUrl = (await sentTexts()).join(" ").match(/https:\/\/example\.com\/link\/\S+/)![0]!;
+    // Two simulated IM link-preview crawler GETs must NOT consume the token.
+    const crawler1 = await SELF.fetch(linkUrl, { redirect: "manual" });
+    const crawler2 = await SELF.fetch(linkUrl, { redirect: "manual" });
+    expect(crawler1.status).toBe(200);
+    expect(crawler2.status).toBe(200);
+    expect(crawler1.headers.get("set-cookie")).toBeNull();
+    // Cross-origin POST is rejected without consuming the token.
+    const crossSite = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://evil.example" }, redirect: "manual" });
+    expect(crossSite.status).toBe(403);
+    // Real owner POST consumes the token and mints the session.
+    const open = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://example.com" }, redirect: "manual" });
+    expect(open.status).toBe(303);
+    expect(open.headers.get("set-cookie")).toContain("otto_session=");
+    // Both subsequent POST and GET see 410 spent.
+    const againPost = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://example.com" }, redirect: "manual" });
+    expect(againPost.status).toBe(410);
+    expect(await againPost.text()).toContain("只能打开一次");
+    const againGet = await SELF.fetch(linkUrl, { redirect: "manual" });
+    expect(againGet.status).toBe(410);
   });
 
   it("/app without a session opens the shared password-or-passkey login page", async () => {

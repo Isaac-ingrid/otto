@@ -81,3 +81,43 @@ ${BRAND_LOCKUP}
     },
   });
 }
+
+/** S4: two-step confirmation page for one-time sign-in links so GET preview crawlers never consume the token. */
+export function linkConfirmPage(actionPath: string): Response {
+  return new Response(`<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="color-scheme" content="dark"><meta name="theme-color" content="#070a08"><meta name="robots" content="noindex">
+<title>Continue to Otto</title>
+${BRAND_HEAD}
+<style>${BRAND_STYLE}
+:root{color-scheme:dark;accent-color:var(--green);--page:#070a08;--surface:#0b0f0c;--ink:#dbe4d7;--ink-strong:#f1f7ee;--muted:#959f98;--line-strong:#2b362a;--grid:#10150f;--green:#8dff62;--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background-color:var(--page);background-image:linear-gradient(to right,var(--grid) 1px,transparent 1px),linear-gradient(to bottom,var(--grid) 1px,transparent 1px);background-size:76px 76px;color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei",sans-serif;min-height:100vh;min-height:100dvh;display:grid;place-items:center;padding:24px}
+main{width:100%;max-width:420px}
+.otto-brand{font-size:24px;margin-bottom:24px;color:var(--ink-strong)}
+h1{font-size:26px;letter-spacing:-.02em;line-height:1.25;margin:0 0 10px;color:var(--ink-strong)}
+.intro{color:var(--muted);margin:0 0 22px}
+.card{background:var(--surface);border:1px solid var(--line-strong);border-radius:4px;padding:26px;box-shadow:0 30px 80px rgba(0,0,0,.5)}
+button.primary{width:100%;padding:12px 16px;border-radius:3px;border:1px solid var(--green);background:var(--green);color:#06110a;cursor:pointer;font:600 13px var(--mono);letter-spacing:.04em}
+button.primary:focus-visible{outline:1px solid var(--green);outline-offset:2px}
+</style></head>
+<body><main>
+${BRAND_LOCKUP}
+<h1>Confirm sign-in / 确认登录</h1>
+<p class="intro">Tap below to open your Otto workspace. Link previews will not consume this one-time link. / 点击下方按钮进入 Otto 工作区，预览抓取不会消耗此单次链接。</p>
+<section class="card">
+<form id="link-confirm-form" method="POST" action="${escapeHtml(actionPath)}">
+<button id="link-confirm-submit" class="primary" type="submit">Continue to Otto / 进入 Otto</button>
+</form>
+</section>
+</main></body></html>`, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      "referrer-policy": "no-referrer",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+    },
+  });
+}

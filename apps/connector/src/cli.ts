@@ -659,6 +659,10 @@ async function statusCommand(): Promise<void> {
     } else {
       console.log("paired:   no credentials (run `otto connect <url> <code>`)");
     }
+    const lastConnErr = store.getLastConnectionError();
+    if (lastConnErr) {
+      console.log(`last err: ${lastConnErr.message} (${new Date(lastConnErr.at).toLocaleString()})`);
+    }
     const workers = store.listWorkers();
     const byState = new Map<string, number>();
     for (const worker of workers) byState.set(worker.state, (byState.get(worker.state) ?? 0) + 1);

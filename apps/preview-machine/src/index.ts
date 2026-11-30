@@ -343,7 +343,7 @@ export class PreviewMachine extends Agent<Env> {
 
   private emit(workerId: string, type: "started" | "progress" | "report" | "settled", fields: Record<string, unknown>): void {
     const row = this.sql<{ seq: number }>`
-      SELECT lastSeq FROM worker WHERE workerId = ${workerId}
+      SELECT lastSeq AS seq FROM worker WHERE workerId = ${workerId}
     `[0];
     const seq = (row?.seq ?? 0) + 1;
     this.sql`UPDATE worker SET lastSeq = ${seq} WHERE workerId = ${workerId}`;

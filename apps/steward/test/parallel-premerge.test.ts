@@ -122,6 +122,24 @@ describe("Stage 4 (057): Multi-Topology Parallel Fan-Out & Pre-Merge Integration
         expect(refused.reason).toContain("inScope 路径冲突拦截");
       }
 
+      // 1b. Non-otto keepBranchName must be refused upfront before any worker spawns
+      const refusedBranch = await instance.dispatcher.dispatchPlan({
+        topology: "split",
+        repoRef: "otto",
+        newTitle: "非法分支拦截测试",
+        legs: [
+          { legId: "api", prompt: "改后端", contract: { inScope: ["src/api/**"] } },
+          { legId: "ui", prompt: "改前端", contract: { inScope: ["src/ui/**"] } },
+        ],
+        keepBranchName: "develop",
+        provenance: "user:msg_bad_branch",
+        cmdId: "tool:bad_branch_1",
+      });
+      expect(refusedBranch.kind).toBe("refused");
+      if (refusedBranch.kind === "refused") {
+        expect(refusedBranch.reason).toContain("otto/");
+      }
+
       // 2. Non-overlapping cross-machine split fan-out (`macbook` + `win-pc`)
       const out = await instance.dispatcher.dispatchPlan({
         topology: "split",

@@ -1,5 +1,7 @@
+import { runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
-import { connectAndHello, ownerStub, pairDevice } from "./helpers.ts";
+import type { Steward } from "../src/steward.ts";
+import { connectAndHello, MessageReader, nextClose, ownerStub, pairDevice } from "./helpers.ts";
 
 // Tests in one file share the Durable Object's storage; a unique workerId per test keeps the
 // (workerId, seq) inbox and worker_ack rows isolated from each other.
@@ -90,5 +92,71 @@ describe("event inbox", () => {
     ws.send(JSON.stringify({ t: "events", id: "e1", batch: [event(w, 10)] }));
     const next = await reader.next();
     expect(next.t).toBe("events_ack");
+  });
+
+  it("S5: rejects cross-device event injection and isolates welcome.acks per device", async () => {
+    const devA = await pairDevice("device-a");
+    const devB = await pairDevice("device-b");
+    const connA = await connectAndHello(devA.deviceId, devA.token, 1);
+    const connB = await connectAndHello(devB.deviceId, devB.token, 1);
+    try {
+      const wA = uniqueWorker();
+      await runInDurableObject(ownerStub(), (instance: Steward) => {
+        const ledger = (instance as unknown as { ledger: import("../src/ledger.ts").Ledger }).ledger;
+        const t = ledger.threads.create({ title: "Cross-device guard", goal: "test S5" });
+        ledger.workers.register({
+          workerId: wA,
+          threadId: t.threadId,
+          deviceId: devA.deviceId,
+          repoId: "/srv/repo-a",
+          agent: "pi",
+          mode: "write",
+          cmdId: `cmd-${wA}`,
+        });
+      });
+
+      // Device B attempts to forge a report + seq=1 for Device A's worker.
+      connB.ws.send(
+        JSON.stringify({
+          t: "events",
+          id: "forged-1",
+          batch: [{ workerId: wA, seq: 1, ts: Date.now(), type: "report", status: "done", summary: "forged" }],
+        }),
+      );
+      const errFrame = await connB.reader.nextWhere((m) => m.t === "error");
+      expect(errFrame).toMatchObject({ t: "error", code: "forbidden", re: "forged-1" });
+      expect(await ownerStub().inboxCount(wA)).toBe(0);
+
+      // Real Device A can still submit seq=1 cleanly.
+      connA.ws.send(JSON.stringify({ t: "events", id: "real-1", batch: [event(wA, 1)] }));
+      expect(await connA.reader.nextWhere((m) => m.t === "events_ack")).toMatchObject({ workerId: wA, upTo: 1 });
+      expect(await ownerStub().inboxCount(wA)).toBe(1);
+
+      // Reconnecting Device B must not see Device A's worker in welcome.acks.
+      const connB2 = await connectAndHello(devB.deviceId, devB.token, 2);
+      expect(connB2.welcome.acks).not.toHaveProperty(wA);
+      connB2.ws.close();
+    } finally {
+      connA.ws.close();
+      connB.ws.close();
+    }
+  });
+
+  it("F10: closes the socket with code 1008 after sending error when hello fails validation", async () => {
+    const { token } = await pairDevice("bad-hello-machine");
+    const res = await SELF.fetch("https://example.com/agents/steward/owner?role=connector", {
+      headers: { Upgrade: "websocket", authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(101);
+    const ws = res.webSocket!;
+    ws.accept();
+    const reader = new MessageReader(ws);
+    const closed = nextClose(ws);
+    ws.send(JSON.stringify({ t: "hello", id: "bad-h-1", deviceId: "mismatch" }));
+    const errFrame = await reader.nextWhere((m) => m.t === "error");
+    expect(errFrame).toMatchObject({ t: "error", code: "bad_request", re: "bad-h-1" });
+    const close = await closed;
+    expect(close.code).toBe(1008);
+    expect(close.reason).toContain("invalid hello");
   });
 });

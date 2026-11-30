@@ -23,6 +23,7 @@ beforeEach(async () => {
   testIp = `198.18.0.${++ipCounter}`;
   await resetLedgerState();
   await configureAndBind("ou_owner");
+  await ownerStub().configureBrowserPasswordForTests("passkey-test-password-99!");
   await runInDurableObject(ownerStub(), (instance: Steward) => {
     const sql = (instance as unknown as { sql: (strings: TemplateStringsArray) => unknown }).sql.bind(instance);
     sql`DELETE FROM sh_auth_limit`;
@@ -34,9 +35,16 @@ interface Settings {
   passkeys: Array<{ credentialId: string; label: string; transports: string[]; createdAt: number; lastUsedAt: number | null }>;
 }
 
-/** A signed-in browser: the cookie, the CSRF token, and a mutation poster that carries both. */
-async function browser() {
-  const cookie = await webLogin();
+/** A password-authenticated browser (required for recent-auth WebAuthn mutations per S3). */
+async function browser(password = "passkey-test-password-99!") {
+  const loginRes = await SELF.fetch(`${BASE}/auth/password`, {
+    method: "POST",
+    headers: { origin: BASE, "content-type": "application/json", "CF-Connecting-IP": testIp },
+    body: JSON.stringify({ password }),
+  });
+  if (loginRes.status !== 200) throw new Error(`password login failed: ${loginRes.status}`);
+  const cookie = loginRes.headers.get("set-cookie")!.split(";")[0]!;
+  // Also verify S3 rejects link-only sessions in the dedicated test below.
   const workspace = (await (await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } })).json()) as { csrf: string };
   const csrf = workspace.csrf;
   const post = (path: string, body: unknown = {}) =>
@@ -233,7 +241,7 @@ describe("signing in with a passkey (full ceremony)", () => {
 
   it("keeps a used assertion unusable after a deployment password reset", async () => {
     await ownerStub().configureBrowserPasswordForTests("an earlier owner password 41!");
-    const session = await browser();
+    const session = await browser("an earlier owner password 41!");
     const auth = await registerPasskey(session);
     const options = await loginOptions();
     const assertion = await auth.assertion(options.challenge, 1);
@@ -302,5 +310,25 @@ describe("signing in with a passkey (full ceremony)", () => {
     expect(oldSession.status).toBe(200);
     expect(await oldSession.text()).toContain('id="password-form"');
     expect((await signIn(auth, 1)).status).toBe(200);
+  });
+
+  it("S3: refuses passkey registration and removal on a fresh one-time-link session", async () => {
+    const linkCookie = await webLogin();
+    const wsRes = await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie: linkCookie } });
+    const { csrf } = (await wsRes.json()) as { csrf: string };
+    const reg = await SELF.fetch(`${BASE}/app/api/settings/webauthn/register/options`, {
+      method: "POST",
+      headers: { cookie: linkCookie, "content-type": "application/json", "x-csrf-token": csrf },
+      body: "{}",
+    });
+    expect(reg.status).toBe(403);
+    expect(await reg.json()).toEqual({ error: "reauth_required" });
+    const rem = await SELF.fetch(`${BASE}/app/api/settings/webauthn/remove`, {
+      method: "POST",
+      headers: { cookie: linkCookie, "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ credentialId: "any" }),
+    });
+    expect(rem.status).toBe(403);
+    expect(await rem.json()).toEqual({ error: "reauth_required" });
   });
 });

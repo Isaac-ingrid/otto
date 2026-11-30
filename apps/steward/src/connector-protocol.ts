@@ -16,6 +16,7 @@ import {
   type AgentModelCatalog,
   CmdAckMessageSchema,
   CmdResultMessageSchema,
+  DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   DIRECTORY_BROWSE_TIMEOUT_MS,
   DirectoryListingMessageSchema,
   EventsMessageSchema,
@@ -257,7 +258,15 @@ export class ConnectorProtocol {
   async handleHello(connection: Connection, raw: unknown): Promise<void> {
     const parsedHello = HelloMessageSchema.safeParse(raw);
     if (!parsedHello.success) {
-      this.deps.sendError(connection, "bad_request", "invalid hello");
+      const auth = connection.state as unknown as ConnState | null;
+      const issue = parsedHello.error.issues[0];
+      const path = issue?.path?.length ? `${issue.path.join(".")}: ` : "";
+      const detail = issue ? `${path}${issue.message}` : "invalid hello";
+      const reason = `invalid hello (${detail})`.slice(0, 120);
+      const reqId = typeof (raw as { id?: unknown } | null)?.id === "string" ? (raw as { id: string }).id : undefined;
+      this.deps.logChannel("hello_rejected", `${auth?.deviceId ?? "unknown"} ${reason}`);
+      this.deps.sendError(connection, "bad_request", reason, reqId);
+      connection.close(1008, reason);
       return;
     }
     const hello = parsedHello.data;
@@ -301,7 +310,12 @@ export class ConnectorProtocol {
     this.deps.ledger.machines.upsertFromHello(hello);
     this.deps.rearmNoticeDrain();
     const acks = Object.fromEntries(
-      this.sql<{ workerId: string; upTo: number }>`SELECT workerId, upTo FROM worker_ack`.map((row) => [row.workerId, row.upTo]),
+      this.sql<{ workerId: string; upTo: number }>`
+        SELECT wa.workerId, wa.upTo
+        FROM worker_ack wa
+        LEFT JOIN sh_worker w ON w.workerId = wa.workerId
+        WHERE w.deviceId IS NULL OR w.deviceId = ${auth.deviceId}
+      `.map((row) => [row.workerId, row.upTo]),
     );
     // SERVER_KEY rotation (issue #27): the connection authenticated with a non-primary key —
     // hand the connector a fresh primary-key token so it can rekey without re-pairing. The
@@ -316,7 +330,7 @@ export class ConnectorProtocol {
       serverTime: Date.now(),
       sessionId: ulid(),
       acks,
-      limits: { maxMessageBytes: 524288, batchMs: 250, batchEvents: 50 },
+      limits: { maxMessageBytes: DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES, batchMs: 250, batchEvents: 50 },
       ...(rotatedToken ? { token: rotatedToken } : {}),
     };
     connection.send(JSON.stringify(welcome));
@@ -588,7 +602,7 @@ export class ConnectorProtocol {
         code,
         detail: text,
       }),
-      { priority: "high" },
+      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
     );
     void this.deps.drainWakes();
   }
@@ -673,7 +687,7 @@ export class ConnectorProtocol {
       "event",
       `ambiguous:${cmdId}`,
       ambiguousWakeText({ thread: this.deps.ledger.threads.get(worker.threadId), worker, cmdId, kind: row.kind, instruction }),
-      { priority: "high" },
+      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
     );
     void this.deps.drainWakes();
   }
@@ -699,13 +713,28 @@ export class ConnectorProtocol {
   }
 
   handleEvents(connection: Connection, raw: unknown): void {
+    const auth = connection.state as unknown as ConnState | null;
+    if (!auth?.deviceId) {
+      this.deps.sendError(connection, "unauthorized", "unauthenticated events frame");
+      return;
+    }
     const parsed = EventsMessageSchema.safeParse(raw);
     if (!parsed.success) {
       this.deps.sendError(connection, "bad_request", "invalid events");
       return;
     }
     const touched = new Set<string>();
+    let rejectedCrossDevice = false;
     for (const event of parsed.data.batch) {
+      const worker = this.deps.ledger.workers.get(event.workerId);
+      if (worker && worker.deviceId !== auth.deviceId) {
+        this.deps.logChannel(
+          "cross_device_event_rejected",
+          `from=${auth.deviceId} owner=${worker.deviceId} worker=${event.workerId} seq=${event.seq} type=${event.type}`,
+        );
+        rejectedCrossDevice = true;
+        continue;
+      }
       const exists = this.sql<{ n: number }>`
         SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${event.workerId} AND seq = ${event.seq}
       `[0]!.n;
@@ -716,6 +745,10 @@ export class ConnectorProtocol {
       }
       touched.add(event.workerId);
     }
+    if (rejectedCrossDevice) {
+      this.deps.sendError(connection, "forbidden", "event worker belongs to another device", parsed.data.id);
+    }
+    if (touched.size === 0) return;
     for (const workerId of touched) {
       this.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo) VALUES (${workerId}, 0)`;
       // advance the cumulative ack through every contiguous seq already received
