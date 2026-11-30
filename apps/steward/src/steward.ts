@@ -31,7 +31,6 @@ import {
   ARTIFACT_KINDS,
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
-  EventsGapMessageSchema,
   HISTORY_RELAY_TTL_MS,
   generatePairingCode,
   mintToken,
@@ -1696,10 +1695,7 @@ export class Steward extends Agent<Env> {
         this.connectorProto.handleEvents(connection, message);
         return;
       case "events_gap":
-        // protocol §4.3: the connector's local log already evicted the requested range.
-        // Surfacing this to the steward (timeline + `reconcile`) is a later ticket; for now
-        // the DO just accepts the report instead of answering "unsupported".
-        EventsGapMessageSchema.safeParse(message);
+        this.connectorProto.handleEventsGap(connection, message);
         return;
       case "history_chunk":
         this.historySubs.handleHistoryChunk(connection, message);
@@ -5195,14 +5191,18 @@ export class Steward extends Agent<Env> {
     const secret = body.secret === null ? null : typeof body.secret === "string" ? body.secret : undefined;
     const events = Array.isArray(body.events) ? body.events.filter((e): e is string => typeof e === "string") : undefined;
     const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
-    const upserted = this.outboundWebhooks.upsert({
-      id,
-      kind,
-      url,
-      ...(secret !== undefined ? { secret } : {}),
-      ...(events !== undefined ? { events } : {}),
-      ...(enabled !== undefined ? { enabled } : {}),
-    });
+    const [primaryKey] = await this.serverKeys();
+    const upserted = await this.outboundWebhooks.upsertSealed(
+      {
+        id,
+        kind,
+        url,
+        ...(secret !== undefined ? { secret } : {}),
+        ...(events !== undefined ? { events } : {}),
+        ...(enabled !== undefined ? { enabled } : {}),
+      },
+      primaryKey!,
+    );
     if (!upserted.ok) {
       return Response.json({ error: upserted.reason }, { status: 400 });
     }
@@ -6244,6 +6244,7 @@ export class Steward extends Agent<Env> {
           return new Response("ok", { status: 200 });
         }) as typeof fetch)
       : undefined;
+    const keys = await this.serverKeys();
     await fanOutOutboundWebhooks({
       hooks,
       event: {
@@ -6254,6 +6255,8 @@ export class Steward extends Agent<Env> {
         card: localCard,
         workspaceUrl,
       },
+      secretKeys: keys,
+      onReseal: (id, sealed) => this.outboundWebhooks.updateSealedSecret(id, sealed),
       ...(captureFetch ? { fetchImpl: captureFetch } : {}),
       onLog: (reason, detail) => this.logChannel(reason, detail),
     });

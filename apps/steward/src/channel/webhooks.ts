@@ -13,8 +13,10 @@
 //   loopback, link-local metadata (`169.254.169.254`), RFC1918 private IPv4, IPv6 loopback/ULA,
 //   and `.local` / `.internal` hostnames.
 // - Never blocks local workspace delivery: bounded 5s timeout per endpoint, errors logged to audit.
+import type { ServerKey } from "@isaac2ingrid/protocol";
 import type { SqlExecutor } from "../schema.ts";
 import type { LocalMessage, Tone } from "../report-template.ts";
+import { openSecret, sealSecret } from "../secretbox.ts";
 import { renderFeishuCardV2, type FeishuCardV2 } from "./feishu-card-v2.ts";
 
 export type OutboundWebhookKind = "feishu" | "generic" | "dingtalk" | "wecom" | "slack";
@@ -55,17 +57,102 @@ export interface OutboundWebhookEventPayload {
   timestampMs?: number;
 }
 
+function isPrivateOrReservedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if ([a, b, c, d].some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  if (a === 0 || a === 10 || a === 127) return true; // current network, RFC1918, loopback
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT RFC6598
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true; // IETF / TEST-NET-1
+  if (a === 192 && b === 88 && c === 99) return true; // 6to4 relay
+  if (a === 192 && b === 168) return true; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmark
+  if (a === 198 && b === 51 && c === 100) return true; // TEST-NET-2
+  if (a === 203 && b === 0 && c === 113) return true; // TEST-NET-3
+  if (a >= 224) return true; // multicast + reserved + broadcast
+  return false;
+}
+
 function isPrivateOrReservedIpv4(host: string): boolean {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (!m) return false;
-  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
-  if (octets.some((n) => n < 0 || n > 255)) return true;
-  const [a, b] = octets as [number, number, number, number];
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
+  return isPrivateOrReservedIpv4Octets(Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4]));
+}
+
+/** Parses an IPv6 literal (with or without :: compression or trailing IPv4 dotted quad) into 8 16-bit groups. */
+function parseIpv6Groups(raw: string): number[] | null {
+  const zoneIdx = raw.indexOf("%");
+  let addr = (zoneIdx === -1 ? raw : raw.slice(0, zoneIdx)).toLowerCase();
+  if (!addr) return null;
+
+  const lastColon = addr.lastIndexOf(":");
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes(".")) {
+    const v4Part = addr.slice(lastColon + 1);
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4Part);
+    if (!m) return null;
+    const octs = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])];
+    if (octs.some((n) => n < 0 || n > 255)) return null;
+    const hi = ((octs[0]! << 8) | octs[1]!).toString(16);
+    const lo = ((octs[2]! << 8) | octs[3]!).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const nums: number[] = [];
+    for (const tok of tokens) {
+      if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+      nums.push(parseInt(tok, 16));
+    }
+    return nums;
+  };
+  const left = parsePart(halves[0]!);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]!);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isPrivateOrReservedIpv6(host: string): boolean {
+  if (!host.includes(":")) return false;
+  const g = parseIpv6Groups(host);
+  if (!g) return true; // unparseable IPv6 literal fails closed
+  if (g.every((x) => x === 0)) return true; // :: unspecified
+  if (g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 1) {
+    return true; // ::1 loopback
+  }
+  const isV4Mapped = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0 && (g[5] === 0xffff || g[5] === 0);
+  const isV4Translated = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0xffff && g[5] === 0;
+  const isNat64WellKnown = g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0;
+  if (isV4Mapped || isV4Translated || isNat64WellKnown) {
+    const a = (g[6]! >> 8) & 0xff;
+    const b = g[6]! & 0xff;
+    const c = (g[7]! >> 8) & 0xff;
+    const d = g[7]! & 0xff;
+    return isPrivateOrReservedIpv4Octets(a, b, c, d);
+  }
+  if (g[0] === 0x0064 && g[1] === 0xff9b && g[2] === 0x0001) return true; // RFC8215 local NAT64
+  if (g[0] === 0x2002) {
+    const a = (g[1]! >> 8) & 0xff;
+    const b = g[1]! & 0xff;
+    const c = (g[2]! >> 8) & 0xff;
+    const d = g[2]! & 0xff;
+    if (isPrivateOrReservedIpv4Octets(a, b, c, d)) return true;
+  }
+  if ((g[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((g[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((g[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true; // 100::/64 discard
   return false;
 }
 
@@ -79,7 +166,10 @@ export function validateWebhookTargetUrl(
   } catch {
     return { ok: false, reason: "invalid_url" };
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (parsed.username || parsed.password) {
+    return { ok: false, reason: "credentials_in_url_forbidden" };
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (!host) return { ok: false, reason: "missing_host" };
 
   const isLoopback = host === "localhost" || host === "127.0.0.1" || host === "::1";
@@ -90,16 +180,16 @@ export function validateWebhookTargetUrl(
   if (parsed.protocol !== "https:") {
     return { ok: false, reason: "https_required" };
   }
+  const isIpLiteral = host.includes(":") || /^\d+(?:\.\d+){0,3}$/.test(host);
   if (
     isLoopback ||
     host.endsWith(".local") ||
     host.endsWith(".internal") ||
     host.endsWith(".localhost") ||
-    host === "0.0.0.0" ||
-    host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd") ||
-    isPrivateOrReservedIpv4(host)
+    host.endsWith(".home.arpa") ||
+    (!isIpLiteral && !host.includes(".")) ||
+    isPrivateOrReservedIpv4(host) ||
+    isPrivateOrReservedIpv6(host)
   ) {
     return { ok: false, reason: "private_or_loopback_host_forbidden" };
   }
@@ -306,6 +396,32 @@ export class OutboundWebhookStore {
     return { ok: true, view: this.toView(row) };
   }
 
+  /** S9: seals plaintext webhook secret with AES-GCM (secretbox v2) before writing to SQLite. */
+  async upsertSealed(
+    input: {
+      id: string;
+      kind: OutboundWebhookKind;
+      url: string;
+      secret?: string | null;
+      events?: string[];
+      enabled?: boolean;
+      allowHttpLoopbackForTest?: boolean;
+      now?: number;
+    },
+    sealKey: ServerKey,
+  ): Promise<{ ok: true; view: OutboundWebhookView } | { ok: false; reason: string }> {
+    let secretToStore: string | null | undefined = input.secret;
+    if (typeof input.secret === "string") {
+      const trimmed = input.secret.trim();
+      secretToStore = trimmed ? await sealSecret(sealKey, trimmed) : null;
+    }
+    return this.upsert({ ...input, secret: secretToStore });
+  }
+
+  updateSealedSecret(id: string, sealedSecret: string): void {
+    this.sql`UPDATE sh_outbound_webhook SET secretEnc = ${sealedSecret}, updatedAt = ${Date.now()} WHERE id = ${id}`;
+  }
+
   remove(id: string): boolean {
     this.sql`DELETE FROM sh_outbound_webhook WHERE id = ${id}`;
     return (this.sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0) > 0;
@@ -351,11 +467,40 @@ export class OutboundWebhookStore {
   }
 }
 
+async function resolveWebhookSecret(
+  hook: OutboundWebhookRow,
+  secretKeys: ServerKey[] | undefined,
+  onReseal?: (id: string, sealed: string) => void,
+): Promise<{ ok: true; secret: string | null } | { ok: false }> {
+  const raw = hook.secretEnc;
+  if (!raw) return { ok: true, secret: null };
+  if (!secretKeys || secretKeys.length === 0) {
+    return { ok: true, secret: raw };
+  }
+  const primary = secretKeys[0]!;
+  if (raw.startsWith("v2.") || raw.startsWith("v1.")) {
+    const opened = await openSecret(secretKeys, raw);
+    if (!opened) return { ok: false };
+    if (opened.keyId !== primary.id) {
+      const resealed = await sealSecret(primary, opened.text);
+      onReseal?.(hook.id, resealed);
+    }
+    return { ok: true, secret: opened.text };
+  }
+  // Legacy unencrypted row stored before S9: sign with it and lazily seal in place.
+  const sealed = await sealSecret(primary, raw);
+  onReseal?.(hook.id, sealed);
+  return { ok: true, secret: raw };
+}
+
 export async function fanOutOutboundWebhooks(options: {
   hooks: readonly OutboundWebhookRow[];
   event: OutboundWebhookEventPayload;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
+  allowHttpLoopbackForTest?: boolean;
+  secretKeys?: ServerKey[];
+  onReseal?: (id: string, sealed: string) => void;
   onLog?: (reason: string, detail: string) => void;
 }): Promise<{ delivered: number; failed: number }> {
   if (options.hooks.length === 0) return { delivered: 0, failed: 0 };
@@ -367,13 +512,33 @@ export async function fanOutOutboundWebhooks(options: {
   await Promise.all(
     options.hooks.map(async (hook) => {
       try {
-        const req = await buildOutboundWebhookRequest(hook, options.event);
+        const recheck = validateWebhookTargetUrl(hook.url, {
+          allowHttpLoopbackForTest: options.allowHttpLoopbackForTest,
+        });
+        if (!recheck.ok) {
+          failed += 1;
+          options.onLog?.("outbound_webhook_ssrf_blocked", `${hook.id} (${hook.kind}) ${recheck.reason}`);
+          return;
+        }
+        const secretRes = await resolveWebhookSecret(hook, options.secretKeys, options.onReseal);
+        if (!secretRes.ok) {
+          failed += 1;
+          options.onLog?.("outbound_webhook_secret_unopenable", `${hook.id} (${hook.kind}) cannot decrypt secretEnc`);
+          return;
+        }
+        const req = await buildOutboundWebhookRequest({ ...hook, secretEnc: secretRes.secret }, options.event);
         const res = await fetchFn(req.url, {
           method: "POST",
           headers: req.headers,
           body: req.body,
+          redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
         });
+        if (res.status >= 300 && res.status < 400) {
+          failed += 1;
+          options.onLog?.("outbound_webhook_redirect_blocked", `${hook.id} (${hook.kind}) HTTP ${res.status}`);
+          return;
+        }
         if (res.ok) {
           delivered += 1;
         } else {

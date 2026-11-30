@@ -154,9 +154,11 @@ export class PushService {
     const now = Date.now();
     this.sql`DELETE FROM sh_push_job WHERE createdAt < ${now - MAX_AGE_MS}`;
     this.sql`UPDATE sh_push_job SET sentAt = ${now} WHERE attempts >= 6 AND sentAt IS NULL`;
-    const jobs = this.sql<{ outboundId: string; endpoint: string; kind: string; timeZone: string; quiet: number; p256dh: string; auth: string; attempts: number }>`
-      SELECT j.outboundId, j.endpoint, j.kind, s.timeZone, s.quiet, s.p256dh, s.auth, j.attempts
-      FROM sh_push_job j JOIN sh_push_sub s ON j.endpoint = s.endpoint
+    const jobs = this.sql<{ outboundId: string; endpoint: string; kind: string; timeZone: string; quiet: number; p256dh: string; auth: string; attempts: number; threadId: string | null }>`
+      SELECT j.outboundId, j.endpoint, j.kind, s.timeZone, s.quiet, s.p256dh, s.auth, j.attempts, o.threadId
+      FROM sh_push_job j
+      JOIN sh_push_sub s ON j.endpoint = s.endpoint
+      LEFT JOIN sh_outbound o ON o.id = j.outboundId
       WHERE j.sentAt IS NULL AND j.dueAt <= ${now} ORDER BY j.dueAt LIMIT 10`;
     for (const job of jobs) {
       if (job.kind === "attention") {
@@ -176,7 +178,8 @@ export class PushService {
         const subscription: PushSubscription = { endpoint: job.endpoint, expirationTime: null, keys: { p256dh: job.p256dh, auth: job.auth } };
         const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(job.outboundId) as BufferSource));
         const tag = [...digest].map((byte) => byte.toString(16).padStart(2, "0")).join("");
-        const payload = await buildPushPayload({ data: JSON.stringify({ kind: job.kind, tag }), options: { ttl: 3600 } }, subscription, {
+        const url = job.threadId && /^t_[A-Za-z0-9_-]{1,64}$/.test(job.threadId) ? `/app/threads/${job.threadId}` : undefined;
+        const payload = await buildPushPayload({ data: JSON.stringify({ kind: job.kind, tag, ...(url ? { url } : {}) }), options: { ttl: 3600 } }, subscription, {
           subject: this.config.subject, publicKey: this.config.publicKey, privateKey: this.config.privateKey,
         });
         const response = await this.deliver(job.endpoint, payload);

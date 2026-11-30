@@ -3259,47 +3259,72 @@ export function createLedger(deps: LedgerDeps) {
     completedGateVerifiers: string[];
     settledParallelGroupWorkers: string[];
   } {
-    return tx(() => {
-      let applied = 0;
-      const completedRelaySet = new Set<string>();
-      const completedAdvisorSet = new Set<string>();
-      const completedGatedMap = new Map<string, number>();
-      const completedVerifierSet = new Set<string>();
-      const settledGroupSet = new Set<string>();
-      const tracked = sql<{ workerId: string; processedUpTo: number }>`
-        SELECT workerId, processedUpTo FROM worker_ack
-      `;
-      for (const { workerId } of tracked) {
-        for (;;) {
-          const next = nextInboxRow(workerId);
-          if (!next) break; // gap or fully drained: stop in order (resync fills gaps later)
-          const parsedPayload = JSON.parse(next.payload) as Record<string, unknown>;
-          const evType = String(parsedPayload.type ?? "");
-          const tag = applyEvent(parsedPayload);
-          if (tag === "relay_done") {
+    let applied = 0;
+    const completedRelaySet = new Set<string>();
+    const completedAdvisorSet = new Set<string>();
+    const completedGatedMap = new Map<string, number>();
+    const completedVerifierSet = new Set<string>();
+    const settledGroupSet = new Set<string>();
+    // Narrow scan to workers with a ready next-in-order event (uses event_inbox PK (workerId, seq)).
+    const tracked = sql<{ workerId: string }>`
+      SELECT wa.workerId
+      FROM worker_ack wa
+      JOIN event_inbox ei
+        ON ei.workerId = wa.workerId AND ei.seq = wa.processedUpTo + 1
+    `;
+    for (const { workerId } of tracked) {
+      for (;;) {
+        const next = nextInboxRow(workerId);
+        if (!next) break; // gap or fully drained: stop in order (resync fills gaps later)
+        // Isolate each event in its own transaction so one corrupt/poison event cannot roll back
+        // other workers or permanently wedge this worker's inbox.
+        try {
+          const outcome = tx(() => {
+            const parsedPayload = JSON.parse(next.payload) as Record<string, unknown>;
+            const evType = String(parsedPayload.type ?? "");
+            const tag = applyEvent(parsedPayload);
+            const isParallelSettled =
+              (evType === "settled" || evType === "broken") && Boolean(parallelGroups.findActiveByWorker(workerId));
+            return { tag, isParallelSettled };
+          });
+          if (outcome.tag === "relay_done") {
             completedRelaySet.add(workerId);
-          } else if (tag === "advisor_done") {
+          } else if (outcome.tag === "advisor_done") {
             completedAdvisorSet.add(workerId);
-          } else if (tag === "gate_verifier_settled") {
+          } else if (outcome.tag === "gate_verifier_settled") {
             completedVerifierSet.add(workerId);
-          } else if (tag && typeof tag === "object" && tag.kind === "gated_builder_done") {
-            completedGatedMap.set(workerId, tag.seq);
+          } else if (outcome.tag && typeof outcome.tag === "object" && outcome.tag.kind === "gated_builder_done") {
+            completedGatedMap.set(workerId, outcome.tag.seq);
           }
-          if ((evType === "settled" || evType === "broken") && parallelGroups.findActiveByWorker(workerId)) {
+          if (outcome.isParallelSettled) {
             settledGroupSet.add(workerId);
           }
           applied += 1;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          tx(() => {
+            sql`UPDATE worker_ack SET processedUpTo = ${next.seq} WHERE workerId = ${workerId} AND processedUpTo < ${next.seq}`;
+            const w = workers.get(workerId);
+            if (w) {
+              timeline.add(
+                w.threadId,
+                "note",
+                `已隔离并跳过损坏的 worker 事件（${workerId} seq=${next.seq}）：${detail.slice(0, 160)}`,
+                { workerId, seq: next.seq, corruptEvent: true },
+              );
+            }
+          });
         }
       }
-      return {
-        applied,
-        completedRelayWorkers: [...completedRelaySet],
-        completedAdvisorWorkers: [...completedAdvisorSet],
-        completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),
-        completedGateVerifiers: [...completedVerifierSet],
-        settledParallelGroupWorkers: [...settledGroupSet],
-      };
-    });
+    }
+    return {
+      applied,
+      completedRelayWorkers: [...completedRelaySet],
+      completedAdvisorWorkers: [...completedAdvisorSet],
+      completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),
+      completedGateVerifiers: [...completedVerifierSet],
+      settledParallelGroupWorkers: [...settledGroupSet],
+    };
   }
 
   function nextInboxRow(workerId: string): InboxEventRow | null {
@@ -4212,17 +4237,45 @@ export function createLedger(deps: LedgerDeps) {
   const views = {
     /** Owner-facing data only: internal wake/run text and worker transcripts stay out. */
     workspace(opts?: { includeArchived?: boolean }) {
+      const activeParallelGroupsByThread = new Map<string, number>();
+      for (const row of sql<{ threadId: string; n: number }>`
+        SELECT threadId, COUNT(*) AS n
+        FROM sh_parallel_group
+        WHERE status IN ('awaiting_architect', 'running', 'premerging')
+        GROUP BY threadId
+      `) {
+        activeParallelGroupsByThread.set(row.threadId, row.n);
+      }
+      const activeCommitteesByThread = new Map<string, number>();
+      for (const row of sql<{ threadId: string; n: number }>`
+        SELECT threadId, COUNT(*) AS n
+        FROM sh_committee_run
+        WHERE status = 'running'
+        GROUP BY threadId
+      `) {
+        activeCommitteesByThread.set(row.threadId, row.n);
+      }
       return {
         archivedCount: threads.archivedCount(),
         activePrWatches: sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n,
-        threads: threads.list(opts).map((thread) => ({
-          ...thread,
-          repoIds: threads.repoIds(thread.threadId),
-          workers: workers.listByThread(thread.threadId).map((worker) => ({
+        threads: threads.list(opts).map((thread) => {
+          const threadWorkers = workers.listByThread(thread.threadId).map((worker) => ({
             ...withMachineName(worker),
             report: reports.latestForWorker(worker.workerId),
             consent: prConsent.latestForWorker(worker.workerId),
-          })),
+          }));
+          const activeGates = threadWorkers.filter(
+            (w) => w.gateStatus && w.gateStatus !== "none" && w.gateStatus !== "passed",
+          ).length;
+          return {
+            ...thread,
+            repoIds: threads.repoIds(thread.threadId),
+            orchestration: {
+              activeGates,
+              activeParallelGroups: activeParallelGroupsByThread.get(thread.threadId) ?? 0,
+              activeCommittees: activeCommitteesByThread.get(thread.threadId) ?? 0,
+            },
+            workers: threadWorkers,
           plans: {
             followups: followups
               .listByThread(thread.threadId)
@@ -4323,7 +4376,8 @@ export function createLedger(deps: LedgerDeps) {
           },
           artifacts: profilesAndArtifacts.artifacts.listByThread(thread.threadId),
           timeline: timeline.recent(thread.threadId, WORKSPACE_TIMELINE),
-        })),
+        };
+        }),
         machines: machines.list().map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
         repos: repos.list(),
         inputs: sql<{ id: string; text: string; threadId: string | null; at: number; channel: string }>`

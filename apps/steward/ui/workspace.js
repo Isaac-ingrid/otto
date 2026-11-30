@@ -8,7 +8,7 @@
 // or a repository contains is ever parsed as HTML.
 import { h, icon, paintIcons, providerIcon } from './dom.js';
 import { applyStatic, getLocale, localeTag, setLocale, t, tOr } from './i18n.js';
-import { dayKey, formatClock, formatDay, formatRelative, formatUsd, trimOpenMarkup } from './format.js';
+import { dayKey, formatClock, formatDay, formatRelative, formatUsd, safeUrl, trimOpenMarkup } from './format.js';
 import { modelPicker } from './model-picker.js';
 import { markup } from './markup.js';
 import { createCheckpointModal } from './checkpoint.js';
@@ -176,7 +176,10 @@ function cardNode(card, cardId, open, skillOffer = null) {
   const actions = card.buttons.map((button) => {
     const label = buttonLabel(button);
     const className = `button${button.primary ? ' primary' : ''}`;
-    if (button.url) return h('a', { class: className, href: button.url, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external'));
+    if (button.url) {
+      const safeHref = safeUrl(button.url);
+      return safeHref ? h('a', { class: className, href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external')) : null;
+    }
     if (!open) return null;
     return h('button', {
       type: 'button', class: className, dataset: { card: cardId, action: button.action, focus: `card:${cardId}:${button.action}` },
@@ -779,6 +782,30 @@ async function stopThreadWorkers(threadId) {
   }
 }
 
+async function cancelThreadOrchestration(threadId) {
+  const key = `orch:${threadId}`;
+  if (!threadId || state.stoppingThreadPlans.has(key)) return;
+  state.stoppingThreadPlans.add(key);
+  renderContext();
+  try {
+    const { status, data } = await request(`/app/api/threads/${encodeURIComponent(threadId)}/stop`, {
+      id: uuid(),
+      cancelOrchestration: true,
+    });
+    if (status === 200 && data?.ok) {
+      toast(t('threadOrchestrationCancelledToast'));
+      await refresh();
+      return;
+    }
+    if (status !== 401) toast(actionErrorToast(status, data));
+  } catch {
+    toast(t('actionFailed'));
+  } finally {
+    state.stoppingThreadPlans.delete(key);
+    if (state.snapshot) renderContext();
+  }
+}
+
 async function cancelThreadPlans(threadId) {
   const key = `plans:${threadId}`;
   if (!threadId || state.stoppingThreadPlans.has(key)) return;
@@ -881,7 +908,7 @@ function threadPlansSection(thread) {
             w.reviewDecision === 'commented' ? h('span', { class: 'cp-badge' }, t('prRev_commented')) : null,
             w.reviewDecision === 'approved' ? h('span', { class: 'cp-badge accent' }, t('prRev_approved')) : null)
           : null,
-        h('p', { class: 'thread-plan-body' }, h('a', { href: w.url, target: '_blank', rel: 'noopener noreferrer' }, w.url)),
+        h('p', { class: 'thread-plan-body' }, safeUrl(w.url) ? h('a', { href: safeUrl(w.url), target: '_blank', rel: 'noopener noreferrer' }, w.url) : w.url),
         actionable
           ? [
             h('div', { class: 'thread-plan-failure' }, icon('alert'), h('span', null, headline)),
@@ -1212,7 +1239,7 @@ function workerNode(thread, worker) {
     progress ? h('div', { class: 'worker-facts' }, t('progress', { what: progress })) : null,
     outcome ? h('div', { class: 'worker-facts' }, outcome) : null,
     facts.length ? h('div', { class: 'worker-facts' }, facts.join(' · ')) : null,
-    pr?.url ? h('p', { class: 'worker-pr' }, `${t('prCreated')}: `, h('a', { href: pr.url, target: '_blank', rel: 'noopener noreferrer' }, pr.url))
+    pr?.url ? h('p', { class: 'worker-pr' }, `${t('prCreated')}: `, safeUrl(pr.url) ? h('a', { href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer' }, pr.url) : pr.url)
       : pr?.failure ? h('p', { class: 'worker-pr failed' }, `${t('prFailed')}: ${pr.failure}`)
         : pr?.decision === 'approved' ? h('p', { class: 'worker-pr' }, t('prPending'))
           : pr?.decision === 'declined' ? h('p', { class: 'worker-pr' }, t('prDeclined')) : null,
@@ -1263,8 +1290,11 @@ function renderContext() {
       const summaryOpen = previousSummary?.dataset.summaryThread === thread.id && previousSummary.open;
       const archiving = state.archivingThreads.has(thread.id);
       const activeWorkers = thread.workers.filter(isActiveWorker);
-      const hasActive = thread.state === 'running' || activeWorkers.length > 0;
+      const orch = thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 };
+      const hasActiveOrchestration = (orch.activeGates || 0) + (orch.activeParallelGroups || 0) + (orch.activeCommittees || 0) > 0;
+      const hasActive = thread.state === 'running' || activeWorkers.length > 0 || hasActiveOrchestration;
       const stoppingThreadAgents = state.stoppingThreadPlans.has(`workers:${thread.id}`);
+      const cancellingOrch = state.stoppingThreadPlans.has(`orch:${thread.id}`);
       sections.push(
         h('header', { class: 'context-header' }, h('h2', null, t('threadDetails')), close),
         h('section', { class: 'context-section' },
@@ -1281,6 +1311,12 @@ function renderContext() {
             }, icon('stop'), stoppingThreadAgents
               ? t('stoppingThreadWorkers')
               : (activeWorkers.length > 1 ? t('stopThreadWorkersMany', { count: activeWorkers.length }) : t('stopThreadWorkersOne'))) : null,
+            !thread.archived && (hasActiveOrchestration || (thread.state === 'running' && activeWorkers.length === 0)) ? h('button', {
+              type: 'button',
+              class: 'button danger quiet',
+              disabled: cancellingOrch ? true : null,
+              dataset: { action: 'cancel-thread-orchestration', thread: thread.id, focus: `cancel-orch:${thread.id}` },
+            }, icon('stop'), cancellingOrch ? t('cancellingOrchestration') : t('cancelOrchestrationBtn')) : null,
             h('button', {
               type: 'button', class: 'button quiet',
               disabled: archiving || (!thread.archived && hasActive) ? true : null,
@@ -1729,7 +1765,10 @@ function providerSection() {
   const thinkingLevels = draft.provider === 'openai-compatible' ? (described ? ['auto', ...described] : [...ALL_THINKING_LEVELS]) : (selectedModel?.thinkingLevels ?? ['off']);
   const busy = state.dialog.saving || state.dialog.testing;
   const draftStatusKey = `modelDraft_${state.dialog.saveError?.status ?? 'verification_failed'}`;
-  const link = (url, label) => h('a', { class: 'provider-link', href: url, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external'));
+  const link = (url, label) => {
+    const safeHref = safeUrl(url);
+    return safeHref ? h('a', { class: 'provider-link', href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external')) : null;
+  };
   const canMaskText = Boolean(globalThis.CSS?.supports?.('-webkit-text-security', 'disc'));
   const hideKey = !state.dialog.showKey;
   return h('form', { id: 'model-form', class: 'model-form provider-form', autocomplete: 'off' },
@@ -2605,8 +2644,15 @@ function connect() {
     else if (frame.t === 'model_changed') void loadSettings();
     else if (frame.t === 'stream') showLive(frame);
   });
-  current.addEventListener('close', () => {
+  current.addEventListener('close', (event) => {
     if (socket !== current || state.fatal === 'signed_out' || state.fatal === 'logged_out') return;
+    if (event?.code === 4401) {
+      state.connection = 'disconnected';
+      state.fatal = 'signed_out';
+      renderConnection();
+      renderFatal();
+      return;
+    }
     state.connection = attempts === 0 ? 'reconnecting' : 'disconnected';
     renderConnection();
     reconnectTimer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** attempts) + Math.random() * 400);
@@ -3708,6 +3754,7 @@ document.addEventListener('click', (event) => {
     }
     case 'stop-worker': return void stopWorkerInline(dataset.worker, dataset.thread);
     case 'stop-thread-workers': return void stopThreadWorkers(dataset.thread);
+    case 'cancel-thread-orchestration': return void cancelThreadOrchestration(dataset.thread);
     case 'cancel-thread-plans': return void cancelThreadPlans(dataset.thread);
     case 'cancel-thread-followup': return void mutateThreadPlanItem({ action: 'cancel_followup', followupId: dataset.followup }, `f:${dataset.followup}`);
     case 'cancel-thread-watch': return void mutateThreadPlanItem({ action: 'cancel_pr_watch', watchId: dataset.watch }, `w:${dataset.watch}`);

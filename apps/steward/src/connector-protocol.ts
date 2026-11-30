@@ -19,6 +19,7 @@ import {
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   DIRECTORY_BROWSE_TIMEOUT_MS,
   DirectoryListingMessageSchema,
+  EventsGapMessageSchema,
   EventsMessageSchema,
   PROTOCOL_VERSION,
   RegisterRepoResultSchema,
@@ -773,6 +774,90 @@ export class ConnectorProtocol {
     }
     // Persisted and acked above; now reduce into the ledger (protocol §4.3 keeps the two
     // decoupled — a crash here leaves the rows pending for the next wake's catch-up).
+    this.applyLedgerEvents();
+  }
+
+  /**
+   * Protocol §4.3 (F9): the connector's local log already evicted [from..to] (size cap) and can
+   * never replay them. Validate ownership, advance worker_ack monotonically past `to` (plus any
+   * contiguous post-gap events already buffered in event_inbox), record one timeline notice, ack
+   * the connector so it stops resending, and immediately apply buffered post-gap events.
+   */
+  handleEventsGap(connection: Connection, raw: unknown): void {
+    const auth = connection.state as unknown as ConnState | null;
+    if (!auth?.deviceId) {
+      this.deps.sendError(connection, "unauthorized", "unauthenticated events_gap frame");
+      return;
+    }
+    const parsed = EventsGapMessageSchema.safeParse(raw);
+    if (!parsed.success) {
+      this.deps.sendError(connection, "bad_request", "invalid events_gap");
+      return;
+    }
+    const { workerId, from, to } = parsed.data;
+    if (from < 1 || to < from) {
+      this.deps.sendError(connection, "bad_request", "invalid events_gap range");
+      return;
+    }
+    const worker = this.deps.ledger.workers.get(workerId);
+    if (worker && worker.deviceId !== auth.deviceId) {
+      this.deps.logChannel(
+        "cross_device_event_rejected",
+        `from=${auth.deviceId} owner=${worker.deviceId} worker=${workerId} type=events_gap range=${from}..${to}`,
+      );
+      this.deps.sendError(connection, "forbidden", "event worker belongs to another device");
+      return;
+    }
+
+    this.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo, processedUpTo) VALUES (${workerId}, 0, 0)`;
+    const current = this.sql<{ upTo: number; processedUpTo: number }>`
+      SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+    `[0]!;
+    const prevProcessed = current.processedUpTo;
+    const nextUpTo = Math.max(current.upTo, to);
+    const nextProcessed = Math.max(current.processedUpTo, to);
+    if (nextUpTo > current.upTo || nextProcessed > current.processedUpTo) {
+      this.sql`
+        UPDATE worker_ack
+        SET upTo = ${nextUpTo}, processedUpTo = ${nextProcessed}
+        WHERE workerId = ${workerId}
+      `;
+    }
+    // Advance cumulative ack through any contiguous post-gap events already buffered in event_inbox.
+    for (;;) {
+      const upTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
+      const hasNext = this.sql<{ n: number }>`
+        SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq = ${upTo + 1}
+      `[0]!.n;
+      if (!hasNext) break;
+      this.sql`UPDATE worker_ack SET upTo = ${upTo + 1} WHERE workerId = ${workerId}`;
+    }
+    const finalUpTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
+    connection.send(JSON.stringify({ t: "events_ack", workerId, upTo: finalUpTo } satisfies EventsAckMessage));
+
+    const remainingGapCount = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq > ${finalUpTo + 1}
+    `[0]!.n;
+    if (remainingGapCount > 0) {
+      connection.send(JSON.stringify({ t: "resync", workerId, from: finalUpTo + 1 } satisfies ResyncMessage));
+    }
+
+    if (to > prevProcessed) {
+      const effectiveFrom = Math.max(from, prevProcessed + 1);
+      this.deps.logChannel(
+        "events_gap_skipped",
+        `worker=${workerId} range=${effectiveFrom}..${to} upTo=${finalUpTo}`,
+      );
+      if (worker) {
+        this.deps.ledger.timeline.add(
+          worker.threadId,
+          "note",
+          `连接器本地事件日志已淘汰 seq ${effectiveFrom}-${to}，已跳过缺口并继续应用后续事件`,
+          { workerId, gapFrom: effectiveFrom, gapTo: to },
+        );
+      }
+    }
+
     this.applyLedgerEvents();
   }
 

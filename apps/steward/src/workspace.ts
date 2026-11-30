@@ -594,6 +594,7 @@ export function workspaceSnapshot(input: {
           pr: worker.consent ? { decision: worker.consent.decision, url: worker.consent.url, failure: worker.consent.failure } : null,
         };
       }),
+      orchestration: thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 },
       plans: thread.plans,
       artifacts: (thread.artifacts ?? []).map((a) => ({
         id: a.artifactId,
