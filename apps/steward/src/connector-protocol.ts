@@ -910,7 +910,7 @@ export class ConnectorProtocol {
     }
     const from = ack.upTo + 1;
     conn.send(JSON.stringify({ t: "resync", workerId, from } satisfies ResyncMessage));
-    const applied = this.deps.ledger.applyPendingEvents().applied;
+    const applied = this.applyLedgerEvents();
     const afterAck = this.sql<{ upTo: number; processedUpTo: number }>`
       SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
     `[0] ?? ack;
@@ -939,7 +939,7 @@ export class ConnectorProtocol {
   }
 
   /** Reduces everything pending, then turns notification intents into outbound cards (§5.1). */
-  applyLedgerEvents(): void {
+  applyLedgerEvents(): number {
     try {
       const {
         applied,
@@ -982,8 +982,10 @@ export class ConnectorProtocol {
           this.deps.onRelayWorkerReportedDone?.(workerId);
         }
       }
+      return applied;
     } catch (err) {
       this.deps.logChannel("ledger_apply_failed", err instanceof Error ? err.message : String(err));
+      return 0;
     }
   }
 

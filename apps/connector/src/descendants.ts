@@ -4,8 +4,10 @@
 // timeout — terminates each listed pid only if it is still alive AND the start time still
 // matches, so a pid reused by an unrelated process is never killed.
 import { execFile } from "node:child_process";
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { promisify } from "node:util";
-import { pidAlive, processStartTime } from "./locks.ts";
+import { comparableProcessStartTime, parseProcStatIdentity, pidAlive, processStartTime } from "./locks.ts";
 import { terminateProcess } from "./kill.ts";
 import { win32Table, type Win32Deps, type Win32Row } from "./win32.ts";
 
@@ -75,26 +77,60 @@ export function win32RowsToPsRows(rows: Win32Row[]): PsRow[] {
   }));
 }
 
+/** Scans Linux `/proc/<pid>/stat` into `PsRow[]` with zero subprocesses. */
+export function listProcfsRows(procRoot = "/proc"): PsRow[] {
+  const rows: PsRow[] = [];
+  for (const name of readdirSync(procRoot)) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try {
+      stat = readFileSync(join(procRoot, name, "stat"), "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parseProcStatIdentity(stat);
+    if (!parsed) continue;
+    rows.push({
+      pid: parsed.pid,
+      ppid: parsed.ppid,
+      startTime: `proc:${parsed.startTicks}`,
+    });
+  }
+  return rows;
+}
+
 export interface DescendantDeps {
   platform?: NodeJS.Platform;
+  /** Linux procfs root seam (defaults to `/proc`; injectable so Linux `/proc` tests run on any OS). */
+  procRoot?: string;
   /** Win32 table seam (tests inject a canned process table). */
   win32Table?: (deps?: Win32Deps) => Promise<Win32Row[]>;
   win32Deps?: Win32Deps;
 }
 
-/** One pass over the whole process table; [] when nothing could be read. macOS/Linux use
- *  `ps`, Windows the Win32_Process CIM query — the same degrade either way. */
+/** One pass over the whole process table; [] when nothing could be read. Linux reads `/proc`
+ *  directly (with `ps` fallback), macOS uses `ps`, and Windows uses the Win32_Process CIM query. */
 export async function listDescendants(rootPid: number, deps: DescendantDeps = {}): Promise<ProcRef[]> {
-  if ((deps.platform ?? process.platform) === "win32") {
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32") {
     const rows = await (deps.win32Table ?? win32Table)(deps.win32Deps ?? {});
     return collectDescendants(rootPid, win32RowsToPsRows(rows));
   }
+  if (platform === "linux") {
+    try {
+      const procRows = listProcfsRows(deps.procRoot ?? "/proc");
+      if (procRows.length > 0) return collectDescendants(rootPid, procRows);
+    } catch {
+      // fall through to ps when /proc is unmounted
+    }
+  }
+  const psEnv = { ...process.env, LC_ALL: "C", TZ: "UTC" };
   let output: string;
   try {
-    ({ stdout: output } = await exec("ps", ["-axo", "pid=,ppid=,lstart="], { timeout: 5000 }));
+    ({ stdout: output } = await exec("ps", ["-axo", "pid=,ppid=,lstart="], { timeout: 5000, env: psEnv }));
   } catch {
     try {
-      ({ stdout: output } = await exec("ps", ["-axo", "pid=,ppid="], { timeout: 5000 }));
+      ({ stdout: output } = await exec("ps", ["-axo", "pid=,ppid="], { timeout: 5000, env: psEnv }));
     } catch {
       return []; // degrade: no snapshot is better than a wrong cleanup
     }
@@ -117,12 +153,14 @@ export interface KillDeps {
  */
 export async function killOrphans(refs: ProcRef[], deps: KillDeps = {}): Promise<ProcRef[]> {
   const alive = deps.alive ?? pidAlive;
-  const startTime = deps.startTime ?? processStartTime;
+  const readStart = deps.startTime
+    ? (pid: number, _recorded?: string) => deps.startTime!(pid)
+    : (pid: number, recorded?: string) => comparableProcessStartTime(pid, recorded);
   const kill = deps.kill ?? ((pid, signal) => terminateProcess(pid, signal));
   const stillOurs = (ref: ProcRef): boolean => {
     if (ref.pid <= 1 || ref.pid === process.pid) return false; // never signal init or ourselves
     if (!alive(ref.pid)) return false;
-    if (ref.startTime !== undefined) return startTime(ref.pid) === ref.startTime;
+    if (ref.startTime !== undefined) return readStart(ref.pid, ref.startTime) === ref.startTime;
     return true;
   };
   const targets = refs.filter(stillOurs);

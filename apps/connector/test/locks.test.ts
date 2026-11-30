@@ -82,4 +82,46 @@ describe("worker locks (connector-pi.md §4.3)", () => {
       expect(lockVerdict("t1", true, () => undefined)).toBe(true);
     });
   });
+
+  describe("Linux /proc/<pid>/stat process identity & descendant tree walk", () => {
+    it("parses /proc/<pid>/stat start ticks safely even when comm contains spaces and nested parens", async () => {
+      const { comparableProcessStartTime, parseProcStatIdentity, processStartTime } = await import("../src/locks.ts");
+      const { listDescendants, listProcfsRows } = await import("../src/descendants.ts");
+
+      // 20 fields after ')': [0]=S [1]=ppid(100) ... [19]=starttime(987654321)
+      const tail = (ppid: number, startTicks: number) =>
+        `S ${ppid} 100 100 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 ${startTicks} 10000 100`;
+      const statLine = `4242 (my (weird) worker\ncmd) ${tail(100, 987654321)}\n`;
+      expect(parseProcStatIdentity(statLine)).toEqual({
+        pid: 4242,
+        ppid: 100,
+        startTicks: "987654321",
+      });
+
+      const fakeProc = `${dir}/proc`;
+      mkdirSync(`${fakeProc}/100`, { recursive: true });
+      mkdirSync(`${fakeProc}/200`, { recursive: true });
+      mkdirSync(`${fakeProc}/300`, { recursive: true });
+      mkdirSync(`${fakeProc}/999`, { recursive: true });
+      mkdirSync(`${fakeProc}/self`, { recursive: true });
+      writeFileSync(`${fakeProc}/100/stat`, `100 (pi) ${tail(1, 11111)}\n`);
+      writeFileSync(`${fakeProc}/200/stat`, `200 (dash) ${tail(100, 22222)}\n`);
+      writeFileSync(`${fakeProc}/300/stat`, `300 (sleep (child)) ${tail(200, 33333)}\n`);
+      writeFileSync(`${fakeProc}/999/stat`, `999 (other) ${tail(1, 99999)}\n`);
+
+      expect(processStartTime(200, { platform: "linux", procRoot: fakeProc })).toBe("proc:22222");
+      expect(comparableProcessStartTime(200, "proc:22222", { platform: "linux", procRoot: fakeProc })).toBe(
+        "proc:22222",
+      );
+
+      const procRows = listProcfsRows(fakeProc);
+      expect(procRows).toHaveLength(4);
+
+      const descendants = await listDescendants(100, { platform: "linux", procRoot: fakeProc });
+      expect(descendants).toEqual([
+        { pid: 200, startTime: "proc:22222" },
+        { pid: 300, startTime: "proc:33333" },
+      ]);
+    });
+  });
 });

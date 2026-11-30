@@ -282,7 +282,24 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     const wSnap = snapWithGap.threads.flatMap((t) => t.workers).find((w) => w.id === workerId)!;
     expect(wSnap.lastEventGap).toMatchObject({ from: 2, to: 4 });
 
-    // Reconcile while online -> sends resync from 5 and clears resolved gap
+    // Seed buffered post-gap report (seq 5) + settled (seq 6) in event_inbox without reducing yet,
+    // so reconcileWorker must run full applyLedgerEvents() (draining outbound notifications, not
+    // merely advancing processedUpTo).
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const nowMs = Date.now();
+      instance.sql`
+        INSERT INTO event_inbox (workerId, seq, payload, receivedAt)
+        VALUES (${workerId}, 5, ${JSON.stringify({ workerId, seq: 5, ts: nowMs, type: "report", status: "done", summary: "断层恢复后完成汇报" })}, ${nowMs})
+      `;
+      instance.sql`
+        INSERT INTO event_inbox (workerId, seq, payload, receivedAt)
+        VALUES (${workerId}, 6, ${JSON.stringify({ workerId, seq: 6, ts: nowMs, type: "settled", outcome: "reported" })}, ${nowMs})
+      `;
+      instance.sql`UPDATE worker_ack SET upTo = 6 WHERE workerId = ${workerId}`;
+    });
+
+    // Reconcile while online -> sends resync from 7, applies buffered events WITH notifications, and clears resolved gap
     const recOnline = await SELF.fetch(`${ORIGIN}/app/api/workers/${workerId}/reconcile`, {
       method: "POST",
       headers: {
@@ -298,7 +315,18 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
       ok: true,
       status: "resync_sent",
       workerId,
-      from: 5,
+      from: 7,
+      applied: 2,
+    });
+    await new Promise((r) => setTimeout(r, 60));
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      expect(instance.ledger.workers.get(workerId)?.state).toBe("idle");
+      expect(instance.ledger.workers.get(workerId)?.lastEventGap).toBeNull();
+      const notifyOutbound = instance.sql<{ id: string }>`
+        SELECT id FROM sh_outbound WHERE id = ${`notify:report:${workerId}:5`}
+      `[0];
+      expect(notifyOutbound).toBeDefined();
     });
 
     // Disconnect machine -> reconcile returns honest machine_offline

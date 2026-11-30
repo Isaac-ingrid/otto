@@ -27,7 +27,7 @@ import {
   repoHookCapabilitySummary,
   verifyRepoHooks,
 } from "../src/hooks.ts";
-import { lockPath } from "../src/locks.ts";
+import { lockPath, pidAlive } from "../src/locks.ts";
 import { LocalStore, WritePolicyError } from "../src/store.ts";
 import { WorkerManager, type StartWorkerArgs } from "../src/worker-manager.ts";
 import {
@@ -213,16 +213,48 @@ describe("B1: LocalStore hook columns, path containment, and SHA-256 approval bi
     const symlinkInHooks = join(hooksRootDir(stateDir), "escape-link.sh");
     symlinkSync(repoScript, symlinkInHooks);
 
+    // Intra-hooks symlink to an approved sibling inside ~/.otto/hooks stays contained,
+    // and symlinked stateDir parent directories (common on Linux /home -> /mnt/data/home,
+    // whereas Linux /tmp itself is not a symlink) also resolve cleanly.
+    const intraSymlink = join(hooksRootDir(stateDir), "alias-setup.sh");
+    symlinkSync(join(hooksRootDir(stateDir), "valid-setup.sh"), intraSymlink);
+    const symlinkedStateDir = join(dir, "state-link");
+    symlinkSync(stateDir, symlinkedStateDir);
+
     expect(normalizeHookScriptInput(stateDir, "valid-setup.sh").canonicalName).toBe("valid-setup.sh");
     expect(normalizeHookScriptInput(stateDir, join(hooksRootDir(stateDir), "valid-setup.sh")).canonicalName).toBe(
       "valid-setup.sh",
     );
+    expect(normalizeHookScriptInput(stateDir, "alias-setup.sh").canonicalName).toBe("alias-setup.sh");
+    expect(normalizeHookScriptInput(symlinkedStateDir, "valid-setup.sh").canonicalName).toBe("valid-setup.sh");
 
     expect(() => normalizeHookScriptInput(stateDir, "../outside.sh")).toThrow(HookConfigError);
     expect(() => normalizeHookScriptInput(stateDir, repoScript)).toThrow(HookConfigError);
     expect(() => normalizeHookScriptInput(stateDir, outsideScript)).toThrow(HookConfigError);
     expect(() => normalizeHookScriptInput(stateDir, "escape-link.sh")).toThrow(/symlink/i);
     expect(() => normalizeHookScriptInput(stateDir, symlinkInHooks)).toThrow(/symlink/i);
+    expect(() => normalizeHookScriptInput(symlinkedStateDir, "escape-link.sh")).toThrow(/symlink/i);
+  });
+
+  it("enforces Linux/POSIX executable bit and LF shebangs on shell hooks while permitting non-+x .mjs hooks", () => {
+    writeHookScript("noexec.sh", "#!/bin/sh\nexit 0\n", 0o644);
+    writeHookScript("crlf.sh", "#!/bin/sh\r\necho crlf\r\n", 0o755);
+    writeHookScript("node-hook.mjs", "console.log('ok');\n", 0o644);
+
+    expect(() => normalizeHookScriptInput(stateDir, "noexec.sh", { platform: "linux" })).toThrow(/chmod \+x/i);
+    expect(() => normalizeHookScriptInput(stateDir, "crlf.sh", { platform: "linux" })).toThrow(/CRLF/i);
+    expect(normalizeHookScriptInput(stateDir, "node-hook.mjs", { platform: "linux" }).canonicalName).toBe(
+      "node-hook.mjs",
+    );
+
+    store.setRepoHooks(repo, { setupHook: "noexec.sh" }).valueOf;
+    // Even if SQLite held a script that later lost +x on Linux, verifyRepoHooks fails closed.
+    registerGitRepo();
+    store.setRepoHooks(repo, { setupHook: "noexec.sh" });
+    expect(verifyRepoHooks(stateDir, store.getRepo(repo)!.hooks)).toMatchObject({
+      configured: true,
+      approved: false,
+    });
   });
 
   it("invalidates approval on any script byte change or hook config mutation, and emits boolean-only summaries", () => {
@@ -463,7 +495,9 @@ echo "bootstrapped with sk-proj-1234567890abcdefghij and st1.dev_secret_test.99.
     expect(store.getWorker("w-exit12")).toMatchObject({ state: "broken", lastOutcome: "setup_hook_failed", worktree: null });
     assertNoOrphanWorktrees();
 
-    // Case 4: Approved hook exceeding hard timeout (spawns a child `sleep 30` to test tree kill & pipe destroy)
+    // Case 4: Approved hook exceeding hard timeout (forks a backgrounded `sleep 30` grandchild
+    // holding inherited pipes — on Linux /bin/sh (dash) does not exec in-place, so process-group
+    // + descendant tree kill must reap the grandchild BEFORE startWorker returns and removes the worktree).
     manager.stop();
     manager = new WorkerManager({
       store,
@@ -475,7 +509,11 @@ echo "bootstrapped with sk-proj-1234567890abcdefghij and st1.dev_secret_test.99.
         events.push(JSON.parse(stored.payload) as EmittedEvent);
       },
     });
-    writeHookScript("setup.sh", "#!/bin/sh\nsleep 30\n");
+    const timeoutChildPidFile = join(dir, "timeout-grandchild.pid");
+    writeHookScript(
+      "setup.sh",
+      `#!/bin/sh\nsleep 30 &\nCHILD_PID=$!\nprintf '%s' "$CHILD_PID" > "${timeoutChildPidFile}"\nwait "$CHILD_PID"\n`,
+    );
     configureAndApproveHooks({ setupHook: "setup.sh" });
     const t0 = Date.now();
     await expect(manager.startWorker("cmd-timeout", startArgs({ workerId: "w-timeout" }))).rejects.toMatchObject({
@@ -483,10 +521,53 @@ echo "bootstrapped with sk-proj-1234567890abcdefghij and st1.dev_secret_test.99.
       message: expect.stringMatching(/timed out/i),
     });
     expect(Date.now() - t0).toBeLessThan(5_000);
+    const timeoutGrandchildPid = Number(readFileSync(timeoutChildPidFile, "utf8").trim());
+    expect(timeoutGrandchildPid).toBeGreaterThan(1);
+    expect(pidAlive(timeoutGrandchildPid)).toBe(false);
     expect(store.getWorker("w-timeout")).toMatchObject({ state: "broken", lastOutcome: "setup_hook_failed", worktree: null });
     assertNoOrphanWorktrees();
 
-    // Coding agent never spawned once across all four fail-closed cases!
+    // Case 5: Broken shebang interpreter on Linux/POSIX surfaces actionable ENOENT hint in hook log & error
+    writeHookScript("setup.sh", "#!/nonexistent/otto-missing-interpreter\necho nope\n");
+    configureAndApproveHooks({ setupHook: "setup.sh" });
+    await expect(manager.startWorker("cmd-badshebang", startArgs({ workerId: "w-badshebang" }))).rejects.toMatchObject({
+      code: "setup_hook_failed",
+      message: expect.stringMatching(/shebang|ENOENT/i),
+    });
+    const badShebangLog = readFileSync(hookLogPath(stateDir, "w-badshebang"), "utf8");
+    expect(badShebangLog).toContain("error:");
+    expect(badShebangLog).toMatch(/shebang|ENOENT/i);
+    assertNoOrphanWorktrees();
+
+    // Case 6: Explicit stopProcess while setup hook is running aborts the hook immediately,
+    // reaps its forked grandchild, and rolls back the empty worktree.
+    manager.stop();
+    manager = new WorkerManager({
+      store,
+      stateDir,
+      adapter: fakePiAdapter(stateDir, scenario, { FAKE_PI_ARGV_LOG: agentSpawnLog }),
+      hooks: { timeoutMs: 15_000 },
+      emit: (workerId, fields) => {
+        const stored = eventLog.append(workerId, fields);
+        events.push(JSON.parse(stored.payload) as EmittedEvent);
+      },
+    });
+    const abortChildPidFile = join(dir, "abort-grandchild.pid");
+    writeHookScript(
+      "setup.sh",
+      `#!/bin/sh\nsleep 30 &\nCHILD_PID=$!\nprintf '%s' "$CHILD_PID" > "${abortChildPidFile}"\nwait "$CHILD_PID"\n`,
+    );
+    configureAndApproveHooks({ setupHook: "setup.sh" });
+    const launchPromise = manager.startWorker("cmd-abort", startArgs({ workerId: "w-abort" }));
+    await waitFor(() => existsSync(abortChildPidFile), 5_000, "setup hook grandchild pid file");
+    const abortGrandchildPid = Number(readFileSync(abortChildPidFile, "utf8").trim());
+    expect(pidAlive(abortGrandchildPid)).toBe(true);
+    await manager.stopProcess("w-abort");
+    await expect(launchPromise).rejects.toMatchObject({ code: "aborted" });
+    expect(pidAlive(abortGrandchildPid)).toBe(false);
+    assertNoOrphanWorktrees();
+
+    // Coding agent never spawned once across all six fail-closed / aborted cases!
     expect(existsSync(agentSpawnLog)).toBe(false);
   }, 30_000);
 

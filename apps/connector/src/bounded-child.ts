@@ -10,7 +10,8 @@
 //   holding open FDs can never hang settlement.
 // - Bounded output capture + centralized secret redaction (including recursive JSON redaction).
 import { spawn } from "node:child_process";
-import { delimiter, dirname } from "node:path";
+import { existsSync } from "node:fs";
+import { delimiter, dirname, isAbsolute } from "node:path";
 import { killOrphans, listDescendants } from "./descendants.ts";
 import { terminateProcess } from "./kill.ts";
 import { childEnv } from "./pi-adapter.ts";
@@ -64,8 +65,18 @@ export function redactValue(value: unknown, secrets: readonly string[], depth = 
   return out;
 }
 
-/** Kills `pid` and all recorded descendants using Otto's cross-platform process-tree helpers. */
-export async function killProcessTree(pid: number | undefined): Promise<void> {
+export interface KillProcessTreeOptions {
+  /** When true on POSIX, also signals `-pid` to reap the entire detached process group atomically. */
+  killProcessGroup?: boolean;
+  /** Grace window between SIGTERM and SIGKILL on recorded descendants (default 50ms). */
+  graceMs?: number;
+}
+
+/** Kills `pid` (its POSIX process group when requested) and all recorded descendants. */
+export async function killProcessTree(
+  pid: number | undefined,
+  options: KillProcessTreeOptions = {},
+): Promise<void> {
   if (!pid || pid <= 0) return;
   if (process.platform === "win32") {
     // On Windows, terminateProcess(..., "SIGKILL") runs `taskkill /PID <pid> /T /F`
@@ -78,13 +89,20 @@ export async function killProcessTree(pid: number | undefined): Promise<void> {
     return;
   }
   const descendants = await listDescendants(pid).catch(() => []);
+  if (options.killProcessGroup && pid > 1) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // process group already gone or not group leader
+    }
+  }
   try {
     terminateProcess(pid, "SIGKILL");
   } catch {
     // already exited
   }
   if (descendants.length > 0) {
-    await killOrphans(descendants).catch(() => []);
+    await killOrphans(descendants, { graceMs: options.graceMs ?? 50 }).catch(() => []);
   }
 }
 
@@ -170,6 +188,8 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
   const spawnBin = resolved.bin;
   const spawnArgs = [...resolved.prefixArgs, ...(opts.args ?? [])];
 
+  const useProcessGroup = process.platform !== "win32";
+
   return new Promise<BoundedChildResult>((resolveResult) => {
     let settled = false;
     let timedOut = false;
@@ -180,11 +200,13 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
     let outBytes = 0;
     let errBytes = 0;
     let graceTimer: NodeJS.Timeout | undefined;
+    let killTreePromise: Promise<void> | undefined;
 
     const child = spawn(spawnBin, spawnArgs, {
       cwd: opts.cwd,
       env,
       shell: false,
+      detached: useProcessGroup,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -242,7 +264,10 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
       // Destroy stdio streams immediately so orphaned grandchildren keeping FDs open cannot block exit.
       child.stdout?.destroy();
       child.stderr?.destroy();
-      void killProcessTree(pid).finally(() => {
+      killTreePromise ??= killProcessTree(pid, {
+        killProcessGroup: useProcessGroup,
+        graceMs: 25,
+      }).finally(() => {
         try {
           child.kill("SIGKILL");
         } catch {
@@ -250,16 +275,32 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
         }
       });
       // Safety net: even if the OS delays emitting 'close' after SIGKILL, never hang forever.
-      graceTimer = setTimeout(() => finalize(why === "timeout" ? 124 : 130), PIPE_SETTLE_GRACE_MS);
-      graceTimer.unref?.();
+      if (!graceTimer) {
+        graceTimer = setTimeout(() => finalize(why === "timeout" ? 124 : 130), PIPE_SETTLE_GRACE_MS);
+        graceTimer.unref?.();
+      }
     };
 
     child.once("error", (err) => {
-      spawnErrMsg = err instanceof Error ? err.message : String(err);
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      if (code === "EACCES") {
+        spawnErrMsg = `${baseMsg} (ensure executable permission with 'chmod +x')`;
+      } else if (code === "ENOENT" && isAbsolute(spawnBin) && existsSync(spawnBin)) {
+        spawnErrMsg = `${baseMsg} (script exists on disk; check its '#!' shebang interpreter path and ensure LF line endings)`;
+      } else {
+        spawnErrMsg = baseMsg;
+      }
       finalize(1);
     });
 
     child.once("close", (code) => {
+      if (killTreePromise) {
+        // Ensure full descendant/process-group cleanup finishes before resolving so callers
+        // (such as worktree rollback after setup_hook timeout) never race live grandchildren.
+        void killTreePromise.finally(() => finalize(code));
+        return;
+      }
       finalize(code);
     });
 

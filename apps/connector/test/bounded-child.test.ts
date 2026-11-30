@@ -5,21 +5,25 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { redactValue, resolveBoundedCommand, runBoundedChild } from "../src/bounded-child.ts";
 import { matchesVerifyAllowlist, runLocalGateCheck, runVerifyCommand } from "../src/gate-check.ts";
+import { pidAlive } from "../src/locks.ts";
 import { runPremergeVerify } from "../src/premerge.ts";
 import { computeProbeApprovalDigest, runApprovedProbe, type StoredProbeConfig } from "../src/probes.ts";
 import { computeHooksApprovalDigest, hookLogPath, runWorktreeHook, type RepoHooksConfig } from "../src/hooks.ts";
 import { LocalStore } from "../src/store.ts";
 
 describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify allowlist (Feature F5)", () => {
-  it("settles promptly on timeout even when a grandchild inherits open stdout/stderr pipes", async () => {
+  it("settles promptly on timeout and reaps grandchildren even when they inherit open stdout/stderr pipes or reparent", async () => {
     const dir = mkdtempSync(join(tmpdir(), "otto-bounded-timeout-"));
     try {
+      const pidFile = join(dir, "grandchild.pid");
       const script = join(dir, "spawn-grandchild.mjs");
       writeFileSync(
         script,
         [
           'import { spawn } from "node:child_process";',
+          'import { writeFileSync } from "node:fs";',
           'const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: ["ignore", "inherit", "inherit"] });',
+          `writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
           'console.log("parent-started:" + child.pid);',
           "setTimeout(() => {}, 30000);",
         ].join("\n"),
@@ -38,8 +42,13 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
       expect(res.ok).toBe(false);
       expect(res.timedOut).toBe(true);
       expect(res.exitCode).toBe(124);
-      // Must not hang waiting for the 30s grandchild to close stdout!
+      // Must not hang waiting for the 30s grandchild to close stdout, and grandchild must be reaped!
       expect(elapsed).toBeLessThan(6_000);
+      if (process.platform !== "win32") {
+        const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(grandchildPid).toBeGreaterThan(1);
+        expect(pidAlive(grandchildPid)).toBe(false);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -86,6 +95,29 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
       if (!refusedBat.ok) {
         expect(refusedBat.error).toContain("shell execution is disabled");
       }
+
+      // Linux resolution keeps bare commands and executable scripts shell-free while routing .mjs/.js to nodePath
+      expect(
+        resolveBoundedCommand("pnpm", { PATH: "/usr/local/bin:/usr/bin" }, { platform: "linux", nodePath: "/usr/bin/node" }),
+      ).toEqual({
+        ok: true,
+        bin: "pnpm",
+        prefixArgs: [],
+      });
+      expect(
+        resolveBoundedCommand("/home/dev/.otto/hooks/setup.sh", { PATH: "/usr/bin" }, { platform: "linux", nodePath: "/usr/bin/node" }),
+      ).toEqual({
+        ok: true,
+        bin: "/home/dev/.otto/hooks/setup.sh",
+        prefixArgs: [],
+      });
+      expect(
+        resolveBoundedCommand("/home/dev/.otto/hooks/setup.mjs", { PATH: "/usr/bin" }, { platform: "linux", nodePath: "/usr/bin/node" }),
+      ).toEqual({
+        ok: true,
+        bin: "/usr/bin/node",
+        prefixArgs: ["/home/dev/.otto/hooks/setup.mjs"],
+      });
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

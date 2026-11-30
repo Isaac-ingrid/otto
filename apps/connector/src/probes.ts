@@ -45,9 +45,22 @@ function isContainedRelative(rel: string): boolean {
   return true;
 }
 
+function hasCrlfShebang(realPath: string): boolean {
+  try {
+    const head = readFileSync(realPath).subarray(0, 256);
+    if (head.byteLength < 3 || head[0] !== 0x23 || head[1] !== 0x21) return false; // "#!"
+    const nl = head.indexOf(0x0a);
+    const firstLine = nl >= 0 ? head.subarray(0, nl) : head;
+    return firstLine.byteLength > 0 && firstLine[firstLine.byteLength - 1] === 0x0d; // "\r"
+  } catch {
+    return false;
+  }
+}
+
 export function normalizeProbeScriptInput(
   stateDir: string,
   rawScript: string,
+  options: { platform?: NodeJS.Platform } = {},
 ): { canonicalScript: string; realPath: string } {
   if (typeof rawScript !== "string" || rawScript.includes("\0")) {
     throw new ProbeConfigError("probe script path must be non-empty without NUL bytes");
@@ -75,11 +88,27 @@ export function normalizeProbeScriptInput(
   if (!isContainedRelative(realRel)) {
     throw new ProbeConfigError(`probe script '${trimmed}' resolves outside ${rootDir} via symlink (forbidden)`);
   }
-  if (!statSync(realCandidate).isFile()) {
+  const st = statSync(realCandidate);
+  if (!st.isFile()) {
     throw new ProbeConfigError(`probe script '${trimmed}' must be a regular file inside ${rootDir}`);
   }
+  const canonicalScript = lexicalRel.split(sep).join("/");
+  const platform = options.platform ?? process.platform;
+  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(canonicalScript);
+  if (platform !== "win32") {
+    if (hasCrlfShebang(realCandidate)) {
+      throw new ProbeConfigError(
+        `probe script '${canonicalScript}' has CRLF (\\r\\n) line endings on its '#!' shebang line; convert to LF line endings so Linux/POSIX can execute it`,
+      );
+    }
+    if (!isNodeScript && (st.mode & 0o111) === 0) {
+      throw new ProbeConfigError(
+        `probe script '${canonicalScript}' is not executable; run 'chmod +x ${realCandidate}' on this machine`,
+      );
+    }
+  }
   return {
-    canonicalScript: lexicalRel.split(sep).join("/"),
+    canonicalScript,
     realPath: realCandidate,
   };
 }

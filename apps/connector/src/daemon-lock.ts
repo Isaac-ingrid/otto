@@ -14,7 +14,7 @@
 // rewrite every `*.lock` in that directory, and neither should ever touch the daemon's own lock.
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { lockVerdict, pidAlive, processStartTime } from "./locks.ts";
+import { comparableProcessStartTime, lockVerdict, pidAlive, processStartTime } from "./locks.ts";
 
 export const DAEMON_LOCK_FILE = "daemon.lock";
 
@@ -99,8 +99,10 @@ export function readDaemonLock(stateDir: string): DaemonLockRead {
  *  a live pid whose start time cannot be read is *unknown* and counts as held). */
 export function daemonLockHeld(content: DaemonLockContent, deps: DaemonLockDeps = {}): boolean {
   const alive = deps.alive ?? pidAlive;
-  const startTime = deps.startTime ?? processStartTime;
-  return lockVerdict(content.startTime, alive(content.pid), () => startTime(content.pid));
+  const readStart = deps.startTime
+    ? () => deps.startTime!(content.pid)
+    : () => comparableProcessStartTime(content.pid, content.startTime);
+  return lockVerdict(content.startTime, alive(content.pid), readStart);
 }
 
 /** Claims the lock for this process. Refuses while another daemon holds it, and refuses an

@@ -34,17 +34,82 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-/** Best-effort process start time: `ps lstart=` on macOS/Linux, the Win32_Process creation
- *  timestamp on Windows; undefined when unavailable. Both sides must be the same source as the
- *  one used when the value is compared (see lockIsHeld), so the format is only ever compared
- *  against a value this machine produced. */
-export function processStartTime(pid: number): string | undefined {
-  if (process.platform === "win32") return win32ProcessCreated(pid);
+export interface ProcessIdentityDeps {
+  platform?: NodeJS.Platform;
+  /** Linux procfs mount root (defaults to `/proc`; injectable so Linux `/proc` tests run on any OS). */
+  procRoot?: string;
+}
+
+/**
+ * Parses Linux `/proc/<pid>/stat` into `{ pid, ppid, startTicks }`.
+ * Splits after the final `)` so `comm` names containing spaces, parentheses, or newlines
+ * (e.g. `1234 (my (worker) sh) S 1000 ...`) never shift field offsets.
+ * Field offsets after `)`: [0]=state, [1]=ppid, ..., [19]=starttime (clock ticks since boot).
+ */
+export function parseProcStatIdentity(
+  statText: string,
+): { pid: number; ppid: number; startTicks: string } | undefined {
+  const open = statText.indexOf("(");
+  const close = statText.lastIndexOf(")");
+  if (open <= 0 || close <= open) return undefined;
+  const pid = Number(statText.slice(0, open).trim());
+  if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const fields = statText.slice(close + 1).trim().split(/\s+/);
+  const ppid = Number(fields[1]);
+  const startTicks = fields[19];
+  if (!Number.isInteger(ppid) || ppid < 0 || !startTicks || !/^\d+$/.test(startTicks)) {
+    return undefined;
+  }
+  return { pid, ppid, startTicks };
+}
+
+function psProcessStartTime(pid: number): string | undefined {
   try {
-    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], { encoding: "utf8", timeout: 2000 }).trim() || undefined;
+    return (
+      execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8",
+        timeout: 2000,
+        env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
+      }).trim() || undefined
+    );
   } catch {
     return undefined;
   }
+}
+
+/** Best-effort process start time: `/proc/<pid>/stat` boot-tick identity on Linux (zero
+ *  subprocess, locale/TZ-independent, works in minimal containers without `procps`),
+ *  `LC_ALL=C TZ=UTC ps lstart=` on macOS/BSD, and Win32_Process creation timestamp on Windows;
+ *  undefined when unavailable. */
+export function processStartTime(pid: number, deps: ProcessIdentityDeps = {}): string | undefined {
+  const platform = deps.platform ?? process.platform;
+  if (platform === "win32") return win32ProcessCreated(pid);
+  if (platform === "linux") {
+    const procRoot = deps.procRoot ?? "/proc";
+    try {
+      const stat = readFileSync(join(procRoot, String(pid), "stat"), "utf8");
+      const parsed = parseProcStatIdentity(stat);
+      if (parsed) return `proc:${parsed.startTicks}`;
+    } catch {
+      if (!pidAlive(pid)) return undefined;
+    }
+  }
+  return psProcessStartTime(pid);
+}
+
+/** Reads the current start time of `pid` in the same representation as `recorded`, so a lock
+ *  written before an upgrade (legacy `ps lstart=` text on Linux) still compares cleanly against
+ *  a live process instead of looking like a reused pid. */
+export function comparableProcessStartTime(
+  pid: number,
+  recorded: string | undefined,
+  deps: ProcessIdentityDeps = {},
+): string | undefined {
+  const platform = deps.platform ?? process.platform;
+  if (platform === "linux" && recorded !== undefined && !recorded.startsWith("proc:")) {
+    return psProcessStartTime(pid);
+  }
+  return processStartTime(pid, deps);
 }
 
 function readLock(path: string): LockFileContent | null {
@@ -127,7 +192,9 @@ export function lockVerdict(
 }
 
 function lockIsHeld(existing: LockFileContent): boolean {
-  return lockVerdict(existing.startTime, pidAlive(existing.pid), () => processStartTime(existing.pid));
+  return lockVerdict(existing.startTime, pidAlive(existing.pid), () =>
+    comparableProcessStartTime(existing.pid, existing.startTime),
+  );
 }
 
 /** Startup stale-lock sweep (connector-pi.md §9.1): after a crash every lock names a dead

@@ -77,13 +77,27 @@ function isContainedRelative(rel: string): boolean {
   return true;
 }
 
+function hasCrlfShebang(realPath: string): boolean {
+  try {
+    const head = readFileSync(realPath).subarray(0, 256);
+    if (head.byteLength < 3 || head[0] !== 0x23 || head[1] !== 0x21) return false; // "#!"
+    const nl = head.indexOf(0x0a);
+    const firstLine = nl >= 0 ? head.subarray(0, nl) : head;
+    return firstLine.byteLength > 0 && firstLine[firstLine.byteLength - 1] === 0x0d; // "\r"
+  } catch {
+    return false;
+  }
+}
+
 /** Resolves a hook script reference (`setup.sh` or `<stateDir>/hooks/setup.sh`) and proves
  *  both lexically and via `realpathSync` that the target is a regular file strictly inside
  *  `<stateDir>/hooks`. Symlinks pointing into a repository or outside `<stateDir>/hooks` are
- *  rejected. Returns the canonical `/` relative name for storage plus the verified realpath. */
+ *  rejected, CRLF shebangs (`#!...\r\n`) are rejected before Linux kernel `execve` can fail with
+ *  a misleading `ENOENT`, and non-JS scripts on POSIX must carry an executable bit (`chmod +x`). */
 export function normalizeHookScriptInput(
   stateDir: string,
   rawScript: string,
+  options: { platform?: NodeJS.Platform } = {},
 ): { canonicalName: string; realPath: string } {
   if (typeof rawScript !== "string" || rawScript.includes("\0")) {
     throw new HookConfigError("hook script path must be a non-empty path without NUL bytes");
@@ -121,8 +135,23 @@ export function normalizeHookScriptInput(
   if (!st.isFile()) {
     throw new HookConfigError(`hook script '${trimmed}' must be a regular file inside ${rootDir}`);
   }
+  const canonicalName = lexicalRel.split(sep).join("/");
+  const platform = options.platform ?? process.platform;
+  const isNodeScript = /\.(?:mjs|cjs|js)$/i.test(canonicalName);
+  if (platform !== "win32") {
+    if (hasCrlfShebang(realCandidate)) {
+      throw new HookConfigError(
+        `hook script '${canonicalName}' has CRLF (\\r\\n) line endings on its '#!' shebang line; convert to LF line endings so Linux/POSIX can execute it`,
+      );
+    }
+    if (!isNodeScript && (st.mode & 0o111) === 0) {
+      throw new HookConfigError(
+        `hook script '${canonicalName}' is not executable; run 'chmod +x ${realCandidate}' on this machine`,
+      );
+    }
+  }
   return {
-    canonicalName: lexicalRel.split(sep).join("/"),
+    canonicalName,
     realPath: realCandidate,
   };
 }
@@ -322,7 +351,11 @@ export async function runWorktreeHook(options: RunWorktreeHookOptions): Promise<
     abortSignal: options.abortSignal,
   });
 
-  const combined = [res.stdout ? `stdout:\n${res.stdout}` : "", res.stderr ? `stderr:\n${res.stderr}` : ""]
+  const combined = [
+    res.stdout ? `stdout:\n${res.stdout}` : "",
+    res.stderr ? `stderr:\n${res.stderr}` : "",
+    res.errorMessage ? `error:\n${res.errorMessage}` : "",
+  ]
     .filter(Boolean)
     .join("\n");
 

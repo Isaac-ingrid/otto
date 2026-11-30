@@ -31,17 +31,6 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
   const { sql, tx, now } = deps;
   const DAY_MS = 86_400_000;
 
-  const queryTableMetric = (table: string, bytesSql: () => number): StorageTableMetric => {
-    try {
-      const rows = sql<{ n: number }>`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ${table}`[0]?.n ?? 0;
-      if (rows === 0) return { table, rows: 0, estimatedBytes: 0 };
-      const estimatedBytes = bytesSql();
-      return { table, rows: -1, estimatedBytes };
-    } catch {
-      return { table, rows: 0, estimatedBytes: 0 };
-    }
-  };
-
   const retention = {
     /**
      * Watermark-safe periodic cleanup for high-churn operational tables (Feature F3).
@@ -169,7 +158,6 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         unprocessedInbox = 0;
       }
 
-      void queryTableMetric;
       return {
         tables,
         totalRows: tables.reduce((sum, item) => sum + item.rows, 0),
@@ -210,8 +198,8 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         sql`
           INSERT INTO sh_thread_fts (rowid, threadId, body)
           SELECT th.rowid, th.threadId,
-            COALESCE(th.title, '') || ' ' || COALESCE(th.goal, '') || ' ' || COALESCE(th.summary, '') ||
-            COALESCE((SELECT ' ' || group_concat(r.summary, ' ') FROM sh_report r WHERE r.threadId = th.threadId), '')
+            COALESCE(th.title, '') || ' ' || COALESCE(th.goal, '') || ' ' || COALESCE(th.summary, '') || ' ' ||
+            COALESCE((SELECT r.summary FROM sh_report r WHERE r.threadId = th.threadId ORDER BY r.receivedAt DESC, r.seq DESC LIMIT 1), '')
           FROM sh_thread th
         `;
         return sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_thread_fts`[0]?.n ?? 0;
