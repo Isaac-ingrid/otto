@@ -77,6 +77,7 @@ export async function createHarness(profile: TestProfile = profileFromEnv()): Pr
     ...PROFILES[profile],
     ASSETS: createAssets(resolve(import.meta.dirname, "../../ui")),
     LOGIN_RATE_LIMITER: createRateLimiter(),
+    WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),
   };
 
   const instances = new Map<string, Instance>();

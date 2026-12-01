@@ -94,6 +94,7 @@ async function createBrowserTestServer(network: ReturnType<typeof installLoopbac
     STEWARD_MODEL: JSON.stringify({ provider: "faux", modelId: "faux-1" }),
     ASSETS: createAssets(resolve(appDir, "ui")),
     LOGIN_RATE_LIMITER: createRateLimiter(),
+    WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),
   };
 
   let stewardInstance: Steward | undefined;
