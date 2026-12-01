@@ -16,14 +16,14 @@
 - **角色画像选路、云端蓝图与跨机补丁中继。** 支持按任务职责配置角色画像（`architect`、`builder`、`verifier`、`advisor`、`general`），携带 `notes` 选路说明、推理强度档位（`low`–`xhigh`）与冷却/离线自动回退链（`fallbackProfiles`），并对非施工角色强制锁定 `readonly` 模式。调研产出的架构蓝图（`<=64 KB`）与脱敏统一补丁（`<=256 KB`）存入云端 SQLite，跨机器接力可直接通过 `git apply --3way` 续接改动，无需先将半成品推上 GitHub。
 - **多引擎会诊、双层质量门禁与并行预合并试跑。** 施工会话遇阻可发起跨引擎只读二诊（`advisor_consult`，上限 2 次），Steward 也可对疑难问题并发启动 2–3 路双盲只读会诊（`spawn_committee`）。开启门禁的任务先在连接器完成无 Shell 元字符的范围与命令硬校验，再将施工会话留在 `pending_review` 温备态等待异构只读 `verifier` 独立盲审，未通过时直接在原 worktree 内自动返修。`dispatch_plan` 支持 `split`（前置拦截 `inScope` 路径重叠 + 临时分离头工作树 `premerge_verify` 三路预合并）、`pipeline`（蓝图先行自动扇出）与 `race`（多路候选赛马卡片择优）。
 - **限流冷却挂起与单次补报抢救。** 遇到套餐窗口或配额限流（`error:rate_limited`）时，会话挂起为 `idle`（不判为 `broken`），按 `(机器, provider/agent)` 双粒度冷却表登记重置时刻并在到期后零模型开销自动续跑；无错结束但漏调 `report` 工具时，最多执行一次只读补报回收结构化结论。
-- **有边界的记忆、技能与 6 标签控制面。** 偏好和项目约定与聊天记录分开保存（记录来源及确认状态），结合同仓库历史会话识别重复模式，仅在证据充分时提议新增或增量更新 `SKILL.md` 技能并等待确认落盘；控制面板涵盖记忆、角色画像、计划、预算遥测、仓库技能与只读 Worktree 体检回收。
+- **有边界的记忆、技能与 7 标签控制面。** 偏好和项目约定与聊天记录分开保存（记录来源及确认状态），结合同仓库历史会话识别重复模式，仅在证据充分时提议新增或增量更新 `SKILL.md` 技能并等待确认落盘；控制面板涵盖记忆、角色画像、计划、预算遥测、仓库技能、只读 Worktree 体检回收，以及运维（Ops）页签（存储体检、FTS 校验重建、默认保留对话历史的数据保留 dry-run/清理与 `autoHops` 熔断复位）。
 - **只读跟进 PR 与零检出交叉盲审。** 把 GitHub PR 关联到已有事项，服务器持续监测 CI 状态、诊断失败日志、检测合并冲突、分诊可信评审意见，并在同一提交停滞超过 2 小时时推送去重确认卡；经你点击确认后，连接器可直接从裸 Git 对象提取 `git_pr_diff`（不切分支、不污染本地脏工作区），派发剥离作者推理过程的跨引擎/净空只读盲审。
 - **随时由你掌控。** 停止回复、停止/中断 worker（支持 5 态停止诊断与行内中断）、取消 PR 跟进是三个独立操作，并配有跨轮 `autoHops <= 8` 自动推进熔断保护。
 
 ## 架构
 
 ```text
-网页工作台（Cmd/Ctrl+K 全局检索 · 6 标签控制面 · 蓝图/补丁预览）/ 可选的 Owner API
+网页工作台（Cmd/Ctrl+K 全局检索 · 7 标签控制面 · 蓝图/补丁预览）/ 可选的 Owner API
              │ HTTPS / WebSocket （含 /owner/in/github|gitlab 验签入站与签名出站 Webhook）
              ▼
 你的云服务器：Otto steward（Node.js + SQLite + FTS5）
@@ -55,7 +55,7 @@ Otto 不是照搬外部编排工具；项目分别对照评估并记录了[Super
 - **不做推测式并行回答：** 前一轮未结束就启动下一轮，可能丢失上下文或重复派发同一意图。Otto 选择持久化、串行、可停止的轮次。
 - **双粒度限流冷却与单次补报抢救：** `pi:<provider>` 与 `agent:<kind>` 限流窗口挂起在 `idle` 而非打成 `broken`，窗口恢复后自动续跑；正常结束但漏调 `report` 时最多执行一次原会话只读补报。
 - **零 Token 本地探针与零检出 PR 盲审：** 高频巡检先跑 `~/.otto/probes/` 下经本机 SHA-256 审批的脚本，未触发时不唤醒大模型；PR 盲审直接基于裸 Git 对象提取差异（`core.hooksPath=/dev/null`），优先使用异构引擎在只读净空会话中审查。
-- **双层质量门禁、温备返修与临时集成树预合并（[多智能体编排与门禁方案](docs/plan/multi-agent-orchestration-and-gates.md)）：** 开启门禁的任务先由连接器本地校验 `inScope`/`doNotEdit` 范围及无 Shell 注入风险的验证命令，随后将原会话保持在 `pending_review` 温备态等待异构只读 `verifier` 盲审（存在 `high`/`blocker` 问题时强制降级 `pass`），不通过时直接在原 worktree 内定量返修；并行 `split` / `pipeline` 分片全部就绪后自动在临时分离头工作树执行 `git apply --3way --index` 与集成命令试跑，汇总为单次事件唤醒 Steward。
+- **双层质量门禁、温备返修与临时集成树预合并（[多智能体编排与门禁方案](docs/plan/multi-agent-orchestration-and-gates.md)）：** 开启门禁的任务先由连接器本地校验 `inScope`/`doNotEdit` 范围及无 Shell 注入风险的验证命令（远端验证命令默认 fail-closed 拒绝，需先在本机执行 `otto repo-config <path> --allow-verify "<prefix>"` 放行命令前缀），随后将原会话保持在 `pending_review` 温备态等待异构只读 `verifier` 盲审（存在 `high`/`blocker` 问题时强制降级 `pass`），不通过时直接在原 worktree 内定量返修；并行 `split` / `pipeline` 分片全部就绪后自动在临时分离头工作树执行 `git apply --3way --index`（全程禁用仓库钩子且拒绝覆写已有 `otto/*` 分支）与集成命令试跑，汇总为单次事件唤醒 Steward。
 
 ### 受限网页搜索（可选）
 
@@ -68,7 +68,7 @@ basic 限制的是单次请求成本，**不保证账户不会产生费用**。�
 可选的 **Web Push**、**本机系统桌面通知**与**签名出站 Webhook** 默认关闭，按需开启：
 - **Web Push 提醒**支持兼容的电脑和手机浏览器。服务器配置 VAPID 密钥后，每台设备分别打开**账户／设置 → 手机通知 → 在此设备开启**（默认按设备时区在 22:00–08:00 静默；iPhone 需先添加到主屏幕并从图标打开），只推送通用提示，不包含任务正文。详见[自托管手册](docs/self-hosted.md#web-push-optional)。
 - **本机桌面通知（`otto notify on`）**通过系统原生能力（macOS `osascript`、Windows PowerShell `NotifyIcon`、Linux `notify-send`）在本地提示任务完成、待拍板问题与额度挂起，零外部依赖，SSH 无图形会话自动静默跳过。
-- **签名出站 Webhook（`/api/outbound-webhooks`）**在 SSRF 防护下向飞书 Schema 2.0 交互卡片（附带 7 天有效单次登录跳转链接 `sh_web_link`）、钉钉、企业微信、Slack 或通用 HMAC-SHA256 端点异步投递通知。
+- **签名出站 Webhook（`/api/outbound-webhooks`）**在 SSRF 防护下向飞书 Schema 2.0 交互卡片、钉钉、企业微信、Slack 或通用 HMAC-SHA256 端点异步投递通知；外部推送会自动剥离 `/link/wl1.*` 一次性登录令牌，仅携带无认证 `/app/...` 工作区深链，且入站与出站 Webhook 密钥均加密落盘。
 
 ## 开始使用
 
@@ -171,7 +171,7 @@ pnpm deploy:vps -- --apply-env
 pnpm verify:prod
 ```
 
-`pnpm connector:restart` 重新构建 `apps/connector` 并重启本机守护进程（若服务配置模板有更新，无需重新配对，运行一次 `otto install` 刷新即可；`PiAdapter` 启动握手默认超时 20 秒）。`pnpm deploy:vps` 自动完成远端 SQLite 在线备份、Steward 产物 gzip 压缩原子上传（含 SSH 255 断连自动重试）与 UI 发布（启动失败自动回滚）、证书续期守卫及 `deploy/doctor.sh` 巡检。`pnpm verify:prod` 执行零密钥只读冒烟校验，核对本机连接器状态、本地与云端产物 SHA-256 一致性、远端 `doctor.sh`、SQLite `050`–`057` 迁移表及回环接口鉴权/验签门禁。
+`pnpm connector:restart` 重新构建 `apps/connector` 并重启本机守护进程（若服务配置模板有更新，无需重新配对，运行一次 `otto install` 刷新即可；`PiAdapter` 启动握手默认超时 20 秒）。`pnpm deploy:vps` 自动完成远端 SQLite 在线备份、Steward 产物 gzip 压缩原子上传（含 SSH 255 断连自动重试）与 UI 发布（启动失败自动回滚）、证书续期守卫及 `deploy/doctor.sh` 巡检。`pnpm verify:prod` 执行零密钥只读冒烟校验，核对本机连接器状态、本地与云端产物 SHA-256 一致性、远端 `doctor.sh`、SQLite `050`–`065` 迁移表/列/索引及回环接口鉴权/验签门禁。
 
 ## 进一步了解
 

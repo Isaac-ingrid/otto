@@ -67,7 +67,7 @@ const COPY = {
     '服务端使用单个 SQLite 文件持久化事项、画像、蓝图补丁与门禁状态；本地电脑通过出站 WebSocket 接入，无需公网 IP 或端口映射。',
   ],
   svgT1Title: ['Browsers & Channels', '浏览器与外部通知'],
-  svgT1B1: ['• 6-tab Control Plane + artifacts', '• 6 页签控制面 + 蓝图补丁预览'],
+  svgT1B1: ['• 7-tab Control Plane + artifacts', '• 7 页签控制面 + 蓝图补丁预览'],
   svgT1B2: ['• Cmd/Ctrl+K hybrid search', '• Cmd/Ctrl+K 全文混合检索'],
   svgT1B3: ['• Passkey, Push & Feishu cards', '• Passkey、Push 与飞书签名卡'],
   svgLink1: ['Live sync', '实时同步'],
@@ -128,14 +128,14 @@ const COPY = {
   bound8Tag: ['Gates & Pre-Merge', '门禁与预合并'],
   bound8Title: ['Cross-engine warm repair and temporary pre-merge integration', '异构盲审温备返修，临时工作树预合并验证'],
   bound8Body: [
-    'Connectors run shell-free scope and command checks before Steward holds builders warm for a cross-engine blind verifier and bounded in-place repair; parallel split legs test git apply --3way --index in a temporary detached-HEAD worktree.',
-    '连接器先做无 Shell 元字符的范围与命令硬校验，再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在临时分离头工作树完成三路合并试跑。',
+    'Connectors run shell-free scope and locally allowlisted command checks (fail-closed until approved with --allow-verify) before Steward holds builders warm for a cross-engine blind verifier and bounded in-place repair; parallel split legs test git apply --3way --index in a hooks-disabled temporary detached-HEAD worktree.',
+    '连接器先做无 Shell 元字符的范围与本地白名单命令硬校验（远端命令默认 fail-closed，需本机 --allow-verify 放行），再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在禁用钩子的临时分离头工作树完成三路合并试跑。',
   ],
   bound3Tag: ['Explicit Approval', '权限确认'],
   bound3Title: ['Side-effecting actions require clicking a confirmation card', '涉及外部变更的操作必须点击确认卡'],
   bound3Body: [
-    'Starting or cancelling a PR watch, dispatching a cross-machine probe, removing an unmerged worktree, or writing a SKILL.md file requires clicking its dedicated card button. Repo isolation and probe approvals can only be changed locally via CLI.',
-    '开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离与本地探针白名单仅允许在本机 CLI 修改。',
+    'Starting or cancelling a PR watch, dispatching a cross-machine probe, removing an unmerged worktree, or writing a SKILL.md file requires clicking its dedicated card button. Repo isolation, verify-command allowlists, and probe approvals can only be changed locally via CLI; revoking other sessions and mutating Ops actions require recent strong auth.',
+    '开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离、验证命令与本地探针白名单仅允许在本机 CLI 修改，高危运维与注销其他会话需近期强认证。',
   ],
   bound4Tag: ['Stop & Loop Guards', '中断与熔断'],
   bound4Title: ['Three-way independent stop and 8-hop loop circuit breaker', '三路独立停止，8 跳自动推进熔断'],
@@ -152,8 +152,8 @@ const COPY = {
   bound6Tag: ['Blind Review & Alerts', '零检出盲审与通知'],
   bound6Title: ['Zero-checkout git-object PR review and signed notifications', '裸 Git 对象盲审，多端通知不泄密'],
   bound6Body: [
-    'PR blind review extracts diffs directly from git objects (hooks disabled, octopus merges refused, dirty local worktrees untouched) and runs an author-isolated cross-engine read-only pass; supports OS desktop alerts and SSRF-guarded Feishu V2 / DingTalk / WeCom / Slack webhooks.',
-    'PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送。',
+    'PR blind review extracts diffs directly from git objects (hooks disabled, octopus merges refused, dirty local worktrees untouched) and runs an author-isolated cross-engine read-only pass; supports OS desktop alerts and SSRF-guarded Feishu V2 / DingTalk / WeCom / Slack webhooks (stripping login tokens to emit non-authenticated workspace deep links only).',
+    'PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送（自动剥离登录令牌，仅附无认证工作区深链）。',
   ],
   qsKicker: ['SETUP', '上手步骤'],
   qsTitle: [
@@ -370,8 +370,8 @@ const SCENARIOS = {
       '等待 14:00 到期零开销自动续跑，还是立即切到同机未限流的 codex / deepseek 继续？',
     ],
     cardBody: [
-      'Feishu Schema 2.0 card (with single-use 7-day sign-in link) and local OS desktop notification delivered.',
-      '已同步推送本机系统桌面通知与飞书 Schema 2.0 签名卡片（附 7 天有效单次免密跳转链接，二次点击返回 HTTP 410 防重放）。',
+      'Feishu Schema 2.0 signed card (carrying a non-authenticated /app/... deep link, never an owner login token) and local OS desktop notification delivered.',
+      '已同步推送本机系统桌面通知与飞书 Schema 2.0 签名卡片（自动剥离一次性登录令牌，仅附无认证 /app/... 工作区深链）。',
     ],
     actions: [
       ['Switch to codex now', '切到同机 codex 继续'],

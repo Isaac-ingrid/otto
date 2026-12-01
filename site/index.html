@@ -192,7 +192,7 @@
             <rect x="16" y="34" width="248" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
             <text x="34" y="64" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">01 · WEB &amp; CHANNELS</text>
             <text x="34" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT1Title">浏览器与外部通知</text>
-            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 6 页签控制面 + 蓝图补丁预览</text>
+            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 7 页签控制面 + 蓝图补丁预览</text>
             <text x="34" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B2">• Cmd/Ctrl+K 全文混合检索</text>
             <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">• Passkey、Push 与飞书签名卡</text>
             <text x="34" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">ES Modules · No bundler</text>
@@ -272,12 +272,12 @@
           <article class="info-card">
             <span class="tag" data-i18n="bound8Tag">门禁与预合并</span>
             <h3 data-i18n="bound8Title">异构盲审温备返修，临时工作树预合并验证</h3>
-            <p data-i18n="bound8Body">连接器先做无 Shell 元字符的范围与命令硬校验，再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在临时分离头工作树完成三路合并试跑。</p>
+            <p data-i18n="bound8Body">连接器先做无 Shell 元字符的范围与本地白名单命令硬校验（远端命令默认 fail-closed，需本机 --allow-verify 放行），再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在禁用钩子的临时分离头工作树完成三路合并试跑。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="bound3Tag">权限确认</span>
             <h3 data-i18n="bound3Title">涉及外部变更的操作必须点击确认卡</h3>
-            <p data-i18n="bound3Body">开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离与本地探针白名单仅允许在本机 CLI 修改。</p>
+            <p data-i18n="bound3Body">开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离、验证命令与本地探针白名单仅允许在本机 CLI 修改，高危运维与注销其他会话需近期强认证。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="bound4Tag">中断与熔断</span>
@@ -292,7 +292,7 @@
           <article class="info-card">
             <span class="tag" data-i18n="bound6Tag">零检出盲审与通知</span>
             <h3 data-i18n="bound6Title">裸 Git 对象盲审，多端通知不泄密</h3>
-            <p data-i18n="bound6Body">PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送。</p>
+            <p data-i18n="bound6Body">PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送（自动剥离登录令牌，仅附无认证工作区深链）。</p>
           </article>
         </div>
       </div>

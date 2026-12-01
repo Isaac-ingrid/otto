@@ -71,13 +71,13 @@ otto restart                # restart the background service
 otto install                # install (or repair) the service for a machine that is already paired
 otto upgrade                # install the latest package and restart
 otto uninstall              # remove the service, preserve local state
-otto repo-config <path>     # inspect or update local-only write isolation, concurrency, trust & hooks
+otto repo-config <path>     # inspect or update local-only write isolation, concurrency, trust, hooks & --allow-verify prefixes
 otto probe list             # list or approve local SHA-256 zero-token scripts under ~/.otto/probes/
 otto notify [on|off|test]   # toggle or test zero-dependency OS desktop notifications
 otto daemon --supervise     # run the daemon in this terminal, restarting it on failure
 ```
 
-State remains in `~/.otto/`. Per-repository write policies (`otto repo-config`) and local probe approvals (`otto probe approve <name>`) are strictly local to the machine and cannot be altered remotely. You can revoke a machine from the Otto workspace at any time.
+State remains in `~/.otto/`. Per-repository write policies (`otto repo-config`), local gate `verifyCommand` allowlists (`otto repo-config <path> --allow-verify "<prefix>"`, fail-closed by default), and local probe approvals (`otto probe approve <name>`) are strictly local to the machine and cannot be altered remotely. On Windows, `.cmd`/`.bat` shim extraction is disabled by default for custom hooks and probes (use `.mjs`/`.js` or a native executable). You can revoke a machine from the Otto workspace at any time.
 
 ## License
 
@@ -165,13 +165,13 @@ otto restart                # 重启后台服务
 otto install                # 为已配对的机器安装（或修复）后台服务（不需要配对码）
 otto upgrade                # 安装最新包并重启
 otto uninstall              # 移除服务，保留本地状态
-otto repo-config <path>     # 查看或设置仅限本机修改的写入隔离、并发、信任与钩子策略
+otto repo-config <path>     # 查看或设置仅限本机修改的写入隔离、并发、信任、钩子与 --allow-verify 命令白名单
 otto probe list             # 查看或审批 ~/.otto/probes/ 下的 SHA-256 零 Token 本地探针脚本
 otto notify [on|off|test]   # 开关或测试零外部依赖的系统桌面通知
 otto daemon --supervise     # 在当前终端运行守护进程，崩溃后自动重启
 ```
 
-状态保存在 `~/.otto/`。仓库写入策略（`otto repo-config`）与本地探针审批（`otto probe approve <name>`）均仅允许在本机 CLI 修改，无法通过远端指令覆写。你可以随时在 Otto 工作台撤销一台电脑。
+状态保存在 `~/.otto/`。仓库写入策略（`otto repo-config`）、本地门禁验证命令白名单（`otto repo-config <path> --allow-verify "<prefix>"`，默认 fail-closed 拒绝远端未放行命令）与本地探针审批（`otto probe approve <name>`）均仅允许在本机 CLI 修改，无法通过远端指令覆写。Windows 下自定义 hook 与探针默认禁用 `.cmd`/`.bat` shim 提取（请改用 `.mjs`/`.js` 或原生可执行文件）。你可以随时在 Otto 工作台撤销一台电脑。
 
 ## 发布（维护者）
 

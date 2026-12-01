@@ -135,6 +135,7 @@ Day-to-day:
 
 ```sh
 otto repo-config ~/code/myproject --isolation worktree --concurrency serial   # worktree (default) | in-place isolation; parallel (default) | serial concurrency
+otto repo-config ~/code/myproject --allow-verify "pnpm test"                 # allowlist a command prefix for local gate / pre-merge verifyCommands (fail-closed by default)
 otto repo-config ~/code/myproject --approve            # trust the repo's local pi extensions (§13)
 otto status                       # service, pairing, workers, installed assets
 otto proxy [url]                  # show/set the stored proxy; --clear removes it (issue #68)

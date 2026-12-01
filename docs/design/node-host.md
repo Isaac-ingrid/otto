@@ -40,6 +40,7 @@ at bundle time. No `if (isNode)` branches, no duplicated business logic.
 | DO namespace binding (`env.Steward`) | `node-host/namespace.ts` | one live instance behind a `Proxy`, so `getAgentByName()` and `stub.pair(...)` RPC both work |
 | `env.ASSETS` | `node-host/env.ts` | serves `apps/steward/ui` from disk: a deployment copies it next to the bundle as `dist/ui`, or `/workspace` and `/brand/*` return 404 |
 | `LOGIN_RATE_LIMITER` | same file | 10 requests / 60 s per key, in memory |
+| `WEBHOOK_RATE_LIMITER` | same file | 120 requests / 60 s per key, in memory (for `/owner/in/github` and `/owner/in/gitlab`) |
 | `CF-Connecting-IP` | `node-host/client-ip.ts` | Node ignores the incoming value and derives it from the socket or local nginx's **overwritten** `X-Forwarded-For`; never trust a caller-supplied IP header |
 
 ## What behaves differently

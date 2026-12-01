@@ -182,7 +182,7 @@ User (Feishu/web)                                  DO                           
 ```
 
 - Pairing code: 8 characters of Crockford Base32 (40 bits), **valid only for the 10 minutes after the user initiates "add machine", single-use**.
-- `/pair` is one of the Worker's public entry points (the login page, authentication endpoints, and static sign-in assets are the others). Rate limits: both per source IP and globally there is a cap on failures (e.g. locked for 15 minutes after 5 failures); the code's entropy plus the short validity window makes brute-force enumeration infeasible.
+- `/pair` is one of the Worker's public entry points (the login page, authentication endpoints, and static sign-in assets are the others). Rate limits: 5 failures per source IP lock that IP for 15 minutes, and 25 failures globally while an active unused pairing code exists trip a 15-minute global lock (cleared when the authenticated owner mints or retries a fresh pairing code, while keeping per-IP blocks intact); the code's entropy plus the short validity window makes brute-force enumeration infeasible.
 - Pairing happens exactly once; after that the connector uses only the token. The connector stores `{serverUrl, deviceId, token}`, and once the server address has been written, **downgrading to non-TLS is not allowed** (local development excepted).
 - The command hint is sent to the user by the steward in chat, and the user runs it on the computer being enrolled, because pairing must be completed by the machine's owner on that machine.
 

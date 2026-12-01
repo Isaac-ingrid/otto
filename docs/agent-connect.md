@@ -71,7 +71,7 @@ In the web workspace, open **Machines**, find the connected machine, and choose 
 
 The connector resolves and saves each directory's identity locally before the workspace shows it as registered. Keep the connector online during registration. No restart is needed.
 
-Keep the default `worktree` isolation unless the owner wants a different write policy — a plain (non-Git) directory can only run `in-place`. Do not add `--approve` as a setup shortcut: it enables the repository's local pi extensions and is a separate trust choice. The `otto repo-config` examples in the [deployment guide](deploy.md#connecting-a-machine) apply to connectors on either host.
+Keep the default `worktree` isolation unless the owner wants a different write policy — a plain (non-Git) directory can only run `in-place`. Do not add `--approve` as a setup shortcut: it enables the repository's local pi extensions and is a separate trust choice. Remote quality-gate and pre-merge `verifyCommands` are **fail-closed by default** until their command prefixes are locally approved via `otto repo-config <path> --allow-verify "<prefix>"` (and on Windows, `.cmd`/`.bat` shim extraction stays disabled for custom hooks and probes — use `.mjs`/`.js` or a native executable). The `otto repo-config` examples in the [deployment guide](deploy.md#connecting-a-machine) apply to connectors on either host.
 
 ## 4 · Verify the full connection
 

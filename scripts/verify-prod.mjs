@@ -7,7 +7,7 @@
  *    notification state (`otto notify status`).
  * 2. Local vs. remote `steward-node.mjs` SHA-256 bundle alignment.
  * 3. Remote VPS `/opt/otto/doctor.sh` health check (systemd services, TLS cert window, SQLite backup, outbox).
- * 4. Remote SQLite migrations (`050`–`059` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
+ * 4. Remote SQLite migrations (`050`–`065` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
  * 5. Zero-secret loopback route liveness checks (`/api/inbound-sources`, `/api/outbound-webhooks`,
  *    and `/owner/in/github` returning 401 auth/signature gates rather than 404).
  */
@@ -111,10 +111,11 @@ try {
   failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
 }
 
-// 3. SQLite migrations (050–061) & machine state
-section("3/4 Cloud SQLite Migrations (050–061) & Machine Snapshot");
+// 3. SQLite migrations (050–065) & machine state
+section("3/4 Cloud SQLite Migrations (050–065) & Machine Snapshot");
 try {
   const expectedTables = [
+    "event_gap",
     "sh_agent_cooldown",
     "sh_agent_profile",
     "sh_artifact",
@@ -132,7 +133,10 @@ try {
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${inClause}) ORDER BY name;"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL:' || name FROM pragma_table_info('sh_web_session') WHERE name='authMethod';"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL_M:' || name FROM pragma_table_info('sh_machine') WHERE name='lastDiagnosticJson';"`,
-    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN ('idx_sh_report_thread_received','idx_sh_gate_review_verifier') ORDER BY name;"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL_G:' || name FROM pragma_table_info('sh_gate_review') WHERE name='verifierBaseSeq';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL_D:' || name FROM pragma_table_info('device') WHERE name='lastOutboxCseq';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'COL_P:' || name FROM pragma_table_info('sh_parallel_group') WHERE name='premergeStartedAt';"`,
+    `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN ('idx_sh_report_thread_received','idx_sh_gate_review_verifier','idx_event_gap_worker') ORDER BY name;"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'FTS:' || (SELECT COUNT(*) FROM sh_thread_fts) || '/' || (SELECT COUNT(*) FROM sh_thread);"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'STORAGE:inbox=' || (SELECT COUNT(*) FROM event_inbox) || '|outbox=' || (SELECT COUNT(*) FROM outbox) || '|outbound=' || (SELECT COUNT(*) FROM sh_outbound);"`,
     `sudo -u otto sqlite3 -readonly /var/lib/otto/steward.sqlite "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;"`,
@@ -144,8 +148,12 @@ try {
   const foundTables = [];
   let hasAuthMethod = false;
   let hasDiagCol = false;
+  let hasGateBaseSeqCol = false;
+  let hasDeviceOutboxCseqCol = false;
+  let hasPremergeStartedCol = false;
   let hasReportIndex = false;
   let hasGateVerifierIndex = false;
+  let hasEventGapIndex = false;
   let ftsRatio = null;
   for (const line of sqlOut.split("\n").map((l) => l.trim()).filter(Boolean)) {
     if (line.startsWith("TABLE:")) {
@@ -154,10 +162,18 @@ try {
       hasAuthMethod = true;
     } else if (line === "COL_M:lastDiagnosticJson") {
       hasDiagCol = true;
+    } else if (line === "COL_G:verifierBaseSeq") {
+      hasGateBaseSeqCol = true;
+    } else if (line === "COL_D:lastOutboxCseq") {
+      hasDeviceOutboxCseqCol = true;
+    } else if (line === "COL_P:premergeStartedAt") {
+      hasPremergeStartedCol = true;
     } else if (line === "IDX:idx_sh_report_thread_received") {
       hasReportIndex = true;
     } else if (line === "IDX:idx_sh_gate_review_verifier") {
       hasGateVerifierIndex = true;
+    } else if (line === "IDX:idx_event_gap_worker") {
+      hasEventGapIndex = true;
     } else if (line.startsWith("FTS:")) {
       ftsRatio = line.slice("FTS:".length);
     } else if (line.startsWith("STORAGE:")) {
@@ -167,8 +183,18 @@ try {
     }
   }
   const missing = expectedTables.filter((t) => !foundTables.includes(t));
-  if (missing.length === 0 && hasAuthMethod && hasReportIndex && hasDiagCol && hasGateVerifierIndex) {
-    pass(`All ${expectedTables.length} SQLite tables + 058–061 schema columns/indexes present`);
+  if (
+    missing.length === 0 &&
+    hasAuthMethod &&
+    hasReportIndex &&
+    hasDiagCol &&
+    hasGateVerifierIndex &&
+    hasGateBaseSeqCol &&
+    hasDeviceOutboxCseqCol &&
+    hasPremergeStartedCol &&
+    hasEventGapIndex
+  ) {
+    pass(`All ${expectedTables.length} SQLite tables + 058–065 schema columns/indexes present`);
   } else {
     const gaps = [
       ...missing,
@@ -176,8 +202,12 @@ try {
       ...(hasReportIndex ? [] : ["idx_sh_report_thread_received"]),
       ...(hasDiagCol ? [] : ["sh_machine.lastDiagnosticJson"]),
       ...(hasGateVerifierIndex ? [] : ["idx_sh_gate_review_verifier"]),
+      ...(hasGateBaseSeqCol ? [] : ["sh_gate_review.verifierBaseSeq"]),
+      ...(hasDeviceOutboxCseqCol ? [] : ["device.lastOutboxCseq"]),
+      ...(hasPremergeStartedCol ? [] : ["sh_parallel_group.premergeStartedAt"]),
+      ...(hasEventGapIndex ? [] : ["idx_event_gap_worker"]),
     ];
-    failCheck(`Missing SQLite schema items on VPS: ${gaps.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–061)`);
+    failCheck(`Missing SQLite schema items on VPS: ${gaps.join(", ")} (run \`pnpm deploy:vps\` to apply migrations 050–065)`);
   }
   if (ftsRatio) {
     const [ftsCount, threadCount] = ftsRatio.split("/");

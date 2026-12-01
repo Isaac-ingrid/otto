@@ -76,7 +76,7 @@ A read-only commission to follow one GitHub pull request for a Thread: the serve
 _Avoid_: "monitor" or "subscription" as the noun; cancelling a watch is a separate operation from stopping a worker or a turn, and neither implies the other.
 
 **Inbound & Outbound Webhooks (入站事件源与签名出站通知)**:
-**Inbound sources** (`/owner/in/github`, `/owner/in/gitlab`) verify HMAC-SHA256 or token headers synchronously, sanitize untrusted text against Steward wake markers, record events in `sh_skipped_event` while paused, and support deduplicated replay. **Outbound webhooks** (`sh_outbound_webhook`) fan out non-blocking notifications with SSRF protection to Feishu Schema 2.0 interactive cards (carrying single-use 7-day `sh_web_link` URLs), Generic HMAC-SHA256 endpoints, DingTalk, WeCom, and Slack.
+**Inbound sources** (`/owner/in/github`, `/owner/in/gitlab`) seal secrets at rest (`secretbox`), enforce a dedicated `WEBHOOK_RATE_LIMITER` (120 req/60s per IP) plus per-IP bad-signature throttling, verify HMAC-SHA256 or token headers synchronously, sanitize untrusted text against Steward wake markers, record events in `sh_skipped_event` while paused, and support deduplicated replay. **Outbound webhooks** (`sh_outbound_webhook`, secrets sealed at rest) fan out non-blocking notifications with SSRF protection to Feishu Schema 2.0 interactive cards, Generic HMAC-SHA256 endpoints, DingTalk, WeCom, and Slack, stripping any one-time `/link/wl1.*` sign-in tokens and emitting non-authenticated `/app/...` deep links only.
 
 **Three-way stop (三路独立停止)**:
 Stopping an in-progress Steward **turn**, stopping or inline-interrupting a running **worker** (with 5-state stop diagnostics), and cancelling a **PR watch** are strictly separate actions; none implicitly triggers the others.
@@ -89,8 +89,8 @@ A decision awaiting the owner, such as a question, PR-watch confirmation, PR stu
 _Avoid_: A separate inbox.
 
 **Workspace (工作台)**:
-The web view of Otto’s conversation, Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 5-tab Control Plane (Memory, Schedules, Repo Skills, Budget & Telemetry, Machines & Worktree Audit), and machines — the owner’s everyday entry. It is a view of the same conversation the owner API serves, not a second one.
+The web view of Otto’s conversation, Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 7-tab Control Plane (Memory, Profiles, Schedules, Budget & Telemetry, Repo Skills, Worktree Audit, and Ops — storage health, FTS integrity/rebuild, retention dry-run/prune preserving conversation history by default, and `autoHops` circuit-breaker resets), and machines — the owner’s everyday entry. High-risk management actions (passkey enrollment/removal, revoking other browser sessions, and mutating Ops actions) require strong+recent password/passkey authentication (`403 reauth_required`). It is a view of the same conversation the owner API serves, not a second one.
 
 **Channel**:
-Where the owner and Otto talk. Everything centers on the single local channel: the workspace and the owner API are two faces of it, while optional Web Push, local desktop notifications (`otto notify`), and signed outbound webhooks surface alerts and single-use workspace links back into that same channel.
+Where the owner and Otto talk. Everything centers on the single local channel: the workspace and the owner API are two faces of it, while optional Web Push, local desktop notifications (`otto notify`), and signed outbound webhooks surface alerts and non-authenticated workspace deep links back into that same channel.
 _Avoid_: A separate conversation per channel or per surface.
