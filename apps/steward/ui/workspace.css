@@ -1386,3 +1386,13 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .ops-table th, .ops-table td { text-align: left; padding: 0.35rem 0.5rem; border-bottom: 1px solid var(--line); }
 .ops-table td.num { text-align: right; }
 .cp-ops-root .cp-actions-row { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.5rem 0; }
+.cp-section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cp-section-head h4 { margin: 0; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-family: var(--mono); color: var(--ink-strong); }
+.cp-section-head h4 svg { width: 14px; height: 14px; color: var(--muted); flex-shrink: 0; }
+.badge { display: inline-flex; align-items: center; gap: 4px; font-family: var(--mono); font-size: 10px; line-height: 1.4; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line-strong); background: var(--inset); color: var(--muted); white-space: nowrap; }
+.badge.ok { color: var(--green); border-color: rgba(141, 255, 98, 0.35); background: rgba(141, 255, 98, 0.08); }
+.badge.warn { color: var(--amber); border-color: rgba(244, 191, 79, 0.4); background: rgba(244, 191, 79, 0.09); }
+.badge.danger { color: #ff9b93; border-color: rgba(235, 87, 87, 0.45); background: rgba(235, 87, 87, 0.12); }
+.link-btn { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--green); cursor: pointer; text-align: left; text-decoration: none; }
+.link-btn:hover { text-decoration: underline; color: var(--ink-strong); }
+.link-btn:focus-visible { outline: 1px solid var(--green); outline-offset: 2px; border-radius: 2px; }

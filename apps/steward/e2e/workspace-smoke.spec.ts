@@ -564,4 +564,49 @@ test.describe("Workspace browser smoke suite", () => {
     expect(confirmSeen).toBe(2);
     await expect(dialog).toBeHidden();
   });
+
+  test("S4: one-time /link/ confirm page submits real same-origin form POST in Chromium and opens the workspace", async () => {
+    const linkUrl = await server.mintLoginLinkForTest("home");
+
+    // 1. GET renders the confirmation page without setting a session cookie or consuming the token.
+    const getResp = await page.goto(linkUrl);
+    expect(getResp?.status()).toBe(200);
+    expect(getResp?.headers()["referrer-policy"]).toBe("same-origin");
+    await expect(page.locator("#link-confirm-form")).toBeVisible();
+    expect((await context.cookies()).some((c) => c.name === "otto_session")).toBe(false);
+
+    // 2. Clicking submit performs a real browser POST; Origin must match server.baseUrl (never "null" -> 403).
+    let capturedPostOrigin: string | null = null;
+    let capturedPostStatus = 0;
+    const onRequest = (req: import("@playwright/test").Request) => {
+      if (req.method() === "POST" && req.url().includes("/link/")) {
+        capturedPostOrigin = req.headers()["origin"] ?? null;
+      }
+    };
+    const onResponse = (res: import("@playwright/test").Response) => {
+      if (res.request().method() === "POST" && res.url().includes("/link/")) {
+        capturedPostStatus = res.status();
+      }
+    };
+    page.on("request", onRequest);
+    page.on("response", onResponse);
+    try {
+      await page.locator("#link-confirm-submit").click();
+      await expect(page).toHaveURL(/\/app$/);
+      await expect(page.locator("#workspace")).toBeVisible();
+      await expect(page.locator("#connection")).toHaveAttribute("data-state", "live");
+    } finally {
+      page.off("request", onRequest);
+      page.off("response", onResponse);
+    }
+
+    expect(capturedPostOrigin).toBe(server.baseUrl);
+    expect(capturedPostStatus).toBe(303);
+
+    // 3. Reopening the spent one-time link returns 410 invalid/expired.
+    await context.clearCookies();
+    const spentResp = await page.goto(linkUrl);
+    expect(spentResp?.status()).toBe(410);
+    await expect(page.locator("#password-form")).toBeVisible();
+  });
 });

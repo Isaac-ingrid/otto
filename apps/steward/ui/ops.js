@@ -73,6 +73,10 @@ export function createOpsPane(deps) {
     touch();
     try {
       const { status, data } = await request('/app/api/ops', { id: uuid(), action, ...extra });
+      if (status === 403 && data?.error === 'reauth_required') {
+        location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+        return;
+      }
       if (status === 200 && data?.ok) {
         if (data.ops) st.data = data.ops;
         if (action === 'prune_retention') {

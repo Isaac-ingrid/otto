@@ -151,9 +151,14 @@ describe("/网页 → one-time link → session cookie → /app", () => {
     expect(crawler1.status).toBe(200);
     expect(crawler2.status).toBe(200);
     expect(crawler1.headers.get("set-cookie")).toBeNull();
-    // Cross-origin POST is rejected without consuming the token.
+    // S4: same-origin Referrer-Policy ensures real browsers send real Origin (not "null") on form POST
+    // while still stripping /link/<token> from any cross-origin Referer header.
+    expect(crawler1.headers.get("referrer-policy")).toBe("same-origin");
+    // Cross-origin and opaque Origin ("null") POSTs are rejected without consuming the token.
     const crossSite = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://evil.example" }, redirect: "manual" });
     expect(crossSite.status).toBe(403);
+    const nullOrigin = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "null" }, redirect: "manual" });
+    expect(nullOrigin.status).toBe(403);
     // Real owner POST consumes the token and mints the session.
     const open = await SELF.fetch(linkUrl, { method: "POST", headers: { origin: "https://example.com" }, redirect: "manual" });
     expect(open.status).toBe(303);

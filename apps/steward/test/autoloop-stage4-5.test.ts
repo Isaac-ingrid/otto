@@ -388,4 +388,62 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
     expect(anon.headers.get("set-cookie")).toBeNull();
     expect(await anon.text()).toContain('id="password-form"');
   });
+
+  it("S2: strips one-time /link/wl1.* login URLs from real report cards (body text + 查看详情 button) across all outbound webhook kinds", async () => {
+    const publicFeishuUrl = ["https:", "", "hooks.public.example", "feishu-real-report"].join("/");
+    const publicDingTalkUrl = ["https:", "", "hooks.public.example", "dingtalk-real-report"].join("/");
+    const publicWeComUrl = ["https:", "", "hooks.public.example", "wecom-real-report"].join("/");
+    const publicSlackUrl = ["https:", "", "hooks.public.example", "slack-real-report"].join("/");
+    const publicGenericUrl = ["https:", "", "hooks.public.example", "generic-real-report"].join("/");
+
+    const fake = await pairFakeConnector("mac-s2", {
+      run: {
+        status: "done",
+        summary: "真实报告卡片外发验证",
+        changes: ["src/auth.ts"],
+        branch: "otto/s2-check",
+        pushed: true,
+      },
+    });
+    await fake.connect();
+
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      await instance.setOutboundWebhookCaptureForTest(true);
+      expect(instance.outboundWebhooks.upsert({ id: "s2_feishu", kind: "feishu", url: publicFeishuUrl, events: ["*"] }).ok).toBe(true);
+      expect(instance.outboundWebhooks.upsert({ id: "s2_ding", kind: "dingtalk", url: publicDingTalkUrl, events: ["*"] }).ok).toBe(true);
+      expect(instance.outboundWebhooks.upsert({ id: "s2_wecom", kind: "wecom", url: publicWeComUrl, events: ["*"] }).ok).toBe(true);
+      expect(instance.outboundWebhooks.upsert({ id: "s2_slack", kind: "slack", url: publicSlackUrl, events: ["*"] }).ok).toBe(true);
+      expect(instance.outboundWebhooks.upsert({ id: "s2_generic", kind: "generic", url: publicGenericUrl, events: ["*"] }).ok).toBe(true);
+    });
+
+    await ownerStub().dispatchForTest({
+      prompt: "运行真实报告测试",
+      repoRef: "repo-a",
+      newTitle: "S2 真实报告外发",
+    });
+
+    const deadline = Date.now() + 6000;
+    while (Date.now() < deadline) {
+      const deliveries = await ownerStub().recordedOutboundWebhooksForTest();
+      if (deliveries.length >= 5) break;
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    await waitWhileOutboundPending();
+    fake.close();
+
+    // Confirm the local rendered report card really carried a /link/wl1. URL via renderNotification().
+    const outboundRows = await ownerStub().outboundRows(20);
+    const localReportCard = outboundRows.find((r) => r.kind === "card" && r.id.startsWith("notify:report:"));
+    expect(localReportCard).toBeDefined();
+    expect(String(localReportCard!.payload)).toContain("/link/wl1.");
+
+    // Every external webhook delivery MUST rewrite /link/wl1.* to /app/threads/<id> in body AND buttons.
+    const deliveries = await ownerStub().recordedOutboundWebhooksForTest();
+    expect(deliveries.length).toBeGreaterThanOrEqual(5);
+    for (const delivery of deliveries) {
+      expect(delivery.body, `leaked /link/ token to ${delivery.url}`).not.toContain("/link/");
+      expect(delivery.body, `leaked wl1. token to ${delivery.url}`).not.toContain("wl1.");
+      expect(delivery.body, `missing /app/threads/ deep link in ${delivery.url}`).toContain("/app/threads/t_");
+    }
+  });
 });

@@ -250,12 +250,58 @@ export async function computeDingTalkSign(timestampMs: number, signingKey: strin
   return bytesToBase64(raw);
 }
 
+export function sanitizeLoginLinkUrlForExternal(rawUrl: string, fallbackUrl?: string | null): string {
+  const match = /^(https?:\/\/[^/\s"'<>)\]]+)?\/link\/(wl1\.(home|t\/[\w-]+)\.[^/\s"'<>)\]]+|[^\s"'<>)\]]+)$/i.exec(rawUrl.trim());
+  if (!match) return rawUrl;
+  const origin = match[1] ?? "";
+  const target = match[3];
+  if (target === "home") {
+    return origin ? `${origin}/app` : (fallbackUrl ?? "/app");
+  }
+  if (target && target.startsWith("t/")) {
+    const threadId = target.slice(2);
+    return origin ? `${origin}/app/threads/${encodeURIComponent(threadId)}` : (fallbackUrl ?? `/app/threads/${encodeURIComponent(threadId)}`);
+  }
+  if (fallbackUrl) return fallbackUrl;
+  return origin ? `${origin}/app` : "[login link redacted]";
+}
+
+/**
+ * S2: strips any one-time `/link/<token>` owner sign-in URLs from a card's body text and buttons
+ * before external IM/webhook delivery, rewriting each link to its non-authenticated `/app/...` deep link.
+ */
+export function sanitizeCardForExternalWebhook(card: LocalMessage, fallbackUrl?: string | null): LocalMessage {
+  const linkPattern = /(?:https?:\/\/[^\s"'<>)\]]+)?\/link\/[^\s"'<>)\]]+/gi;
+  const sanitizedText = card.text.replace(linkPattern, (matched) =>
+    sanitizeLoginLinkUrlForExternal(matched, fallbackUrl),
+  );
+  if (!card.buttons || card.buttons.length === 0) {
+    return { text: sanitizedText };
+  }
+  const sanitizedButtons = card.buttons.map((btn) => {
+    if (!btn.url) return btn;
+    const nextUrl = sanitizeLoginLinkUrlForExternal(btn.url, fallbackUrl);
+    if (nextUrl === btn.url) return btn;
+    return { ...btn, url: nextUrl };
+  });
+  return { ...card, text: sanitizedText, buttons: sanitizedButtons };
+}
+
 export async function buildOutboundWebhookRequest(
   hook: Pick<OutboundWebhookRow, "kind" | "url" | "secretEnc">,
   event: OutboundWebhookEventPayload,
 ): Promise<{ url: string; headers: Record<string, string>; body: string; feishuCard?: FeishuCardV2 }> {
   const tsMs = event.timestampMs ?? Date.now();
   const tsSec = Math.floor(tsMs / 1000);
+  const safeWorkspaceUrl = event.workspaceUrl
+    ? sanitizeLoginLinkUrlForExternal(event.workspaceUrl, null)
+    : (event.workspaceUrl ?? null);
+  const safeCard = sanitizeCardForExternalWebhook(event.card, safeWorkspaceUrl);
+  const safeActionLinks = event.actionLinks
+    ? Object.fromEntries(
+        Object.entries(event.actionLinks).map(([k, v]) => [k, sanitizeLoginLinkUrlForExternal(v, safeWorkspaceUrl)]),
+      )
+    : undefined;
   const headers: Record<string, string> = {
     "content-type": "application/json; charset=utf-8",
     "user-agent": "Otto-Steward-Webhook/1.0",
@@ -263,11 +309,11 @@ export async function buildOutboundWebhookRequest(
 
   if (hook.kind === "feishu") {
     const feishuCard = renderFeishuCardV2({
-      card: event.card,
+      card: safeCard,
       ...(event.threadTitle ? { title: event.threadTitle } : {}),
       ...(event.tone ? { tone: event.tone } : {}),
-      ...(event.actionLinks ? { actionLinks: event.actionLinks } : {}),
-      workspaceUrl: event.workspaceUrl ?? null,
+      ...(safeActionLinks ? { actionLinks: safeActionLinks } : {}),
+      workspaceUrl: safeWorkspaceUrl,
     });
     const payload: Record<string, unknown> = {
       msg_type: "interactive",
@@ -295,8 +341,8 @@ export async function buildOutboundWebhookRequest(
       targetUrl = u.toString();
     }
     const mdLines = [
-      event.card.text,
-      ...(event.workspaceUrl ? ["", `[查看详情与操作](${event.workspaceUrl})`] : []),
+      safeCard.text,
+      ...(safeWorkspaceUrl ? ["", `[查看详情与操作](${safeWorkspaceUrl})`] : []),
     ];
     return {
       url: targetUrl,
@@ -313,8 +359,8 @@ export async function buildOutboundWebhookRequest(
 
   if (hook.kind === "wecom") {
     const mdLines = [
-      event.card.text,
-      ...(event.workspaceUrl ? ["", `[查看详情](${event.workspaceUrl})`] : []),
+      safeCard.text,
+      ...(safeWorkspaceUrl ? ["", `[查看详情](${safeWorkspaceUrl})`] : []),
     ];
     return {
       url: hook.url,
@@ -327,9 +373,9 @@ export async function buildOutboundWebhookRequest(
   }
 
   if (hook.kind === "slack") {
-    const text = event.workspaceUrl
-      ? `${event.card.text}\n\n<${event.workspaceUrl}|查看详情与操作>`
-      : event.card.text;
+    const text = safeWorkspaceUrl
+      ? `${safeCard.text}\n\n<${safeWorkspaceUrl}|查看详情与操作>`
+      : safeCard.text;
     return {
       url: hook.url,
       headers,
@@ -345,9 +391,9 @@ export async function buildOutboundWebhookRequest(
     threadId: event.threadId,
     threadTitle: event.threadTitle ?? null,
     tone: event.tone ?? null,
-    text: event.card.text,
-    buttons: event.card.buttons ?? [],
-    workspaceUrl: event.workspaceUrl ?? null,
+    text: safeCard.text,
+    buttons: safeCard.buttons ?? [],
+    workspaceUrl: safeWorkspaceUrl,
   });
   headers["x-otto-event"] = event.eventType;
   headers["x-otto-timestamp"] = String(tsSec);
@@ -475,6 +521,7 @@ async function resolveWebhookSecret(
   const raw = hook.secretEnc;
   if (!raw) return { ok: true, secret: null };
   if (!secretKeys || secretKeys.length === 0) {
+    if (raw.startsWith("v2.") || raw.startsWith("v1.")) return { ok: false };
     return { ok: true, secret: raw };
   }
   const primary = secretKeys[0]!;

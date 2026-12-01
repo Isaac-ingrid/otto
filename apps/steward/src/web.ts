@@ -329,6 +329,7 @@ function normalizeAuthMethod(raw: string | null | undefined): SessionAuthMethod 
 
 interface SessionRow {
   sid: string;
+  publicId: string;
   csrf: string;
   recent: boolean;
 }
@@ -697,7 +698,12 @@ export class WebApp {
     if (!row) return null;
     this.#sql`UPDATE sh_web_session SET lastSeenAt = ${now} WHERE sid = ${sid}`;
     const strongAuth = row.authMethod === "password" || row.authMethod === "passkey";
-    return { sid, csrf: row.csrf, recent: strongAuth && now - row.createdAt <= 10 * 60_000 };
+    return {
+      sid,
+      publicId: await sessionPublicId(sid),
+      csrf: row.csrf,
+      recent: strongAuth && now - row.createdAt <= 10 * 60_000,
+    };
   }
 
   // ---- the app pages -------------------------------------------------------------------------------

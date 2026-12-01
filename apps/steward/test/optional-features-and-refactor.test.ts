@@ -72,7 +72,58 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     expect(others).toHaveLength(2);
     expect(others.every((s) => s.authMethod === "link")).toBe(true);
 
-    // Revoke one specific non-current session
+    // N6: a one-time link session MUST NOT be able to revoke other sessions (including the owner's password session)
+    const csrfB = await csrfFor(cookieB);
+    const linkRevokeOthers = await SELF.fetch(`${ORIGIN}/app/api/sessions/revoke`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: cookieB,
+        "x-csrf-token": csrfB,
+      },
+      body: JSON.stringify({ othersOnly: true }),
+    });
+    expect(linkRevokeOthers.status).toBe(403);
+    expect(await linkRevokeOthers.json()).toEqual({ error: "reauth_required" });
+
+    const linkRevokeOwner = await SELF.fetch(`${ORIGIN}/app/api/sessions/revoke`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: cookieB,
+        "x-csrf-token": csrfB,
+      },
+      body: JSON.stringify({ sessionId: currentSess.id }),
+    });
+    expect(linkRevokeOwner.status).toBe(403);
+    expect(await linkRevokeOwner.json()).toEqual({ error: "reauth_required" });
+
+    // Owner's password session A is still alive after link session's blocked attempts
+    expect((await SELF.fetch(`${ORIGIN}/app/api/sessions`, { headers: { cookie: cookieA } })).status).toBe(200);
+
+    // A link session CAN still sign out itself (self-revoke)
+    const cookieSelf = await webLogin();
+    const csrfSelf = await csrfFor(cookieSelf);
+    const selfList = (await (await SELF.fetch(`${ORIGIN}/app/api/sessions`, { headers: { cookie: cookieSelf } })).json()) as {
+      sessions: Array<{ id: string; current: boolean }>;
+    };
+    const selfId = selfList.sessions.find((s) => s.current)!.id;
+    const selfRevoke = await SELF.fetch(`${ORIGIN}/app/api/sessions/revoke`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: ORIGIN,
+        cookie: cookieSelf,
+        "x-csrf-token": csrfSelf,
+      },
+      body: JSON.stringify({ sessionId: selfId }),
+    });
+    expect(selfRevoke.status).toBe(200);
+    expect(await selfRevoke.json()).toEqual({ ok: true, revoked: true, wasCurrent: true });
+
+    // Revoke one specific non-current session (strong+recent session A succeeds)
     const revOne = await SELF.fetch(`${ORIGIN}/app/api/sessions/revoke`, {
       method: "POST",
       headers: {
@@ -141,8 +192,19 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
   });
 
   it("F3 + F7: exposes storage health, FTS5 integrity/rebuild, retention prune, recent sh_run, and autoHops circuit-breaker reset", async () => {
-    const cookie = await webLogin();
+    await ownerStub().configureBrowserPasswordForTests("strong-ops-pass-12345");
+    const loginStrong = await SELF.fetch(`${ORIGIN}/auth/password`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin: ORIGIN },
+      body: JSON.stringify({ password: "strong-ops-pass-12345" }),
+    });
+    expect(loginStrong.status).toBe(200);
+    const cookie = loginStrong.headers.get("set-cookie")!.split(";")[0]!;
     const csrf = await csrfFor(cookie);
+
+    // Also open a one-time link session to verify N6 rejects mutating ops actions on link sessions
+    const linkCookie = await webLogin();
+    const linkCsrf = await csrfFor(linkCookie);
 
     let trippedThreadId = "";
     await runInDurableObject(ownerStub(), (raw: Steward) => {
@@ -204,6 +266,29 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
 
     const chk = await (await postOps({ id: "ops_chk_0001", action: "check_fts" })).json() as { fts: { ok: boolean } };
     expect(chk.fts.ok).toBe(false);
+
+    // N6: link session can run read-only check_fts, but mutating ops actions fail closed with 403 reauth_required
+    const postOpsAsLink = (body: Record<string, unknown>) =>
+      SELF.fetch(`${ORIGIN}/app/api/ops`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          origin: ORIGIN,
+          cookie: linkCookie,
+          "x-csrf-token": linkCsrf,
+        },
+        body: JSON.stringify(body),
+      });
+    expect((await postOpsAsLink({ id: "ops_lnk_chk1", action: "check_fts" })).status).toBe(200);
+    for (const deniedBody of [
+      { id: "ops_lnk_prn1", action: "prune_retention" },
+      { id: "ops_lnk_reb1", action: "rebuild_fts" },
+      { id: "ops_lnk_rst1", action: "reset_auto_hops", threadId: trippedThreadId },
+    ]) {
+      const denied = await postOpsAsLink(deniedBody);
+      expect(denied.status).toBe(403);
+      expect(await denied.json()).toEqual({ error: "reauth_required" });
+    }
 
     const reb = await (await postOps({ id: "ops_reb_0001", action: "rebuild_fts" })).json() as {
       rebuilt: { indexedThreads: number; integrity: { ok: boolean } };

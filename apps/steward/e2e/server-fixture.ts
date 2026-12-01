@@ -45,6 +45,7 @@ export interface BrowserTestServer {
   streamRepliesAt(tokensPerSecond: number | undefined): Promise<void>;
   advanceApprovalClock(offsetMs: number): void;
   submitWorkspaceActionForTest(input: { id: string; cardId: string; action: string }): Promise<void>;
+  mintLoginLinkForTest(target?: string): Promise<string>;
   close(): Promise<void>;
 }
 
@@ -171,6 +172,12 @@ async function createBrowserTestServer(network: ReturnType<typeof installLoopbac
     },
     async submitWorkspaceActionForTest(input) {
       await (stewardInstance as unknown as { submitWorkspaceAction(i: typeof input): Promise<void> }).submitWorkspaceAction(input);
+    },
+    async mintLoginLinkForTest(target = "home") {
+      const web = (stewardInstance as unknown as { web: { linkUrl(t: string): Promise<string | null> } }).web;
+      const url = await web.linkUrl(target);
+      if (!url) throw new Error("failed to mint one-time login link");
+      return url;
     },
     async close() {
       try {

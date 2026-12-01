@@ -260,8 +260,10 @@ export interface WorkspaceApiDeps {
 
 export interface ApiSession {
   sid: string;
+  /** Non-reversible public identifier of this session (matches `/app/api/sessions` entries). */
+  publicId?: string;
   csrf: string;
-  /** Passkey enrollment and removal require a recent password or passkey ceremony. */
+  /** Passkey enrollment/removal, revoking other sessions, and high-risk ops mutations require a recent password or passkey ceremony. */
   recent: boolean;
 }
 
@@ -715,6 +717,8 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (url.pathname === "/app/api/sessions/revoke" && (deps.revokeSession || deps.revokeOtherSessions)) {
       const body = await readJson(request);
       if (body.othersOnly === true) {
+        // N6: revoking other browser sessions requires strong+recent authentication (never a one-time link session).
+        if (!session.recent) return json({ error: "reauth_required" }, 403);
         if (!deps.revokeOtherSessions) return json({ error: "not_found" }, 404);
         const revokedCount = deps.revokeOtherSessions(session.sid);
         return json({ ok: true, revokedCount });
@@ -722,6 +726,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (typeof body.sessionId !== "string" || !/^[a-f0-9]{16}$/.test(body.sessionId)) {
         return json({ error: "bad_request" }, 400);
       }
+      // Self sign-out is always allowed; revoking any other session requires strong+recent auth (N6).
+      const isSelf = typeof session.publicId === "string" && session.publicId === body.sessionId;
+      if (!isSelf && !session.recent) return json({ error: "reauth_required" }, 403);
       if (!deps.revokeSession) return json({ error: "not_found" }, 404);
       const outcome = await deps.revokeSession(body.sessionId, session.sid);
       if (!outcome.revoked) return json({ error: "not_found" }, 404);
@@ -1022,6 +1029,11 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if (url.pathname === "/app/api/ops") {
       const body = await readJson(request);
+      // N6: mutating ops actions (retention prune, FTS rebuild, autoHops circuit-breaker reset)
+      // require strong+recent auth; read-only FTS integrity checks remain allowed.
+      if (body.action !== "check_fts" && !session.recent) {
+        return json({ error: "reauth_required" }, 403);
+      }
       return json(
         mutateOpsControlPlane(
           {

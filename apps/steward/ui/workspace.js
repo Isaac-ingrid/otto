@@ -1319,7 +1319,7 @@ function renderContext() {
             }, icon('stop'), stoppingThreadAgents
               ? t('stoppingThreadWorkers')
               : (activeWorkers.length > 1 ? t('stopThreadWorkersMany', { count: activeWorkers.length }) : t('stopThreadWorkersOne'))) : null,
-            !thread.archived && (hasActiveOrchestration || (thread.state === 'running' && activeWorkers.length === 0)) ? h('button', {
+            !thread.archived && hasActiveOrchestration ? h('button', {
               type: 'button',
               class: 'button danger quiet',
               disabled: cancellingOrch ? true : null,
@@ -3392,7 +3392,11 @@ async function removePasskey(credentialId) {
 
 async function revokeSessionById(sessionId) {
   try {
-    const { status } = await request('/app/api/sessions/revoke', { sessionId });
+    const { status, data } = await request('/app/api/sessions/revoke', { sessionId });
+    if (status === 403 && data?.error === 'reauth_required') {
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
     if (status === 200) {
       toast(t('sessionRevoked'));
       await loadSettings();
@@ -3408,6 +3412,10 @@ async function revokeSessionById(sessionId) {
 async function revokeOtherSessions() {
   try {
     const { status, data } = await request('/app/api/sessions/revoke', { othersOnly: true });
+    if (status === 403 && data?.error === 'reauth_required') {
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
     if (status === 200) {
       toast(t('sessionsRevokedOthers', { count: data?.revokedCount ?? 0 }));
       await loadSettings();

@@ -1,6 +1,6 @@
 // Outbound notification rendering, local delivery, quiet merging, push queueing, and webhook fan-out.
 import type { ServerKey } from "@isaac2ingrid/protocol";
-import { fanOutOutboundWebhooks, type OutboundWebhookStore } from "./channel/webhooks.ts";
+import { fanOutOutboundWebhooks, sanitizeCardForExternalWebhook, type OutboundWebhookStore } from "./channel/webhooks.ts";
 import type { Ledger, LedgerSql, NotifyRow, OutboundDeliveryRow } from "./ledger.ts";
 import { renderChangeReports } from "./notes.ts";
 import type { PushService } from "./push.ts";
@@ -497,8 +497,10 @@ export class StewardNotificationService {
     if (!localCard.text.trim()) return;
 
     const target = row.threadId ? linkTargetForThread(row.threadId) : "home";
-    // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token).
+    // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token)
+    // in BOTH top-level workspaceUrl AND the rendered card body/buttons.
     const workspaceUrl = this.deps.web.appUrl(target);
+    const externalCard = sanitizeCardForExternalWebhook(localCard, workspaceUrl);
     const threadTitle = row.threadId ? (this.deps.ledger.threads.get(row.threadId)?.title ?? undefined) : undefined;
     const testCapture = this.recordedWebhookDeliveriesForTest;
     const captureFetch: typeof fetch | undefined = testCapture
@@ -525,7 +527,7 @@ export class StewardNotificationService {
         eventType,
         threadId: row.threadId,
         ...(threadTitle ? { threadTitle } : {}),
-        card: localCard,
+        card: externalCard,
         workspaceUrl,
       },
       secretKeys: keys,
