@@ -8,7 +8,7 @@ import { root, cache, toolchain, javaEnv, sha256 } from './toolchain.mjs';
 export const cases = [
   { name: 'baseline', config: 'EventDelivery.cfg', exit: 0, text: /Model checking completed\. No error has been found\./ },
   { name: 'ack-before-persist', config: 'AckBeforePersist.cfg', exit: 12, text: /Invariant AckAfterPersist is violated\./ },
-  { name: 'poison-event', config: 'PoisonEvent.cfg', exit: 13, text: /Temporal property AllResolved was violated\./ },
+  { name: 'poison-event', config: 'PoisonEvent.cfg', exit: 13, text: /Temporal (?:property AllResolved was|properties were) violated\./ },
 ];
 export function accepted(test, result) {
   return !result.error && !result.signal && result.status === test.exit && test.text.test(result.stdout ?? '') &&

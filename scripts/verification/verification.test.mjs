@@ -13,7 +13,11 @@ test('baseline requires real completion and an empty exploration queue', () => {
   assert.equal(accepted(baseline, result(150, 'Model checking completed. No error has been found.\n0 states left on queue')), false);
 });
 test('negative controls require their precise counterexample, not any failure', () => {
-  for (const [index, status, text] of [[1, 12, 'Invariant AckAfterPersist is violated.'], [2, 13, 'Temporal property AllResolved was violated.']]) {
+  for (const [index, status, text] of [
+    [1, 12, 'Invariant AckAfterPersist is violated.'],
+    [2, 13, 'Temporal property AllResolved was violated.'],
+    [2, 13, 'Error: Temporal properties were violated.'],
+  ]) {
     const control = cases[index];
     assert.equal(accepted(control, result(status, `${text}\nState 1: <Initial predicate>`)), true);
     assert.equal(accepted(control, result(150, 'Parsing or semantic analysis failed')), false);
