@@ -12,7 +12,8 @@
 // and an unreadable lock is *held*, never free. This file deliberately lives in the state-dir root
 // and not in locks/: the worker sweep (`removeStaleLocks`) and the test helper that fakes a crash
 // rewrite every `*.lock` in that directory, and neither should ever touch the daemon's own lock.
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { comparableProcessStartTime, lockVerdict, pidAlive, processStartTime } from "./locks.ts";
 
@@ -120,14 +121,66 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
   };
   const serialized = JSON.stringify(content) + "\n";
 
-  // Attempt atomic O_CREAT|O_EXCL ('wx') creation up to twice (once immediately, once after
-  // clearing a confirmed stale lock) so two concurrent startups can never both win the lock.
-  for (let attempt = 0; attempt < 2; attempt++) {
+  // N11: write complete JSON to a private temp file and claim `daemon.lock` atomically via
+  // hard-link (`linkSync`, which fails with EEXIST if present and NEVER leaves a 0-byte lock file
+  // on crash). If a stale lock must be evicted, serialize eviction with an atomic mkdir mutex so
+  // two racing daemons can never unlink a freshly claimed winner's lock.
+  const tryAtomicClaim = (): boolean => {
+    const tmpPath = join(stateDir, `.daemon.lock.${self.pid}.${randomBytes(6).toString("hex")}.tmp`);
     try {
-      writeFileSync(path, serialized, { flag: "wx", mode: 0o600 });
-      return { ok: true, path, content };
+      writeFileSync(tmpPath, serialized, { flag: "wx", mode: 0o600 });
+      try {
+        linkSync(tmpPath, path);
+        return true;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (code === "EEXIST") return false;
+        // Fallback for filesystems without hard-link support (e.g. FAT/certain network mounts).
+        if (code === "EXDEV" || code === "EPERM" || code === "ENOSYS" || code === "ENOTSUP") {
+          try {
+            writeFileSync(path, serialized, { flag: "wx", mode: 0o600 });
+            return true;
+          } catch (wxErr) {
+            if ((wxErr as NodeJS.ErrnoException).code === "EEXIST") return false;
+            throw wxErr;
+          }
+        }
+        throw err;
+      }
+    } finally {
+      rmSync(tmpPath, { force: true });
+    }
+  };
+
+  const withStaleEvictionMutex = <T>(fn: () => T): T | null => {
+    const mutexDir = join(stateDir, "daemon.lock.claim");
+    try {
+      mkdirSync(mutexDir, { mode: 0o700 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      // Clear an abandoned mutex dir left behind by a crashed evictor (>10s old).
+      try {
+        const st = statSync(mutexDir);
+        if (Date.now() - st.mtimeMs > 10_000) {
+          rmSync(mutexDir, { recursive: true, force: true });
+          mkdirSync(mutexDir, { mode: 0o700 });
+        } else {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      rmSync(mutexDir, { recursive: true, force: true });
+    }
+  };
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (tryAtomicClaim()) {
+      return { ok: true, path, content };
     }
 
     const existing = readDaemonLock(stateDir);
@@ -155,8 +208,19 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
       };
     }
     if (existing.state === "held") {
-      // Confirmed stale (dead or reused pid): remove and race once more with 'wx'.
-      rmSync(path, { force: true });
+      // Re-verify staleness inside the eviction mutex before unlinking, then immediately claim
+      // while still holding the mutex so a concurrent starter cannot be unlinked.
+      const claimed = withStaleEvictionMutex(() => {
+        const rechecked = readDaemonLock(stateDir);
+        if (rechecked.state === "held" && !daemonLockHeld(rechecked.content, deps)) {
+          rmSync(path, { force: true });
+          return tryAtomicClaim();
+        }
+        return false;
+      });
+      if (claimed === true) {
+        return { ok: true, path, content };
+      }
     }
   }
 

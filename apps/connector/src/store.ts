@@ -43,7 +43,7 @@ export class LocalStore {
 
   constructor(path: string) {
     const dir = dirname(path);
-    if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+    if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
     this.db.exec(`CREATE TABLE IF NOT EXISTS credentials (
       id INTEGER PRIMARY KEY CHECK (id = 0),

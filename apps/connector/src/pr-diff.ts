@@ -154,6 +154,7 @@ export async function collectZeroCheckoutPrDiff(options: {
   ].filter((r): r is string => Boolean(r && r.trim()));
 
   for (const ref of candidateBaseRefs) {
+    if (ref.startsWith("-") || /[\r\n\0]/.test(ref)) continue;
     try {
       const { stdout } = await runGit(["merge-base", ref, resolvedHead], options.repoPath, env, timeoutMs);
       const mb = stdout.trim();

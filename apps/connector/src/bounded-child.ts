@@ -33,6 +33,11 @@ export interface BoundedChildOptions {
   /** Secret literals scrubbed from stdout/stderr/error text. */
   extraSecrets?: readonly string[];
   abortSignal?: AbortSignal;
+  /**
+   * N14: allow resolving Windows npm-style .cmd tool shims (like pnpm.cmd in gate-check).
+   * Off by default so hooks/probes never silently extract an unapproved .js file from a custom .cmd/.bat script.
+   */
+  allowWindowsCmdShim?: boolean;
 }
 
 export interface BoundedChildResult {
@@ -106,18 +111,25 @@ export async function killProcessTree(
   }
 }
 
-/** Resolves a bare executable, Windows .cmd shim, or JS script into a shell-free spawnable `[bin, ...prefixArgs]`. */
+/** Resolves a bare executable, optional Windows .cmd tool shim, or JS script into a shell-free spawnable `[bin, ...prefixArgs]`. */
 export function resolveBoundedCommand(
   command: string,
   env: Record<string, string | undefined>,
-  deps: Omit<LaunchDeps, "env"> = {},
+  deps: Omit<LaunchDeps, "env"> & { allowWindowsCmdShim?: boolean } = {},
 ): { ok: true; bin: string; prefixArgs: string[] } | { ok: false; error: string } {
   const nodePath = deps.nodePath ?? process.execPath;
   const platform = deps.platform ?? process.platform;
+  const allowShim = deps.allowWindowsCmdShim === true;
   if (/\.(?:mjs|cjs|js)$/i.test(command)) {
     return { ok: true, bin: nodePath, prefixArgs: [command] };
   }
   if (platform === "win32" && /\.(?:cmd|bat)$/i.test(command)) {
+    if (!allowShim) {
+      return {
+        ok: false,
+        error: `Refused Windows batch script '${command}': .cmd/.bat shim extraction is disabled; use .mjs/.js or a native executable.`,
+      };
+    }
     const entry = jsEntryFromShim(command, { ...deps, env });
     if (entry) return { ok: true, bin: nodePath, prefixArgs: [entry] };
     return {
@@ -130,6 +142,12 @@ export function resolveBoundedCommand(
     return {
       ok: false,
       error: `Refused non-native Windows shim '${command}' (${resolution.detail ?? "unresolved"}): no JavaScript entry found, and shell execution is disabled.`,
+    };
+  }
+  if (platform === "win32" && !allowShim && resolution.source === "windows-node-entry") {
+    return {
+      ok: false,
+      error: `Refused Windows batch shim '${command}': .cmd/.bat shim extraction is disabled; use .mjs/.js or a native executable.`,
     };
   }
   const [bin, ...prefixArgs] = resolution.argv;
@@ -170,7 +188,7 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
   }
   const env = childEnv(process.env, envExtra);
 
-  const resolved = resolveBoundedCommand(opts.command, env);
+  const resolved = resolveBoundedCommand(opts.command, env, { allowWindowsCmdShim: opts.allowWindowsCmdShim });
   if (!resolved.ok) {
     return {
       ok: false,

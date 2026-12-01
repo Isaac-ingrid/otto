@@ -91,6 +91,30 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
     rmSync(join(repo, "outside.txt"));
     mkdirSync(join(repo, "src"), { recursive: true });
     writeFileSync(join(repo, "src/feature.ts"), "export const ok = 1;\n", "utf8");
+    writeFileSync(
+      join(repo, "src/verify-secret.mjs"),
+      'console.log("MY_SECRET_VAL");\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(repo, "src/verify-env.mjs"),
+      'console.log(process.env.OTTO_TEST_GATE_SECRET ?? "SCRUBBED");\n',
+      "utf8",
+    );
+
+    // S8: default fail-closed when no local verifyAllowlist is configured
+    const defaultRefused = await runLocalGateCheck({
+      workDir: repo,
+      baseSha,
+      contract: {
+        inScope: ["src/**"],
+        verifyCommands: ["node src/verify-secret.mjs"],
+      },
+    });
+    expect(defaultRefused.passed).toBe(false);
+    expect(defaultRefused.failureCode).toBe("invalid_verify_command");
+    expect(defaultRefused.commands[0]?.exitCode).toBe(126);
+    expect(defaultRefused.commands[0]?.outputTail).toContain("otto repo-config");
 
     const shellMetaRejected = await runLocalGateCheck({
       workDir: repo,
@@ -99,6 +123,7 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
         inScope: ["src/**"],
         verifyCommands: ["echo ok && exit 0"],
       },
+      allowedVerifyCommands: ["echo"],
     });
     expect(shellMetaRejected.passed).toBe(false);
     expect(shellMetaRejected.commands[0]?.exitCode).toBe(126);
@@ -108,8 +133,9 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       baseSha,
       contract: {
         inScope: ["src/**"],
-        verifyCommands: ['node -e "console.log(\'MY_SECRET_VAL\')"'],
+        verifyCommands: ["node src/verify-secret.mjs"],
       },
+      allowedVerifyCommands: ["node src/verify-secret.mjs"],
       extraSecrets: ["MY_SECRET_VAL"],
     });
     expect(verifyPass.passed).toBe(true);
@@ -118,18 +144,29 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
     expect(verifyPass.commands[0]?.outputTail).toContain("[redacted]");
     expect(verifyPass.commands[0]?.outputTail).not.toContain("MY_SECRET_VAL");
 
-    // S8: explicit shell wrappers and control chars are rejected even inside quotes, and OTTO_* env is scrubbed.
+    // S8: explicit shell wrappers, interpreter inline-eval flags, package dlx/exec, git -c, and control chars are rejected
     for (const cmd of [
       "bash -c 'echo pwned'",
       "/bin/sh -c 'echo pwned'",
       "cmd.exe /c echo pwned",
       "powershell -Command echo",
-      "node -e '1'\necho 2",
+      "env bash -c 'echo pwned'",
+      "node -e 'process.exit(0)'",
+      "node -pe 'process.exit(0)'",
+      "node --require=./evil.js src/verify-secret.mjs",
+      "bun --preload=./evil.js test",
+      "python3 -c 'import os'",
+      "python3.12 -cimport",
+      "pnpm dlx evil-pkg",
+      "git -c core.sshCommand=evil status",
+      "git -ccore.sshCommand=evil status",
+      "node src/verify-secret.mjs\necho 2",
     ]) {
       const res = await runLocalGateCheck({
         workDir: repo,
         baseSha,
         contract: { inScope: ["src/**"], verifyCommands: [cmd] },
+        allowedVerifyCommands: ["node", "bun", "python3", "python3.12", "pnpm", "git", "env", "bash"],
       });
       expect(res.passed, `should reject ${cmd}`).toBe(false);
       expect(res.commands[0]?.exitCode).toBe(126);
@@ -142,8 +179,9 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
         baseSha,
         contract: {
           inScope: ["src/**"],
-          verifyCommands: ['node -e "console.log(process.env.OTTO_TEST_GATE_SECRET ?? \'SCRUBBED\')"'],
+          verifyCommands: ["node src/verify-env.mjs"],
         },
+        allowedVerifyCommands: ["node src/verify-env.mjs"],
       });
       expect(scrubbed.passed).toBe(true);
       expect(scrubbed.commands[0]?.outputTail).toContain("SCRUBBED");
@@ -158,20 +196,35 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       // Turn 1: writes out-of-scope file `notes.txt` alongside `src/app.ts`
       reportRun(
         { status: "done", summary: "First attempt with stray file", changes: ["src/app.ts", "notes.txt"] },
-        { shellBefore: "mkdir -p src && echo ok > src/app.ts && echo oops > notes.txt", tool: "edit" },
+        {
+          shellBefore: `"${process.execPath}" -e "const fs=require('node:fs');fs.mkdirSync('src',{recursive:true});fs.writeFileSync('src/app.ts','ok');fs.writeFileSync('notes.txt','oops')"`,
+          tool: "edit",
+        },
       ),
       // Turn 2 (self-repair): removes out-of-scope `notes.txt` and reports done cleanly
       reportRun(
         { status: "done", summary: "Cleaned up stray file", changes: ["src/app.ts"] },
-        { shellBefore: "rm -f notes.txt", tool: "edit" },
+        {
+          shellBefore: `"${process.execPath}" -e "require('node:fs').rmSync('notes.txt',{force:true})"`,
+          tool: "edit",
+        },
       ),
     ]);
+    writeFileSync(
+      join(repo, "check-app.mjs"),
+      'import { existsSync } from "node:fs"; if (!existsSync("src/app.ts")) process.exit(1);\n',
+      "utf8",
+    );
+    execFileSync("git", ["add", "check-app.mjs"], { cwd: repo });
+    execFileSync("git", ["commit", "-m", "add check-app.mjs"], { cwd: repo });
+
     store.addRepo({
       repoId: repo,
       name: "repo-gate",
       path: repo,
       capability: { kind: "git", gitRoot: repo, defaultBranch: "main", remote: null },
     });
+    store.setRepoVerifyAllowlist(repo, ["node check-app.mjs"]);
 
     const startArgs: StartWorkerArgs = {
       workerId: "w-gate-self-repair",
@@ -181,7 +234,7 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       prompt: "Implement src/app.ts only",
       contract: {
         inScope: ["src/**"],
-        verifyCommands: ['node -e "const fs=require(\'node:fs\'); if(!fs.existsSync(\'src/app.ts\')) process.exit(1);"'],
+        verifyCommands: ["node check-app.mjs"],
       },
     };
     workerIds.add(startArgs.workerId);

@@ -31,7 +31,60 @@ const BLOCKED_SHELL_BINS = new Set([
   "wsl",
   "eval",
   "exec",
+  "env",
+  "npx",
+  "bunx",
+  "deno",
+  "xargs",
+  "nohup",
+  "setsid",
+  "timeout",
+  "sudo",
+  "su",
+  "doas",
 ]);
+
+function dangerousVerifyArgReason(binBase: string, args: readonly string[]): string | null {
+  if (binBase === "node" || binBase === "nodejs" || binBase === "bun") {
+    for (const arg of args) {
+      if (
+        /^(?:--eval|--print|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)/.test(arg) ||
+        /^-[a-zA-Z]*[epr]/.test(arg)
+      ) {
+        return `Refused inline code/preload flag '${arg}' for '${binBase}' in verifyCommand.`;
+      }
+    }
+  }
+  if (/^python(?:\d+(?:\.\d+)*)?$/.test(binBase) || binBase === "py") {
+    for (const arg of args) {
+      if (/^(?:-c|--command)/.test(arg)) {
+        return `Refused inline eval flag '${arg}' for '${binBase}' in verifyCommand.`;
+      }
+    }
+  }
+  if (binBase === "ruby" || binBase === "perl" || binBase === "php") {
+    for (const arg of args) {
+      if (/^(?:-[erE]|--eval|--require)/.test(arg)) {
+        return `Refused inline eval flag '${arg}' for '${binBase}' in verifyCommand.`;
+      }
+    }
+  }
+  if (binBase === "git") {
+    for (const arg of args) {
+      if (/^(?:-c|--config-env|--upload-pack|--receive-pack)/.test(arg)) {
+        return `Refused git configuration override '${arg}' in verifyCommand.`;
+      }
+    }
+  }
+  if (binBase === "pnpm" || binBase === "npm" || binBase === "yarn" || binBase === "corepack") {
+    for (const arg of args) {
+      if (arg === "dlx" || arg === "exec" || arg === "create") {
+        return `Refused arbitrary package runner subcommand '${arg}' in verifyCommand.`;
+      }
+    }
+  }
+  return null;
+}
 
 const exec = promisify(execFile);
 
@@ -97,6 +150,10 @@ export function parseVerifyArgv(raw: string): { ok: true; argv: string[] } | { o
       ok: false,
       reason: `Refused shell wrapper '${out[0]}' in verifyCommand; invoke the test or lint executable directly.`,
     };
+  }
+  const argReason = dangerousVerifyArgReason(binBase, out.slice(1));
+  if (argReason) {
+    return { ok: false, reason: argReason };
   }
   return { ok: true, argv: out };
 }
@@ -177,18 +234,28 @@ export async function runVerifyCommand(opts: {
       outputTail: parsed.reason,
     };
   }
-  if (opts.allowedVerifyCommands !== undefined && opts.allowedVerifyCommands !== null) {
-    if (!matchesVerifyAllowlist(parsed.argv, opts.allowedVerifyCommands)) {
-      return {
-        command: raw,
-        exitCode: 126,
-        durationMs: 0,
-        passed: false,
-        invalidCommand: true,
-        outputTail:
-          'Refused verifyCommand not permitted by local repo allowlist; approve its prefix with `otto repo-config <path> --allow-verify "<prefix>"`.',
-      };
-    }
+  // S8: fail-closed by default — remote verifyCommands NEVER execute until locally allowlisted.
+  if (!opts.allowedVerifyCommands || opts.allowedVerifyCommands.length === 0) {
+    return {
+      command: raw,
+      exitCode: 126,
+      durationMs: 0,
+      passed: false,
+      invalidCommand: true,
+      outputTail:
+        'Refused verifyCommand: no local verify allowlist configured for this repo; approve its prefix with `otto repo-config <path> --allow-verify "<prefix>"`.',
+    };
+  }
+  if (!matchesVerifyAllowlist(parsed.argv, opts.allowedVerifyCommands)) {
+    return {
+      command: raw,
+      exitCode: 126,
+      durationMs: 0,
+      passed: false,
+      invalidCommand: true,
+      outputTail:
+        'Refused verifyCommand not permitted by local repo allowlist; approve its prefix with `otto repo-config <path> --allow-verify "<prefix>"`.',
+    };
   }
   const [bin, ...args] = parsed.argv as [string, ...string[]];
   const timeoutMs = opts.timeoutMs ?? 90_000;
@@ -199,6 +266,7 @@ export async function runVerifyCommand(opts: {
     timeoutMs,
     maxOutputBytes: 8 * 1024 * 1024,
     ensureNodeInPath: true,
+    allowWindowsCmdShim: true,
     extraSecrets: opts.extraSecrets,
   });
   if (res.ok) {

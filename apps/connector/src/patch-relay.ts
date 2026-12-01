@@ -6,7 +6,7 @@
 // `git apply --3way` without pushing temporary branches to GitHub.
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -17,6 +17,7 @@ import {
   type ExportWorkerPatchPayload,
   type InitialPatch,
 } from "@isaac2ingrid/protocol";
+import { childEnv } from "./pi-adapter.ts";
 import { redactText } from "./redact.ts";
 
 const exec = promisify(execFile);
@@ -26,9 +27,21 @@ export type ExportWorkerPatchResult =
   | { ok: true; export: ExportWorkerPatchPayload }
   | { ok: false; code: ExportWorkerPatchErrorCode; message?: string };
 
-async function runGit(cwd: string, args: string[], timeout = 15_000): Promise<{ ok: true; stdout: string } | { ok: false; stderr: string }> {
+async function runGit(
+  cwd: string,
+  args: string[],
+  timeout = 15_000,
+  emptyHooksDir?: string,
+): Promise<{ ok: true; stdout: string } | { ok: false; stderr: string }> {
+  const fullArgs = emptyHooksDir ? ["-c", `core.hooksPath=${emptyHooksDir}`, ...args] : args;
   try {
-    const { stdout } = await exec("git", args, { cwd, timeout, maxBuffer: GIT_MAX_BUFFER });
+    const { stdout } = await exec("git", fullArgs, {
+      cwd,
+      env: childEnv(process.env),
+      timeout,
+      maxBuffer: GIT_MAX_BUFFER,
+      windowsHide: true,
+    });
     return { ok: true, stdout };
   } catch (err) {
     const e = err as { stderr?: string; message?: string };
@@ -287,21 +300,23 @@ export async function applyInitialPatchInWorktree(opts: {
   if (patch.trim().length === 0) return;
 
   const tmpDir = join(opts.stateDir, "tmp-patches");
-  mkdirSync(tmpDir, { recursive: true });
+  const hooksDir = join(tmpDir, `hooks-${randomUUID()}`);
+  mkdirSync(tmpDir, { recursive: true, mode: 0o700 });
+  mkdirSync(hooksDir, { recursive: true, mode: 0o700 });
   const patchFile = join(tmpDir, `patch-${randomUUID()}.diff`);
   writeFileSync(patchFile, patch, { encoding: "utf8", mode: 0o600 });
   try {
-    const check = await runGit(opts.worktreePath, ["apply", "--3way", "--check", "--whitespace=nowarn", patchFile], 30_000);
+    const check = await runGit(opts.worktreePath, ["apply", "--3way", "--check", "--whitespace=nowarn", patchFile], 30_000, hooksDir);
     if (!check.ok) {
       throw new PatchApplyError(
         "patch_conflict",
         `git apply --3way --check failed: ${check.stderr.slice(0, 320)}`,
       );
     }
-    const apply = await runGit(opts.worktreePath, ["apply", "--3way", "--whitespace=nowarn", patchFile], 30_000);
+    const apply = await runGit(opts.worktreePath, ["apply", "--3way", "--whitespace=nowarn", patchFile], 30_000, hooksDir);
     if (!apply.ok) {
-      await runGit(opts.worktreePath, ["reset", "--hard", "HEAD"]);
-      await runGit(opts.worktreePath, ["clean", "-fd"]);
+      await runGit(opts.worktreePath, ["reset", "--hard", "HEAD"], 15_000, hooksDir);
+      await runGit(opts.worktreePath, ["clean", "-fd"], 15_000, hooksDir);
       const isConflict = /conflict|three-way|does not match index|patch does not apply/i.test(apply.stderr);
       throw new PatchApplyError(
         isConflict ? "patch_conflict" : "patch_apply_failed",
@@ -311,6 +326,11 @@ export async function applyInitialPatchInWorktree(opts: {
   } finally {
     try {
       unlinkSync(patchFile);
+    } catch {
+      // ignore cleanup error
+    }
+    try {
+      rmSync(hooksDir, { recursive: true, force: true });
     } catch {
       // ignore cleanup error
     }

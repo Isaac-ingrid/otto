@@ -293,7 +293,10 @@ export class ConnectorApp {
       },
       onProtocolError: (err) => {
         this.log?.("steward_error", err);
-        if (!this.stopped && this.store.isOpen) this.store.setLastConnectionError(`${err.code}: ${err.message}`);
+        const connErrCodes = new Set(["unauthorized", "hello_rejected", "forbidden", "rate_limited", "protocol_error"]);
+        if (!this.stopped && this.store.isOpen && connErrCodes.has(err.code)) {
+          this.store.setLastConnectionError(`${err.code}: ${err.message}`);
+        }
         options.onProtocolError?.(err);
       },
       onClose: (code, reason) => {

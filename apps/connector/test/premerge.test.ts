@@ -13,7 +13,22 @@ function initPremergeRepo(): { repoDir: string; stateDir: string; baseSha: strin
   execFileSync("git", ["config", "user.name", "Otto Test"], { cwd: repoDir });
   execFileSync("git", ["config", "user.email", "otto@example.com"], { cwd: repoDir });
   writeFileSync(join(repoDir, "shared.ts"), "export const a = 1;\nexport const b = 2;\n", "utf8");
-  execFileSync("git", ["add", "shared.ts"], { cwd: repoDir });
+  writeFileSync(
+    join(repoDir, "check-legs.mjs"),
+    'import { existsSync } from "node:fs"; if (!existsSync("leg1.ts") || !existsSync("leg2.ts")) process.exit(1);\n',
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, "check-fail.mjs"),
+    'console.error("Type mismatch between leg1 and leg2"); process.exit(2);\n',
+    "utf8",
+  );
+  writeFileSync(
+    join(repoDir, "check-hunks.mjs"),
+    'import { readFileSync } from "node:fs"; const s = readFileSync("shared.ts", "utf8"); if (!s.includes("101") || !s.includes("202")) process.exit(1);\n',
+    "utf8",
+  );
+  execFileSync("git", ["add", "shared.ts", "check-legs.mjs", "check-fail.mjs", "check-hunks.mjs"], { cwd: repoDir });
   execFileSync("git", ["commit", "-m", "initial"], { cwd: repoDir });
   const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repoDir, encoding: "utf8" }).trim();
   return { repoDir, stateDir, baseSha };
@@ -55,9 +70,8 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
         { legWorkerId: "w-leg-1", patch: exp1.export.patch },
         { legWorkerId: "w-leg-2", patch: exp2.export.patch },
       ],
-      verifyCommands: [
-        'node -e "const fs=require(\'node:fs\'); if(!fs.existsSync(\'leg1.ts\')||!fs.existsSync(\'leg2.ts\')) process.exit(1);"',
-      ],
+      verifyCommands: ["node check-legs.mjs"],
+      allowedVerifyCommands: ["node check-legs.mjs"],
       keepBranchName: "otto/integrated/grp_split_1",
     });
 
@@ -135,13 +149,14 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
       groupId: "grp_sem_fail",
       baseSha,
       legs: [{ legWorkerId: "w-leg-sem", patch: exp1.export.patch }],
-      verifyCommands: ['node -e "console.error(\'Type mismatch between leg1 and leg2\'); process.exit(2);"'],
+      verifyCommands: ["node check-fail.mjs"],
+      allowedVerifyCommands: ["node check-fail.mjs"],
     });
 
     expect(outcome.ok).toBe(true);
     if (!outcome.ok) return;
     expect(outcome.result.passed).toBe(false);
-    expect(outcome.result.failedCommand).toContain("process.exit(2)");
+    expect(outcome.result.failedCommand).toContain("check-fail.mjs");
     expect(outcome.result.commandOutputTail).toContain("Type mismatch between leg1 and leg2");
   });
 
@@ -177,9 +192,8 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
         { legWorkerId: "w-same-1", patch: exp1.export.patch },
         { legWorkerId: "w-same-2", patch: exp2.export.patch },
       ],
-      verifyCommands: [
-        'node -e "const s=require(\'node:fs\').readFileSync(\'shared.ts\',\'utf8\'); if(!s.includes(\'101\')||!s.includes(\'202\')) process.exit(1);"',
-      ],
+      verifyCommands: ["node check-hunks.mjs"],
+      allowedVerifyCommands: ["node check-hunks.mjs"],
     });
 
     expect(outcome.ok).toBe(true);
@@ -222,20 +236,22 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
     expect(developShaAfter).toBe(developShaBefore);
   });
 
-  it("passes --no-verify when committing keepBranchName so repo pre-commit hooks never execute", async () => {
+  it("isolates core.hooksPath so pre-commit, post-checkout, and post-commit repo hooks never execute, and refuses overwriting existing otto/* branches (S1)", async () => {
     const { repoDir, stateDir, baseSha } = initPremergeRepo();
     cleanups.push(repoDir, stateDir);
 
     const hooksDir = join(repoDir, ".git", "hooks");
     mkdirSync(hooksDir, { recursive: true });
     const marker = join(stateDir, "hook-ran.marker");
-    const hookPath = join(hooksDir, "pre-commit");
-    writeFileSync(
-      hookPath,
-      `#!/bin/sh\necho RAN > "${marker.replace(/\\/g, "/")}"\nexit 1\n`,
-      "utf8",
-    );
-    chmodSync(hookPath, 0o755);
+    for (const hookName of ["pre-commit", "post-checkout", "post-commit", "prepare-commit-msg"]) {
+      const hookPath = join(hooksDir, hookName);
+      writeFileSync(
+        hookPath,
+        `#!/bin/sh\necho ${hookName} >> "${marker.replace(/\\/g, "/")}"\nexit 1\n`,
+        "utf8",
+      );
+      chmodSync(hookPath, 0o755);
+    }
 
     writeFileSync(join(repoDir, "hooked.ts"), "export const ok = true;\n", "utf8");
     const exp = await exportWorkerPatch({ workerId: "w-hook", workDir: repoDir, base: baseSha });
@@ -256,5 +272,42 @@ describe("Stage 4 pre-merge integration verification (premerge.ts)", () => {
     expect(outcome.result.passed).toBe(true);
     expect(outcome.result.keptBranch).toBe("otto/integrated/no-verify-check");
     expect(existsSync(marker)).toBe(false);
+
+    // S1: attempting to overwrite an already-existing otto/* branch MUST fail closed!
+    const existingShaBefore = execFileSync("git", ["rev-parse", "otto/integrated/no-verify-check"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    const overwriteAttempt = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_overwrite_otto",
+      baseSha,
+      legs: [],
+      keepBranchName: "otto/integrated/no-verify-check",
+    });
+    expect(overwriteAttempt.ok).toBe(false);
+    if (!overwriteAttempt.ok) {
+      expect(overwriteAttempt.message).toContain("Refused to overwrite existing local branch");
+    }
+    const existingShaAfter = execFileSync("git", ["rev-parse", "otto/integrated/no-verify-check"], {
+      cwd: repoDir,
+      encoding: "utf8",
+    }).trim();
+    expect(existingShaAfter).toBe(existingShaBefore);
+
+    // S1: baseSha starting with '-' is rejected before reaching git rev-parse
+    const badBase = await runPremergeVerify({
+      repoPath: repoDir,
+      stateDir,
+      groupId: "grp_bad_base",
+      baseSha: "--all",
+      legs: [],
+    });
+    expect(badBase.ok).toBe(false);
+    if (!badBase.ok) {
+      expect(badBase.code).toBe("base_not_found");
+      expect(badBase.message).toMatch(/unsafe baseSha/i);
+    }
   });
 });

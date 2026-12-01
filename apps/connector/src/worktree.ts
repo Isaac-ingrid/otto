@@ -139,6 +139,9 @@ export class WorktreeManager {
   async create(spec: WorktreeSpec): Promise<WorktreeResult> {
     const slug = spec.slug ?? slugify(spec.threadId);
     const base = spec.base ?? (await defaultBranch(spec.repoPath));
+    if (base.startsWith("-") || /[\r\n\0]/.test(base)) {
+      throw new GitError(`refused unsafe git base ref '${base}'`);
+    }
 
     // Drop worktree registrations whose directories disappeared, so branch/dir picks
     // are not confused by debris from a cleaned-up worktree.

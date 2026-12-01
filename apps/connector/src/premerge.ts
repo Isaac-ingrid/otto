@@ -18,6 +18,7 @@ import {
 } from "@isaac2ingrid/protocol";
 import { runVerifyCommand } from "./gate-check.ts";
 import { exportWorkerPatch } from "./patch-relay.ts";
+import { childEnv } from "./pi-adapter.ts";
 
 const exec = promisify(execFile);
 
@@ -57,14 +58,68 @@ export async function runPremergeVerify(opts: {
     };
   }
 
+  if (!opts.baseSha || opts.baseSha.startsWith("-") || /[\s\r\n\0]/.test(opts.baseSha)) {
+    return {
+      ok: false,
+      code: "base_not_found",
+      message: "Refused unsafe baseSha reference for premerge verification.",
+    };
+  }
+
+  const safeGroup = opts.groupId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
+  const token = ulid();
+  const premergeRoot = join(opts.stateDir, "premerge-worktrees");
+  const patchTempDir = join(opts.stateDir, "premerge-patches");
+  const emptyHooksDir = join(premergeRoot, `${safeGroup}-${token}-hooks`);
+  mkdirSync(premergeRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(patchTempDir, { recursive: true, mode: 0o700 });
+  mkdirSync(emptyHooksDir, { recursive: true, mode: 0o700 });
+
+  // S1: run EVERY git command with `-c core.hooksPath=<emptyDir>` + scrubbed env so repository
+  // post-checkout / post-commit / prepare-commit-msg / pre-commit hooks can never execute.
+  const gitEnv = childEnv(process.env);
+  const runPremergeGit = (args: string[], cwd: string, timeout = 30_000, maxBuffer = 8 * 1024 * 1024) =>
+    exec("git", ["-c", `core.hooksPath=${emptyHooksDir}`, ...args], {
+      cwd,
+      env: gitEnv,
+      timeout,
+      maxBuffer,
+      windowsHide: true,
+    });
+
+  const cleanupHooksDir = () => {
+    try {
+      rmSync(emptyHooksDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  // S1: refuse to overwrite an already-existing local branch (even under `otto/*`).
+  if (keepBranchName) {
+    let branchAlreadyExists = false;
+    try {
+      await runPremergeGit(["show-ref", "--verify", "--quiet", `refs/heads/${keepBranchName}`], opts.repoPath, 10_000);
+      branchAlreadyExists = true;
+    } catch {
+      branchAlreadyExists = false;
+    }
+    if (branchAlreadyExists) {
+      cleanupHooksDir();
+      return {
+        ok: false,
+        code: "premerge_failed",
+        message: `Refused to overwrite existing local branch '${keepBranchName}'; choose a unique otto/* keepBranchName.`,
+      };
+    }
+  }
+
   let resolvedBase: string;
   try {
-    const { stdout } = await exec("git", ["rev-parse", "--verify", `${opts.baseSha}^{commit}`], {
-      cwd: opts.repoPath,
-      timeout: 15_000,
-    });
+    const { stdout } = await runPremergeGit(["rev-parse", "--verify", `${opts.baseSha}^{commit}`], opts.repoPath, 15_000);
     resolvedBase = stdout.trim();
   } catch (err) {
+    cleanupHooksDir();
     const msg = err instanceof Error ? err.message.slice(0, 240) : String(err).slice(0, 240);
     return {
       ok: false,
@@ -73,21 +128,11 @@ export async function runPremergeVerify(opts: {
     };
   }
 
-  const premergeRoot = join(opts.stateDir, "premerge-worktrees");
-  const patchTempDir = join(opts.stateDir, "premerge-patches");
-  mkdirSync(premergeRoot, { recursive: true });
-  mkdirSync(patchTempDir, { recursive: true });
-
-  const safeGroup = opts.groupId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48);
-  const token = ulid();
   const wtPath = join(premergeRoot, `${safeGroup}-${token}`);
   const tempPatchFiles: string[] = [];
 
   try {
-    await exec("git", ["worktree", "add", "--detach", wtPath, resolvedBase], {
-      cwd: opts.repoPath,
-      timeout: 30_000,
-    });
+    await runPremergeGit(["worktree", "add", "--detach", wtPath, resolvedBase], opts.repoPath, 30_000);
 
     // 1. Sequentially apply each leg's patch via `git apply --3way`
     for (let i = 0; i < opts.legs.length; i++) {
@@ -99,20 +144,13 @@ export async function runPremergeVerify(opts: {
       writeFileSync(patchFile, normalized, { encoding: "utf8", mode: 0o600 });
 
       try {
-        await exec("git", ["apply", "--3way", "--index", "--whitespace=nowarn", patchFile], {
-          cwd: wtPath,
-          timeout: 30_000,
-          maxBuffer: 8 * 1024 * 1024,
-        });
+        await runPremergeGit(["apply", "--3way", "--index", "--whitespace=nowarn", patchFile], wtPath, 30_000);
       } catch (applyErr) {
         const e = applyErr as { stdout?: string; stderr?: string; message?: string };
         const combined = [e.stdout, e.stderr, e.message].filter(Boolean).join("\n");
         const conflictSet = new Set<string>(extractConflictPathsFromOutput(combined));
         try {
-          const { stdout: unmerged } = await exec("git", ["diff", "--name-only", "--diff-filter=U", "-z"], {
-            cwd: wtPath,
-            timeout: 10_000,
-          });
+          const { stdout: unmerged } = await runPremergeGit(["diff", "--name-only", "--diff-filter=U", "-z"], wtPath, 10_000);
           for (const f of unmerged.split("\0")) {
             if (f.trim()) conflictSet.add(f.trim());
           }
@@ -177,12 +215,11 @@ export async function runPremergeVerify(opts: {
     let headSha = resolvedBase;
     let keptBranch: string | undefined;
     if (keepBranchName) {
-      await exec("git", ["checkout", "-B", keepBranchName], { cwd: wtPath, timeout: 15_000 });
-      await exec("git", ["add", "-A"], { cwd: wtPath, timeout: 15_000 });
-      const { stdout: statusOut } = await exec("git", ["status", "--porcelain"], { cwd: wtPath, timeout: 15_000 });
+      await runPremergeGit(["checkout", "-b", keepBranchName], wtPath, 15_000);
+      await runPremergeGit(["add", "-A"], wtPath, 15_000);
+      const { stdout: statusOut } = await runPremergeGit(["status", "--porcelain"], wtPath, 15_000);
       if (statusOut.trim().length > 0) {
-        await exec(
-          "git",
+        await runPremergeGit(
           [
             "-c",
             "user.name=Otto Premerge",
@@ -193,10 +230,11 @@ export async function runPremergeVerify(opts: {
             "-m",
             `chore(otto): premerge integration ${opts.groupId}`,
           ],
-          { cwd: wtPath, timeout: 20_000 },
+          wtPath,
+          20_000,
         );
       }
-      const { stdout: revOut } = await exec("git", ["rev-parse", "HEAD"], { cwd: wtPath, timeout: 10_000 });
+      const { stdout: revOut } = await runPremergeGit(["rev-parse", "HEAD"], wtPath, 10_000);
       headSha = revOut.trim();
       keptBranch = keepBranchName;
     }
@@ -231,17 +269,16 @@ export async function runPremergeVerify(opts: {
       }
     }
     try {
-      await exec("git", ["worktree", "remove", "--force", wtPath], {
-        cwd: opts.repoPath,
-        timeout: 20_000,
-      });
+      await runPremergeGit(["worktree", "remove", "--force", wtPath], opts.repoPath, 20_000);
     } catch {
       try {
         rmSync(wtPath, { recursive: true, force: true });
-        await exec("git", ["worktree", "prune"], { cwd: opts.repoPath, timeout: 10_000 });
+        await runPremergeGit(["worktree", "prune"], opts.repoPath, 10_000);
       } catch {
         // ignore
       }
+    } finally {
+      cleanupHooksDir();
     }
   }
 }

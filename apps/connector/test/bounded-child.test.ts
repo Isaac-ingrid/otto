@@ -64,10 +64,20 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
       writeFileSync(cmdShim, '@"%_prog%"  "%dp0%\\tool-cli.js" %*\r\n', "utf8");
       writeFileSync(rawBat, "@echo off\r\necho plain batch\r\n", "utf8");
 
+      // N14: by default (allowWindowsCmdShim: false), .cmd/.bat shim extraction is refused so
+      // hooks/probes can never silently execute an unapproved .js file referenced inside a batch script.
+      expect(
+        resolveBoundedCommand("mytool", { PATH: dir }, { platform: "win32", nodePath: "C:\\node\\node.exe" }).ok,
+      ).toBe(false);
+      expect(
+        resolveBoundedCommand(cmdShim, { PATH: dir }, { platform: "win32", nodePath: "C:\\node\\node.exe" }).ok,
+      ).toBe(false);
+
+      // When explicitly opted in (gate-check PATH tools like pnpm.cmd), JS shim resolution succeeds.
       const resolvedBare = resolveBoundedCommand(
         "mytool",
         { PATH: dir },
-        { platform: "win32", nodePath: "C:\\node\\node.exe" },
+        { platform: "win32", nodePath: "C:\\node\\node.exe", allowWindowsCmdShim: true },
       );
       expect(resolvedBare).toEqual({
         ok: true,
@@ -78,7 +88,7 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
       const resolvedExplicit = resolveBoundedCommand(
         cmdShim,
         { PATH: dir },
-        { platform: "win32", nodePath: "C:\\node\\node.exe" },
+        { platform: "win32", nodePath: "C:\\node\\node.exe", allowWindowsCmdShim: true },
       );
       expect(resolvedExplicit).toEqual({
         ok: true,
@@ -89,7 +99,7 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
       const refusedBat = resolveBoundedCommand(
         rawBat,
         { PATH: dir },
-        { platform: "win32", nodePath: "C:\\node\\node.exe" },
+        { platform: "win32", nodePath: "C:\\node\\node.exe", allowWindowsCmdShim: true },
       );
       expect(refusedBat.ok).toBe(false);
       if (!refusedBat.ok) {
@@ -214,19 +224,31 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
         store.close();
       }
 
-      // Direct runVerifyCommand allowlist enforcement
+      // Direct runVerifyCommand allowlist enforcement (using script file since inline node -e is blocked by S8)
+      const okScript = join(root, "verify-ok.mjs");
+      writeFileSync(okScript, 'console.log("ok");\n', "utf8");
       const allowed = await runVerifyCommand({
         cwd: root,
-        command: `${JSON.stringify(process.execPath)} -e "console.log('ok')"`,
-        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} -e`],
+        command: `${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`,
+        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`],
       });
       expect(allowed.passed).toBe(true);
       expect(allowed.exitCode).toBe(0);
 
+      // S8: missing/null allowlist fails closed by default
+      const deniedDefault = await runVerifyCommand({
+        cwd: root,
+        command: `${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`,
+        allowedVerifyCommands: null,
+      });
+      expect(deniedDefault.passed).toBe(false);
+      expect(deniedDefault.exitCode).toBe(126);
+      expect(deniedDefault.outputTail).toContain("otto repo-config");
+
       const refused = await runVerifyCommand({
         cwd: root,
         command: `${JSON.stringify(process.execPath)} --version`,
-        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} -e`],
+        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`],
       });
       expect(refused.passed).toBe(false);
       expect(refused.exitCode).toBe(126);
@@ -254,7 +276,7 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
           inScope: ["a.txt"],
           verifyCommands: [`${JSON.stringify(process.execPath)} --version`],
         },
-        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} -e`],
+        allowedVerifyCommands: [`${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`],
       });
       expect(gateBlocked.passed).toBe(false);
       expect(gateBlocked.failureCode).toBe("invalid_verify_command");
@@ -266,7 +288,7 @@ describe("bounded-child (F11 / Feature F6), probe data redaction (S9) & verify a
         groupId: "grp-deny",
         baseSha,
         legs: [],
-        verifyCommands: [`${JSON.stringify(process.execPath)} -e "process.exit(0)"`],
+        verifyCommands: [`${JSON.stringify(process.execPath)} ${JSON.stringify(okScript)}`],
         allowedVerifyCommands: [],
       });
       expect(premergeDenied.ok).toBe(true);
