@@ -21,6 +21,8 @@ export interface GateReviewRow {
   builderWorkerId: string;
   builderSeq: number;
   verifierWorkerId: string;
+  /** Report seq floor on `verifierWorkerId` when this review opened (N4: blocks stale prior-round verdicts). */
+  verifierBaseSeq: number;
   round: number;
   status: "running" | "completed" | "cancelled";
   verdict: NormalizedReviewVerdict | null;
@@ -56,6 +58,7 @@ function viewGateReview(r: Record<string, unknown>): GateReviewRow {
     builderWorkerId: String(r.builderWorkerId),
     builderSeq: Number(r.builderSeq),
     verifierWorkerId: String(r.verifierWorkerId),
+    verifierBaseSeq: Number(r.verifierBaseSeq ?? 0),
     round: Number(r.round),
     status,
     verdict: parseVerdictCol(r.verdictJson),
@@ -70,6 +73,14 @@ export function isWarmGateActive(gateStatus: WorkerGateStatus | string | null | 
     gateStatus === "pending_review" ||
     gateStatus === "repairing"
   );
+}
+
+/**
+ * N9: a parallel leg whose quality gate escalated to an owner decision card is still awaiting
+ * human resolution (`repair_once` / `accept_as_is` / `abort`) and must keep the parallel group open.
+ */
+export function isGateHoldingParallelBarrier(gateStatus: WorkerGateStatus | string | null | undefined): boolean {
+  return isWarmGateActive(gateStatus) || gateStatus === "escalated";
 }
 
 export function requiresBlindVerifier(worker: {
@@ -236,7 +247,9 @@ export function formatIncrementalBlindReReviewPrompt(args: {
   }
   const diffLines: string[] = ["## 本轮最新变更快照"];
   if (args.builderBranch) {
-    diffLines.push(`- 施工者分支: \`${args.builderBranch}\`（如需核查最新提交，请使用 \`git diff ${args.baseSha ?? "HEAD"} ${args.builderBranch}\` 或 \`git show ${args.builderBranch}\`）`);
+    diffLines.push(
+      `- 施工者分支: \`${args.builderBranch}\`（你的旧只读工作树 HEAD 可能停留在上一轮提交，必须通过 \`git diff ${args.baseSha ?? "HEAD"} ${args.builderBranch}\` 或 \`git show ${args.builderBranch}\` 核查本轮最新提交）`,
+    );
   } else if (args.baseSha) {
     diffLines.push(`- 基准提交 (baseSha): \`${args.baseSha}\``);
   }
@@ -343,18 +356,20 @@ export function createQualityGates(deps: { sql: SqlExecutor; now: () => number }
       builderWorkerId: string;
       builderSeq: number;
       verifierWorkerId: string;
+      verifierBaseSeq?: number;
       round: number;
     }): GateReviewRow {
       const reviewId = input.reviewId ?? `grv_${ulid()}`;
       const ts = now();
+      const verifierBaseSeq = input.verifierBaseSeq ?? 0;
       sql`
         INSERT INTO sh_gate_review (
-          reviewId, threadId, builderWorkerId, builderSeq, verifierWorkerId,
+          reviewId, threadId, builderWorkerId, builderSeq, verifierWorkerId, verifierBaseSeq,
           round, status, verdictJson, createdAt, completedAt
         )
         VALUES (
           ${reviewId}, ${input.threadId}, ${input.builderWorkerId}, ${input.builderSeq},
-          ${input.verifierWorkerId}, ${input.round}, 'running', NULL, ${ts}, NULL
+          ${input.verifierWorkerId}, ${verifierBaseSeq}, ${input.round}, 'running', NULL, ${ts}, NULL
         )
       `;
       return this.getReview(reviewId)!;

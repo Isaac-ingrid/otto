@@ -1973,4 +1973,65 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX IF NOT EXISTS idx_sh_gate_review_verifier ON sh_gate_review (verifierWorkerId, createdAt DESC)`;
     },
   },
+  {
+    id: "062_gate_review_base_seq",
+    up(sql) {
+      // N4: record the verifier's report seq floor when a gate review is opened so warm-reused
+      // verifiers can never be adjudicated using a prior round's report.
+      if (hasTable(sql, "sh_gate_review")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_gate_review ADD COLUMN verifierBaseSeq INTEGER NOT NULL DEFAULT 0`;
+        });
+      }
+    },
+  },
+  {
+    id: "063_device_outbox_cseq",
+    up(sql) {
+      // Persist per-device outbox cseq high-water mark so retention pruning old outbox rows
+      // can never reset cseq back to 1 (which Connector drops as duplicate/stale).
+      if (hasTable(sql, "device")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE device ADD COLUMN lastOutboxCseq INTEGER NOT NULL DEFAULT 0`;
+        });
+        if (hasTable(sql, "outbox")) {
+          sql`
+            UPDATE device
+            SET lastOutboxCseq = MAX(
+              COALESCE(lastOutboxCseq, 0),
+              COALESCE((SELECT MAX(cseq) FROM outbox WHERE outbox.deviceId = device.deviceId), 0)
+            )
+          `;
+        }
+      }
+    },
+  },
+  {
+    id: "064_event_gap",
+    up(sql) {
+      // Durably persist accepted connector events_gap ranges alongside worker_ack.upTo BEFORE
+      // sending events_ack so a transient failure on a buffered event inside [from..to] can
+      // never lose the remaining evicted gap on later retries or DO restarts.
+      sql`CREATE TABLE IF NOT EXISTS event_gap (
+        workerId TEXT NOT NULL,
+        fromSeq INTEGER NOT NULL,
+        toSeq INTEGER NOT NULL,
+        recordedAt INTEGER NOT NULL,
+        PRIMARY KEY (workerId, fromSeq, toSeq)
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_event_gap_worker ON event_gap (workerId, fromSeq, toSeq)`;
+    },
+  },
+  {
+    id: "065_parallel_group_premerge_started_at",
+    up(sql) {
+      // Track when a parallel group actually entered `premerging` so long-running legs (>15m)
+      // don't make a freshly started premerge look timed out while connectors are reconnecting.
+      if (hasTable(sql, "sh_parallel_group")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_parallel_group ADD COLUMN premergeStartedAt INTEGER`;
+        });
+      }
+    },
+  },
 ];

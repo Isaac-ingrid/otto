@@ -1367,11 +1367,29 @@ export function createLedger(deps: LedgerDeps) {
 
   const questions = {
     openForThread(threadId: string): QuestionRow | null {
+      // N10: tie-break by rowid DESC so same-millisecond questions return deterministic newest-first order.
       const row = sql<Record<string, unknown>>`
         SELECT * FROM sh_question WHERE threadId = ${threadId} AND status = 'open'
-        ORDER BY askedAt DESC LIMIT 1
+        ORDER BY askedAt DESC, rowid DESC LIMIT 1
       `[0];
       return row ? viewQuestion(row) : null;
+    },
+    /** N10: supersedes any open `q_start_*` card for a worker (e.g. when a gate verifier start failure is owned by the gate card). */
+    closeOpenStartForWorker(workerId: string, _reason = "superseded"): number {
+      const openRows = sql<{ qid: string; threadId: string | null }>`
+        SELECT qid, threadId FROM sh_question
+        WHERE workerId = ${workerId} AND status = 'open' AND qid LIKE 'q_start_%'
+      `;
+      if (openRows.length === 0) return 0;
+      sql`
+        UPDATE sh_question
+        SET status = 'answered', answeredAt = ${now()}
+        WHERE workerId = ${workerId} AND status = 'open' AND qid LIKE 'q_start_%'
+      `;
+      for (const r of openRows) {
+        if (r.threadId) recomputeThreadState(r.threadId);
+      }
+      return openRows.length;
     },
     get(qid: string): QuestionRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_question WHERE qid = ${qid}`[0];

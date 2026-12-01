@@ -21,7 +21,7 @@ import {
 } from "@isaac2ingrid/protocol";
 import type { ExportWorkerPatchReadResult, PremergeVerifyReadResult } from "./connector-protocol.ts";
 import type { Ledger } from "./ledger.ts";
-import { isWarmGateActive } from "./quality-gates.ts";
+import { isGateHoldingParallelBarrier } from "./quality-gates.ts";
 import { askUserCard } from "./report-template.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -105,6 +105,7 @@ export interface ParallelGroupRow {
   winnerWorkerId: string | null;
   integrationAttempts: number;
   createdAt: number;
+  premergeStartedAt: number | null;
   completedAt: number | null;
 }
 
@@ -159,6 +160,7 @@ function viewParallelGroup(r: Record<string, unknown>): ParallelGroupRow {
     winnerWorkerId: typeof r.winnerWorkerId === "string" && r.winnerWorkerId ? r.winnerWorkerId : null,
     integrationAttempts: typeof r.integrationAttempts === "number" ? r.integrationAttempts : 0,
     createdAt: Number(r.createdAt),
+    premergeStartedAt: typeof r.premergeStartedAt === "number" ? r.premergeStartedAt : null,
     completedAt: typeof r.completedAt === "number" ? r.completedAt : null,
   };
 }
@@ -291,7 +293,7 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
           groupId, threadId, repoRef, topology, status, architectWorkerId,
           legWorkerIdsJson, pendingLegsJson, verifyCommandsJson, keepBranchName,
           integrationDeviceId, integrationRepoId, baseSha, premergeResultJson,
-          winnerWorkerId, integrationAttempts, createdAt, completedAt
+          winnerWorkerId, integrationAttempts, createdAt, premergeStartedAt, completedAt
         )
         VALUES (
           ${groupId}, ${input.threadId}, ${input.repoRef}, ${input.topology}, ${input.status},
@@ -302,7 +304,7 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
           ${input.keepBranchName ?? null},
           ${input.integrationDeviceId ?? null},
           ${input.integrationRepoId ?? null},
-          NULL, NULL, NULL, 0, ${ts}, NULL
+          NULL, NULL, NULL, 0, ${ts}, ${input.status === "premerging" ? ts : null}, NULL
         )
       `;
       return this.get(groupId)!;
@@ -375,22 +377,26 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
     },
 
     claimPremerge(groupId: string): boolean {
+      const ts = now();
       sql`
         UPDATE sh_parallel_group
         SET status = 'premerging',
-            integrationAttempts = integrationAttempts + 1
+            integrationAttempts = integrationAttempts + 1,
+            premergeStartedAt = ${ts}
         WHERE groupId = ${groupId} AND status = 'running'
       `;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
 
-    reopenRunningAfterRepair(groupId: string, premergeResult: PremergeVerifyPayload): void {
+    reopenRunningAfterRepair(groupId: string, premergeResult: PremergeVerifyPayload): boolean {
+      // N8: CAS on status='premerging' so escape-hatch cancellation can never be reverted.
       sql`
         UPDATE sh_parallel_group
         SET status = 'running',
             premergeResultJson = ${JSON.stringify(premergeResult)}
-        WHERE groupId = ${groupId}
+        WHERE groupId = ${groupId} AND status = 'premerging'
       `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
 
     complete(
@@ -403,6 +409,7 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
       },
     ): ParallelGroupRow | null {
       const ts = now();
+      // N8: CAS on active statuses so an in-flight premerge finishing after cancellation cannot overwrite terminal state.
       sql`
         UPDATE sh_parallel_group
         SET status = ${patch.status},
@@ -410,8 +417,11 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
             premergeResultJson = COALESCE(${patch.premergeResult ? JSON.stringify(patch.premergeResult) : null}, premergeResultJson),
             winnerWorkerId = COALESCE(${patch.winnerWorkerId ?? null}, winnerWorkerId),
             completedAt = ${ts}
-        WHERE groupId = ${groupId}
+        WHERE groupId = ${groupId} AND status IN ('awaiting_architect', 'running', 'premerging')
       `;
+      if (sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes === 0) {
+        return null;
+      }
       return this.get(groupId);
     },
 
@@ -928,7 +938,8 @@ export async function settleParallelGroupWorker(
   if (group.status === "awaiting_architect" && group.architectWorkerId === workerId) {
     const archReport = ledger.workers.reportsForWorker(workerId).at(-1) ?? null;
     if (!archReport || archReport.status !== "done") {
-      const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "failed" })!;
+      const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "failed" });
+      if (!doneGroup) return;
       ledger.recomputeThreadState(group.threadId);
       ledger.wakes.queue(
         "event",
@@ -973,7 +984,7 @@ export async function settleParallelGroupWorker(
 
   if (group.status !== "running") return;
 
-  // 2. Check if ALL legs in `group.legWorkerIds` have settled AND finished any warm quality gate!
+  // 2. Check if ALL legs in `group.legWorkerIds` have settled AND finished any quality gate (including escalated gate cards)!
   const legWorkers = group.legWorkerIds.map((id) => ledger.workers.get(id));
   const allReady =
     legWorkers.length > 0 &&
@@ -981,7 +992,7 @@ export async function settleParallelGroupWorker(
       (w) =>
         w !== null &&
         (w.state === "idle" || w.state === "broken" || w.state === "lost") &&
-        !isWarmGateActive(w.gateStatus),
+        !isGateHoldingParallelBarrier(w.gateStatus),
     );
   if (!allReady) return;
 
@@ -1064,9 +1075,10 @@ export async function settleParallelGroupWorker(
   }
 
   // 4. `split` / `pipeline` write barrier -> run temporary integration worktree `premerge_verify`!
-  const anyLegFailed = legSummaries.some((l) => l.status !== "done" || l.worker.gateStatus === "escalated");
+  const anyLegFailed = legSummaries.some((l) => l.status !== "done");
   if (anyLegFailed) {
-    const failedGroup = ledger.parallelGroups.complete(group.groupId, { status: "failed" })!;
+    const failedGroup = ledger.parallelGroups.complete(group.groupId, { status: "failed" });
+    if (!failedGroup) return;
     ledger.recomputeThreadState(group.threadId);
     ledger.wakes.queue(
       "event",
@@ -1136,7 +1148,8 @@ async function runClaimedPremerge(
   const refreshedGroup = ledger.parallelGroups.get(group.groupId)!;
 
   if (!deps.exportWorkerPatch || !deps.premergeVerify) {
-    const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "completed" })!;
+    const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "completed" });
+    if (!doneGroup) return;
     ledger.recomputeThreadState(group.threadId);
     ledger.wakes.queue(
       "event",
@@ -1159,7 +1172,8 @@ async function runClaimedPremerge(
   for (const leg of legSummaries) {
     const exported = await deps.exportWorkerPatch(leg.worker.deviceId, { workerId: leg.workerId });
     if (!exported.ok) {
-      const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated" })!;
+      const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
+      if (!esc) return;
       ledger.recomputeThreadState(group.threadId);
       const msg = `预合并前导出分片 ${leg.workerId} 补丁失败（${exported.code}${exported.message ? `：${exported.message}` : ""}）`;
       ledger.timeline.add(group.threadId, "note", msg, { groupId: group.groupId, workerId: leg.workerId });
@@ -1174,19 +1188,25 @@ async function runClaimedPremerge(
       return;
     }
     if (!baseSha) baseSha = exported.export.baseSha;
-    const storedArt = ledger.artifacts.store({
-      threadId: group.threadId,
-      workerId: leg.workerId,
-      kind: "patch",
-      baseSha: exported.export.baseSha,
-      headSha: exported.export.headSha ?? null,
-      summary: `并行分片补丁 ${leg.workerId}（${exported.export.files.length} 个文件）`,
-      files: exported.export.files,
-      content: exported.export.patch,
-    });
+    let storedArtifactId = `patch:${group.groupId}:${leg.workerId}`;
+    try {
+      const storedArt = ledger.artifacts.store({
+        threadId: group.threadId,
+        workerId: leg.workerId,
+        kind: "patch",
+        baseSha: exported.export.baseSha,
+        headSha: exported.export.headSha ?? null,
+        summary: `并行分片补丁 ${leg.workerId}（${exported.export.files.length} 个文件）`,
+        files: exported.export.files,
+        content: exported.export.patch,
+      });
+      storedArtifactId = storedArt.artifactId;
+    } catch {
+      // N9: never let artifact store size cap abort a valid premerge leg export.
+    }
     patchLegs.push({
       legWorkerId: leg.workerId,
-      artifactId: storedArt.artifactId,
+      artifactId: storedArtifactId,
       patch: exported.export.patch,
     });
   }
@@ -1203,7 +1223,8 @@ async function runClaimedPremerge(
   });
 
   if (!premergeRes.ok) {
-    const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated", baseSha })!;
+    const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated", baseSha });
+    if (!esc) return;
     ledger.recomputeThreadState(group.threadId);
     const msg = `预合并试跑调用失败（${premergeRes.code}${premergeRes.message ? `：${premergeRes.message}` : ""}）`;
     ledger.timeline.add(group.threadId, "note", msg, { groupId: group.groupId });
@@ -1220,27 +1241,34 @@ async function runClaimedPremerge(
 
   const payload = premergeRes.result;
   if (payload.passed) {
+    let patchStoreNote = "";
     if (payload.combinedPatch) {
-      ledger.artifacts.store({
-        threadId: group.threadId,
-        workerId: null,
-        kind: "patch",
-        baseSha,
-        headSha: payload.headSha ?? null,
-        summary: `预合并通过总补丁（group=${group.groupId}）`,
-        files: payload.combinedFiles ?? [],
-        content: payload.combinedPatch,
-      });
+      try {
+        ledger.artifacts.store({
+          threadId: group.threadId,
+          workerId: null,
+          kind: "patch",
+          baseSha,
+          headSha: payload.headSha ?? null,
+          summary: `预合并通过总补丁（group=${group.groupId}）`,
+          files: payload.combinedFiles ?? [],
+          content: payload.combinedPatch,
+        });
+      } catch {
+        // N9: combinedPatch exceeded the 256KiB artifact cap — never throw and fail an already-passing premerge!
+        patchStoreNote = "（总补丁超过 256KiB 产物上限，已略过全文归档）";
+      }
     }
     const doneGroup = ledger.parallelGroups.complete(group.groupId, {
       status: "completed",
       baseSha,
       premergeResult: payload,
-    })!;
+    });
+    if (!doneGroup) return;
     ledger.recomputeThreadState(group.threadId);
     const headline = `并行组 ${group.groupId}（${legSummaries.length} 路分片）临时集成树预合并与验证通过${
       payload.keptBranch ? `，已生成集成分支 ${payload.keptBranch}` : ""
-    }。`;
+    }${patchStoreNote}。`;
     ledger.timeline.add(group.threadId, "note", headline, {
       groupId: group.groupId,
       keptBranch: payload.keptBranch ?? null,
@@ -1259,7 +1287,7 @@ async function runClaimedPremerge(
   const targetWorkerId = payload.conflictLegWorkerId ?? legSummaries.at(-1)!.workerId;
   const targetWorker = ledger.workers.get(targetWorkerId);
   if (refreshedGroup.integrationAttempts <= 1 && targetWorker && targetWorker.state !== "broken") {
-    ledger.parallelGroups.reopenRunningAfterRepair(group.groupId, payload);
+    if (!ledger.parallelGroups.reopenRunningAfterRepair(group.groupId, payload)) return;
     ledger.threads.setAutoHops(group.threadId, (ledger.threads.get(group.threadId)?.autoHops ?? 0) + 1);
     const envelope = formatIntegrationRepairEnvelope({
       groupId: group.groupId,
@@ -1297,7 +1325,8 @@ async function runClaimedPremerge(
     status: "escalated",
     baseSha,
     premergeResult: payload,
-  })!;
+  });
+  if (!escGroup) return;
   ledger.recomputeThreadState(group.threadId);
   const escHeadline = `并行预合并未通过且自动协调未果：${payload.summary}`;
   ledger.timeline.add(group.threadId, "question", escHeadline, { groupId: group.groupId });
@@ -1355,7 +1384,8 @@ export async function handleRacePickAction(
         );
         cleanedLosers.push(loser.workerId);
       } catch {
-        // Non-fatal: losing worktree can still be cleaned manually via worktree audit.
+        // Roll back `cleaning` so the worktree is not stranded in an un-retryable state.
+        deps.ledger.workers.setWorktreeStatus(loser.workerId, "active");
       }
     }
   }

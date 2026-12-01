@@ -339,7 +339,9 @@ export function createCommitteesAndAdvisor(deps: {
     const repoRef = repoRow?.name ?? worker.repoId ?? "";
 
     const existingConsultCount = sql<{ n: number }>`
-      SELECT COUNT(*) AS n FROM sh_proposal WHERE workerId = ${args.workerId} AND kind = 'advisor_consult'
+      SELECT COUNT(*) AS n
+      FROM sh_proposal
+      WHERE workerId = ${args.workerId} AND kind = 'advisor_consult' AND status != 'rejected'
     `[0]!.n;
 
     const recordRejected = (rejectCode: ProposalRejectCode, noteText: string): void => {

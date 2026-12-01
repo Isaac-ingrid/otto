@@ -182,6 +182,11 @@ describe("Orchestration Watchdog, Fail-Closed Blind Review & Escape Hatch (F3/F4
       expect(instance.ledger.workers.get(builderId)?.gateStatus).toBe("escalated");
       expect(instance.ledger.qualityGates.listRunning()).toHaveLength(0);
       expect(instance.ledger.questions.openForThread(threadId)?.qid).toBe(`gate:${builderId}`);
+      // N10: verifier's q_start_* card was superseded so only the single gate card stays open.
+      const openQids = instance.sql<{ qid: string }>`
+        SELECT qid FROM sh_question WHERE threadId = ${threadId} AND status = 'open'
+      `.map((r) => r.qid);
+      expect(openQids).toEqual([`gate:${builderId}`]);
 
       // Also verify reaped (`lost`) verifier gets adjudicated by sweepOrchestration
       const lostVerifier = "w_lost_verifier_test";
@@ -754,5 +759,341 @@ describe("Orchestration Watchdog, Fail-Closed Blind Review & Escape Hatch (F3/F4
       });
       expect(archived.archived).toBe(true);
     });
+  });
+
+  it("N4 + N5: watchdog never adjudicates warm-reused verifier with round-1 verdict, and dirty round-2 edits cold-start with initialPatch", async () => {
+    const mac = await pairFakeConnector("mac-n45", {
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-n45", name: "otto" }],
+    });
+    mac.patchRelay = true;
+    const pDirty = makePatch("src/fix.ts", "export const fixed = true;");
+    mac.exportPatchResponder = (req) => ({
+      ok: true,
+      export: {
+        workerId: String(req.workerId),
+        baseSha: "1111111111111111111111111111111111111111",
+        headSha: "2222222222222222222222222222222222222222",
+        files: [{ path: "src/fix.ts", status: "M", insertions: 1, deletions: 0 }],
+        patch: pDirty.patch,
+        byteLength: pDirty.patch.length,
+        sha256: pDirty.sha256,
+        truncated: false,
+      },
+    });
+    await mac.connect();
+
+    let builderCleanId = "";
+    let builderDirtyId = "";
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      instance.ledger.profiles.upsert({
+        profileId: "verifier",
+        label: "Codex Verifier",
+        roleKind: "verifier",
+        notes: "blind review",
+        deviceHint: "mac-n45",
+        agent: "codex",
+        defaultMode: "readonly",
+        fallbackProfiles: [],
+        enabled: true,
+      });
+      const rClean = await instance.dispatcher.startWorker({
+        prompt: "N4 干净分支复审",
+        repoRef: "otto",
+        newTitle: "N4 复用防误裁",
+        machineHint: "mac-n45",
+        agent: "pi",
+        mode: "write",
+        recipe: "gated-standard",
+        contract: { inScope: ["src/**"], maxRepairRounds: 2 },
+        provenance: "user:msg_n4",
+        cmdId: "tool:n4",
+      });
+      if (rClean.kind === "dispatched") builderCleanId = rClean.workerId;
+
+      const rDirty = await instance.dispatcher.startWorker({
+        prompt: "N5 脏工作树复审",
+        repoRef: "otto",
+        newTitle: "N5 脏改动禁复用",
+        machineHint: "mac-n45",
+        agent: "pi",
+        mode: "write",
+        recipe: "gated-standard",
+        contract: { inScope: ["src/**"], maxRepairRounds: 2 },
+        provenance: "user:msg_n5",
+        cmdId: "tool:n5",
+      });
+      if (rDirty.kind === "dispatched") builderDirtyId = rDirty.workerId;
+    });
+    await mac.waitForCmds(2);
+
+    // --- Part A (N4): clean branch reuses warm verifier; immediate watchdog sweep MUST NOT adjudicate with round 1!
+    await mac.emit("started", builderCleanId, { sessionId: "s-bc", cwd: "/tmp/bc", branch: "otto/n4-clean" });
+    await mac.emit("report", builderCleanId, {
+      status: "done",
+      summary: "round 1",
+      changes: ["src/a.ts"],
+      git: { branch: "otto/n4-clean", base: "main", ahead: 1, dirty: 0, filesChanged: 1, insertions: 5, deletions: 0, pushed: false },
+    });
+    await mac.emit("settled", builderCleanId, { outcome: "reported" });
+
+    await mac.waitForCmds(3);
+    const vCleanId = String((mac.cmds[2]!.args as Record<string, unknown>).workerId);
+    await mac.emit("started", vCleanId, { sessionId: "s-vc", cwd: "/tmp/vc" });
+    await mac.emit("report", vCleanId, {
+      status: "done",
+      summary: "round 1 needs revision",
+      answer: JSON.stringify({
+        verdict: "needs_revision",
+        summary: "round 1 finding",
+        findings: [{ id: "F1", severity: "high", file: "src/a.ts", problem: "bug", requiredFix: "fix it" }],
+      }),
+    });
+    await mac.emit("settled", vCleanId, { outcome: "reported" });
+
+    // Builder gets repair send (#4), completes round 2 cleanly -> warm reuse send (#5) to vCleanId while vCleanId is still idle
+    await mac.waitForCmds(4);
+    await mac.emit("started", builderCleanId, { sessionId: "s-bc", cwd: "/tmp/bc", branch: "otto/n4-clean" });
+    await mac.emit("report", builderCleanId, {
+      status: "done",
+      summary: "round 2 fixed",
+      changes: ["src/a.ts"],
+      git: { branch: "otto/n4-clean", base: "main", ahead: 2, dirty: 0, filesChanged: 1, insertions: 7, deletions: 1, pushed: false },
+    });
+    await mac.emit("settled", builderCleanId, { outcome: "reported" });
+    await mac.waitForCmds(5);
+    expect(mac.cmds[4]!.kind).toBe("send");
+    expect((mac.cmds[4]!.args as Record<string, unknown>).workerId).toBe(vCleanId);
+
+    // Run watchdog sweep IMMEDIATELY while warm vCleanId is STILL `idle` awaiting round-2 execution!
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      expect(instance.ledger.workers.get(vCleanId)?.state).toBe("idle");
+      await instance.sweepOrchestration(Date.now());
+      // Review MUST remain `running` and builder MUST remain `pending_review` (never adjudicated with Round 1!)
+      const running = instance.ledger.qualityGates.listRunning().filter((r) => r.builderWorkerId === builderCleanId);
+      expect(running).toHaveLength(1);
+      expect(running[0]!.verifierBaseSeq).toBeGreaterThan(0);
+      expect(instance.ledger.workers.get(builderCleanId)?.gateStatus).toBe("pending_review");
+    });
+
+    // Now vCleanId emits round-2 pass -> builder passes!
+    await mac.emit("started", vCleanId, { sessionId: "s-vc", cwd: "/tmp/vc" });
+    await mac.emit("report", vCleanId, {
+      status: "done",
+      summary: "round 2 passed",
+      answer: JSON.stringify({ verdict: "pass", summary: "all fixed", findings: [] }),
+    });
+    await mac.emit("settled", vCleanId, { outcome: "reported" });
+    await pollUntil(async () =>
+      runInDurableObject(ownerStub(), (raw: Steward) => {
+        const instance = raw as unknown as InternalSteward;
+        return instance.ledger.workers.get(builderCleanId)?.gateStatus === "passed";
+      }),
+    );
+
+    // --- Part B (N5): dirty round-2 edits MUST NOT reuse warm verifier; MUST cold-start with initialPatch!
+    await mac.emit("started", builderDirtyId, { sessionId: "s-bd", cwd: "/tmp/bd", branch: "otto/n5-dirty" });
+    await mac.emit("report", builderDirtyId, {
+      status: "done",
+      summary: "r1 clean",
+      changes: ["src/fix.ts"],
+      git: { branch: "otto/n5-dirty", base: "main", ahead: 1, dirty: 0, filesChanged: 1, insertions: 2, deletions: 0, pushed: false },
+    });
+    await mac.emit("settled", builderDirtyId, { outcome: "reported" });
+    await mac.waitForCmds(6);
+    const vDirtyR1Id = String((mac.cmds[5]!.args as Record<string, unknown>).workerId);
+    await mac.emit("started", vDirtyR1Id, { sessionId: "s-vd1", cwd: "/tmp/vd1" });
+    await mac.emit("report", vDirtyR1Id, {
+      status: "done",
+      summary: "r1 needs fix",
+      answer: JSON.stringify({
+        verdict: "needs_revision",
+        summary: "fix dirty bug",
+        findings: [{ id: "F1", severity: "high", file: "src/fix.ts", problem: "missing check", requiredFix: "add check" }],
+      }),
+    });
+    await mac.emit("settled", vDirtyR1Id, { outcome: "reported" });
+
+    await mac.waitForCmds(7); // repair send to builderDirtyId
+    await mac.emit("started", builderDirtyId, { sessionId: "s-bd", cwd: "/tmp/bd", branch: "otto/n5-dirty" });
+    await mac.emit("report", builderDirtyId, {
+      status: "done",
+      summary: "r2 dirty uncommitted edits",
+      changes: ["src/fix.ts"],
+      git: { branch: "otto/n5-dirty", base: "main", ahead: 1, dirty: 1, filesChanged: 1, insertions: 4, deletions: 0, pushed: false },
+    });
+    await mac.emit("settled", builderDirtyId, { outcome: "reported" });
+
+    // Round 2 MUST spawn a fresh `start_worker` with `initialPatch` (NOT `send` to vDirtyR1Id!)
+    await mac.waitForCmds(8);
+    const r2Cmd = mac.cmds[7]!;
+    expect(r2Cmd.kind).toBe("start_worker");
+    const r2Args = r2Cmd.args as Record<string, unknown>;
+    expect(r2Args.workerId).not.toBe(vDirtyR1Id);
+    expect(r2Args.initialPatch).toBeTruthy();
+    mac.close();
+  });
+
+  it("N7 + N8 + N9: waits for offline machines before escalating, prevents cancelled group overwrite, keeps parallel group open on gate escalation, and survives >256KiB combinedPatch", async () => {
+    const mac = await pairFakeConnector("mac-n789", {
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-n789", name: "otto" }],
+    });
+    mac.patchRelay = true;
+    mac.premergeVerify = true;
+    const pLeg = makePatch("src/leg.ts", "export const leg = 1;");
+    mac.exportPatchResponder = (req) => ({
+      ok: true,
+      export: {
+        workerId: String(req.workerId),
+        baseSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        files: [{ path: "src/leg.ts", status: "A", insertions: 1, deletions: 0 }],
+        patch: pLeg.patch,
+        byteLength: pLeg.patch.length,
+        sha256: pLeg.sha256,
+        truncated: false,
+      },
+    });
+    // Return a combinedPatch within the Zod char limit (<=262,144 chars) whose UTF-8 byte length exceeds 256KiB
+    // (100,000 CJK chars = 300,000 UTF-8 bytes) so `artifacts.store()` throws — verifying N9 never fails a passing premerge!
+    const hugeCombinedPatch = `diff --git a/src/leg.ts b/src/leg.ts\n+${"汉".repeat(100_000)}\n`;
+    mac.premergeVerifyResponder = () => ({
+      ok: true,
+      result: {
+        passed: true,
+        headSha: "cccccccccccccccccccccccccccccccccccccccc",
+        keptBranch: "otto/n9-integrated",
+        combinedPatch: hugeCombinedPatch,
+        combinedFiles: [{ path: "src/leg.ts", status: "A" }],
+        summary: "Passing premerge with >256KiB combinedPatch",
+      },
+    });
+
+    // N7: seed a pending_review builder and a premerging group BEFORE mac connects (simulating DO boot)
+    let offlineBuilderId = "";
+    let offlinePremergeGroupId = "";
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      // Register machine as offline
+      instance.ledger.machines.setOnline(mac.deviceId, true, "mac-n789");
+      instance.ledger.machines.setOnline(mac.deviceId, false);
+      const tOff = instance.ledger.threads.create({ title: "N7 启动宽限测试", goal: "boot grace", repoIds: ["repo-n789"] });
+      offlineBuilderId = "w_n7_builder";
+      instance.ledger.workers.register({
+        workerId: offlineBuilderId,
+        threadId: tOff.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-n789",
+        agent: "pi",
+        mode: "write",
+        cmdId: "cmd:n7b",
+        recipe: "gated-standard",
+        gateStatus: "pending_review",
+      });
+      seedWorkerEvent(instance, { workerId: offlineBuilderId, seq: 1, ts: Date.now(), type: "report", status: "done", summary: "done" });
+      seedWorkerEvent(instance, { workerId: offlineBuilderId, seq: 2, ts: Date.now(), type: "settled", outcome: "reported" });
+
+      const gOff = instance.ledger.parallelGroups.create({
+        threadId: tOff.threadId,
+        repoRef: "otto",
+        topology: "split",
+        status: "running",
+        legWorkerIds: [offlineBuilderId],
+        integrationDeviceId: mac.deviceId,
+        integrationRepoId: "repo-n789",
+      });
+      offlinePremergeGroupId = gOff.groupId;
+      expect(instance.ledger.parallelGroups.claimPremerge(offlinePremergeGroupId)).toBe(true);
+
+      // Immediate sweep while machine is offline MUST skip escalating (N7)!
+      await instance.sweepOrchestration(Date.now());
+      expect(instance.ledger.workers.get(offlineBuilderId)?.gateStatus).toBe("pending_review");
+      expect(instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.status).toBe("premerging");
+
+      // N8: cancelling a premerging group prevents stale `complete` or `reopenRunningAfterRepair` from reverting it
+      instance.ledger.parallelGroups.cancelActiveForThread(tOff.threadId);
+      expect(instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.status).toBe("failed");
+      expect(instance.ledger.parallelGroups.complete(offlinePremergeGroupId, { status: "completed" })).toBeNull();
+      expect(
+        instance.ledger.parallelGroups.reopenRunningAfterRepair(offlinePremergeGroupId, { passed: false, summary: "stale" }),
+      ).toBe(false);
+      expect(instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.status).toBe("failed");
+    });
+
+    // Now connect mac and verify N9: parallel leg gate escalation keeps group open; accept_as_is completes premerge even with >256KiB combinedPatch!
+    await mac.connect();
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const tPar = instance.ledger.threads.create({ title: "N9 并行门禁接受测试", goal: "n9 gate accept", repoIds: ["repo-n789"] });
+      const legId = "w_n9_leg";
+      instance.ledger.workers.register({
+        workerId: legId,
+        threadId: tPar.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-n789",
+        agent: "pi",
+        mode: "write",
+        cmdId: "cmd:n9_leg",
+        recipe: "gated-standard",
+        gateStatus: "pending_review",
+      });
+      seedWorkerEvent(instance, { workerId: legId, seq: 1, ts: Date.now(), type: "started", sessionId: "s-n9", cwd: "/tmp/n9", branch: "otto/n9-leg" });
+      seedWorkerEvent(instance, { workerId: legId, seq: 2, ts: Date.now(), type: "report", status: "done", summary: "leg done" });
+      seedWorkerEvent(instance, { workerId: legId, seq: 3, ts: Date.now(), type: "settled", outcome: "reported" });
+
+      const grp = instance.ledger.parallelGroups.create({
+        threadId: tPar.threadId,
+        repoRef: "otto",
+        topology: "split",
+        status: "running",
+        legWorkerIds: [legId],
+        integrationDeviceId: mac.deviceId,
+        integrationRepoId: "repo-n789",
+      });
+      instance.sql`UPDATE sh_worker SET groupId = ${grp.groupId}, legRole = 'core', workerRelation = 'parallel_leg' WHERE workerId = ${legId}`;
+
+      // Escalate leg's quality gate -> group MUST remain `running` (awaiting owner decision on gate card)
+      await instance.dispatcher.escalateStuckGate(legId, "盲审升级测试");
+      expect(instance.ledger.workers.get(legId)?.gateStatus).toBe("escalated");
+      expect(instance.ledger.parallelGroups.get(grp.groupId)?.status).toBe("running");
+
+      // Sweep while gate card is open MUST still keep the group `running`
+      await instance.sweepOrchestration(Date.now());
+      expect(instance.ledger.parallelGroups.get(grp.groupId)?.status).toBe("running");
+
+      // Settle outbound delivery so the gate card receives its providerMsgId
+      await raw.deliverOutbound();
+      const gateCardRow = instance.sql<{ id: string; providerMsgId: string | null }>`
+        SELECT id, providerMsgId FROM sh_outbound WHERE id LIKE ${`gate:${legId}:%`} LIMIT 1
+      `[0];
+      expect(gateCardRow?.providerMsgId).toBeTruthy();
+
+      // Owner taps `accept_as_is` on the gate card -> releases leg and runs premerge_verify to `completed` despite >256KiB combinedPatch!
+      await instance.dispatcher.handleCardAction({
+        operatorId: "owner",
+        action: `gate:${legId}:accept_as_is`,
+        cardMsgId: gateCardRow!.providerMsgId!,
+      });
+      offlinePremergeGroupId = grp.groupId;
+    });
+
+    await pollUntil(async () =>
+      runInDurableObject(ownerStub(), (raw: Steward) => {
+        const instance = raw as unknown as InternalSteward;
+        return instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.status === "completed";
+      }),
+    );
+
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      expect(instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.status).toBe("completed");
+      expect(instance.ledger.parallelGroups.get(offlinePremergeGroupId)?.premergeResult?.keptBranch).toBe("otto/n9-integrated");
+    });
+    mac.close();
   });
 });

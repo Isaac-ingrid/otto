@@ -1631,23 +1631,59 @@ export class Dispatcher {
     return sameAgentFallback;
   }
 
+  /** N7: whether this pending_review builder currently has its required machines online to run its gate. */
+  canDispatchQualityGate(builder: WorkerRow): boolean {
+    if (builder.mode !== "write") return false;
+    const reports = this.ledger.workers.reportsForWorker(builder.workerId);
+    const report = reports.filter((r) => r.status === "done").at(-1);
+    if (!report) return false;
+    if (report.gateReceipt && !report.gateReceipt.passed) {
+      return this.ledger.machines.get(builder.deviceId)?.online === true;
+    }
+    if (!requiresBlindVerifier(builder)) return true;
+    const target = this.resolveBlindVerifierTarget(builder);
+    if (!target) return false;
+    const crossMachine = target.deviceId !== builder.deviceId;
+    const hasDirtyEdits = (report.git?.dirty ?? 0) > 0;
+    const needsPatch = crossMachine || hasDirtyEdits || !builder.branch;
+    if (needsPatch && this.ledger.machines.get(builder.deviceId)?.online !== true) return false;
+    return true;
+  }
+
   private async escalateQualityGate(
     builder: WorkerRow,
     reasonSummary: string,
     round: number,
+    supersededVerifierWorkerId?: string | null,
   ): Promise<void> {
-    const thread = this.ledger.threads.get(builder.threadId);
+    const fresh = this.ledger.workers.get(builder.workerId);
+    if (!fresh) return;
+    const thread = this.ledger.threads.get(fresh.threadId);
     if (!thread) return;
-    const qid = `gate:${builder.workerId}`;
+    const qid = `gate:${fresh.workerId}`;
+    // N8: re-check current state so concurrent/replayed escalations never emit duplicate gate cards.
+    if (fresh.gateStatus === "escalated" && this.ledger.questions.get(qid)?.status === "open") {
+      return;
+    }
+    // N10: supersede any open `q_start_*` cards from verifier children so the owner receives only
+    // the single actionable gate card for this fault.
+    if (supersededVerifierWorkerId) {
+      this.ledger.questions.closeOpenStartForWorker(supersededVerifierWorkerId, "superseded_by_gate");
+    }
+    for (const child of this.ledger.workers.listByThread(thread.threadId)) {
+      if (child.parentWorker === fresh.workerId && child.workerRelation === "sibling") {
+        this.ledger.questions.closeOpenStartForWorker(child.workerId, "superseded_by_gate");
+      }
+    }
     this.ledger.questions.close(qid, "superseded");
     this.ledger.questions.insert({
       qid,
       threadId: thread.threadId,
-      workerId: builder.workerId,
+      workerId: fresh.workerId,
       text: `质量门禁待决策：${reasonSummary}`,
       kind: "steward",
     });
-    this.ledger.workers.setGateState(builder.workerId, {
+    this.ledger.workers.setGateState(fresh.workerId, {
       gateStatus: "escalated",
       repairRound: round,
     });
@@ -1655,19 +1691,20 @@ export class Dispatcher {
       thread.threadId,
       "question",
       `质量门禁升级人工裁决（已完成 ${round} 轮自动返修）：${reasonSummary}`,
-      { workerId: builder.workerId, qid, round },
+      { workerId: fresh.workerId, qid, round },
     );
     await this.#deps.sendCard(
       buildGateEscalationCard({
         threadTitle: thread.title,
-        builderWorkerId: builder.workerId,
+        builderWorkerId: fresh.workerId,
         reasonSummary,
         round,
       }),
       thread.threadId,
       `${qid}:${round}:${ulid().slice(-6)}`,
     );
-    this.#deps.onGatedBuilderPassed?.(builder.workerId);
+    // N9: do NOT prematurely mark a parallel group failed/escalated here; keep the group open while
+    // awaiting the owner's choice on the gate card (`accept_as_is` / `repair_once` / `abort`).
   }
 
   readonly #inFlightGates = new Set<string>();
@@ -1678,7 +1715,14 @@ export class Dispatcher {
 
   async escalateStuckGate(builderWorkerId: string, reasonSummary: string): Promise<void> {
     const builder = this.ledger.workers.get(builderWorkerId);
-    if (!builder) return;
+    if (
+      !builder ||
+      builder.gateStatus === "escalated" ||
+      builder.gateStatus === "passed" ||
+      builder.gateStatus === "none"
+    ) {
+      return;
+    }
     await this.escalateQualityGate(builder, reasonSummary, builder.repairRound ?? 0);
   }
 
@@ -1811,9 +1855,11 @@ export class Dispatcher {
     const previousFindings = previousReview?.verdict?.findings ?? [];
     const nextReviewRound = curRound + 1;
 
-    // Feature F8: on round >= 2 (same machine), try reusing the warm verifier session to check off
-    // prior findings incrementally instead of cold-starting a new session; fall back cleanly on refusal.
-    if (!crossMachine && previousReview && previousFindings.length > 0) {
+    // Feature F8 + N4 + N5: on round >= 2 (same machine, clean committed branch with !needsPatch),
+    // try reusing the warm verifier session to check off prior findings incrementally;
+    // when builder has dirty edits or requires initialPatch (needsPatch === true), NEVER reuse
+    // the stale Round-1 worktree — cold-start a fresh verifier with initialPatch instead.
+    if (!needsPatch && !crossMachine && previousReview && previousFindings.length > 0) {
       const prevVerifier = this.ledger.workers.get(previousReview.verifierWorkerId);
       if (
         prevVerifier &&
@@ -1824,11 +1870,17 @@ export class Dispatcher {
         prevVerifier.agent === target.agent &&
         prevVerifier.worktreeStatus !== "cleaned"
       ) {
+        // N4: snapshot the verifier's current max report seq so round 2 can NEVER adjudicate
+        // using a prior round's report.
+        const verifierBaseSeq = this.ledger.workers
+          .reportsForWorker(prevVerifier.workerId)
+          .reduce((max, r) => Math.max(max, r.seq), 0);
         const reuseReviewRow = this.ledger.qualityGates.createReview({
           threadId: builder.threadId,
           builderWorkerId,
           builderSeq,
           verifierWorkerId: prevVerifier.workerId,
+          verifierBaseSeq,
           round: nextReviewRound,
         });
         const incrementalPrompt = formatIncrementalBlindReReviewPrompt({
@@ -1936,7 +1988,12 @@ export class Dispatcher {
     if (!review || review.status !== "running") return;
     const builder = this.ledger.workers.get(review.builderWorkerId);
     const verifier = this.ledger.workers.get(verifierWorkerId);
-    const vReport = this.ledger.workers.reportsForWorker(verifierWorkerId).at(-1) ?? null;
+    // N4: only accept reports produced AFTER this review opened (`seq > verifierBaseSeq`).
+    const vReport =
+      this.ledger.workers
+        .reportsForWorker(verifierWorkerId)
+        .filter((r) => r.seq > review.verifierBaseSeq)
+        .at(-1) ?? null;
     const verdict =
       vReport && vReport.status === "done"
         ? parseReviewVerdict(vReport.answer ?? vReport.summary)
@@ -1984,6 +2041,7 @@ export class Dispatcher {
         builder,
         `独立盲审 ${verifierWorkerId} 未返回可解析的结构化 JSON 结论（${verifier?.lastOutcome ?? verifier?.state ?? "unknown"}）`,
         curRound,
+        verifierWorkerId,
       );
       return;
     }
