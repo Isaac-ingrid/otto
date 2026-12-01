@@ -27,28 +27,84 @@ export interface FtsIntegrityResult {
   error: string | null;
 }
 
+export interface RetentionPruneOptions {
+  nowMs?: number;
+  /** Off by default (N1): never silently delete owner conversation history (`sh_inbound`/`sh_outbound`). */
+  includeConversationHistory?: boolean;
+  /** When true, computes exact prunable row counts without deleting any data. */
+  dryRun?: boolean;
+}
+
+export interface RetentionPruneResult {
+  eventInbox: number;
+  outbox: number;
+  channelLog: number;
+  inbound: number;
+  outbound: number;
+  webRequests: number;
+  dryRun: boolean;
+  includeConversationHistory: boolean;
+}
+
 export function createRetentionStore(deps: RetentionStoreDeps) {
   const { sql, tx, now } = deps;
   const DAY_MS = 86_400_000;
 
   const retention = {
     /**
-     * Watermark-safe periodic cleanup for high-churn operational tables (Feature F3).
+     * Watermark-safe periodic cleanup for high-churn operational tables (Feature F3 / N1).
      * Never removes unprocessed inbox events, in-flight outbox commands, open questions, or active runs.
+     * Owner conversation history (`sh_inbound`, `sh_outbound`) is preserved by default unless explicitly opted in.
      */
-    prune(nowMs = now()): {
-      eventInbox: number;
-      outbox: number;
-      channelLog: number;
-      inbound: number;
-      outbound: number;
-      webRequests: number;
-    } {
+    prune(nowOrOptions?: number | RetentionPruneOptions): RetentionPruneResult {
+      const opts: RetentionPruneOptions =
+        typeof nowOrOptions === "number" ? { nowMs: nowOrOptions } : (nowOrOptions ?? {});
+      const nowMs = opts.nowMs ?? now();
+      const includeConversationHistory = opts.includeConversationHistory === true;
+      const dryRun = opts.dryRun === true;
       const inboxCutoff = nowMs - 14 * DAY_MS;
       const outboxCutoff = nowMs - 30 * DAY_MS;
       const logCutoff = nowMs - 30 * DAY_MS;
       const msgCutoff = nowMs - 90 * DAY_MS;
       const webReqCutoff = nowMs - 14 * DAY_MS;
+
+      if (dryRun) {
+        const eventInbox = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM event_inbox
+          WHERE receivedAt < ${inboxCutoff}
+            AND seq <= COALESCE((SELECT wa.processedUpTo FROM worker_ack wa WHERE wa.workerId = event_inbox.workerId), 0)
+        `[0]!.n;
+        const outbox = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM outbox
+          WHERE createdAt < ${outboxCutoff}
+            AND state IN ('acked', 'done', 'failed', 'cancelled', 'expired', 'ambiguous')
+        `[0]!.n;
+        const channelLog = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM sh_channel_log WHERE ts < ${logCutoff}
+        `[0]!.n;
+        const inbound = includeConversationHistory
+          ? sql<{ n: number }>`
+              SELECT COUNT(*) AS n FROM sh_inbound
+              WHERE receivedAt < ${msgCutoff}
+                AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
+            `[0]!.n
+          : 0;
+        const outbound = includeConversationHistory
+          ? sql<{ n: number }>`
+              SELECT COUNT(*) AS n FROM sh_outbound
+              WHERE createdAt < ${msgCutoff}
+                AND status IN ('sent', 'failed')
+                AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
+            `[0]!.n
+          : 0;
+        const webRequests = sql<{ n: number }>`
+          SELECT COUNT(*) AS n FROM sh_web_request
+          WHERE createdAt < ${webReqCutoff}
+            AND status = 'done'
+        `[0]!.n;
+        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests, dryRun: true, includeConversationHistory };
+      }
+
       return tx(() => {
         sql`
           DELETE FROM event_inbox
@@ -58,29 +114,41 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         const eventInbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
 
         sql`
+          DELETE FROM event_gap
+          WHERE EXISTS (
+            SELECT 1 FROM worker_ack wa
+            WHERE wa.workerId = event_gap.workerId AND event_gap.toSeq <= wa.processedUpTo
+          )
+        `;
+
+        sql`
           DELETE FROM outbox
           WHERE createdAt < ${outboxCutoff}
-            AND state IN ('acked', 'done', 'failed', 'cancelled')
+            AND state IN ('acked', 'done', 'failed', 'cancelled', 'expired', 'ambiguous')
         `;
         const outbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
 
         sql`DELETE FROM sh_channel_log WHERE ts < ${logCutoff}`;
         const channelLog = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
 
-        sql`
-          DELETE FROM sh_inbound
-          WHERE receivedAt < ${msgCutoff}
-            AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
-        `;
-        const inbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+        let inbound = 0;
+        let outbound = 0;
+        if (includeConversationHistory) {
+          sql`
+            DELETE FROM sh_inbound
+            WHERE receivedAt < ${msgCutoff}
+              AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
+          `;
+          inbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
 
-        sql`
-          DELETE FROM sh_outbound
-          WHERE createdAt < ${msgCutoff}
-            AND status IN ('sent', 'failed')
-            AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
-        `;
-        const outbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+          sql`
+            DELETE FROM sh_outbound
+            WHERE createdAt < ${msgCutoff}
+              AND status IN ('sent', 'failed')
+              AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
+          `;
+          outbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+        }
 
         sql`
           DELETE FROM sh_web_request
@@ -89,7 +157,7 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         `;
         const webRequests = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
 
-        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests };
+        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests, dryRun: false, includeConversationHistory };
       });
     },
 
@@ -174,12 +242,24 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         threadRows = sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_thread`[0]?.n ?? 0;
         ftsRows = sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_thread_fts`[0]?.n ?? 0;
         sql`INSERT INTO sh_thread_fts(sh_thread_fts) VALUES('integrity-check')`;
-        const ok = ftsRows === threadRows;
+        const misalignedRows =
+          sql<{ n: number }>`
+            SELECT COUNT(*) AS n
+            FROM sh_thread t
+            LEFT JOIN sh_thread_fts f ON f.rowid = t.rowid AND f.threadId = t.threadId
+            WHERE f.threadId IS NULL
+          `[0]?.n ?? 0;
+        const ok = ftsRows === threadRows && misalignedRows === 0;
+        const error = ok
+          ? null
+          : ftsRows !== threadRows
+            ? `row_count_mismatch(fts=${ftsRows},threads=${threadRows})`
+            : `rowid_alignment_mismatch(misaligned=${misalignedRows},threads=${threadRows})`;
         return {
           ok,
           ftsRows,
           threadRows,
-          error: ok ? null : `row_count_mismatch(fts=${ftsRows},threads=${threadRows})`,
+          error,
         };
       } catch (err) {
         return {

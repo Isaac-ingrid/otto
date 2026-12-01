@@ -68,6 +68,7 @@ const env: Record<string, unknown> = {
   ...vars,
   ASSETS: createAssets(uiDir),
   LOGIN_RATE_LIMITER: createRateLimiter(),
+  WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),
 };
 
 let steward: InstanceType<typeof Steward> | undefined;

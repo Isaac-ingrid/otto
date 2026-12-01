@@ -14,6 +14,7 @@ import type { Ledger, LedgerSql } from "./ledger.ts";
 import { PrWatchInputError, type PrWatchService } from "./pr-watch.ts";
 import type { PushService } from "./push.ts";
 import { mergeQuietOutbound, sectionFromPayload, type LocalMessage, type QuietSection } from "./report-template.ts";
+import { openSecret, sealSecret } from "./secretbox.ts";
 import { MAX_OPEN_USER_RUNS, readJsonObject, type EnqueueOutboundInput } from "./steward-types.ts";
 import { escapeMarkers } from "./wake-text.ts";
 import type { WebApp } from "./web.ts";
@@ -40,14 +41,58 @@ export interface StewardOwnerApiDeps {
   submitUserMessage: (input: { msgId: string; text: string; parentId?: string; prefilledNote?: string; routedThreadId?: string | null }) => Promise<void>;
   handleInlineStopCommand: (reqId: string, threadId: string | null) => Promise<void>;
   dispatchCardAction: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
-  configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => void;
+  configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => Promise<void> | void;
   pauseInboundSource: (source: InboundWebhookSource, pausedUntil: number | null) => boolean;
   replaySkippedEvents: (opts?: { source?: InboundWebhookSource; limit?: number }) => Promise<{ replayed: number; eventKeys: string[] }>;
   logChannel: (reason: string, detail: string) => void;
 }
 
+const INBOUND_WEBHOOK_WINDOW_MS = 60_000;
+const INBOUND_WEBHOOK_MAX_BURST_PER_IP = 120;
+const INBOUND_WEBHOOK_MAX_BAD_SIG_PER_IP = 10;
+const INBOUND_WEBHOOK_MAX_TRACKED_IPS = 2_048;
+
+interface RateWindow {
+  count: number;
+  resetAt: number;
+}
+
 export class StewardOwnerApiService {
+  private readonly webhookBurstWindows = new Map<string, RateWindow>();
+  private readonly webhookBadSigWindows = new Map<string, RateWindow>();
+
   constructor(private readonly deps: StewardOwnerApiDeps) {}
+
+  private sweepRateMap(map: Map<string, RateWindow>, now: number): void {
+    for (const [k, entry] of map) {
+      if (entry.resetAt <= now) map.delete(k);
+    }
+    while (map.size >= INBOUND_WEBHOOK_MAX_TRACKED_IPS) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+    }
+  }
+
+  private rateWindowRetryAfterSec(map: Map<string, RateWindow>, key: string, limit: number, now: number): number {
+    const entry = map.get(key);
+    if (!entry) return 0;
+    if (entry.resetAt <= now) {
+      map.delete(key);
+      return 0;
+    }
+    return entry.count >= limit ? Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) : 0;
+  }
+
+  private bumpRateWindow(map: Map<string, RateWindow>, key: string, now: number): void {
+    const entry = map.get(key);
+    if (!entry || entry.resetAt <= now) {
+      if (map.size >= INBOUND_WEBHOOK_MAX_TRACKED_IPS) this.sweepRateMap(map, now);
+      map.set(key, { count: 1, resetAt: now + INBOUND_WEBHOOK_WINDOW_MS });
+      return;
+    }
+    entry.count += 1;
+  }
 
   async handlePrWatches(request: Request): Promise<Response> {
     const json = (body: unknown, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
@@ -257,6 +302,34 @@ export class StewardOwnerApiService {
   }
 
   async handleInboundWebhook(source: InboundWebhookSource, request: Request): Promise<Response> {
+    const nowCheck = Date.now();
+    const clientIp = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+    const badSigRetry = this.rateWindowRetryAfterSec(
+      this.webhookBadSigWindows,
+      clientIp,
+      INBOUND_WEBHOOK_MAX_BAD_SIG_PER_IP,
+      nowCheck,
+    );
+    if (badSigRetry > 0) {
+      return Response.json(
+        { error: "rate_limited" },
+        { status: 429, headers: { "retry-after": String(badSigRetry), "cache-control": "no-store" } },
+      );
+    }
+    const burstRetry = this.rateWindowRetryAfterSec(
+      this.webhookBurstWindows,
+      clientIp,
+      INBOUND_WEBHOOK_MAX_BURST_PER_IP,
+      nowCheck,
+    );
+    if (burstRetry > 0) {
+      return Response.json(
+        { error: "rate_limited" },
+        { status: 429, headers: { "retry-after": String(burstRetry), "cache-control": "no-store" } },
+      );
+    }
+    this.bumpRateWindow(this.webhookBurstWindows, clientIp, nowCheck);
+
     let rawBody = "";
     try {
       rawBody = await request.text();
@@ -267,15 +340,38 @@ export class StewardOwnerApiService {
       return Response.json({ error: "too_large" }, { status: 413 });
     }
     const cfg = this.deps.ledger.inboundSources.get(source);
-    const secret = cfg?.secretEnc ?? "";
-    if (!secret) {
+    const rawSecret = cfg?.secretEnc ?? "";
+    if (!rawSecret) {
       return Response.json({ error: "source_not_configured" }, { status: 401 });
+    }
+    const keys = await this.deps.serverKeys();
+    const primaryKey = keys[0];
+    let secret: string;
+    if (rawSecret.startsWith("v2.") || rawSecret.startsWith("v1.")) {
+      const opened = await openSecret(keys, rawSecret);
+      if (!opened) {
+        this.deps.logChannel("inbound_webhook_secret_unopenable", source);
+        return Response.json({ error: "source_secret_unavailable" }, { status: 401 });
+      }
+      secret = opened.text;
+      if (primaryKey && opened.keyId !== primaryKey.id) {
+        const resealed = await sealSecret(primaryKey, opened.text);
+        this.deps.ledger.inboundSources.updateSecretEnc(source, resealed);
+      }
+    } else {
+      // Legacy unencrypted row stored before S9: verify with it and lazily seal in place.
+      secret = rawSecret;
+      if (primaryKey) {
+        const sealed = await sealSecret(primaryKey, rawSecret);
+        this.deps.ledger.inboundSources.updateSecretEnc(source, sealed);
+      }
     }
     const verified =
       source === "github"
         ? await verifyGitHubSignature256(secret, rawBody, request.headers.get("x-hub-signature-256"))
         : verifyGitLabToken(secret, request.headers.get("x-gitlab-token"));
     if (!verified) {
+      this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
       this.deps.logChannel("inbound_webhook_rejected", source);
       return Response.json({ error: "invalid_signature" }, { status: 401 });
     }
@@ -362,7 +458,7 @@ export class StewardOwnerApiService {
         return Response.json({ error: "invalid_source_or_secret" }, { status: 400 });
       }
       const pausedUntil = typeof body.pausedUntil === "number" ? body.pausedUntil : undefined;
-      this.deps.configureInboundSource(source, body.secret, pausedUntil);
+      await this.deps.configureInboundSource(source, body.secret, pausedUntil);
       return Response.json({ ok: true, source });
     }
     if (action === "pause") {

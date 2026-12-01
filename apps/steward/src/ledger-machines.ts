@@ -526,6 +526,9 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
           updatedAt = excluded.updatedAt
       `;
     },
+    updateSecretEnc(source: string, secretEnc: string): void {
+      sql`UPDATE sh_inbound_source SET secretEnc = ${secretEnc}, updatedAt = ${now()} WHERE source = ${source}`;
+    },
     setPausedUntil(source: string, pausedUntil: number | null): boolean {
       sql`UPDATE sh_inbound_source SET pausedUntil = ${pausedUntil}, updatedAt = ${now()} WHERE source = ${source}`;
       return sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;

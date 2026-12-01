@@ -42,6 +42,7 @@ import {
   type ServerKey,
 } from "@isaac2ingrid/protocol";
 import { bearer, resolveKeySecrets } from "./auth.ts";
+import { sealSecret } from "./secretbox.ts";
 import { PrWatchInputError, PrWatchService, type PrWatchDeps } from "./pr-watch.ts";
 import { PrWatchApprovals, approvalText, approvalThread, PR_WATCH_APPROVAL_FAILURE, type PrWatchRequest, type PrWatchDecision } from './pr-watch-approval.ts';
 import {
@@ -278,9 +279,11 @@ const PROVENANCE_FIRE_FRESHNESS_MS = 10 * 60_000;
 // one cron, idempotent by expression — armNotesMaintenance/notesMaintenance both use it.
 const NOTES_MAINTENANCE_CRON = "0 2 * * *";
 
-// /pair brute-force lockout (protocol doc §5.2, issue #27): 5 failures lock the bucket —
-// per source IP and globally — for 15 minutes.
+// /pair brute-force lockout (protocol doc §5.2, issue #27): 5 failures lock a source IP for
+// 15 minutes; 25 failures across IPs while an active pairing code exists trip the global lock
+// (cleared when the authenticated owner mints a fresh code, leaving per-IP blocks intact).
 export const PAIR_MAX_FAILURES = 5;
+export const PAIR_GLOBAL_MAX_FAILURES = 25;
 export const PAIR_LOCK_MS = 15 * 60_000;
 
 export interface ShOutboundRow {
@@ -334,6 +337,7 @@ export class Steward extends Agent<Env> {
   private get connectorProto(): ConnectorProtocol {
     return (this.connectorProto_ ??= new ConnectorProtocol({
       sql: this.sql.bind(this),
+      tx: (fn) => this.ctx.storage.transactionSync(fn),
       ledger: this.ledger,
       serverKeys: () => this.serverKeys(),
       getConnections: (tag) => this.getConnections(tag),
@@ -355,6 +359,7 @@ export class Steward extends Agent<Env> {
       onGateVerifierSettled: (verifierWorkerId) => this.dispatcher.adjudicateGateVerifier(verifierWorkerId),
       onParallelGroupWorkerSettled: (workerId) => this.dispatcher.onParallelGroupWorkerSettled(workerId),
       onWorkerStartFailed: () => this.sweepOrchestration(),
+      onMachineOnline: () => this.sweepOrchestration(),
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
     }));
@@ -500,8 +505,9 @@ export class Steward extends Agent<Env> {
     // chain, ever — resetWorkerSweepChain drops the rows the last isolate left behind first,
     // then arms (the block also keeps the SDK's startup warning at bay by arming late).
     this.resetWorkerSweepChain();
-    // F4: recover any in-flight gate/premerge/committee barriers interrupted by DO restart.
-    void this.sweepOrchestration();
+    // N7: do NOT run `sweepOrchestration()` synchronously in onStart() before connectors reconnect;
+    // `handleHello` triggers immediate recovery as machines come online, and `resetWorkerSweepChain`
+    // arms the periodic `sweepWorkers` alarm as the durable backstop.
     // Crash-window machine-status intents (created, never drained) get their due-date wake.
     this.rearmNoticeDrain();
     // Crash-window auto-approved proposals (reduced, never enqueued) dispatch now.
@@ -1879,24 +1885,36 @@ export class Steward extends Agent<Env> {
     const now = Date.now();
     this.sql`DELETE FROM sh_web_pairing WHERE expiresAt <= ${now}`;
     const existing = this.sql<{ code: string; expiresAt: number }>`SELECT code, expiresAt FROM sh_web_pairing WHERE id = ${id}`[0];
-    if (existing) return existing;
+    if (existing) {
+      // Owner explicitly requested/retried pairing: lift any prior global lockout while
+      // keeping individual attacker IP lockouts intact.
+      this.sql`DELETE FROM pair_fail WHERE scope = 'all' AND key = '*'`;
+      return existing;
+    }
     const result = { code: generatePairingCode(), expiresAt: now + 10 * 60_000 };
     this.ctx.storage.transactionSync(() => {
       this.sql`INSERT INTO pairing (code, expiresAt) VALUES (${result.code}, ${result.expiresAt})`;
       this.sql`INSERT INTO sh_web_pairing (id, code, expiresAt) VALUES (${id}, ${result.code}, ${result.expiresAt})`;
+      // Owner explicitly requested a fresh pairing code: lift any prior global lockout while
+      // keeping individual attacker IP lockouts intact.
+      this.sql`DELETE FROM pair_fail WHERE scope = 'all' AND key = '*'`;
     });
     return result;
   }
 
   async createPairing(): Promise<{ code: string }> {
     const code = generatePairingCode();
-    this.sql`INSERT INTO pairing (code, expiresAt) VALUES (${code}, ${Date.now() + 10 * 60_000})`;
+    this.ctx.storage.transactionSync(() => {
+      this.sql`INSERT INTO pairing (code, expiresAt) VALUES (${code}, ${Date.now() + 10 * 60_000})`;
+      this.sql`DELETE FROM pair_fail WHERE scope = 'all' AND key = '*'`;
+    });
     return { code };
   }
 
   // Pairing + brute-force lockout (protocol doc §5.2, issue #27). The code's entropy and the
   // 10-minute validity make enumeration infeasible on top of this; the lockout bounds the
-  // trying either way — per source IP and globally, 5 failures each lock for `pairLockMs`.
+  // trying either way — 5 failures per source IP, plus 25 failures globally while an active
+  // pairing code exists (so idle internet scanning cannot DoS future pairings).
   // `clientIp` comes from the Worker's CF-Connecting-IP; attempts without one (local dev)
   // share the "unknown" bucket.
   async pair(code: string, name: string, clientIp = "unknown"): Promise<PairResult> {
@@ -1912,8 +1930,12 @@ export class Steward extends Agent<Env> {
       SELECT expiresAt, used FROM pairing WHERE code = ${code}
     `[0];
     if (!row || row.used || row.expiresAt < now) {
-      this.registerPairFailure("ip", clientIp, now);
-      this.registerPairFailure("all", "*", now);
+      this.registerPairFailure("ip", clientIp, now, PAIR_MAX_FAILURES);
+      const activeCodes =
+        this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM pairing WHERE used = 0 AND expiresAt > ${now}`[0]?.n ?? 0;
+      if (activeCodes > 0) {
+        this.registerPairFailure("all", "*", now, PAIR_GLOBAL_MAX_FAILURES);
+      }
       return { ok: false, reason: "invalid_code" };
     }
     this.sql`UPDATE pairing SET used = 1 WHERE code = ${code}`;
@@ -1927,9 +1949,9 @@ export class Steward extends Agent<Env> {
     return { ok: true, deviceId, token };
   }
 
-  // Sliding failure window: the window spans `pairLockMs`; hitting PAIR_MAX_FAILURES inside it
+  // Sliding failure window: the window spans `pairLockMs`; hitting `maxFailures` inside it
   // locks until now + pairLockMs and leaves a clean bucket behind for when the lock lifts.
-  private registerPairFailure(scope: string, key: string, now: number): void {
+  private registerPairFailure(scope: string, key: string, now: number, maxFailures = PAIR_MAX_FAILURES): void {
     const row = this.sql<{ fails: number; windowStart: number; lockedUntil: number }>`
       SELECT fails, windowStart, lockedUntil FROM pair_fail WHERE scope = ${scope} AND key = ${key}
     `[0];
@@ -1942,7 +1964,7 @@ export class Steward extends Agent<Env> {
     }
     const windowExpired = row.lockedUntil <= now && now - row.windowStart >= this.pairLockMs;
     const fails = windowExpired ? 1 : row.fails + 1;
-    if (fails >= PAIR_MAX_FAILURES) {
+    if (fails >= maxFailures) {
       this.sql`
         UPDATE pair_fail SET fails = 0, windowStart = ${now}, lockedUntil = ${now + this.pairLockMs}, updatedAt = ${now}
         WHERE scope = ${scope} AND key = ${key}
@@ -1972,7 +1994,6 @@ export class Steward extends Agent<Env> {
     args: unknown,
     opts: { workerId?: string; notAfter?: number | null; ackTimeoutMs?: number; cmdId?: string; held?: boolean } = {},
   ): Promise<{ cmdId: string; cseq: number; state: string }> {
-    const cseq = (this.sql<{ m: number | null }>`SELECT MAX(cseq) AS m FROM outbox WHERE deviceId = ${deviceId}`[0]?.m ?? 0) + 1;
     // `cmdId` is the idempotency key for steward tool replays (protocol §7.1): the start_worker
     // tool passes "tool:<taskId>" so a replayed call converges on the same command row —
     // the primary key guarantees no second command is ever created.
@@ -1981,11 +2002,23 @@ export class Steward extends Agent<Env> {
       ? this.sql<{ cmdId: string; cseq: number; state: string }>`SELECT cmdId, cseq, state FROM outbox WHERE cmdId = ${cmdId}`[0]
       : undefined;
     if (existing) return { cmdId: existing.cmdId, cseq: existing.cseq, state: existing.state };
+    const maxOutbox =
+      this.sql<{ m: number | null }>`SELECT MAX(cseq) AS m FROM outbox WHERE deviceId = ${deviceId}`[0]?.m ?? 0;
+    const devLast =
+      this.sql<{ m: number | null }>`SELECT lastOutboxCseq AS m FROM device WHERE deviceId = ${deviceId}`[0]?.m ?? 0;
+    const cseq = Math.max(maxOutbox, devLast) + 1;
     const notAfter = opts.notAfter === undefined ? Date.now() + DEFAULT_NOTAFTER_MS : opts.notAfter;
-    this.sql`
-      INSERT INTO outbox (cmdId, deviceId, workerId, cseq, kind, payload, notAfter, held, state, createdAt)
-      VALUES (${cmdId}, ${deviceId}, ${opts.workerId ?? null}, ${cseq}, ${kind}, ${JSON.stringify(args ?? {})}, ${notAfter}, ${opts.held ? 1 : 0}, 'queued', ${Date.now()})
-    `;
+    this.ctx.storage.transactionSync(() => {
+      this.sql`
+        INSERT INTO outbox (cmdId, deviceId, workerId, cseq, kind, payload, notAfter, held, state, createdAt)
+        VALUES (${cmdId}, ${deviceId}, ${opts.workerId ?? null}, ${cseq}, ${kind}, ${JSON.stringify(args ?? {})}, ${notAfter}, ${opts.held ? 1 : 0}, 'queued', ${Date.now()})
+      `;
+      this.sql`
+        UPDATE device
+        SET lastOutboxCseq = MAX(COALESCE(lastOutboxCseq, 0), ${cseq})
+        WHERE deviceId = ${deviceId}
+      `;
+    });
     // A dispatch registers the worker before enqueueing: the moment the row exists, the
     // maintenance alarm (stall notice + reap) must be armed (issue #13).
     this.armWorkerSweeps();
@@ -2167,7 +2200,27 @@ export class Steward extends Agent<Env> {
     const activeCommittees = active > 0 || activeGroups > 0 ? 0 : this.sql<{ n: number }>`
       SELECT COUNT(*) AS n FROM sh_committee_run WHERE status = 'running'
     `[0]!.n;
-    if (active === 0 && activeGroups === 0 && activeCommittees === 0) return;
+    const pendingInbox =
+      active > 0 || activeGroups > 0 || activeCommittees > 0
+        ? 0
+        : this.sql<{ n: number }>`
+            SELECT COUNT(*) AS n
+            FROM worker_ack wa
+            WHERE wa.processedUpTo < wa.upTo
+              AND (
+                EXISTS (
+                  SELECT 1 FROM event_inbox ei
+                  WHERE ei.workerId = wa.workerId AND ei.seq = wa.processedUpTo + 1
+                )
+                OR EXISTS (
+                  SELECT 1 FROM event_gap eg
+                  WHERE eg.workerId = wa.workerId
+                    AND eg.fromSeq <= wa.processedUpTo + 1
+                    AND eg.toSeq >= wa.processedUpTo + 1
+                )
+              )
+          `[0]!.n;
+    if (active === 0 && activeGroups === 0 && activeCommittees === 0 && pendingInbox === 0) return;
     // schedule() rows each fire once: without this guard every wake that touches a worker
     // would add another row and the alarm would fan out. A DO reset clears the flag — the
     // cost is at most one redundant no-op pass. The window is interval − 1s, the SHORTEST
@@ -2227,6 +2280,10 @@ export class Steward extends Agent<Env> {
     let reaped = 0;
     const now = Date.now();
     try {
+      // Drain any pending inbox events / persisted gaps before evaluating worker silence so
+      // transient reducer failures recover automatically on maintenance ticks without waiting
+      // for a new connector frame (and settled workers in event_inbox are never falsely reaped).
+      this.connectorProto.applyLedgerEvents();
       this.ledger.proposals.expireDue(now);
       // Query with the shorter threshold and classify per worker in one pass.
       for (const worker of this.ledger.workers.silentSince(Math.min(this.reapOfflineMs, this.stallAlarmMs))) {
@@ -2328,8 +2385,13 @@ export class Steward extends Agent<Env> {
           }
         }
       }
-      // F3/F4: advance or recover any quality gates, parallel groups, and committees after worker sweeps.
-      await this.sweepOrchestration(now);
+      // F3/F4/N8: advance or recover quality gates, parallel groups, and committees after worker sweeps.
+      // Isolated in try/catch so an orchestration error never skips drainNotifications() below.
+      try {
+        await this.sweepOrchestration(now);
+      } catch (err) {
+        this.logChannel("orchestration_sweep_failed", errorText(err));
+      }
       // A settled queue-timeout queues a failure push (markStartFailed); drain for reaps too.
       if (stalled > 0 || reaped > 0) void this.drainNotifications();
     } finally {
@@ -2339,22 +2401,53 @@ export class Steward extends Agent<Env> {
     return { stalled, reaped };
   }
 
+  private orchestrationSweepInFlight: Promise<{ committees: number; gates: number; parallelGroups: number }> | null = null;
+  private orchestrationSweepRerunNow: number | null = null;
+
   /**
-   * F3/F4 Orchestration Watchdog: idempotently advances or escalates quality gates, parallel groups,
-   * and committees whose workers hit start-failure/reap (never producing inbox events) or whose
-   * async continuation was interrupted by a Durable Object restart.
+   * F3/F4/N8 Orchestration Watchdog: single-flight, idempotently advances or escalates quality gates,
+   * parallel groups, and committees whose workers hit start-failure/reap (never producing inbox events)
+   * or whose async continuation was interrupted by a Durable Object restart.
    */
   async sweepOrchestration(now = Date.now()): Promise<{ committees: number; gates: number; parallelGroups: number }> {
-    return runSweepOrchestration(
-      {
-        sql: this.sql.bind(this),
-        ledger: this.ledger,
-        dispatcher: this.dispatcher,
-        orchestrationStuckMs: () => this.orchestrationStuckMs,
-        drainWakes: () => this.drainWakes(),
-      },
-      now,
-    );
+    if (this.orchestrationSweepInFlight) {
+      this.orchestrationSweepRerunNow = Math.max(this.orchestrationSweepRerunNow ?? 0, now);
+      return this.orchestrationSweepInFlight;
+    }
+    const run = (async () => {
+      let total = { committees: 0, gates: 0, parallelGroups: 0 };
+      let cursorNow: number | null = now;
+      while (cursorNow !== null) {
+        const tickNow = cursorNow;
+        this.orchestrationSweepRerunNow = null;
+        const pass = await runSweepOrchestration(
+          {
+            sql: this.sql.bind(this),
+            ledger: this.ledger,
+            dispatcher: this.dispatcher,
+            orchestrationStuckMs: () => this.orchestrationStuckMs,
+            drainWakes: () => this.drainWakes(),
+            onError: (scope, err) => this.logChannel("orchestration_sweep_item_failed", `${scope} ${errorText(err)}`),
+          },
+          tickNow,
+        );
+        total = {
+          committees: total.committees + pass.committees,
+          gates: total.gates + pass.gates,
+          parallelGroups: total.parallelGroups + pass.parallelGroups,
+        };
+        cursorNow = this.orchestrationSweepRerunNow;
+      }
+      return total;
+    })();
+    this.orchestrationSweepInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.orchestrationSweepInFlight === run) {
+        this.orchestrationSweepInFlight = null;
+      }
+    }
   }
 
   /** Whether the watchdog ask is enabled for this deployment (env WATCHDOG_LLM, issue #3). */
@@ -3295,21 +3388,32 @@ export class Steward extends Agent<Env> {
     return null;
   }
 
+  private readonly settlingRuns = new Set<string>();
+
   private async finalizePolledRun(run: RunRow, result: Awaited<ReturnType<PiHarness["wait"]>>): Promise<void> {
-    // The provider's own error text (401 invalid key, rate limit, …) is the one thing
-    // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
-    // recovered from the transcript tail and pinned in the channel log.
-    const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail()) ?? undefined) : undefined;
-    if (modelErrorDetail) this.logChannel("model_call_error", modelErrorDetail.slice(0, 300));
-    // Issue #28: bring the counter current before the over-budget note reads it — the
-    // run that just settled is the spend that may tip today over the cap.
-    const freshRun = this.ledger.runs.get(run.operationId) ?? run;
-    await this.syncUsageQuietly("budget_sync_failed", this.ledger.telemetry.resolveRunAttribution(freshRun));
-    const failedNotice = run.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
-    await this.settleRun(run, result, failedNotice);
+    if (this.settlingRuns.has(run.operationId)) return;
+    if (this.ledger.runs.get(run.operationId)?.status !== "open") return;
+    this.settlingRuns.add(run.operationId);
+    try {
+      // The provider's own error text (401 invalid key, rate limit, …) is the one thing
+      // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
+      // recovered from the transcript tail and pinned in the channel log.
+      const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail()) ?? undefined) : undefined;
+      if (modelErrorDetail) this.logChannel("model_call_error", modelErrorDetail.slice(0, 300));
+      // Issue #28: bring the counter current before the over-budget note reads it — the
+      // run that just settled is the spend that may tip today over the cap.
+      const freshRun = this.ledger.runs.get(run.operationId);
+      if (!freshRun || freshRun.status !== "open") return;
+      await this.syncUsageQuietly("budget_sync_failed", this.ledger.telemetry.resolveRunAttribution(freshRun));
+      const failedNotice = freshRun.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
+      await this.settleRun(freshRun, result, failedNotice);
+    } finally {
+      this.settlingRuns.delete(run.operationId);
+    }
   }
 
   private async settleRun(run: RunRow, result: { status: string; reason?: string; text?: string }, failedNotice: string = FAILED_RUN_NOTICE): Promise<void> {
+    if (this.ledger.runs.get(run.operationId)?.status !== "open") return;
     // §8.6: every fire leaves a result. An explicit in-run outcome (no_action) was recorded
     // during the run; the settle summary is the fallback for everything else.
     this.recordSettledProactiveOutcome(run, result);
@@ -3520,6 +3624,9 @@ export class Steward extends Agent<Env> {
   async drainWakes(_payload?: unknown, schedule?: { id: string }): Promise<void> {
     let submitted = false;
     try {
+      // Protocol §4.3: catch up any persisted inbox events / gaps left behind by a crash or
+      // transient reducer failure before reading due wakes.
+      this.connectorProto.applyLedgerEvents({ skipDrainWakes: true });
       await this.sweepExpiredCooldowns();
       // The budget gate (issue #28, steward.md §12): today's spend has reached the cap →
       // event/routine/follow-up wakes are skipped, not submitted — while their deterministic
@@ -3659,9 +3766,12 @@ export class Steward extends Agent<Env> {
 
   // ---- Stage 3 Inbound Webhook Sources & Skipped-Event Replay (`/owner/in/:source`) -------------
 
-  configureInboundSource(source: InboundWebhookSource, secret: string, pausedUntil?: number | null): void {
-    if (!secret || secret.trim().length < 8) throw new Error("webhook secret must be at least 8 characters");
-    this.ledger.inboundSources.upsert(source, secret.trim(), pausedUntil);
+  async configureInboundSource(source: InboundWebhookSource, secret: string, pausedUntil?: number | null): Promise<void> {
+    const trimmed = secret?.trim() ?? "";
+    if (trimmed.length < 8) throw new Error("webhook secret must be at least 8 characters");
+    const [primary] = await this.serverKeys();
+    const sealed = await sealSecret(primary!, trimmed);
+    this.ledger.inboundSources.upsert(source, sealed, pausedUntil);
     this.logChannel("inbound_source_configured", source);
   }
 

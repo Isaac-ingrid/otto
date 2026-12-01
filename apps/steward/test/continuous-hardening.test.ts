@@ -6,8 +6,9 @@
 // - Deterministic inline `/停止` & `/stop` command (ADR-0017 / Feature F9) with zero LLM tokens.
 // - Bounded in-memory rate limiter sweep (`node-host/env.ts`).
 import { SELF, runInDurableObject } from "cloudflare:test";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createRateLimiter } from "../node-host/env.ts";
+import { mutateOpsControlPlane, readOpsControlPlane } from "../src/control-plane.ts";
 import { parseOwnerCommand } from "../src/dispatch.ts";
 import type { Ledger } from "../src/ledger.ts";
 import type { Steward } from "../src/steward.ts";
@@ -15,6 +16,7 @@ import {
   configureAndBind,
   modelRequests,
   ownerStub,
+  pairDevice,
   resetLedgerState,
   webLogin,
 } from "./helpers.ts";
@@ -108,17 +110,35 @@ describe("Continuous Hardening (059 FTS/indexes, retention, search pre-filter, a
       instance.sql`INSERT INTO sh_channel_log (ts, channel, reason, detail) VALUES (${now}, 'local', 'test', 'fresh')`;
       instance.sql`INSERT INTO sh_web_request (id, payload, status, createdAt) VALUES (${"req_old_done"}, ${"{}"}, 'done', ${old20d})`;
       instance.sql`INSERT INTO sh_web_request (id, payload, status, createdAt) VALUES (${"req_old_pending"}, ${"{}"}, 'pending', ${old20d})`;
+      // N1: 100-day-old owner conversation history (sh_inbound / sh_outbound) MUST be preserved by default.
       instance.sql`
         INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text)
-        VALUES ('local', ${"msg_old_100d"}, NULL, 'api', ${old100d}, 1, 'old')
+        VALUES ('local', ${"msg_old_100d"}, NULL, 'api', ${old100d}, 1, 'old owner message')
+      `;
+      instance.sql`
+        INSERT INTO sh_outbound (id, channel, kind, receiveId, payload, status, urgency, nextAttemptAt, createdAt, sentAt)
+        VALUES (${"out_old_100d"}, 'local', 'text', 'owner', ${JSON.stringify({ text: "old assistant reply" })}, 'sent', 'quiet', ${old100d}, ${old100d}, ${old100d})
       `;
 
+      // Dry-run previews counts without mutating any table
+      const preview = instance.ledger.retention.prune({ nowMs: now, dryRun: true });
+      expect(preview.dryRun).toBe(true);
+      expect(preview.eventInbox).toBe(1);
+      expect(preview.outbox).toBe(1);
+      expect(preview.webRequests).toBe(1);
+      expect(preview.inbound).toBe(0);
+      expect(preview.outbound).toBe(0);
+      expect(instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${"w_ret"}`[0]!.n).toBe(2);
+
+      // Default prune removes operational metadata only; owner conversation history stays intact!
       const pruned = instance.ledger.retention.prune(now);
+      expect(pruned.dryRun).toBe(false);
       expect(pruned.eventInbox).toBe(1);
       expect(pruned.outbox).toBe(1);
       expect(pruned.channelLog).toBeGreaterThanOrEqual(1);
       expect(pruned.webRequests).toBe(1);
-      expect(pruned.inbound).toBe(1);
+      expect(pruned.inbound).toBe(0);
+      expect(pruned.outbound).toBe(0);
 
       expect(
         instance.sql<{ seq: number }>`SELECT seq FROM event_inbox WHERE workerId = ${"w_ret"}`.map((r) => r.seq),
@@ -128,6 +148,15 @@ describe("Continuous Hardening (059 FTS/indexes, retention, search pre-filter, a
       expect(instance.sql<{ id: string }>`SELECT id FROM sh_web_request WHERE id LIKE 'req_old_%'`.map((r) => r.id)).toEqual([
         "req_old_pending",
       ]);
+      expect(instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_inbound WHERE msgId = ${"msg_old_100d"}`[0]!.n).toBe(1);
+      expect(instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_outbound WHERE id = ${"out_old_100d"}`[0]!.n).toBe(1);
+
+      // Only explicit opt-in (`includeConversationHistory: true`) prunes 90d+ conversation history
+      const optIn = instance.ledger.retention.prune({ nowMs: now, includeConversationHistory: true });
+      expect(optIn.inbound).toBe(1);
+      expect(optIn.outbound).toBe(1);
+      expect(instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_inbound WHERE msgId = ${"msg_old_100d"}`[0]!.n).toBe(0);
+      expect(instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_outbound WHERE id = ${"out_old_100d"}`[0]!.n).toBe(0);
     });
   });
 
@@ -238,5 +267,105 @@ describe("Continuous Hardening (059 FTS/indexes, retention, search pre-filter, a
     // After window expires, ip:1 is allowed again
     await new Promise((r) => setTimeout(r, 60));
     expect((await limiter.limit({ key: "ip:1" })).success).toBe(true);
+  });
+
+  it("N12: checkFtsIntegrity detects sh_thread_fts rowid alignment mismatch even when row counts match, and rebuildThreadFts repairs it", async () => {
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const t1 = instance.ledger.threads.create({ title: "FTS 对齐检查甲", goal: "alpha" });
+      const t2 = instance.ledger.threads.create({ title: "FTS 对齐检查乙", goal: "beta" });
+      expect(instance.ledger.retention.checkFtsIntegrity()).toMatchObject({
+        ok: true,
+        ftsRows: 2,
+        threadRows: 2,
+        error: null,
+      });
+
+      // Corrupt rowid alignment while preserving exact row count (2 rows in sh_thread_fts and sh_thread).
+      instance.sql`DELETE FROM sh_thread_fts WHERE threadId = ${t1.threadId}`;
+      instance.sql`INSERT INTO sh_thread_fts (rowid, threadId, body) VALUES (999999, ${t1.threadId}, 'stale misaligned body')`;
+
+      const misaligned = instance.ledger.retention.checkFtsIntegrity();
+      expect(misaligned.ok).toBe(false);
+      expect(misaligned.ftsRows).toBe(2);
+      expect(misaligned.threadRows).toBe(2);
+      expect(misaligned.error).toContain("rowid_alignment_mismatch");
+
+      const rebuilt = instance.ledger.retention.rebuildThreadFts();
+      expect(rebuilt.indexedThreads).toBe(2);
+      expect(rebuilt.integrity).toMatchObject({ ok: true, ftsRows: 2, threadRows: 2, error: null });
+      expect(t2.threadId).toBeTruthy();
+    });
+  });
+
+  it("N15: Ops control plane caches storage/FTS health briefly and avoids double checkFtsIntegrity on check_fts/rebuild_fts", async () => {
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const thread = instance.ledger.threads.create({ title: "Ops 缓存测试", goal: "cache" });
+      instance.sql`UPDATE sh_thread SET autoHops = 2 WHERE threadId = ${thread.threadId}`;
+
+      const ftsSpy = vi.spyOn(instance.ledger.retention, "checkFtsIntegrity");
+      const storageSpy = vi.spyOn(instance.ledger.retention, "storageHealth");
+
+      const deps = {
+        ledger: instance.ledger,
+        tx: <T,>(fn: () => T) => fn(),
+        audit: () => undefined,
+      };
+
+      // First read populates cache (1 storageHealth + 1 checkFtsIntegrity).
+      readOpsControlPlane(instance.ledger, 30, { forceRefresh: true });
+      expect(storageSpy).toHaveBeenCalledTimes(1);
+      expect(ftsSpy).toHaveBeenCalledTimes(1);
+
+      // Second read within TTL hits cache (0 extra scans).
+      readOpsControlPlane(instance.ledger, 30);
+      expect(storageSpy).toHaveBeenCalledTimes(1);
+      expect(ftsSpy).toHaveBeenCalledTimes(1);
+
+      // check_fts runs checkFtsIntegrity ONCE (not twice) and reuses cached storageHealth.
+      mutateOpsControlPlane(deps, { id: "ops_check_fts_once", action: "check_fts" });
+      expect(ftsSpy).toHaveBeenCalledTimes(2);
+      expect(storageSpy).toHaveBeenCalledTimes(1);
+
+      // reset_auto_hops reuses cached storage & FTS while refreshing circuitBreakers.
+      const resetRes = mutateOpsControlPlane(deps, {
+        id: "ops_reset_cached",
+        action: "reset_auto_hops",
+        threadId: thread.threadId,
+      }) as { ops: { circuitBreakers: unknown[] } };
+      expect(resetRes.ops.circuitBreakers).toHaveLength(0);
+      expect(ftsSpy).toHaveBeenCalledTimes(2);
+      expect(storageSpy).toHaveBeenCalledTimes(1);
+
+      // rebuild_fts runs checkFtsIntegrity ONCE (inside rebuildThreadFts) and refreshes storageHealth ONCE.
+      mutateOpsControlPlane(deps, { id: "ops_rebuild_once", action: "rebuild_fts" });
+      expect(ftsSpy).toHaveBeenCalledTimes(3);
+      expect(storageSpy).toHaveBeenCalledTimes(2);
+
+      ftsSpy.mockRestore();
+      storageSpy.mockRestore();
+    });
+  });
+
+  it("Migration 063: outbox cseq stays strictly monotonic per device even after retention prunes all old outbox rows", async () => {
+    const { deviceId } = await pairDevice("cseq-mono-mac");
+    const first = await ownerStub().enqueue(deviceId, "stop_worker", { workerId: "w-cseq-1" });
+    const second = await ownerStub().enqueue(deviceId, "stop_worker", { workerId: "w-cseq-2" });
+    expect(first.cseq).toBe(1);
+    expect(second.cseq).toBe(2);
+
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const oldTs = Date.now() - 40 * 86_400_000;
+      instance.sql`UPDATE outbox SET state = 'acked', createdAt = ${oldTs} WHERE deviceId = ${deviceId}`;
+      const pruned = instance.ledger.retention.prune({ nowMs: Date.now() });
+      expect(pruned.outbox).toBeGreaterThanOrEqual(2);
+      const remaining = instance.sql<{ n: number }>`SELECT COUNT(*) AS n FROM outbox WHERE deviceId = ${deviceId}`[0]!.n;
+      expect(remaining).toBe(0);
+    });
+
+    const third = await ownerStub().enqueue(deviceId, "stop_worker", { workerId: "w-cseq-3" });
+    expect(third.cseq).toBe(3);
   });
 });

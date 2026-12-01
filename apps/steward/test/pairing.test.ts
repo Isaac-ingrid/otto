@@ -60,11 +60,13 @@ describe("POST /pair brute-force lockout (protocol doc §5.2, issue #27)", () =>
   const ip = (n: number) => `203.0.113.${n}`;
 
   beforeEach(async () => {
-    // Failure buckets are shared DO state (the lock is the point); start each case clean.
+    // Failure buckets and active pairing codes are shared DO state; start each case clean.
     await ownerStub().channelLogEntries(1);
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const sql = (instance as unknown as { sql: (s: TemplateStringsArray) => void }).sql.bind(instance);
       sql`DELETE FROM pair_fail`;
+      sql`DELETE FROM pairing`;
+      sql`DELETE FROM sh_web_pairing`;
     });
   });
 
@@ -90,13 +92,39 @@ describe("POST /pair brute-force lockout (protocol doc §5.2, issue #27)", () =>
     expect(((await res.json()) as { token: string }).token).toMatch(/^st1\./);
   });
 
-  it("locks globally after 5 failures spread across IPs — nobody can pair", async () => {
-    for (let i = 0; i < 5; i++) await postPair("WRONGCODE", "m", ip(20 + i));
+  it("does not trip global lockout while no active pairing code exists (prevents idle internet scan DoS)", async () => {
+    // 30 failed probes from distinct IPs with no active pairing code must not lock out a clean IP
+    // once the owner later mints a pairing code.
+    for (let i = 0; i < 30; i++) {
+      const res = await postPair("WRONGCODE", "m", ip(40 + i));
+      expect(res.status).toBe(400);
+    }
     const { code } = await ownerStub().createPairing();
-    for (const attackerIp of [ip(31), ip(32)]) {
-      const res = await postPair(code, "m", attackerIp);
+    const legit = await postPair(code, "owner-mac", ip(200));
+    expect(legit.status).toBe(200);
+    expect(((await legit.json()) as { token: string }).token).toMatch(/^st1\./);
+  });
+
+  it("locks globally after 25 failures across IPs while an active code exists, and clears global lock when owner mints a fresh code (keeping attacker IP locked)", async () => {
+    const { code } = await ownerStub().createPairing();
+    // Spread 25 failures across IPs (5 each across 5 attacker IPs) while `code` is active.
+    for (let g = 0; g < 5; g++) {
+      for (let i = 0; i < 5; i++) {
+        const res = await postPair("WRONGCODE", "m", ip(20 + g));
+        expect(res.status).toBe(400);
+      }
+    }
+    // Global lock is now active: even a fresh IP cannot redeem the active code.
+    for (const otherIp of [ip(31), ip(32)]) {
+      const res = await postPair(code, "m", otherIp);
       expect(res.status).toBe(429);
     }
+    // Authenticated owner mints a fresh code -> global lock clears, clean IP succeeds,
+    // while an attacker IP that hit its per-IP limit stays locked.
+    const { code: freshCode } = await ownerStub().createPairing();
+    expect((await postPair(freshCode, "attacker", ip(20))).status).toBe(429);
+    const recovered = await postPair(freshCode, "owner-mac", ip(33));
+    expect(recovered.status).toBe(200);
   });
 
   it("a successful pairing clears that IP's bucket but not the global one", async () => {

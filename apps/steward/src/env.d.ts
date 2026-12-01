@@ -20,6 +20,7 @@ interface Env {
   SERVER_KEY?: string;
   LOGIN_PASSWORD?: string;
   LOGIN_RATE_LIMITER?: RateLimit;
+  WEBHOOK_RATE_LIMITER?: RateLimit;
   SERVER_KEY_PREVIOUS?: string;
   MODEL_KEY?: string;
   BRAVE_SEARCH_API_KEY?: string;
@@ -52,6 +53,7 @@ declare namespace Cloudflare {
     SERVER_KEY?: string;
     LOGIN_PASSWORD?: string;
     LOGIN_RATE_LIMITER?: RateLimit;
+    WEBHOOK_RATE_LIMITER?: RateLimit;
     SERVER_KEY_PREVIOUS?: string;
     MODEL_KEY?: string;
     BRAVE_SEARCH_API_KEY?: string;

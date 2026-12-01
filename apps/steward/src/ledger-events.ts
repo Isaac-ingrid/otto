@@ -38,6 +38,7 @@ import {
   type ReportRow,
   type ThreadRow,
   type WakeRow,
+  type WorkerEventGap,
   type WorkerRow,
 } from "./ledger-types.ts";
 
@@ -61,6 +62,7 @@ export interface LedgerEventReducerDeps {
     get: (workerId: string) => WorkerRow | null;
     register: (input: NewWorkerInput) => WorkerRow;
     resolveReapPending: () => number;
+    recordEventGap: (workerId: string, gap: WorkerEventGap) => void;
   };
   proposals: {
     byDedupeKey: (dedupeKey: string) => ProposalRow | null;
@@ -110,7 +112,51 @@ export interface LedgerEventReducerDeps {
   recomputeThreadState: (threadId: string) => void;
 }
 
+class MalformedInboxEventError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MalformedInboxEventError";
+  }
+}
+
+function parseStoredInboxEvent(
+  rawPayload: string,
+  expectedWorkerId: string,
+  expectedSeq: number,
+): Record<string, unknown> {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawPayload);
+  } catch (err) {
+    throw new MalformedInboxEventError(
+      `invalid JSON: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new MalformedInboxEventError("event payload must be a JSON object");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (typeof obj.type !== "string" || obj.type.trim().length === 0) {
+    throw new MalformedInboxEventError("event payload missing non-empty type");
+  }
+  if (obj.workerId !== undefined && (typeof obj.workerId !== "string" || obj.workerId !== expectedWorkerId)) {
+    throw new MalformedInboxEventError("event payload workerId does not match inbox key");
+  }
+  if (
+    obj.seq !== undefined &&
+    (typeof obj.seq !== "number" || !Number.isInteger(obj.seq) || obj.seq !== expectedSeq)
+  ) {
+    throw new MalformedInboxEventError("event payload seq does not match inbox key");
+  }
+  return {
+    ...obj,
+    workerId: expectedWorkerId,
+    seq: expectedSeq,
+  };
+}
+
 export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
+  const applyFailureCounts = new Map<string, number>();
   const {
     sql,
     tx,
@@ -144,6 +190,8 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
    */
   function applyPendingEvents(): {
     applied: number;
+    failedCount: number;
+    skippedEventGaps: Array<{ workerId: string; rangeText: string; from: number; to: number }>;
     completedRelayWorkers: string[];
     completedAdvisorWorkers: string[];
     completedGatedBuilders: Array<{ workerId: string; seq: number }>;
@@ -151,33 +199,110 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     settledParallelGroupWorkers: string[];
   } {
     let applied = 0;
+    let failedCount = 0;
+    const skippedEventGaps: Array<{ workerId: string; rangeText: string; from: number; to: number }> = [];
     const completedRelaySet = new Set<string>();
     const completedAdvisorSet = new Set<string>();
     const completedGatedMap = new Map<string, number>();
     const completedVerifierSet = new Set<string>();
     const settledGroupSet = new Set<string>();
-    // Narrow scan to workers with a ready next-in-order event (uses event_inbox PK (workerId, seq)).
+    // Narrow scan to workers with a ready next-in-order inbox event OR a persisted accepted event_gap.
     const tracked = sql<{ workerId: string }>`
-      SELECT wa.workerId
+      SELECT DISTINCT wa.workerId
       FROM worker_ack wa
-      JOIN event_inbox ei
-        ON ei.workerId = wa.workerId AND ei.seq = wa.processedUpTo + 1
+      WHERE EXISTS (
+        SELECT 1 FROM event_inbox ei
+        WHERE ei.workerId = wa.workerId AND ei.seq = wa.processedUpTo + 1
+      )
+      OR EXISTS (
+        SELECT 1 FROM event_gap eg
+        WHERE eg.workerId = wa.workerId
+          AND eg.fromSeq <= wa.processedUpTo + 1
+          AND eg.toSeq >= wa.processedUpTo + 1
+      )
     `;
     for (const { workerId } of tracked) {
+      const skippedRanges: Array<{ from: number; to: number }> = [];
       for (;;) {
         const next = nextInboxRow(workerId);
-        if (!next) break; // gap or fully drained: stop in order (resync fills gaps later)
-        // Isolate each event in its own transaction so one corrupt/poison event cannot roll back
-        // other workers or permanently wedge this worker's inbox.
+        if (!next) {
+          const cursorRow = sql<{ processedUpTo: number }>`
+            SELECT processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+          `[0];
+          if (!cursorRow) break;
+          const nextSeq = cursorRow.processedUpTo + 1;
+          const coveringMax =
+            sql<{ maxTo: number | null }>`
+              SELECT MAX(toSeq) AS maxTo
+              FROM event_gap
+              WHERE workerId = ${workerId} AND fromSeq <= ${nextSeq} AND toSeq >= ${nextSeq}
+            `[0]?.maxTo ?? null;
+          if (coveringMax === null || coveringMax < nextSeq) {
+            break; // gap or fully drained: stop in order (resync fills gaps later)
+          }
+          // N3: NEVER skip over events already buffered in event_inbox inside [nextSeq..coveringMax].
+          const firstBuffered =
+            sql<{ minSeq: number | null }>`
+              SELECT MIN(seq) AS minSeq
+              FROM event_inbox
+              WHERE workerId = ${workerId} AND seq >= ${nextSeq} AND seq <= ${coveringMax}
+            `[0]?.minSeq ?? null;
+          const skipTo = firstBuffered !== null ? firstBuffered - 1 : coveringMax;
+          tx(() => {
+            sql`
+              UPDATE worker_ack SET processedUpTo = ${skipTo}
+              WHERE workerId = ${workerId} AND processedUpTo < ${skipTo}
+            `;
+            sql`DELETE FROM event_gap WHERE workerId = ${workerId} AND toSeq <= ${skipTo}`;
+          });
+          const prevRange = skippedRanges[skippedRanges.length - 1];
+          if (prevRange && prevRange.to + 1 === nextSeq) {
+            prevRange.to = skipTo;
+          } else {
+            skippedRanges.push({ from: nextSeq, to: skipTo });
+          }
+          continue;
+        }
+        // N2: separate deterministic payload corruption (safe to quarantine + alert) from
+        // runtime/SQLite apply failures (must NEVER advance processedUpTo or drop valid events).
+        let parsedPayload: Record<string, unknown>;
+        try {
+          parsedPayload = parseStoredInboxEvent(next.payload, workerId, next.seq);
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          tx(() => {
+            sql`UPDATE worker_ack SET processedUpTo = ${next.seq} WHERE workerId = ${workerId} AND processedUpTo < ${next.seq}`;
+            sql`DELETE FROM event_gap WHERE workerId = ${workerId} AND toSeq <= ${next.seq}`;
+            const w = workers.get(workerId);
+            if (w) {
+              timeline.add(
+                w.threadId,
+                "note",
+                `已隔离并跳过损坏的 worker 事件（${workerId} seq=${next.seq}）：${detail.slice(0, 160)}`,
+                { workerId, seq: next.seq, corruptEvent: true },
+              );
+              wakes.queue(
+                "event",
+                `corrupt_event:${workerId}:${next.seq}`,
+                `⟦event corrupt_event workerId=${workerId} seq=${next.seq}⟧\n检测到损坏的 worker 事件载荷，已隔离跳过：${escapeMarkers(detail.slice(0, 200))}`,
+                { priority: "high" },
+              );
+            }
+          });
+          continue;
+        }
+
+        const failKey = `${workerId}:${next.seq}`;
         try {
           const outcome = tx(() => {
-            const parsedPayload = JSON.parse(next.payload) as Record<string, unknown>;
             const evType = String(parsedPayload.type ?? "");
             const tag = applyEvent(parsedPayload);
+            sql`DELETE FROM event_gap WHERE workerId = ${workerId} AND toSeq <= ${next.seq}`;
             const isParallelSettled =
               (evType === "settled" || evType === "broken") && Boolean(parallelGroups.findActiveByWorker(workerId));
             return { tag, isParallelSettled };
           });
+          applyFailureCounts.delete(failKey);
           if (outcome.tag === "relay_done") {
             completedRelaySet.add(workerId);
           } else if (outcome.tag === "advisor_done") {
@@ -192,24 +317,62 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           }
           applied += 1;
         } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          tx(() => {
-            sql`UPDATE worker_ack SET processedUpTo = ${next.seq} WHERE workerId = ${workerId} AND processedUpTo < ${next.seq}`;
-            const w = workers.get(workerId);
-            if (w) {
-              timeline.add(
-                w.threadId,
-                "note",
-                `已隔离并跳过损坏的 worker 事件（${workerId} seq=${next.seq}）：${detail.slice(0, 160)}`,
-                { workerId, seq: next.seq, corruptEvent: true },
-              );
+          // Preserve processedUpTo and any remaining event_gap rows so valid events (report/settled)
+          // and trailing gaps are retried cleanly on the next maintenance/wake pass, while breaking
+          // only this worker's loop so other workers are never wedged.
+          failedCount += 1;
+          const attempts = (applyFailureCounts.get(failKey) ?? 0) + 1;
+          applyFailureCounts.set(failKey, attempts);
+          if (attempts === 3) {
+            const detail = err instanceof Error ? err.message : String(err);
+            try {
+              tx(() => {
+                const w = workers.get(workerId);
+                if (w) {
+                  timeline.add(
+                    w.threadId,
+                    "note",
+                    `worker 事件处理连续失败 ${attempts} 次（${workerId} seq=${next.seq}，未跳过事件，等待重试）：${detail.slice(0, 160)}`,
+                    { workerId, seq: next.seq, applyError: true, attempts },
+                  );
+                  wakes.queue(
+                    "event",
+                    `event_apply_failed:${workerId}:${next.seq}`,
+                    `⟦event event_apply_failed workerId=${workerId} seq=${next.seq} attempts=${attempts}⟧\nworker 事件应用连续失败 ${attempts} 次（已保留 processedUpTo 未跳过）：${escapeMarkers(detail.slice(0, 200))}`,
+                    { priority: "high" },
+                  );
+                }
+              });
+            } catch {
+              // Best-effort alert; never prevent other workers from draining.
             }
-          });
+          }
+          break;
+        }
+      }
+      if (skippedRanges.length > 0) {
+        const firstFrom = skippedRanges[0]!.from;
+        const lastTo = skippedRanges[skippedRanges.length - 1]!.to;
+        const rangeText = skippedRanges.map((r) => (r.from === r.to ? `${r.from}` : `${r.from}-${r.to}`)).join(", ");
+        skippedEventGaps.push({ workerId, rangeText, from: firstFrom, to: lastTo });
+        const w = workers.get(workerId);
+        if (w) {
+          const mergedFrom = w.lastEventGap ? Math.min(w.lastEventGap.from, firstFrom) : firstFrom;
+          const mergedTo = w.lastEventGap ? Math.max(w.lastEventGap.to, lastTo) : lastTo;
+          workers.recordEventGap(workerId, { from: mergedFrom, to: mergedTo, at: now() });
+          timeline.add(
+            w.threadId,
+            "note",
+            `连接器本地事件日志已淘汰 seq ${rangeText}，已跳过缺口并继续应用后续事件`,
+            { workerId, gapFrom: firstFrom, gapTo: lastTo, skippedRanges },
+          );
         }
       }
     }
     return {
       applied,
+      failedCount,
+      skippedEventGaps,
       completedRelayWorkers: [...completedRelaySet],
       completedAdvisorWorkers: [...completedAdvisorSet],
       completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),

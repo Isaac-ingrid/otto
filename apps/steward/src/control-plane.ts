@@ -528,7 +528,14 @@ export interface OpsControlPlaneView {
   maxAutoHops: number;
 }
 
-export function readOpsControlPlane(ledger: Ledger, runLimit = 30): OpsControlPlaneView {
+const OPS_HEALTH_CACHE_TTL_MS = 30_000;
+const opsHealthCache = new WeakMap<Ledger, { storage: StorageHealthReport; fts: FtsIntegrityResult; at: number }>();
+
+export function readOpsControlPlane(
+  ledger: Ledger,
+  runLimit = 30,
+  options?: { forceRefresh?: boolean; precomputedFts?: FtsIntegrityResult },
+): OpsControlPlaneView {
   const runs = ledger.runs.recent(runLimit).map((r) => ({
     operationId: r.operationId,
     kind: r.kind,
@@ -543,9 +550,24 @@ export function readOpsControlPlane(ledger: Ledger, runLimit = 30): OpsControlPl
     createdAt: r.createdAt,
     settledAt: r.settledAt,
   }));
+  const now = Date.now();
+  const cached = opsHealthCache.get(ledger);
+  let storage: StorageHealthReport;
+  let fts: FtsIntegrityResult;
+  if (!options?.forceRefresh && cached && now - cached.at < OPS_HEALTH_CACHE_TTL_MS) {
+    storage = cached.storage;
+    fts = options?.precomputedFts ?? cached.fts;
+    if (options?.precomputedFts) {
+      opsHealthCache.set(ledger, { storage, fts, at: now });
+    }
+  } else {
+    storage = ledger.retention.storageHealth();
+    fts = options?.precomputedFts ?? ledger.retention.checkFtsIntegrity();
+    opsHealthCache.set(ledger, { storage, fts, at: now });
+  }
   return {
-    storage: ledger.retention.storageHealth(),
-    fts: ledger.retention.checkFtsIntegrity(),
+    storage,
+    fts,
     runs,
     circuitBreakers: ledger.threads.listAutoHops(),
     maxAutoHops: MAX_AUTO_HOPS,
@@ -569,18 +591,37 @@ export function mutateOpsControlPlane(
   let result: Record<string, unknown>;
   switch (action) {
     case "prune_retention": {
-      const pruned = deps.ledger.retention.prune();
-      result = { ok: true, id, pruned, ops: readOpsControlPlane(deps.ledger) };
+      const dryRun = body.dryRun === true;
+      const pruned = deps.ledger.retention.prune({
+        dryRun,
+        includeConversationHistory: body.includeConversationHistory === true,
+      });
+      result = {
+        ok: true,
+        id,
+        pruned,
+        ops: readOpsControlPlane(deps.ledger, 30, { forceRefresh: !dryRun }),
+      };
       break;
     }
     case "check_fts": {
       const fts = deps.ledger.retention.checkFtsIntegrity();
-      result = { ok: true, id, fts, ops: readOpsControlPlane(deps.ledger) };
+      result = {
+        ok: true,
+        id,
+        fts,
+        ops: readOpsControlPlane(deps.ledger, 30, { precomputedFts: fts }),
+      };
       break;
     }
     case "rebuild_fts": {
       const rebuilt = deps.ledger.retention.rebuildThreadFts();
-      result = { ok: true, id, rebuilt, ops: readOpsControlPlane(deps.ledger) };
+      result = {
+        ok: true,
+        id,
+        rebuilt,
+        ops: readOpsControlPlane(deps.ledger, 30, { forceRefresh: true, precomputedFts: rebuilt.integrity }),
+      };
       break;
     }
     case "reset_auto_hops": {

@@ -142,6 +142,7 @@ function versionRangesOverlap(a: { min: number; max: number }, b: { min: number;
 /** Dependencies the module borrows from the Steward Durable Object. */
 export interface ConnectorProtocolDeps {
   sql: SqlExecutor;
+  tx: <T>(fn: () => T) => T;
   ledger: Ledger;
   serverKeys: () => Promise<ServerKey[]>;
   getConnections: (tag: string) => Iterable<Connection>;
@@ -163,6 +164,7 @@ export interface ConnectorProtocolDeps {
   onGateVerifierSettled?: (verifierWorkerId: string) => Promise<unknown> | void;
   onParallelGroupWorkerSettled?: (workerId: string) => Promise<unknown> | void;
   onWorkerStartFailed?: (workerId: string) => Promise<unknown> | void;
+  onMachineOnline?: () => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
 }
@@ -412,6 +414,8 @@ export class ConnectorProtocol {
     // The machine is back (or fresh workers appeared): the maintenance alarm must be live
     // for whatever is running now (issue #13).
     this.deps.armWorkerSweeps();
+    // N7: recover any pending_review / premerging orchestration waiting on this machine's reconnect.
+    void this.deps.onMachineOnline?.();
   }
 
   // protocol §4.2 + ADR-0001 (spike bug 10): hello redelivers queued, sent, AND
@@ -772,16 +776,8 @@ export class ConnectorProtocol {
     if (touched.size === 0) return;
     for (const workerId of touched) {
       this.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo) VALUES (${workerId}, 0)`;
-      // advance the cumulative ack through every contiguous seq already received
-      for (;;) {
-        const upTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
-        const hasNext = this.sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq = ${upTo + 1}
-        `[0]!.n;
-        if (!hasNext) break;
-        this.sql`UPDATE worker_ack SET upTo = ${upTo + 1} WHERE workerId = ${workerId}`;
-      }
-      const upTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
+      // advance the cumulative ack through every contiguous seq already received or covered by a persisted gap
+      const upTo = this.advanceWorkerAckUpTo(workerId);
       connection.send(JSON.stringify({ t: "events_ack", workerId, upTo } satisfies EventsAckMessage));
       const gapCount = this.sql<{ n: number }>`
         SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq > ${upTo + 1}
@@ -793,6 +789,48 @@ export class ConnectorProtocol {
     // Persisted and acked above; now reduce into the ledger (protocol §4.3 keeps the two
     // decoupled — a crash here leaves the rows pending for the next wake's catch-up).
     this.applyLedgerEvents();
+    for (const workerId of touched) {
+      const worker = this.deps.ledger.workers.get(workerId);
+      if (!worker?.lastEventGap) continue;
+      const ack = this.sql<{ upTo: number; processedUpTo: number }>`
+        SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+      `[0];
+      if (!ack || ack.upTo <= worker.lastEventGap.to || ack.processedUpTo < ack.upTo) continue;
+      const remainingGap = this.sql<{ n: number }>`
+        SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq > ${ack.upTo}
+      `[0]?.n ?? 0;
+      const unconsumedGaps = this.sql<{ n: number }>`
+        SELECT COUNT(*) AS n FROM event_gap WHERE workerId = ${workerId} AND toSeq > ${ack.processedUpTo}
+      `[0]?.n ?? 0;
+      if (remainingGap === 0 && unconsumedGaps === 0) {
+        this.deps.ledger.workers.clearEventGap(workerId);
+      }
+    }
+  }
+
+  private advanceWorkerAckUpTo(workerId: string): number {
+    for (;;) {
+      const upTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
+      const nextSeq = upTo + 1;
+      const hasInbox = this.sql<{ n: number }>`
+        SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq = ${nextSeq}
+      `[0]!.n;
+      if (hasInbox > 0) {
+        this.sql`UPDATE worker_ack SET upTo = ${nextSeq} WHERE workerId = ${workerId}`;
+        continue;
+      }
+      const coveringMax =
+        this.sql<{ maxTo: number | null }>`
+          SELECT MAX(toSeq) AS maxTo
+          FROM event_gap
+          WHERE workerId = ${workerId} AND fromSeq <= ${nextSeq} AND toSeq >= ${nextSeq}
+        `[0]?.maxTo ?? null;
+      if (coveringMax !== null && coveringMax >= nextSeq) {
+        this.sql`UPDATE worker_ack SET upTo = ${coveringMax} WHERE workerId = ${workerId} AND upTo < ${coveringMax}`;
+        continue;
+      }
+      return upTo;
+    }
   }
 
   /**
@@ -827,30 +865,23 @@ export class ConnectorProtocol {
       return;
     }
 
-    this.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo, processedUpTo) VALUES (${workerId}, 0, 0)`;
-    const current = this.sql<{ upTo: number; processedUpTo: number }>`
-      SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
-    `[0]!;
-    const prevProcessed = current.processedUpTo;
-    const nextUpTo = Math.max(current.upTo, to);
-    const nextProcessed = Math.max(current.processedUpTo, to);
-    if (nextUpTo > current.upTo || nextProcessed > current.processedUpTo) {
-      this.sql`
-        UPDATE worker_ack
-        SET upTo = ${nextUpTo}, processedUpTo = ${nextProcessed}
-        WHERE workerId = ${workerId}
-      `;
-    }
-    // Advance cumulative ack through any contiguous post-gap events already buffered in event_inbox.
-    for (;;) {
-      const upTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
-      const hasNext = this.sql<{ n: number }>`
-        SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq = ${upTo + 1}
-      `[0]!.n;
-      if (!hasNext) break;
-      this.sql`UPDATE worker_ack SET upTo = ${upTo + 1} WHERE workerId = ${workerId}`;
-    }
-    const finalUpTo = this.sql<{ upTo: number }>`SELECT upTo FROM worker_ack WHERE workerId = ${workerId}`[0]!.upTo;
+    // Persist the accepted evicted range AND advance cumulative worker_ack.upTo atomically
+    // BEFORE sending events_ack. That way, if reducing a buffered event inside [from..to]
+    // fails transiently (or the DO restarts), the remaining gap survives in SQLite and later
+    // applyPendingEvents() / maintenance passes still drain past it cleanly.
+    const finalUpTo = this.deps.tx(() => {
+      this.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo, processedUpTo) VALUES (${workerId}, 0, 0)`;
+      const current = this.sql<{ upTo: number; processedUpTo: number }>`
+        SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
+      `[0]!;
+      if (to > current.processedUpTo) {
+        this.sql`
+          INSERT OR IGNORE INTO event_gap (workerId, fromSeq, toSeq, recordedAt)
+          VALUES (${workerId}, ${from}, ${to}, ${Date.now()})
+        `;
+      }
+      return this.advanceWorkerAckUpTo(workerId);
+    });
     connection.send(JSON.stringify({ t: "events_ack", workerId, upTo: finalUpTo } satisfies EventsAckMessage));
 
     const remainingGapCount = this.sql<{ n: number }>`
@@ -858,23 +889,6 @@ export class ConnectorProtocol {
     `[0]!.n;
     if (remainingGapCount > 0) {
       connection.send(JSON.stringify({ t: "resync", workerId, from: finalUpTo + 1 } satisfies ResyncMessage));
-    }
-
-    if (to > prevProcessed) {
-      const effectiveFrom = Math.max(from, prevProcessed + 1);
-      this.deps.logChannel(
-        "events_gap_skipped",
-        `worker=${workerId} range=${effectiveFrom}..${to} upTo=${finalUpTo}`,
-      );
-      if (worker) {
-        this.deps.ledger.workers.recordEventGap(workerId, { from: effectiveFrom, to, at: Date.now() });
-        this.deps.ledger.timeline.add(
-          worker.threadId,
-          "note",
-          `连接器本地事件日志已淘汰 seq ${effectiveFrom}-${to}，已跳过缺口并继续应用后续事件`,
-          { workerId, gapFrom: effectiveFrom, gapTo: to },
-        );
-      }
     }
 
     this.applyLedgerEvents();
@@ -914,7 +928,13 @@ export class ConnectorProtocol {
     const afterAck = this.sql<{ upTo: number; processedUpTo: number }>`
       SELECT upTo, processedUpTo FROM worker_ack WHERE workerId = ${workerId}
     `[0] ?? ack;
-    if (afterAck.processedUpTo >= afterAck.upTo) {
+    const remainingGap = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId} AND seq > ${afterAck.upTo}
+    `[0]?.n ?? 0;
+    const unconsumedGaps = this.sql<{ n: number }>`
+      SELECT COUNT(*) AS n FROM event_gap WHERE workerId = ${workerId} AND toSeq > ${afterAck.processedUpTo}
+    `[0]?.n ?? 0;
+    if (applied > 0 && afterAck.processedUpTo >= afterAck.upTo && remainingGap === 0 && unconsumedGaps === 0) {
       this.deps.ledger.workers.clearEventGap(workerId);
     }
     this.deps.logChannel(
@@ -939,16 +959,27 @@ export class ConnectorProtocol {
   }
 
   /** Reduces everything pending, then turns notification intents into outbound cards (§5.1). */
-  applyLedgerEvents(): number {
+  applyLedgerEvents(opts?: { skipDrainWakes?: boolean }): number {
     try {
       const {
         applied,
+        failedCount,
+        skippedEventGaps,
         completedRelayWorkers,
         completedAdvisorWorkers,
         completedGatedBuilders,
         completedGateVerifiers,
         settledParallelGroupWorkers,
       } = this.deps.ledger.applyPendingEvents();
+      for (const gap of skippedEventGaps) {
+        const upTo = this.sql<{ upTo: number }>`
+          SELECT upTo FROM worker_ack WHERE workerId = ${gap.workerId}
+        `[0]?.upTo ?? gap.to;
+        this.deps.logChannel(
+          "events_gap_skipped",
+          `worker=${gap.workerId} range=${gap.rangeText} upTo=${upTo}`,
+        );
+      }
       if (applied > 0) {
         // Events catching up can release a parked hello-snapshot verdict for a reaped
         // worker (issue #13 review finding 2) — resolve before anything reads the state.
@@ -977,10 +1008,15 @@ export class ConnectorProtocol {
         // The reducer may have queued wake_requests (§5.1 step 4): drain what is already due
         // (the 3-second merge window keeps fresh rows waiting for their siblings) and arm the
         // alarm for the rest.
-        void this.deps.drainWakes();
+        if (!opts?.skipDrainWakes) void this.deps.drainWakes();
         for (const workerId of completedRelayWorkers) {
           this.deps.onRelayWorkerReportedDone?.(workerId);
         }
+      } else if (failedCount > 0) {
+        // Ensure maintenance sweeps stay armed to retry transient reducer failures automatically,
+        // and drain any alert wake emitted on repeated failures.
+        this.deps.armWorkerSweeps();
+        if (!opts?.skipDrainWakes) void this.deps.drainWakes();
       }
       return applied;
     } catch (err) {

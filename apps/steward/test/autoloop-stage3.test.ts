@@ -211,9 +211,9 @@ describe("051_probes_autohops_and_replay — Stage 3 Steward capabilities", () =
 
     const pausedUntil = Date.now() + 120_000;
     const baselineRequests = (await modelRequests()).length;
-    const recOutcome = await runInDurableObject(ownerStub(), (instance: Steward) => {
+    const recOutcome = await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const ledger = ledgerOf(instance);
-      instance.configureInboundSource("github", "inbound-hook-phrase", pausedUntil);
+      await instance.configureInboundSource("github", "inbound-hook-phrase", pausedUntil);
       const first = ledger.skippedEvents.record({
         source: "github",
         eventKey: normGh.eventKey,

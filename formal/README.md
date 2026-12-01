@@ -69,7 +69,7 @@ for all stream lengths, and no refinement mapping has been proved. Do not descri
 | `Quarantine`, `ArchiveBeforeFailure` | `EventLog.quarantine`, `client.ts` flush; local `event_oversize` | archive/restart/rollback tests in `events.test.ts`; oversized persisted event in `client.test.ts` |
 | `Send`, `RejectOversized` negative control | `client.ts` flush UTF-8 accounting; Node host maxPayload | multibyte frame test; real payload-limited socket/reconnect test in `events.test.ts` |
 | `Receive`, `AdvanceAck`, `AckAfterPersist` | `apps/steward/src/connector-protocol.ts`: handleEvents, inbox before ack | `apps/steward/test/event-ack-contract.test.ts`: inbox INSERT failure produces no ack, then replay succeeds |
-| `Process`, `AtMostOnce` | `ledger.ts`: durable inbox reduction / processedUpTo | ack contract retry/dedup; `ledger.test.ts`: re-delivered batches apply once |
+| `Process`, `AtMostOnce` | `apps/steward/src/ledger-events.ts`: durable inbox reduction / processedUpTo (isolates only deterministic malformed JSON/envelope payloads; preserves `processedUpTo` on runtime/SQLite errors for retry) | ack contract retry/dedup; `ledger.test.ts`: re-delivered batches apply once; `hardening-round3.test.ts`: transient `applyEvent` error preserves watermark & retries, overlapping `events_gap` preserves already-buffered inbox rows |
 | `NoFalseSuccess` (transport meaning only) | bounded broken notice instead of original report | `ledger.test.ts`: oversized-report failure followed by reported settlement still leaves a failure decision, not a green report |
 
 These tests execute real TypeScript and SQLite, not a second copy of the model. The ack anchor

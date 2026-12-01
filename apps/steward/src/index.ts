@@ -94,6 +94,15 @@ async function edgeAuthBudget(env: Env, scope: string, ip: string): Promise<bool
   }
 }
 
+async function edgeWebhookBudget(env: Env, ip: string): Promise<boolean> {
+  if (!env.WEBHOOK_RATE_LIMITER) return true;
+  try {
+    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `inbound_webhook:${ip}` })).success;
+  } catch {
+    return false;
+  }
+}
+
 async function routeOwnerSocket(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method !== "GET" || request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
     return new Response("not found", { status: 404 });
@@ -179,7 +188,7 @@ export default {
 
     if ((url.pathname === "/owner/in/github" || url.pathname === "/owner/in/gitlab") && request.method === "POST") {
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
-      if (!(await edgeAuthBudget(env, "inbound_webhook", ip))) return rateLimited();
+      if (!(await edgeWebhookBudget(env, ip))) return rateLimited();
       const len = Number(request.headers.get("content-length"));
       if (Number.isFinite(len) && len > 256 * 1024) return json({ error: "too_large" }, 413);
       const stub = await getAgentByName(env.Steward, "owner");
