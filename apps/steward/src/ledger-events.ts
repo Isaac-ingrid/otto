@@ -191,6 +191,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
   function applyPendingEvents(): {
     applied: number;
     failedCount: number;
+    quarantinedCount: number;
     skippedEventGaps: Array<{ workerId: string; rangeText: string; from: number; to: number }>;
     completedRelayWorkers: string[];
     completedAdvisorWorkers: string[];
@@ -200,6 +201,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
   } {
     let applied = 0;
     let failedCount = 0;
+    let quarantinedCount = 0;
     const skippedEventGaps: Array<{ workerId: string; rangeText: string; from: number; to: number }> = [];
     const completedRelaySet = new Set<string>();
     const completedAdvisorSet = new Set<string>();
@@ -289,6 +291,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               );
             }
           });
+          quarantinedCount += 1;
           continue;
         }
 
@@ -372,6 +375,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     return {
       applied,
       failedCount,
+      quarantinedCount,
       skippedEventGaps,
       completedRelayWorkers: [...completedRelaySet],
       completedAdvisorWorkers: [...completedAdvisorSet],

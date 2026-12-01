@@ -1665,15 +1665,21 @@ export class Dispatcher {
     if (fresh.gateStatus === "escalated" && this.ledger.questions.get(qid)?.status === "open") {
       return;
     }
-    // N10: supersede any open `q_start_*` cards from verifier children so the owner receives only
-    // the single actionable gate card for this fault.
-    if (supersededVerifierWorkerId) {
-      this.ledger.questions.closeOpenStartForWorker(supersededVerifierWorkerId, "superseded_by_gate");
-    }
+    // N10: supersede open `q_start_*` cards belonging ONLY to gate verifier children of this
+    // builder (never unrelated `advisor_consult` / `readonly_probe` sibling workers).
+    const verifierIds = new Set<string>(this.ledger.qualityGates.listVerifierWorkerIdsForBuilder(fresh.workerId));
+    if (supersededVerifierWorkerId) verifierIds.add(supersededVerifierWorkerId);
     for (const child of this.ledger.workers.listByThread(thread.threadId)) {
-      if (child.parentWorker === fresh.workerId && child.workerRelation === "sibling") {
-        this.ledger.questions.closeOpenStartForWorker(child.workerId, "superseded_by_gate");
+      if (
+        child.parentWorker === fresh.workerId &&
+        child.workerRelation === "sibling" &&
+        child.cmdId?.startsWith("gate-verify:")
+      ) {
+        verifierIds.add(child.workerId);
       }
+    }
+    for (const verifierId of verifierIds) {
+      this.ledger.questions.closeOpenStartForWorker(verifierId, "superseded_by_gate");
     }
     this.ledger.questions.close(qid, "superseded");
     this.ledger.questions.insert({

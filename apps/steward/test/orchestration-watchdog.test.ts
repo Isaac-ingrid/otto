@@ -1096,4 +1096,77 @@ describe("Orchestration Watchdog, Fail-Closed Blind Review & Escape Hatch (F3/F4
     });
     mac.close();
   });
+
+  it("N10: gate escalation supersedes only gate verifier q_start_* cards and preserves unrelated advisor/probe sibling cards", async () => {
+    const mac = await pairFakeConnector("mac-n10-scope", {
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-n10-scope", name: "otto" }],
+    });
+    await mac.connect();
+
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const t = instance.ledger.threads.create({ title: "N10 仅关闭盲审卡片", goal: "scope check", repoIds: ["repo-n10-scope"] });
+      const builderId = "w_n10_builder";
+      const verifierId = "w_n10_verifier";
+      const advisorId = "w_n10_advisor";
+
+      instance.ledger.workers.register({
+        workerId: builderId,
+        threadId: t.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-n10-scope",
+        agent: "pi",
+        mode: "write",
+        cmdId: "cmd:n10-builder",
+        recipe: "gated-standard",
+        gateStatus: "pending_review",
+      });
+      instance.ledger.workers.register({
+        workerId: verifierId,
+        threadId: t.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-n10-scope",
+        agent: "codex",
+        mode: "readonly",
+        cmdId: "gate-verify:grv_n10_1",
+        parentWorker: builderId,
+        workerRelation: "sibling",
+      });
+      instance.ledger.workers.register({
+        workerId: advisorId,
+        threadId: t.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-n10-scope",
+        agent: "codex",
+        mode: "readonly",
+        cmdId: "proposal:prop_n10_advisor",
+        parentWorker: builderId,
+        workerRelation: "sibling",
+      });
+      instance.ledger.qualityGates.createReview({
+        reviewId: "grv_n10_1",
+        threadId: t.threadId,
+        builderWorkerId: builderId,
+        builderSeq: 1,
+        verifierWorkerId: verifierId,
+        round: 1,
+      });
+
+      // Both the gate verifier and the unrelated advisor sibling hit start failure and open q_start_* cards.
+      instance.ledger.workers.markStartFailed(verifierId, "gate-verify:grv_n10_1", "verifier spawn failed");
+      instance.ledger.workers.markStartFailed(advisorId, "proposal:prop_n10_advisor", "advisor spawn failed");
+
+      await instance.dispatcher.escalateStuckGate(builderId, "盲审启动失败升级");
+
+      const openQids = instance.sql<{ qid: string }>`
+        SELECT qid FROM sh_question WHERE threadId = ${t.threadId} AND status = 'open' ORDER BY qid
+      `.map((r) => r.qid);
+      expect(openQids).toEqual([`gate:${builderId}`, "q_start_proposal:prop_n10_advisor"]);
+      expect(instance.ledger.questions.get("q_start_gate-verify:grv_n10_1")?.status).toBe("answered");
+    });
+
+    mac.close();
+  });
 });

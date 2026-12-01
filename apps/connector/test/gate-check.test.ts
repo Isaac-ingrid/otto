@@ -3,7 +3,7 @@ import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { EventLog } from "../src/events.ts";
-import { runLocalGateCheck } from "../src/gate-check.ts";
+import { parseVerifyArgv, runLocalGateCheck } from "../src/gate-check.ts";
 import { LocalStore } from "../src/store.ts";
 import { WorkerManager, type StartWorkerArgs } from "../src/worker-manager.ts";
 import {
@@ -153,13 +153,22 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       "env bash -c 'echo pwned'",
       "node -e 'process.exit(0)'",
       "node -pe 'process.exit(0)'",
+      "node --conditions foo -e 'process.exit(0)'",
+      "node -C -- -e 'process.exit(0)'",
       "node --require=./evil.js src/verify-secret.mjs",
       "bun --preload=./evil.js test",
+      "bun test --preload ./evil.js",
+      "bun x evil-pkg",
       "python3 -c 'import os'",
       "python3.12 -cimport",
+      "python3 -W ignore -c 'import os'",
+      "python3 -W -m -c 'import os'",
       "pnpm dlx evil-pkg",
+      "pnpm --filter app exec sh",
       "git -c core.sshCommand=evil status",
       "git -ccore.sshCommand=evil status",
+      "git -C repo -c core.sshCommand=evil status",
+      "git fetch --upload-pack=evil origin",
       "node src/verify-secret.mjs\necho 2",
     ]) {
       const res = await runLocalGateCheck({
@@ -170,6 +179,22 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       });
       expect(res.passed, `should reject ${cmd}`).toBe(false);
       expect(res.commands[0]?.exitCode).toBe(126);
+    }
+
+    // Legitimate post-script, post-subcommand, and post-`--` flags must NOT be falsely rejected
+    for (const safeCmd of [
+      "python3 -m pytest -c pyproject.toml",
+      "python3 -u -m pytest -c pyproject.toml",
+      "python3 scripts/verify.py -c config.json",
+      "node src/verify-secret.mjs -p 3000 -r summary",
+      "node --test src/verify-secret.mjs -p 3000",
+      "git grep -c TODO",
+      "git diff -c",
+      "pnpm test -- exec",
+      "ruby test.rb -e production",
+      "php vendor/bin/phpunit -r report",
+    ]) {
+      expect(parseVerifyArgv(safeCmd), `should accept ${safeCmd}`).toMatchObject({ ok: true });
     }
 
     process.env.OTTO_TEST_GATE_SECRET = "leaked-env-token";

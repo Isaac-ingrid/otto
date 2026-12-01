@@ -13,6 +13,7 @@ on:
       - 'apps/steward/src/ledger.ts'
       - 'apps/steward/src/ledger-events.ts'
       - 'apps/steward/src/ledger-retention.ts'
+      - 'apps/steward/src/schema.ts'
       - 'packages/protocol/src/messages.ts'
       - 'apps/steward/test/event-ack-contract.test.ts'
       - 'apps/connector/test/client.test.ts'

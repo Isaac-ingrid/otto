@@ -4,7 +4,7 @@
 // - S7: Outbound webhook SSRF hardening (IPv4/IPv6 mapped/ULA/NAT64/6to4/single-label/credentials/redirect:manual, no false-positive on fcm.googleapis.com).
 // - S9: Outbound webhook `secretEnc` AES-GCM sealing via secretbox + lazy migration of legacy plaintext rows.
 // - UI escape hatch snapshot (`thread.orchestration`), workspace.js safeUrl & 4401 guard, and Push F10 thread deep-link.
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { env, SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ServerKey } from "@isaac2ingrid/protocol";
 import {
@@ -667,6 +667,9 @@ describe("Round 3 Hardening (F9 events_gap, per-event isolation, S7 SSRF, S9 sec
       return "sha256=" + Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
     };
 
+    // 1b. Cloudflare Workers deployment manifest must bind WEBHOOK_RATE_LIMITER so edge throttling stays active
+    expect((env as unknown as Record<string, unknown>).WEBHOOK_RATE_LIMITER).toBeDefined();
+
     // 2. N13: 15 valid signed ping webhooks in a burst from one IP must ALL succeed (not capped at 10/min LOGIN_RATE_LIMITER)
     const pingBody = JSON.stringify({ repository: { full_name: "acme/otto" } });
     const pingSig = await signGitHub(ghSecret, pingBody);
@@ -834,6 +837,61 @@ describe("Round 3 Hardening (F9 events_gap, per-event isolation, S7 SSRF, S9 sec
         return instance.ledger.workers.get(workerId)?.lastEventGap === null;
       }),
     );
+    mac.close();
+  });
+
+  it("drains high-priority corrupt_event alert wakes even when a pass quarantines only malformed events", async () => {
+    const mac = await pairFakeConnector("mac-corrupt-only", {
+      autorun: false,
+      agents: ["pi"],
+      repos: [{ repoId: "repo-corrupt-only", name: "otto" }],
+    });
+    await mac.connect();
+
+    const drainSpyCalls = await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward & {
+        connectorProto: { applyLedgerEvents: () => number };
+        drainWakes: () => Promise<void>;
+      };
+      const t = instance.ledger.threads.create({ title: "仅损坏事件触发告警排空", goal: "corrupt wake drain" });
+      const wid = "w_corrupt_only_1";
+      instance.ledger.workers.register({
+        workerId: wid,
+        threadId: t.threadId,
+        deviceId: mac.deviceId,
+        repoId: "repo-corrupt-only",
+        agent: "pi",
+        mode: "readonly",
+        cmdId: `cmd:${wid}`,
+      });
+      instance.sql`INSERT OR IGNORE INTO worker_ack (workerId, upTo, processedUpTo) VALUES (${wid}, 1, 0)`;
+      instance.sql`
+        INSERT INTO event_inbox (workerId, seq, payload, receivedAt)
+        VALUES (${wid}, 1, ${"{malformed-only-json"}, ${Date.now()})
+      `;
+
+      let drainCalls = 0;
+      const origDrain = instance.drainWakes.bind(instance);
+      instance.drainWakes = async () => {
+        drainCalls += 1;
+        await origDrain();
+      };
+      try {
+        const applied = instance.connectorProto.applyLedgerEvents();
+        expect(applied).toBe(0);
+        const ack = instance.sql<{ processedUpTo: number }>`SELECT processedUpTo FROM worker_ack WHERE workerId = ${wid}`[0];
+        expect(ack?.processedUpTo).toBe(1);
+        const wakes = instance.sql<{ dedupeKey: string; priority: string }>`
+          SELECT dedupeKey, priority FROM sh_wake WHERE dedupeKey = ${`corrupt_event:${wid}:1`}
+        `;
+        expect(wakes).toEqual([{ dedupeKey: `corrupt_event:${wid}:1`, priority: "high" }]);
+      } finally {
+        instance.drainWakes = origDrain;
+      }
+      return drainCalls;
+    });
+
+    expect(drainSpyCalls).toBe(1);
     mac.close();
   });
 });

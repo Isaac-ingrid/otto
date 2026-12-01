@@ -250,31 +250,53 @@ export async function computeDingTalkSign(timestampMs: number, signingKey: strin
   return bytesToBase64(raw);
 }
 
+function originOfUrl(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    return new URL(raw).origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 export function sanitizeLoginLinkUrlForExternal(rawUrl: string, fallbackUrl?: string | null): string {
-  const match = /^(https?:\/\/[^/\s"'<>)\]]+)?\/link\/(wl1\.(home|t\/[\w-]+)\.[^/\s"'<>)\]]+|[^\s"'<>)\]]+)$/i.exec(rawUrl.trim());
-  if (!match) return rawUrl;
-  const origin = match[1] ?? "";
-  const target = match[3];
-  if (target === "home") {
-    return origin ? `${origin}/app` : (fallbackUrl ?? "/app");
+  const trimmed = rawUrl.trim();
+  const wlMatch = /^(https?:\/\/[^/\s"'<>)\]]+)?\/link\/wl1\.(?:(home|t\/[\w-]+)\.)?[^\s"'<>)\]]+$/i.exec(trimmed);
+  if (wlMatch) {
+    const origin = wlMatch[1] ?? "";
+    const target = wlMatch[2];
+    if (target === "home") {
+      return origin ? `${origin}/app` : (fallbackUrl ?? "/app");
+    }
+    if (target && target.startsWith("t/")) {
+      const threadId = target.slice(2);
+      return origin ? `${origin}/app/threads/${encodeURIComponent(threadId)}` : (fallbackUrl ?? `/app/threads/${encodeURIComponent(threadId)}`);
+    }
+    if (fallbackUrl) return fallbackUrl;
+    return origin ? `${origin}/app` : "[login link redacted]";
   }
-  if (target && target.startsWith("t/")) {
-    const threadId = target.slice(2);
-    return origin ? `${origin}/app/threads/${encodeURIComponent(threadId)}` : (fallbackUrl ?? `/app/threads/${encodeURIComponent(threadId)}`);
+  // Also strip any opaque `/link/<token>` on Otto's own origin (never touch unrelated third-party URLs or file paths).
+  const fallbackOrigin = originOfUrl(fallbackUrl);
+  if (fallbackOrigin) {
+    const sameOriginMatch = /^(https?:\/\/[^/\s"'<>)\]]+)\/link\/[^\s"'<>)\]]+$/i.exec(trimmed);
+    if (sameOriginMatch && originOfUrl(sameOriginMatch[1]) === fallbackOrigin) {
+      return fallbackUrl!;
+    }
   }
-  if (fallbackUrl) return fallbackUrl;
-  return origin ? `${origin}/app` : "[login link redacted]";
+  return rawUrl;
 }
 
 /**
- * S2: strips any one-time `/link/<token>` owner sign-in URLs from a card's body text and buttons
- * before external IM/webhook delivery, rewriting each link to its non-authenticated `/app/...` deep link.
+ * S2: strips any one-time `/link/wl1.*` (or same-origin `/link/*`) owner sign-in URLs from a card's
+ * body text and buttons before external IM/webhook delivery, rewriting each link to its
+ * non-authenticated `/app/...` deep link without corrupting unrelated external URLs or file paths.
  */
 export function sanitizeCardForExternalWebhook(card: LocalMessage, fallbackUrl?: string | null): LocalMessage {
-  const linkPattern = /(?:https?:\/\/[^\s"'<>)\]]+)?\/link\/[^\s"'<>)\]]+/gi;
-  const sanitizedText = card.text.replace(linkPattern, (matched) =>
-    sanitizeLoginLinkUrlForExternal(matched, fallbackUrl),
-  );
+  const linkPattern = /(^|[\s"'<>(\[：:])(https?:\/\/[^/\s"'<>)\]]+\/link\/[^\s"'<>)\]]+|\/link\/wl1\.[^\s"'<>)\]]+)/gi;
+  const sanitizedText = card.text.replace(linkPattern, (full, prefix: string, matched: string) => {
+    const next = sanitizeLoginLinkUrlForExternal(matched, fallbackUrl);
+    return next === matched ? full : `${prefix}${next}`;
+  });
   if (!card.buttons || card.buttons.length === 0) {
     return { text: sanitizedText };
   }

@@ -934,7 +934,12 @@ export class ConnectorProtocol {
     const unconsumedGaps = this.sql<{ n: number }>`
       SELECT COUNT(*) AS n FROM event_gap WHERE workerId = ${workerId} AND toSeq > ${afterAck.processedUpTo}
     `[0]?.n ?? 0;
-    if (applied > 0 && afterAck.processedUpTo >= afterAck.upTo && remainingGap === 0 && unconsumedGaps === 0) {
+    if (
+      (applied > 0 || afterAck.processedUpTo > ack.processedUpTo) &&
+      afterAck.processedUpTo >= afterAck.upTo &&
+      remainingGap === 0 &&
+      unconsumedGaps === 0
+    ) {
       this.deps.ledger.workers.clearEventGap(workerId);
     }
     this.deps.logChannel(
@@ -964,6 +969,7 @@ export class ConnectorProtocol {
       const {
         applied,
         failedCount,
+        quarantinedCount,
         skippedEventGaps,
         completedRelayWorkers,
         completedAdvisorWorkers,
@@ -1012,10 +1018,10 @@ export class ConnectorProtocol {
         for (const workerId of completedRelayWorkers) {
           this.deps.onRelayWorkerReportedDone?.(workerId);
         }
-      } else if (failedCount > 0) {
+      } else if (failedCount > 0 || quarantinedCount > 0) {
         // Ensure maintenance sweeps stay armed to retry transient reducer failures automatically,
-        // and drain any alert wake emitted on repeated failures.
-        this.deps.armWorkerSweeps();
+        // and drain any alert wake emitted on repeated failures or quarantined corrupt events.
+        if (failedCount > 0) this.deps.armWorkerSweeps();
         if (!opts?.skipDrainWakes) void this.deps.drainWakes();
       }
       return applied;

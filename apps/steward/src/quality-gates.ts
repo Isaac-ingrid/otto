@@ -427,6 +427,14 @@ export function createQualityGates(deps: { sql: SqlExecutor; now: () => number }
       return row ? viewGateReview(row) : null;
     },
 
+    listVerifierWorkerIdsForBuilder(builderWorkerId: string): string[] {
+      return sql<{ verifierWorkerId: string }>`
+        SELECT DISTINCT verifierWorkerId
+        FROM sh_gate_review
+        WHERE builderWorkerId = ${builderWorkerId}
+      `.map((r) => r.verifierWorkerId);
+    },
+
     completeReview(
       reviewId: string,
       status: "completed" | "cancelled",

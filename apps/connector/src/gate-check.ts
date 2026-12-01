@@ -44,40 +44,190 @@ const BLOCKED_SHELL_BINS = new Set([
   "doas",
 ]);
 
+const NODE_NO_ARG_FLAGS = new Set([
+  "--test",
+  "--watch",
+  "--check",
+  "-c",
+  "--no-warnings",
+  "--enable-source-maps",
+  "--experimental-strip-types",
+  "--experimental-transform-types",
+  "--experimental-vm-modules",
+  "--no-deprecation",
+  "--throw-deprecation",
+  "--trace-deprecation",
+  "--trace-uncaught",
+  "--trace-warnings",
+  "--pending-deprecation",
+  "--preserve-symlinks",
+  "--preserve-symlinks-main",
+  "--expose-gc",
+  "--frozen-intrinsics",
+  "--disallow-code-generation-from-strings",
+  "--jitless",
+  "--no-addons",
+  "--no-experimental-fetch",
+  "--test-only",
+  "--test-force-exit",
+  "--experimental-test-coverage",
+  "--experimental-test-snapshots",
+]);
+
+const BUN_SUBCOMMANDS = new Set(["test", "run", "build", "install", "add", "remove", "x", "pm", "upgrade", "init", "create"]);
+
+const PYTHON_NO_ARG_FLAGS = new Set([
+  "-b",
+  "-bb",
+  "-B",
+  "-d",
+  "-E",
+  "-i",
+  "-I",
+  "-O",
+  "-OO",
+  "-P",
+  "-q",
+  "-s",
+  "-S",
+  "-u",
+  "-v",
+  "-vv",
+  "-x",
+  "--isolated",
+  "--utf8",
+]);
+
+const GIT_NO_ARG_GLOBAL_FLAGS = new Set([
+  "-p",
+  "--paginate",
+  "-P",
+  "--no-pager",
+  "--bare",
+  "--no-replace-objects",
+  "--literal-pathspecs",
+  "--glob-pathspecs",
+  "--noglob-pathspecs",
+  "--icase-pathspecs",
+  "--no-optional-locks",
+  "--no-lazy-fetch",
+]);
+
+const SCRIPT_INTERPRETER_NO_ARG_FLAGS = new Set(["-w", "-W", "-v", "-d", "-s", "-l", "-a", "-n", "-p", "-S", "--warnings"]);
+
+function isNodeDangerousFlag(arg: string, allowEvalShortFlags: boolean): boolean {
+  if (/^(?:--eval|--print|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)/.test(arg)) {
+    return true;
+  }
+  if (allowEvalShortFlags) {
+    return /^-[a-zA-Z]*[epr]/.test(arg);
+  }
+  return /^-[a-zA-Z]*r/.test(arg);
+}
+
 function dangerousVerifyArgReason(binBase: string, args: readonly string[]): string | null {
   if (binBase === "node" || binBase === "nodejs" || binBase === "bun") {
+    let prevCouldTakeValue = false;
+    let inBunTest = false;
     for (const arg of args) {
-      if (
-        /^(?:--eval|--print|--require|--import|--loader|--experimental-loader|--preload)(?:=|$)/.test(arg) ||
-        /^-[a-zA-Z]*[epr]/.test(arg)
-      ) {
+      if (arg === "--" && !prevCouldTakeValue) break;
+      if (inBunTest) {
+        if (isNodeDangerousFlag(arg, false)) {
+          return `Refused inline code/preload flag '${arg}' for '${binBase}' in verifyCommand.`;
+        }
+        continue;
+      }
+      if (isNodeDangerousFlag(arg, true)) {
         return `Refused inline code/preload flag '${arg}' for '${binBase}' in verifyCommand.`;
       }
+      if (prevCouldTakeValue) {
+        prevCouldTakeValue = false;
+        continue;
+      }
+      if (!arg.startsWith("-") || arg === "-") {
+        if (binBase === "bun" && arg === "test") {
+          inBunTest = true;
+          continue;
+        }
+        if (binBase === "bun" && BUN_SUBCOMMANDS.has(arg)) {
+          // Subcommands like `bun run` still accept `--preload` / `-r` before the target script.
+          if (arg === "x" || arg === "create") {
+            return `Refused arbitrary package runner subcommand '${arg}' for 'bun' in verifyCommand.`;
+          }
+          continue;
+        }
+        // Reached the positional script path (not consumed by a preceding flag): remaining args belong to the script.
+        break;
+      }
+      prevCouldTakeValue = !arg.includes("=") && !NODE_NO_ARG_FLAGS.has(arg);
     }
   }
   if (/^python(?:\d+(?:\.\d+)*)?$/.test(binBase) || binBase === "py") {
+    let prevCouldTakeValue = false;
     for (const arg of args) {
-      if (/^(?:-c|--command)/.test(arg)) {
+      if (arg === "--" && !prevCouldTakeValue) break;
+      if (/^--command(?:=|$)/.test(arg) || /^-[a-zA-Z]*c/.test(arg)) {
         return `Refused inline eval flag '${arg}' for '${binBase}' in verifyCommand.`;
       }
+      if (prevCouldTakeValue) {
+        prevCouldTakeValue = false;
+        continue;
+      }
+      if (arg === "-m" || arg.startsWith("-m")) {
+        // `-m <module>` ends Python interpreter option parsing; all subsequent flags belong to the module.
+        break;
+      }
+      if (!arg.startsWith("-") || arg === "-") {
+        // Reached the positional script path: remaining args belong to the Python script.
+        break;
+      }
+      const isPyLauncherVersion = binBase === "py" && /^-\d+(?:\.\d+)*(?:-\d+)?$/.test(arg);
+      prevCouldTakeValue = !arg.includes("=") && !PYTHON_NO_ARG_FLAGS.has(arg) && !isPyLauncherVersion;
     }
   }
   if (binBase === "ruby" || binBase === "perl" || binBase === "php") {
+    let prevCouldTakeValue = false;
     for (const arg of args) {
-      if (/^(?:-[erE]|--eval|--require)/.test(arg)) {
+      if (arg === "--" && !prevCouldTakeValue) break;
+      if (/^(?:--eval|--require)(?:=|$)/.test(arg) || /^-[a-zA-Z]*[erE]/.test(arg)) {
         return `Refused inline eval flag '${arg}' for '${binBase}' in verifyCommand.`;
       }
+      if (prevCouldTakeValue) {
+        prevCouldTakeValue = false;
+        continue;
+      }
+      if (!arg.startsWith("-") || arg === "-") {
+        break;
+      }
+      prevCouldTakeValue = !arg.includes("=") && !SCRIPT_INTERPRETER_NO_ARG_FLAGS.has(arg);
     }
   }
   if (binBase === "git") {
+    let prevCouldTakeValue = false;
+    let sawSubcommand = false;
     for (const arg of args) {
-      if (/^(?:-c|--config-env|--upload-pack|--receive-pack)/.test(arg)) {
+      if (arg === "--" && !prevCouldTakeValue) break;
+      if (/^(?:--upload-pack|--receive-pack)(?:=|$)/.test(arg)) {
         return `Refused git configuration override '${arg}' in verifyCommand.`;
       }
+      if (sawSubcommand) continue;
+      if (/^(?:-c|--config-env(?:=|$))/.test(arg)) {
+        return `Refused git configuration override '${arg}' in verifyCommand.`;
+      }
+      if (prevCouldTakeValue) {
+        prevCouldTakeValue = false;
+        continue;
+      }
+      if (!arg.startsWith("-") || arg === "-") {
+        sawSubcommand = true;
+        continue;
+      }
+      prevCouldTakeValue = !arg.includes("=") && !GIT_NO_ARG_GLOBAL_FLAGS.has(arg);
     }
   }
   if (binBase === "pnpm" || binBase === "npm" || binBase === "yarn" || binBase === "corepack") {
     for (const arg of args) {
+      if (arg === "--") break;
       if (arg === "dlx" || arg === "exec" || arg === "create") {
         return `Refused arbitrary package runner subcommand '${arg}' in verifyCommand.`;
       }
@@ -219,7 +369,7 @@ export async function runVerifyCommand(opts: {
   command: string;
   timeoutMs?: number;
   extraSecrets?: readonly string[];
-  /** When non-null, enforces local machine-only argv-prefix allowlist (empty array denies all). */
+  /** Local machine-only argv-prefix allowlist (fail-closed: null, undefined, or empty denies all). */
   allowedVerifyCommands?: readonly string[] | null;
 }): Promise<GateVerifyCommandReceipt & { invalidCommand?: boolean }> {
   const raw = opts.command.trim();

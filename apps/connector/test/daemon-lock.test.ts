@@ -4,7 +4,7 @@
 // the duplicate connection by connEpoch and each daemon's orphan cleanup may kill the other's live
 // worker children. So every unreadable or unverifiable case below asserts "refused".
 import { describe, expect, it } from "vitest";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -185,6 +185,38 @@ describe("daemon lock: single instance (ADR-0018 phase 2)", () => {
       acquireDaemonLock(dir, "0.2.0", { self: () => SELF, ...fakeWorld({}) });
       expect(daemonLockPath(dir)).toBe(join(dir, DAEMON_LOCK_FILE));
       expect(DAEMON_LOCK_FILE).not.toContain("locks");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses injected deps.now and atomic rename-aside when reclaiming an abandoned eviction mutex dir", () => {
+    const dir = tempState();
+    try {
+      // Seed a stale lock and a pre-existing `daemon.lock.claim` mutex directory.
+      writeFileSync(daemonLockPath(dir), JSON.stringify({ pid: 111, startTime: "t1", startedAt: 1700, version: "0.1.0" }));
+      const mutexDir = join(dir, "daemon.lock.claim");
+      mkdirSync(mutexDir, { mode: 0o700 });
+      const mtimeMs = statSync(mutexDir).mtimeMs;
+
+      // Within the 10s lease window (per injected clock), stale takeover must NOT evict the active mutex dir.
+      const blocked = acquireDaemonLock(dir, "0.2.0", {
+        self: () => SELF,
+        ...fakeWorld({ 111: { alive: false } }),
+        now: () => mtimeMs + 5_000,
+      });
+      expect(blocked.ok).toBe(false);
+      expect(existsSync(mutexDir)).toBe(true);
+
+      // Once past 10s (per injected clock), stale takeover atomically renames aside and claims the lock cleanly.
+      const reclaimed = acquireDaemonLock(dir, "0.2.0", {
+        self: () => SELF,
+        ...fakeWorld({ 111: { alive: false } }),
+        now: () => mtimeMs + 15_000,
+      });
+      expect(reclaimed.ok).toBe(true);
+      expect(readDaemonLock(dir)).toMatchObject({ state: "held", content: { pid: 4242 } });
+      expect(readdirSync(dir).filter((name) => name.includes("daemon.lock.claim"))).toEqual([]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

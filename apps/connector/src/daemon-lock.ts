@@ -12,7 +12,7 @@
 // and an unreadable lock is *held*, never free. This file deliberately lives in the state-dir root
 // and not in locks/: the worker sweep (`removeStaleLocks`) and the test helper that fakes a crash
 // rewrite every `*.lock` in that directory, and neither should ever touch the daemon's own lock.
-import { existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { comparableProcessStartTime, lockVerdict, pidAlive, processStartTime } from "./locks.ts";
@@ -112,11 +112,12 @@ export function daemonLockHeld(content: DaemonLockContent, deps: DaemonLockDeps 
 export function acquireDaemonLock(stateDir: string, version: string, deps: DaemonLockDeps = {}): DaemonLockResult {
   const path = daemonLockPath(stateDir);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const now = deps.now ?? Date.now;
   const self = selfIdentity(deps);
   const content: DaemonLockContent = {
     pid: self.pid,
     startTime: self.startTime,
-    startedAt: (deps.now ?? Date.now)(),
+    startedAt: now(),
     version,
   };
   const serialized = JSON.stringify(content) + "\n";
@@ -158,11 +159,14 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
       mkdirSync(mutexDir, { mode: 0o700 });
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      // Clear an abandoned mutex dir left behind by a crashed evictor (>10s old).
+      // Clear an abandoned mutex dir left behind by a crashed evictor (>10s old) via atomic
+      // rename-aside so two racing evictors can never unlink a freshly recreated mutex dir.
       try {
         const st = statSync(mutexDir);
-        if (Date.now() - st.mtimeMs > 10_000) {
-          rmSync(mutexDir, { recursive: true, force: true });
+        if (now() - st.mtimeMs > 10_000) {
+          const staleDir = join(stateDir, `.daemon.lock.claim.stale.${self.pid}.${randomBytes(4).toString("hex")}`);
+          renameSync(mutexDir, staleDir);
+          rmSync(staleDir, { recursive: true, force: true });
           mkdirSync(mutexDir, { mode: 0o700 });
         } else {
           return null;
@@ -224,8 +228,15 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
     }
   }
 
-  // Lost the race after stale cleanup: re-read winner and fail closed.
-  const winner = readDaemonLock(stateDir);
+  // Lost the race after stale cleanup: if the lock vanished mid-contention, try one last atomic
+  // claim before re-reading the winner and failing closed.
+  let winner = readDaemonLock(stateDir);
+  if (winner.state === "absent") {
+    if (tryAtomicClaim()) {
+      return { ok: true, path, content };
+    }
+    winner = readDaemonLock(stateDir);
+  }
   return {
     ok: false,
     error: "daemon_running",
@@ -234,7 +245,11 @@ export function acquireDaemonLock(stateDir: string, version: string, deps: Daemo
     startedAt: winner.state === "held" ? winner.content.startedAt || null : null,
     version: winner.state === "held" ? winner.content.version : null,
     path,
-    ...(winner.state === "unreadable" ? { detail: winner.reason } : {}),
+    ...(winner.state === "unreadable"
+      ? { detail: winner.reason }
+      : winner.state === "absent"
+        ? { detail: "lock vanished during contention" }
+        : {}),
   };
 }
 

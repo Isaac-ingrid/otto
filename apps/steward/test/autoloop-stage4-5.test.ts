@@ -11,6 +11,8 @@ import {
 import { CARD_LINK_TTL_MS, renderFeishuCardV2 } from "../src/channel/feishu-card-v2.ts";
 import {
   buildOutboundWebhookRequest,
+  sanitizeCardForExternalWebhook,
+  sanitizeLoginLinkUrlForExternal,
   validateWebhookTargetUrl,
 } from "../src/channel/webhooks.ts";
 import {
@@ -445,5 +447,37 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
       expect(delivery.body, `leaked wl1. token to ${delivery.url}`).not.toContain("wl1.");
       expect(delivery.body, `missing /app/threads/ deep link in ${delivery.url}`).toContain("/app/threads/t_");
     }
+  });
+
+  it("S2: preserves relative file paths and unrelated external /link/ URLs while stripping Otto login tokens", () => {
+    const fallback = "https://otto.example/app/threads/t_42";
+    const card = sanitizeCardForExternalWebhook(
+      {
+        text: [
+          "Updated src/routes/link/index.ts and api/link/token.ts",
+          "Docs: https://aka.ms/link/docs and https://github.com/org/repo/blob/main/link/foo.ts",
+          "详情：https://otto.example/link/wl1.t/t_42.1700.nonce.mac",
+          "短链：/link/wl1.home.1700.nonce.mac",
+          "旧版：https://otto.example/link/opaque-legacy-token",
+        ].join("\n"),
+        buttons: [
+          { label: "查看详情", url: "https://otto.example/link/wl1.t/t_42.1700.nonce.mac" },
+          { label: "外部文档", url: "https://aka.ms/link/docs" },
+        ],
+      },
+      fallback,
+    );
+
+    expect(card.text).toContain("Updated src/routes/link/index.ts and api/link/token.ts");
+    expect(card.text).toContain("Docs: https://aka.ms/link/docs and https://github.com/org/repo/blob/main/link/foo.ts");
+    expect(card.text).toContain("详情：https://otto.example/app/threads/t_42");
+    expect(card.text).toContain("短链：https://otto.example/app/threads/t_42");
+    expect(card.text).toContain("旧版：https://otto.example/app/threads/t_42");
+    expect(card.text).not.toContain("wl1.");
+    expect(card.text).not.toContain("opaque-legacy-token");
+    expect(card.buttons?.[0]?.url).toBe("https://otto.example/app/threads/t_42");
+    expect(card.buttons?.[1]?.url).toBe("https://aka.ms/link/docs");
+    expect(sanitizeLoginLinkUrlForExternal("https://aka.ms/link/docs", fallback)).toBe("https://aka.ms/link/docs");
+    expect(sanitizeLoginLinkUrlForExternal("/link/wl1.home.1700.nonce.mac", null)).toBe("/app");
   });
 });
