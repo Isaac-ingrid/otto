@@ -292,11 +292,11 @@ export function sanitizeLoginLinkUrlForExternal(rawUrl: string, fallbackUrl?: st
  * non-authenticated `/app/...` deep link without corrupting unrelated external URLs or file paths.
  */
 export function sanitizeCardForExternalWebhook(card: LocalMessage, fallbackUrl?: string | null): LocalMessage {
-  const linkPattern = /(^|[\s"'<>(\[：:])(https?:\/\/[^/\s"'<>)\]]+\/link\/[^\s"'<>)\]]+|\/link\/wl1\.[^\s"'<>)\]]+)/gi;
-  const sanitizedText = card.text.replace(linkPattern, (full, prefix: string, matched: string) => {
-    const next = sanitizeLoginLinkUrlForExternal(matched, fallbackUrl);
-    return next === matched ? full : `${prefix}${next}`;
-  });
+  const linkPattern =
+    /https?:\/\/[^/\s"'<>)\]\u3000-\u303F\uFF00-\uFFEF]+\/link\/[^\s"'<>)\]\u3000-\u303F\uFF00-\uFFEF]+|(?<![A-Za-z0-9._-])\/link\/wl1\.[^\s"'<>)\]\u3000-\u303F\uFF00-\uFFEF]+/gi;
+  const sanitizedText = card.text.replace(linkPattern, (matched) =>
+    sanitizeLoginLinkUrlForExternal(matched, fallbackUrl),
+  );
   if (!card.buttons || card.buttons.length === 0) {
     return { text: sanitizedText };
   }

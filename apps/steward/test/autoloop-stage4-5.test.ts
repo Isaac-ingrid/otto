@@ -457,8 +457,12 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
           "Updated src/routes/link/index.ts and api/link/token.ts",
           "Docs: https://aka.ms/link/docs and https://github.com/org/repo/blob/main/link/foo.ts",
           "详情：https://otto.example/link/wl1.t/t_42.1700.nonce.mac",
+          "点击https://otto.example/link/wl1.home.1700.nonce.mac",
+          "点击https://otto.example/link/wl1.home.1700.nonce.mac。请查收",
+          "（https://otto.example/link/wl1.t/t_42.1700.nonce.mac）",
           "短链：/link/wl1.home.1700.nonce.mac",
-          "旧版：https://otto.example/link/opaque-legacy-token",
+          "点击/link/wl1.home.1700.nonce.mac，立即打开",
+          "旧版点击https://otto.example/link/opaque-legacy-token。",
         ].join("\n"),
         buttons: [
           { label: "查看详情", url: "https://otto.example/link/wl1.t/t_42.1700.nonce.mac" },
@@ -471,13 +475,63 @@ describe("053_outbound_webhooks — Stage 5 Feishu Schema 2.0 Cards & Signed Out
     expect(card.text).toContain("Updated src/routes/link/index.ts and api/link/token.ts");
     expect(card.text).toContain("Docs: https://aka.ms/link/docs and https://github.com/org/repo/blob/main/link/foo.ts");
     expect(card.text).toContain("详情：https://otto.example/app/threads/t_42");
+    expect(card.text).toContain("点击https://otto.example/app\n");
+    expect(card.text).toContain("点击https://otto.example/app。请查收");
+    expect(card.text).toContain("（https://otto.example/app/threads/t_42）");
     expect(card.text).toContain("短链：https://otto.example/app/threads/t_42");
-    expect(card.text).toContain("旧版：https://otto.example/app/threads/t_42");
+    expect(card.text).toContain("点击https://otto.example/app/threads/t_42，立即打开");
+    expect(card.text).toContain("旧版点击https://otto.example/app/threads/t_42。");
     expect(card.text).not.toContain("wl1.");
     expect(card.text).not.toContain("opaque-legacy-token");
     expect(card.buttons?.[0]?.url).toBe("https://otto.example/app/threads/t_42");
     expect(card.buttons?.[1]?.url).toBe("https://aka.ms/link/docs");
     expect(sanitizeLoginLinkUrlForExternal("https://aka.ms/link/docs", fallback)).toBe("https://aka.ms/link/docs");
     expect(sanitizeLoginLinkUrlForExternal("/link/wl1.home.1700.nonce.mac", null)).toBe("/app");
+  });
+
+  it("never fans out private outbound messages (/加机器 pairing code and /网页 login link) to external webhooks", async () => {
+    const publicGenericUrl = ["https:", "", "hooks.public.example", "private-guard"].join("/");
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      await instance.setOutboundWebhookCaptureForTest(true);
+      expect(
+        instance.outboundWebhooks.upsert({
+          id: "priv_guard_hook",
+          kind: "generic",
+          url: publicGenericUrl,
+          events: ["*", "message"],
+        }).ok,
+      ).toBe(true);
+    });
+
+    const pairRes = await postEvent({ msgId: "om_private_pair_1", text: "/加机器" });
+    expect(pairRes.status).toBe(200);
+    const webRes = await postEvent({ msgId: "om_private_web_1", text: "/网页" });
+    expect(webRes.status).toBe(200);
+    await waitWhileOutboundPending();
+
+    const outboundRows = await ownerStub().outboundRows(20);
+    const pairRow = outboundRows.find((r) => String(r.payload).includes("otto connect"));
+    const webRow = outboundRows.find((r) => String(r.payload).includes("/link/wl1."));
+    expect(pairRow).toBeDefined();
+    expect(webRow).toBeDefined();
+    expect(JSON.parse(String(pairRow!.payload))).toMatchObject({ private: true });
+    expect(JSON.parse(String(webRow!.payload))).toMatchObject({ private: true });
+
+    // Private rows MUST stay local only — zero deliveries to any external webhook.
+    const deliveriesAfterPrivate = await ownerStub().recordedOutboundWebhooksForTest();
+    expect(deliveriesAfterPrivate).toEqual([]);
+
+    // Non-private messages still fan out cleanly to subscribed webhooks.
+    await ownerStub().enqueueOutbound({
+      kind: "text",
+      to: "owner",
+      text: "普通公开状态通知",
+    });
+    await waitWhileOutboundPending();
+    const deliveriesAfterPublic = await ownerStub().recordedOutboundWebhooksForTest();
+    expect(deliveriesAfterPublic).toHaveLength(1);
+    expect(deliveriesAfterPublic[0]!.body).toContain("普通公开状态通知");
+    expect(deliveriesAfterPublic[0]!.body).not.toContain("otto connect");
+    expect(deliveriesAfterPublic[0]!.body).not.toContain("/link/wl1.");
   });
 });

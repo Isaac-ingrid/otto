@@ -465,16 +465,19 @@ export class StewardNotificationService {
   /** ADR-0003: "delivery" is local — the row IS the message (providerMsgId = row id), read
    *  back through GET /api/messages. Malformed payloads fail loudly instead of "sending". */
   private async deliverClaimed(row: OutboundDeliveryRow): Promise<void> {
-    const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage };
+    const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage; private?: boolean };
     this.deps.ledger.outbound.settleSent(row.id, row.claim, row.id, Date.now());
+    if (parsed.private === true) return;
     await this.queuePushForOutbound(row);
     await this.fanOutOutboundWebhookForRow(row, parsed);
   }
 
   private async fanOutOutboundWebhookForRow(
     row: OutboundDeliveryRow,
-    parsed: { text?: string; card?: LocalMessage },
+    parsed: { text?: string; card?: LocalMessage; private?: boolean },
   ): Promise<void> {
+    // Private messages carry owner-only credentials (pairing commands, login links) and must never leave local delivery.
+    if (parsed.private === true) return;
     const eventType = row.id.startsWith("notify:report:")
       ? "worker_report"
       : row.id.startsWith("notify:quota_hold:")

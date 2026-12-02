@@ -331,4 +331,64 @@ describe("Stage 3 deterministic local gate (gate-check + WorkerManager)", () => 
       doNotEdit: ["locked.cfg"],
     });
   });
+
+  it("checks the full changed-file list beyond 500 files for doNotEdit/inScope and fails closed on diff errors", async () => {
+    const baseSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).trim();
+    const allowedDir = join(repo, "src", "bulk");
+    mkdirSync(allowedDir, { recursive: true });
+    for (let i = 0; i < 500; i++) {
+      writeFileSync(join(allowedDir, `f${String(i).padStart(3, "0")}.txt`), `${i}\n`, "utf8");
+    }
+    mkdirSync(join(repo, "zzz"), { recursive: true });
+    writeFileSync(join(repo, "zzz", "forbidden.env"), "secret=1\n", "utf8");
+
+    // 500 allowed files + 1 forbidden file sorting after index 500 MUST still fail doNotEdit + inScope.
+    const forbiddenRes = await runLocalGateCheck({
+      workDir: repo,
+      baseSha,
+      contract: {
+        inScope: ["src/**"],
+        doNotEdit: ["zzz/forbidden.env"],
+      },
+    });
+    expect(forbiddenRes.passed).toBe(false);
+    expect(forbiddenRes.failureCode).toBe("do_not_edit_violation");
+    expect(forbiddenRes.doNotEditViolations).toEqual(["zzz/forbidden.env"]);
+    expect(forbiddenRes.outOfScopeFiles).toEqual(["zzz/forbidden.env"]);
+    expect(forbiddenRes.changedFiles).toHaveLength(500);
+
+    // Without doNotEdit, the 501st out-of-scope file MUST still fail inScope.
+    const outOfScopeRes = await runLocalGateCheck({
+      workDir: repo,
+      baseSha,
+      contract: {
+        inScope: ["src/**"],
+      },
+    });
+    expect(outOfScopeRes.passed).toBe(false);
+    expect(outOfScopeRes.failureCode).toBe("out_of_scope_edits");
+    expect(outOfScopeRes.outOfScopeFiles).toEqual(["zzz/forbidden.env"]);
+
+    // Once the forbidden file is removed, all 500 allowed files pass cleanly.
+    rmSync(join(repo, "zzz", "forbidden.env"));
+    const cleanRes = await runLocalGateCheck({
+      workDir: repo,
+      baseSha,
+      contract: {
+        inScope: ["src/**"],
+        doNotEdit: ["zzz/forbidden.env"],
+      },
+    });
+    expect(cleanRes.passed).toBe(true);
+    expect(cleanRes.changedFiles).toHaveLength(500);
+
+    // Fail closed when git diff inspection cannot complete.
+    const badBaseRes = await runLocalGateCheck({
+      workDir: repo,
+      baseSha: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+      contract: { inScope: ["src/**"] },
+    });
+    expect(badBaseRes.passed).toBe(false);
+    expect(badBaseRes.failureCode).toBe("diff_failed");
+  });
 });

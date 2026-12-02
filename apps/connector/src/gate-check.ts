@@ -358,8 +358,11 @@ async function listChangedFiles(workDir: string, baseSha: string): Promise<{ ok:
     for (const p of untracked.split("\0")) {
       if (p.trim()) files.add(p.trim());
     }
-  } catch {
-    // ignore untracked listing failure if tracked diff succeeded
+  } catch (err) {
+    return {
+      ok: false,
+      error: `Could not enumerate untracked files: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
   return { ok: true, files: [...files].sort() };
 }
@@ -465,17 +468,20 @@ export async function runLocalGateCheck(opts: {
     };
   }
 
-  const changedFiles = diffRes.files.slice(0, 500);
+  // Always inspect the full changed-file list against inScope/doNotEdit so large diffs (>500 files)
+  // can never hide a forbidden edit past the receipt display cap.
+  const allChangedFiles = diffRes.files;
+  const changedFiles = allChangedFiles.slice(0, 500);
   const inScope = opts.contract.inScope ?? [];
   const doNotEdit = opts.contract.doNotEdit ?? [];
 
   const outOfScopeFiles =
     inScope.length > 0
-      ? changedFiles.filter((file) => !inScope.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
+      ? allChangedFiles.filter((file) => !inScope.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
       : [];
   const doNotEditViolations =
     doNotEdit.length > 0
-      ? changedFiles.filter((file) => doNotEdit.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
+      ? allChangedFiles.filter((file) => doNotEdit.some((scope) => matchesScopeEntry(file, scope))).slice(0, 200)
       : [];
 
   if (doNotEditViolations.length > 0 || outOfScopeFiles.length > 0) {
@@ -545,8 +551,8 @@ export async function runLocalGateCheck(opts: {
     commands,
     summary:
       commands.length > 0
-        ? `Scope verified (${changedFiles.length} file(s)) and ${commands.length} command(s) passed.`
-        : `Scope verified (${changedFiles.length} file(s)).`,
+        ? `Scope verified (${allChangedFiles.length} file(s)) and ${commands.length} command(s) passed.`
+        : `Scope verified (${allChangedFiles.length} file(s)).`,
   };
 }
 
