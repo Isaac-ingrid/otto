@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="580" viewBox="0 0 1200 580"
+     role="img" aria-labelledby="ws-zh-title ws-zh-desc">
+  <title id="ws-zh-title">Otto 暗色仪表盘网页工作台示例</title>
+  <desc id="ws-zh-desc">展示 Otto 三栏暗色仪表盘工作台界面：左侧为事项列表与多机在线状态，中间为实时对话流与琥珀色待你拍板确认卡，右侧为独立 Git worktree 隔离遥测与本地代码边界说明。</desc>
+
+  <!-- Outer dark canvas -->
+  <rect width="1200" height="580" rx="10" fill="#070A08"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="578.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
+
+  <!-- Instrument window frame -->
+  <g id="workspace-window" transform="translate(28 24)">
+    <rect x="0" y="0" width="1144" height="532" rx="6" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.5"/>
+    <path d="M 0 14 V 0 H 14" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+    <path d="M 1144 518 V 532 H 1130" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+
+    <!-- Topbar -->
+    <rect x="1" y="1" width="1142" height="52" rx="5" fill="#090C0A"/>
+    <line x1="0" y1="53" x2="1144" y2="53" stroke="#1E261D" stroke-width="1.2"/>
+
+    <!-- Brand mark in topbar -->
+    <g transform="translate(14 4) scale(0.32)">
+      <circle cx="28" cy="68" r="12.5" stroke="#438CA9" stroke-width="8" fill="none"/>
+      <rect x="50" y="38" width="7" height="46" rx="3.5" fill="#DF806D"/>
+      <rect x="47.5" y="47" width="14.5" height="7" rx="3.5" fill="#DF806D"/>
+      <rect x="68" y="38" width="7" height="46" rx="3.5" fill="#D9A441"/>
+      <rect x="65.5" y="47" width="14.5" height="7" rx="3.5" fill="#D9A441"/>
+      <circle cx="99.5" cy="68" r="12.5" stroke="#438CA9" stroke-width="8" fill="none"/>
+    </g>
+    <text x="60" y="34" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="20" font-weight="700">Otto</text>
+    <line x1="122" y1="16" x2="122" y2="38" stroke="#1E261D" stroke-width="1.2"/>
+
+    <!-- Topbar live counters -->
+    <circle cx="144" cy="27" r="5" fill="#8DFF62"/>
+    <text x="158" y="33" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">在线机器 <tspan fill="#F1F7EE" font-family="ui-monospace, Menlo, monospace" font-weight="600">2/3</tspan></text>
+
+    <text x="306" y="33" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">运行中 <tspan fill="#F1F7EE" font-family="ui-monospace, Menlo, monospace" font-weight="600">1</tspan></text>
+
+    <circle cx="422" cy="27" r="5" fill="#F5B455"/>
+    <text x="436" y="33" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="600">待处理 1</text>
+
+    <!-- Right topbar telemetry -->
+    <text x="920" y="33" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">今日 <tspan fill="#F1F7EE" font-family="ui-monospace, Menlo, monospace" font-weight="600">$0.14</tspan></text>
+    <rect x="1068" y="13" width="58" height="28" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
+    <text x="1097" y="32" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">⌘ K</text>
+
+    <!-- Column 1: Left Sidebar (Threads & Machines) -->
+    <g id="pane-sidebar">
+      <rect x="1" y="54" width="268" height="477" fill="#090C0A"/>
+      <line x1="269" y1="53" x2="269" y2="532" stroke="#1E261D" stroke-width="1.2"/>
+
+      <text x="20" y="88" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">事项列表</text>
+
+      <!-- Active thread -->
+      <rect x="16" y="102" width="236" height="72" rx="4" fill="#0F1A0D" stroke="#243820" stroke-width="1.2"/>
+      <rect x="16" y="102" width="4" height="72" rx="2" fill="#8DFF62"/>
+      <text x="32" y="132" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">排查状态刷新竞态</text>
+      <text x="32" y="158" fill="#7FD268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">pi · mac-studio</text>
+
+      <!-- Secondary thread -->
+      <rect x="16" y="184" width="236" height="68" rx="4" fill="#0B0F0C" stroke="#1E261D" stroke-width="1"/>
+      <text x="32" y="212" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跟进 PR #42 盲审</text>
+      <text x="32" y="238" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">github · 只读盲审</text>
+
+      <!-- Third thread -->
+      <rect x="16" y="262" width="236" height="68" rx="4" fill="#0B0F0C" stroke="#1E261D" stroke-width="1"/>
+      <text x="32" y="290" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">导出接口跨机拆单</text>
+      <text x="32" y="316" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">2 路分片 · 已预合并</text>
+
+      <!-- Machines section -->
+      <line x1="20" y1="354" x2="248" y2="354" stroke="#1E261D" stroke-width="1"/>
+      <text x="20" y="384" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">已连接机器</text>
+
+      <circle cx="28" cy="416" r="5" fill="#8DFF62"/>
+      <text x="44" y="422" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">mac-studio</text>
+      <text x="248" y="422" text-anchor="end" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">1/2</text>
+
+      <circle cx="28" cy="456" r="5" fill="#5ECB4A"/>
+      <text x="44" y="462" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">linux-box</text>
+      <text x="248" y="462" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">0/2</text>
+
+      <circle cx="28" cy="496" r="5" fill="#4A564E"/>
+      <text x="44" y="502" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">win-desk</text>
+      <text x="248" y="502" text-anchor="end" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">离线</text>
+    </g>
+
+    <!-- Column 2: Center Conversation Feed -->
+    <g id="pane-feed" transform="translate(269 54)">
+      <!-- Thread header -->
+      <text x="26" y="38" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">排查状态刷新竞态</text>
+      <text x="562" y="38" text-anchor="end" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">otto/fix-state-race</text>
+      <line x1="24" y1="54" x2="564" y2="54" stroke="#1E261D" stroke-width="1.2"/>
+
+      <!-- Owner message -->
+      <rect x="116" y="72" width="448" height="78" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
+      <text x="134" y="104" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">在 mac-studio 用 pi 排查刷新丢失，</text>
+      <text x="134" y="132" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">拉独立 worktree，别动我当前分支。</text>
+
+      <!-- Otto response -->
+      <text x="26" y="182" fill="#7FD268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">OTTO · 刚刚</text>
+      <text x="26" y="212" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">已在独立目录 otto/fix-state-race 启动 pi。</text>
+      <text x="26" y="240" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">定位到并发请求状态覆盖，提交前请你确认方案：</text>
+
+      <!-- Amber Needs-You Boundary Card -->
+      <rect x="26" y="264" width="538" height="190" rx="4" fill="#19130A" stroke="#4D3918" stroke-width="1.5"/>
+      <text x="46" y="296" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="700">待你拍板 · 显式确认边界</text>
+      <text x="46" y="330" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600">并发刷新改为进程内串行排队，</text>
+      <text x="46" y="360" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600">还是保留 10 秒旧状态兼容窗口？</text>
+      <text x="46" y="390" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">pi 已在本地复现并暂停，点击专用按钮后继续执行。</text>
+
+      <!-- Decision Buttons -->
+      <rect x="46" y="406" width="184" height="36" rx="4" fill="#F5B455"/>
+      <text x="138" y="430" text-anchor="middle" fill="#141008" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="700">进程内串行排队</text>
+
+      <rect x="244" y="406" width="184" height="36" rx="4" fill="#0B0F0C" stroke="#4D3918" stroke-width="1.2"/>
+      <text x="336" y="430" text-anchor="middle" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">保留 10 秒窗口</text>
+    </g>
+
+    <!-- Column 3: Right Context & Boundary Pane -->
+    <g id="pane-context" transform="translate(857 54)">
+      <rect x="0" y="0" width="286" height="477" fill="#090C0A"/>
+      <line x1="0" y1="-1" x2="0" y2="478" stroke="#1E261D" stroke-width="1.2"/>
+
+      <text x="20" y="34" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">实时上下文遥测</text>
+
+      <!-- Card 1: Worker & Context -->
+      <rect x="18" y="52" width="250" height="156" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
+      <text x="34" y="82" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="19" font-weight="600">mac-studio · pi</text>
+      <text x="34" y="112" fill="#7FD268" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">独立 Git worktree 隔离</text>
+      <text x="34" y="138" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">主工作区未提交改动无损</text>
+      <rect x="34" y="156" width="218" height="8" rx="4" fill="#1E261D"/>
+      <rect x="34" y="156" width="52" height="8" rx="4" fill="#8DFF62"/>
+      <text x="34" y="190" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">上下文 182k / 1M</text>
+
+      <!-- Card 2: Local Disk Boundary -->
+      <rect x="18" y="224" width="250" height="114" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
+      <text x="34" y="254" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">本地磁盘与密钥边界</text>
+      <text x="34" y="284" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">仓库代码、本地密钥与</text>
+      <text x="34" y="310" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">完整会话始终留在原机。</text>
+
+      <!-- Card 3: Three-way Stop -->
+      <rect x="18" y="354" width="250" height="100" rx="4" fill="#0F1A0D" stroke="#243820" stroke-width="1.2"/>
+      <text x="34" y="384" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">三路独立停止 · 8 跳熔断</text>
+      <text x="34" y="414" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">回复、worker、PR 跟进</text>
+      <text x="34" y="438" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">互不牵连，随时可控。</text>
+    </g>
+  </g>
+</svg>

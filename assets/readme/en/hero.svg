@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1200" height="410" viewBox="0 0 1200 410"
+     role="img" aria-labelledby="hero-title hero-desc">
+  <title id="hero-title">Otto — One web workspace for the coding agents on all your computers</title>
+  <desc id="hero-desc">Dark instrument panel hero showing the Otto wordmark, plain-language value proposition, and a live routing topology connecting a self-hosted Steward server to local machines running pi, Codex CLI, and Claude Code over outbound WebSockets.</desc>
+
+  <defs>
+    <pattern id="otto-grid" width="60" height="60" patternUnits="userSpaceOnUse">
+      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#10150F" stroke-width="1"/>
+    </pattern>
+    <radialGradient id="top-wash" cx="28%" cy="0%" r="65%">
+      <stop offset="0%" stop-color="#5ECB4A" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#070A08" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect width="1200" height="410" rx="10" fill="#070A08"/>
+  <rect width="1200" height="410" rx="10" fill="url(#otto-grid)"/>
+  <rect width="1200" height="410" rx="10" fill="url(#top-wash)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="408.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
+
+  <!-- Outer stamped corner brackets -->
+  <path d="M 18 34 V 18 H 34" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <path d="M 1182 376 V 392 H 1166" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+
+  <!-- Left column: Identity & Value -->
+  <g id="title-block" transform="translate(56 44)">
+    <!-- Eyebrow pill -->
+    <rect x="0" y="0" width="372" height="34" rx="17" fill="#12200F" stroke="#283B24" stroke-width="1.2"/>
+    <circle cx="20" cy="17" r="5" fill="#8DFF62"/>
+    <text x="36" y="23" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.8">SELF-HOSTED · AGENT COORDINATOR</text>
+
+    <!-- Otto authentic geometric mark + Display Title -->
+    <g transform="translate(-10 56) scale(0.68)">
+      <circle cx="28" cy="68" r="12.5" stroke="#438CA9" stroke-width="7" fill="none"/>
+      <rect x="50" y="38" width="7" height="46" rx="3.5" fill="#DF806D"/>
+      <rect x="47.5" y="47" width="14.5" height="7" rx="3.5" fill="#DF806D"/>
+      <rect x="68" y="38" width="7" height="46" rx="3.5" fill="#D9A441"/>
+      <rect x="65.5" y="47" width="14.5" height="7" rx="3.5" fill="#D9A441"/>
+      <circle cx="99.5" cy="68" r="12.5" stroke="#438CA9" stroke-width="7" fill="none"/>
+    </g>
+
+    <text x="88" y="122" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="62" font-weight="700" letter-spacing="-1.4">Otto</text>
+
+    <rect x="234" y="88" width="58" height="30" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
+    <text x="263" y="109" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">MIT</text>
+
+    <!-- Concrete plain-language value -->
+    <text x="0" y="176" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="27" font-weight="600">One web workspace for the coding agents</text>
+    <text x="0" y="212" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="27" font-weight="600">running on all your computers.</text>
+
+    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">Always-on Steward on your server · code, keys &amp; logs stay local.</text>
+
+    <!-- Compact capability rail -->
+    <g transform="translate(0 282)">
+      <rect x="0" y="0" width="246" height="36" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
+      <text x="123" y="24" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">pi · Claude · Codex · ACP</text>
+
+      <rect x="258" y="0" width="174" height="36" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
+      <text x="345" y="24" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Node.js + SQLite</text>
+
+      <rect x="444" y="0" width="160" height="36" rx="4" fill="#0F1A0D" stroke="#263824" stroke-width="1.2"/>
+      <text x="524" y="24" text-anchor="middle" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Outbound Only</text>
+    </g>
+  </g>
+
+  <!-- Right column: Live Multi-Machine Routing Panel -->
+  <g id="routing-panel" transform="translate(692 38)">
+    <rect x="0" y="0" width="456" height="334" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.5"/>
+    <!-- Stamped panel corners -->
+    <path d="M 0 12 V 0 H 12" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+    <path d="M 456 322 V 334 H 444" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+
+    <!-- Panel top bar -->
+    <rect x="1" y="1" width="454" height="42" rx="4" fill="#090C0A"/>
+    <line x1="0" y1="43" x2="456" y2="43" stroke="#1E261D" stroke-width="1.2"/>
+    <circle cx="22" cy="22" r="5" fill="#8DFF62"/>
+    <text x="36" y="28" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">STEWARD · YOUR VPS</text>
+    <text x="436" y="28" text-anchor="end" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">24/7 LIVE</text>
+
+    <!-- Steward Core Card -->
+    <rect x="20" y="58" width="416" height="62" rx="4" fill="#0F1A0D" stroke="#2A4225" stroke-width="1.2"/>
+    <text x="36" y="84" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="20" font-weight="600">One Conversation · SQLite Ledger</text>
+    <text x="36" y="108" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Threads · Role Profiles · Gates · Patches</text>
+
+    <!-- Outbound WebSocket connector indicator (symmetric upward arrows flanking label) -->
+    <line x1="64" y1="160" x2="64" y2="132" stroke="#5ECB4A" stroke-width="1.8"/>
+    <polygon points="64,124 58,134 70,134" fill="#5ECB4A"/>
+    <line x1="392" y1="160" x2="392" y2="132" stroke="#5ECB4A" stroke-width="1.8"/>
+    <polygon points="392,124 386,134 398,134" fill="#5ECB4A"/>
+    <text x="228" y="148" text-anchor="middle" fill="#7FD268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">OUTBOUND WS · NO PORTS</text>
+
+    <!-- Machine 1: Active -->
+    <rect x="20" y="164" width="416" height="46" rx="4" fill="#0F1410" stroke="#263824" stroke-width="1.2"/>
+    <circle cx="38" cy="187" r="5" fill="#8DFF62"/>
+    <text x="54" y="193" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600">mac-studio</text>
+    <text x="192" y="193" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">pi · worktree</text>
+    <rect x="334" y="173" width="90" height="28" rx="3" fill="#12200F" stroke="#2A4225"/>
+    <text x="379" y="192" text-anchor="middle" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">RUN</text>
+
+    <!-- Machine 2: Ready -->
+    <rect x="20" y="218" width="416" height="46" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
+    <circle cx="38" cy="241" r="5" fill="#5ECB4A"/>
+    <text x="54" y="247" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600">linux-box</text>
+    <text x="192" y="247" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">codex · verify</text>
+    <rect x="334" y="227" width="90" height="28" rx="3" fill="#0B0F0C" stroke="#2B362A"/>
+    <text x="379" y="246" text-anchor="middle" fill="#7FD268" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">READY</text>
+
+    <!-- Machine 3: Sleeping -->
+    <rect x="20" y="272" width="416" height="46" rx="4" fill="#0B0F0C" stroke="#1E261D" stroke-width="1.2" stroke-dasharray="4 3"/>
+    <circle cx="38" cy="295" r="5" fill="#4A564E"/>
+    <text x="54" y="301" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">win-desk</text>
+    <text x="192" y="301" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">claude · queued</text>
+    <rect x="334" y="281" width="90" height="28" rx="3" fill="#090C0A" stroke="#1E261D"/>
+    <text x="379" y="300" text-anchor="middle" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SLEEP</text>
+  </g>
+</svg>
