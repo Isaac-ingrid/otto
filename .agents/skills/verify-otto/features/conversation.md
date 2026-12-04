@@ -3,8 +3,15 @@
 ## Sub-features
 
 Password sign-in, send/reply, stop an in-flight answer, reload/reconnect without duplicate runs.
-Owner API message submission is an alternate entry point covered by `owner-api-boundaries.test.ts`,
-not by this browser journey. Passkeys and production sign-in are not accepted here.
+Owner API message submission is an alternate entry point covered by `owner-api-boundaries.test.ts`
+(and optional `threadId` routing by `thread-subtopics-api.test.ts`), not by this browser journey.
+Per-Thread conversable sub-topic APIs (`POST /app/api/threads`, `PATCH /app/api/threads/:id`,
+`GET /app/api/threads/:id/messages`, `GET /app/api/messages/page`, scoped `POST /app/api/turn/stop`
+with `threadId`, and tool-less `POST /app/api/side-ask` `/btw`) are contract-verified in
+`thread-subtopics-api.test.ts` and `thread-conversations.test.ts`, and exercised end-to-end in
+`apps/steward/e2e/workspace-smoke.spec.ts` scenario 15 (create-subtopic modal, isolated sub-topic
+chat, `/btw` side-ask badge, and Home `focused`/`all` fold pills). Passkeys and production sign-in
+are not accepted here.
 
 ## How to get to it (user POV)
 
