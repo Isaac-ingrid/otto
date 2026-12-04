@@ -19,7 +19,7 @@ import { createSearchPalette } from './search-palette.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, orderThreadWorkers, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn, workerRelationKey,
 } from './model.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -62,7 +62,7 @@ const state = {
   agentModelNotice: null,
   refreshingAgentModels: false,
   modelDraftNotice: null, // lifecycle feedback belongs inside the settings modal, not behind it
-  stopping: false, // a stop request is in flight (ADR-0017): the button stays put and disabled
+  stoppingScopes: new Set(), // stop requests in flight by scope ('home' | threadId)
   onboarding: null, // { step: 'model' | 'security', passkeyAdd, confirm }
   showArchived: false,
   archivingThreads: new Set(),
@@ -72,6 +72,16 @@ const state = {
   artifacts: new Map(),
   diffRev: 0,
   historySlice: null,
+  homeMode: (() => {
+    try { return globalThis.localStorage?.getItem('otto.home.mode') === 'all' ? 'all' : 'focused'; }
+    catch { return 'focused'; }
+  })(),
+  unfoldedThreads: new Set(),
+  threadPages: new Map(), // pageKey -> { messages: [], hasOlder: false, nextCursor: null, loading: false, initialized: false }
+  pagesRev: 0,
+  subtopicDraft: null,
+  liveByScope: new Map(), // 'home' | threadId -> { text, ending }
+  sideAskingScopes: new Set(),
 };
 
 // ---- small pieces ---------------------------------------------------------------------------------
@@ -244,8 +254,12 @@ function renderSidebar() {
   const snapshot = state.snapshot;
   const list = $('#thread-list');
   const archivedCount = snapshot.archivedCount ?? 0;
-  const rows = snapshot.threads.map((thread) => [thread.id, thread.title, thread.state, Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine, thread.workers.map((worker) => worker.agent), previewOf(thread, snapshot.messages)]);
-  redraw('threads', [getLocale(), state.filter, state.selected, state.showArchived, archivedCount, rows, minuteBucket()], () => preservingFocus(list, () => {
+  const rows = snapshot.threads.map((thread) => [
+    thread.id, thread.title, thread.state, thread.kind ?? 'matter', Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
+    thread.workers.map((worker) => [worker.id, worker.agent, worker.state, worker.gateStatus, worker.workerRelation, worker.branch, worker.machine, worker.createdAt]),
+    previewOf(thread, snapshot.messages),
+  ]);
+  redraw('threads', [getLocale(), state.filter, state.selected, state.session, [...state.unfoldedThreads], state.showArchived, archivedCount, rows, minuteBucket()], () => preservingFocus(list, () => {
     const groups = groupThreads(snapshot.threads, state.filter);
     const archivedToggle = archivedCount > 0 || state.showArchived
       ? h('div', { class: 'archived-toggle-wrap' }, h('button', {
@@ -263,15 +277,54 @@ function renderSidebar() {
     list.replaceChildren(...groups.map((group) => h('section', { class: 'thread-group' },
       h('h2', { class: 'group-label' }, h('span', { class: `status-dot ${stateColor(group.state)}` }), stateLabel(group.state), h('span', { class: 'group-count' }, t(group.threads.length === 1 ? 'threadCountOne' : 'threadCount', { count: group.threads.length }))),
       group.threads.map((thread) => {
-        const active = state.selected === thread.id;
+        const active = state.selected === thread.id && !state.session;
+        const hasWorkers = thread.workers.length > 0;
+        const expanded = hasWorkers && (state.unfoldedThreads.has(thread.id) || (state.selected === thread.id && Boolean(state.session)));
         const meta = [[...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ');
-        return h('a', {
-          class: `thread-item${active ? ' active' : ''}`, href: `/app/threads/${thread.id}`, dataset: { nav: thread.id, focus: `thread:${thread.id}` },
-          'aria-current': active ? 'page' : null,
-        },
-        h('div', { class: 'thread-title' }, h('span', null, thread.title), thread.unread ? h('span', { class: 'unread', 'aria-label': t('unread') }) : null),
-        h('div', { class: 'thread-preview' }, previewOf(thread, snapshot.messages)),
-        h('div', { class: 'thread-meta' }, h('span', { title: meta }, meta), h('span', null, ago(thread.lastActivityAt))));
+        const isPureTopic = (thread.kind ?? 'matter') === 'topic' && !hasWorkers;
+        return h('div', { class: `thread-tree-node${expanded ? ' is-expanded' : ''}` },
+          h('div', { class: 'thread-row-shell' },
+            hasWorkers ? h('button', {
+              type: 'button',
+              class: 'thread-tree-toggle',
+              'aria-expanded': String(expanded),
+              'aria-label': t('toggleWorkersTree', { count: thread.workers.length }),
+              title: t('toggleWorkersTree', { count: thread.workers.length }),
+              dataset: { action: 'toggle-thread-workers', thread: thread.id, focus: `tree:${thread.id}` },
+            }, icon(expanded ? 'chevron-down' : 'chevron-right')) : null,
+            h('a', {
+              class: `thread-item${active ? ' active' : ''}${hasWorkers ? ' with-toggle' : ''}`,
+              href: `/app/threads/${thread.id}`,
+              dataset: { nav: thread.id, focus: `thread:${thread.id}` },
+              'aria-current': active ? 'page' : null,
+            },
+            h('div', { class: 'thread-title' },
+              h('span', null, thread.title),
+              isPureTopic ? h('span', { class: 'topic-pill' }, t('topicBadge')) : null,
+              thread.unread ? h('span', { class: 'unread', 'aria-label': t('unread') }) : null),
+            h('div', { class: 'thread-preview' }, previewOf(thread, snapshot.messages)),
+            h('div', { class: 'thread-meta' }, h('span', { title: meta }, meta), h('span', null, ago(thread.lastActivityAt))))),
+          expanded ? h('div', { class: 'thread-worker-tree' },
+            orderThreadWorkers(thread.workers).map((worker) => {
+              const workerActive = state.selected === thread.id && state.session === worker.id;
+              const dotClass = isActiveWorker(worker)
+                ? 'green pulse'
+                : (worker.gateStatus === 'escalated' ? 'amber' : 'gray');
+              const rel = worker.workerRelation && worker.workerRelation !== 'relay'
+                ? t(workerRelationKey(worker.workerRelation))
+                : null;
+              const sub = [rel, worker.branch ?? worker.machine].filter(Boolean).join(' / ');
+              return h('a', {
+                class: `thread-worker-row${workerActive ? ' active' : ''}`,
+                href: `/app/threads/${thread.id}/workers/${worker.id}`,
+                dataset: { nav: thread.id, worker: worker.id, focus: `worker-row:${worker.id}` },
+                'aria-current': workerActive ? 'page' : null,
+              },
+              h('span', { class: `status-dot ${dotClass}` }),
+              h('span', { class: 'thread-worker-agent' }, agentName(worker.agent)),
+              sub ? h('span', { class: 'thread-worker-sub', title: sub }, sub) : null,
+              h('span', { class: 'thread-worker-time' }, ago(worker.createdAt)));
+            })) : null);
       }))), ...(archivedToggle ? [archivedToggle] : []));
   }));
   $('.all-conversation').classList.toggle('active', !state.selected);
@@ -309,8 +362,12 @@ function userMessage(message) {
 }
 
 function assistantMessage(message) {
-  return h('article', { class: 'message', id: message.id },
-    h('div', { class: 'message-header' }, h('img', { class: 'agent-avatar', src: '/brand/otto.svg', width: 26, height: 26, alt: '' }), 'Otto', h('span', { class: 'message-time' }, formatClock(message.at))),
+  return h('article', { class: `message${message.sideAsk ? ' is-side-ask' : ''}`, id: message.id },
+    h('div', { class: 'message-header' },
+      h('img', { class: 'agent-avatar', src: '/brand/otto.svg', width: 26, height: 26, alt: '' }),
+      'Otto',
+      message.sideAsk ? h('span', { class: 'side-ask-badge' }, t('sideAskBadge')) : null,
+      h('span', { class: 'message-time' }, formatClock(message.at))),
     h('div', { class: 'message-body' },
       state.selected ? null : threadReference(message.threadId),
       message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null) : markup(message.text ?? '')));
@@ -324,7 +381,9 @@ function liveMessage(live) {
 }
 
 function workingNode() {
-  const queued = [...state.pending.values()].filter((entry) => entry.status === 'sending').length;
+  const scopeId = activeScopeId();
+  const stopping = state.stoppingScopes.has(scopeId);
+  const queued = [...state.pending.values()].filter((entry) => entry.status === 'sending' && (entry.threadId ?? 'home') === scopeId).length;
   const scoped = state.selected
     ? [threadById(state.selected)].filter(Boolean)
     : (state.snapshot?.threads ?? []).filter((entry) => !entry.archived);
@@ -332,7 +391,7 @@ function workingNode() {
   return h('div', { class: 'working', role: 'status' },
     h('span', { class: 'working-dots' }, h('i'), h('i'), h('i')),
     h('span', { class: 'working-label' }, queued > 1 ? t('workingQueued', { count: queued - 1 }) : t('working')),
-    h('button', { type: 'button', class: 'stop-turn', dataset: { action: 'stop-turn' }, disabled: state.stopping ? '' : null }, state.stopping ? t('stopping') : t('stopTurn')),
+    h('button', { type: 'button', class: 'stop-turn', dataset: { action: 'stop-turn' }, disabled: stopping ? '' : null }, stopping ? t('stopping') : t('stopTurn')),
     hasRunningAgents ? h('span', { class: 'working-subnote' }, t('workingAgentsSeparate')) : null);
 }
 
@@ -349,40 +408,209 @@ function threadContextBadge(thread) {
   return h('span', { class: `state-badge context-pill level-${ctx.level}` }, label);
 }
 
+function pageKeyFor(threadId = state.selected, homeMode = state.homeMode) {
+  return threadId ? `thread:${threadId}` : `home:${homeMode}`;
+}
+
+function getScopePage(key = pageKeyFor()) {
+  let page = state.threadPages.get(key);
+  if (!page) {
+    page = { messages: [], hasOlder: false, nextCursor: null, loading: false, initialized: false };
+    state.threadPages.set(key, page);
+  }
+  return page;
+}
+
+async function ensureScopePage(force = false) {
+  if (!state.snapshot) return;
+  const threadId = state.selected;
+  const mode = state.homeMode;
+  const key = pageKeyFor(threadId, mode);
+  const page = getScopePage(key);
+  if (page.loading || (page.initialized && !force)) return;
+  const wasInitialized = page.initialized;
+  if (!wasInitialized) {
+    page.loading = true;
+    renderFeed(false);
+  }
+  try {
+    const path = threadId
+      ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?limit=50`
+      : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&limit=60`;
+    const { status, data } = await request(path);
+    if (status === 200 && data && Array.isArray(data.messages)) {
+      page.messages = mergeMessages(page.messages, data.messages);
+      if (!wasInitialized) {
+        page.hasOlder = Boolean(data.hasOlder);
+        page.nextCursor = data.nextCursor ?? null;
+      } else if (!page.hasOlder && data.hasOlder && !page.nextCursor) {
+        page.hasOlder = true;
+        page.nextCursor = data.nextCursor ?? null;
+      }
+      page.initialized = true;
+      state.pagesRev += 1;
+    }
+  } catch {
+    // Keep snapshot fallback on transient network hiccup.
+  } finally {
+    page.loading = false;
+    if (state.snapshot) renderFeed(false);
+  }
+}
+
+async function loadOlderMessages() {
+  if (!state.snapshot || state.historySlice) return;
+  const threadId = state.selected;
+  const mode = state.homeMode;
+  const key = pageKeyFor(threadId, mode);
+  const page = getScopePage(key);
+  if (!page.initialized) return ensureScopePage();
+  if (page.loading || !page.hasOlder || !page.nextCursor) return;
+  const feed = $('#feed');
+  const prevHeight = feed.scrollHeight;
+  const prevTop = feed.scrollTop;
+  page.loading = true;
+  renderFeed(false);
+  try {
+    const cursor = encodeURIComponent(page.nextCursor);
+    const path = threadId
+      ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?before=${cursor}&limit=50`
+      : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&before=${cursor}&limit=60`;
+    const { status, data } = await request(path);
+    if (status === 200 && data && Array.isArray(data.messages)) {
+      page.messages = mergeMessages(data.messages, page.messages);
+      page.hasOlder = Boolean(data.hasOlder);
+      page.nextCursor = data.nextCursor ?? null;
+      state.pagesRev += 1;
+    }
+  } catch {
+    // Keep existing loaded slice.
+  } finally {
+    page.loading = false;
+    if (state.snapshot) {
+      drawn.delete('feed');
+      renderFeed(false);
+      if (key === pageKeyFor()) {
+        feed.scrollTop = Math.max(0, prevTop + (feed.scrollHeight - prevHeight));
+      }
+    }
+  }
+}
+
+function activeScopeId() {
+  return state.selected ?? 'home';
+}
+
+function isScopeBusy(scopeId = activeScopeId()) {
+  const scopes = state.snapshot?.busyScopes;
+  if (Array.isArray(scopes)) {
+    return scopes.includes(scopeId) || [...state.pending.values()].some((entry) => entry.status === 'sending' && (entry.threadId ?? 'home') === scopeId);
+  }
+  return working();
+}
+
+function liveForCurrentScope() {
+  const scopeId = activeScopeId();
+  const scoped = state.liveByScope.get(scopeId);
+  if (scoped) return scoped;
+  if (!state.selected && state.homeMode === 'focused') return null;
+  if (state.live && (!state.selected || state.live.threadId === state.selected)) return state.live;
+  return null;
+}
+
 function renderFeed(stick) {
   const snapshot = state.snapshot;
   const feed = $('#feed');
   const thread = state.selected ? threadById(state.selected) : null;
-  const titles = snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, Boolean(entry.archived)]);
+  const titles = snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.kind ?? 'matter', Boolean(entry.archived)]);
   const threadCtxSig = thread ? thread.workers.map((w) => [w.id, w.state, w.contextPercent, w.contextTokens, w.compactionCount]) : null;
   const slice = state.historySlice;
-  const live = !slice && state.live && (!state.selected || state.live.threadId === state.selected) ? state.live : null;
-  redraw('feed', [getLocale(), state.selected, slice, snapshot.messages, snapshot.busy, state.stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  const page = getScopePage();
+  const live = !slice ? liveForCurrentScope() : null;
+  const scopeId = activeScopeId();
+  const scopeBusy = isScopeBusy(scopeId);
+  const sideAsking = state.sideAskingScopes.has(scopeId);
+  const stopping = state.stoppingScopes.has(scopeId);
+  redraw('feed', [getLocale(), state.selected, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
-    $('#conversation-title').textContent = thread ? thread.title : t('allMessages');
+    $('#conversation-title').textContent = thread ? thread.title : (state.homeMode === 'focused' ? t('homeConversation') : t('allMessages'));
     $('#conversation-subtitle').textContent = thread
       ? [thread.repos.join(', '), [...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ')
-      : '';
+      : (state.homeMode === 'focused' ? t('homeFocusedHint') : t('homeFullHint'));
     $('#conversation-subtitle').hidden = !$('#conversation-subtitle').textContent;
     for (const badge of document.querySelectorAll('.heading-line .state-badge')) badge.remove();
     if (thread) {
+      if ((thread.kind ?? 'matter') === 'topic' && thread.workers.length === 0) {
+        $('.heading-line').append(h('span', { class: 'state-badge topic' }, t('topicBadge')));
+      }
       $('.heading-line').append(stateBadge(thread.state));
       if (thread.archived) $('.heading-line').append(stateBadge('archived'));
       const ctxBadge = threadContextBadge(thread);
       if (ctxBadge) $('.heading-line').append(ctxBadge);
     }
     const banner = $('#scope-banner');
-    banner.hidden = !thread;
-    banner.replaceChildren(...(thread ? [h('span', null, t('scopeNotice')), h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)] : []));
+    banner.hidden = false;
+    if (thread) {
+      banner.replaceChildren(
+        h('span', null, t('scopeNotice')),
+        h('div', { class: 'scope-banner-actions' },
+          h('button', { type: 'button', dataset: { action: 'edit-thread', thread: thread.id } }, t('editSubtopicBtn')),
+          h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)),
+      );
+    } else {
+      banner.replaceChildren(
+        h('div', { class: 'home-mode-switch', role: 'group' },
+          h('button', {
+            type: 'button',
+            class: `home-mode-btn${state.homeMode === 'focused' ? ' active' : ''}`,
+            'aria-pressed': String(state.homeMode === 'focused'),
+            dataset: { action: 'set-home-mode', mode: 'focused' },
+          }, t('homeModeFocused')),
+          h('button', {
+            type: 'button',
+            class: `home-mode-btn${state.homeMode === 'all' ? ' active' : ''}`,
+            'aria-pressed': String(state.homeMode === 'all'),
+            dataset: { action: 'set-home-mode', mode: 'all' },
+          }, t('homeModeAll'))),
+        h('button', { type: 'button', dataset: { action: 'new' } }, `+ ${t('newSubtopicTitle')}`),
+      );
+    }
 
-    const messages = slice ? slice.messages : messagesFor(withPending(snapshot.messages, state.pending), state.selected);
+    const baseMessages = messagesFor(withPending(snapshot.messages, state.pending), state.selected, state.homeMode);
+    const messages = slice ? slice.messages : mergeMessages(messagesFor(page.messages, state.selected, state.homeMode), baseMessages);
     const body = [];
+    if (!slice && !thread && state.homeMode === 'focused' && Array.isArray(snapshot.threadFolds) && snapshot.threadFolds.length > 0) {
+      const foldItems = snapshot.threadFolds
+        .map((fold) => ({ fold, target: threadById(fold.threadId) }))
+        .filter((item) => item.target && !item.target.archived)
+        .sort((a, b) => b.fold.lastAt - a.fold.lastAt)
+        .slice(0, 8);
+      if (foldItems.length > 0) {
+        body.push(h('div', { class: 'home-thread-folds' },
+          foldItems.map(({ fold, target }) => h('a', {
+            class: 'home-fold-pill',
+            href: `/app/threads/${target.id}`,
+            dataset: { nav: target.id },
+          },
+          icon('layers'),
+          h('strong', null, target.title),
+          h('span', null, t(fold.count === 1 ? 'homeFoldCountOne' : 'homeFoldCount', { count: fold.count }))))));
+      }
+    }
     if (slice) {
       body.push(h('div', { class: 'history-slice-banner', role: 'status' },
         h('span', { class: 'history-slice-copy' }, icon('clock'), t('historySliceNotice', { count: slice.messages.length })),
         h('button', { type: 'button', dataset: { action: 'exit-history-slice' } }, t('historySliceBackLatest'))));
+    } else if (page.hasOlder) {
+      body.push(h('div', { class: 'load-older-row' },
+        h('button', {
+          type: 'button',
+          class: 'button',
+          disabled: page.loading ? '' : null,
+          dataset: { action: 'load-older', focus: 'load-older' },
+        }, page.loading ? t('loadingOlderMessages') : t('loadOlderMessages'))));
     }
     if (messages.length === 0) {
       body.push(h('div', { class: 'empty-state' }, icon('chat'), h('strong', null, t(thread ? 'emptyThreadMessages' : 'emptyMessages')), h('p', null, t(thread ? 'emptyThreadHelp' : 'emptyMessagesHelp'))));
@@ -393,7 +621,12 @@ function renderFeed(stick) {
     }
     if (!slice) {
       if (live) body.push(liveMessage(live));
-      else if (working()) body.push(workingNode());
+      else if (scopeBusy) body.push(workingNode());
+      if (sideAsking) {
+        body.push(h('div', { class: 'working side-ask-working', role: 'status' },
+          h('span', { class: 'working-dots' }, h('i'), h('i'), h('i')),
+          h('span', { class: 'working-label' }, t('sideAskSending'))));
+      }
     }
 
     preservingFocus(feed, () => feed.replaceChildren(h('div', { class: 'feed-inner' }, body)));
@@ -524,16 +757,22 @@ function resizeInput() {
   input.style.height = `${Math.min(input.scrollHeight, 128)}px`;
 }
 
+function isSideAskInput(raw) {
+  return /^\/btw(?:\s+|$)/i.test(String(raw ?? '').trimStart());
+}
+
 function renderComposer() {
   renderComposerModels();
   const thread = state.selected ? threadById(state.selected) : null;
   const target = state.replyTo ? state.snapshot.attention.find((item) => item.id === state.replyTo) : null;
   if (state.replyTo && !target) state.replyTo = null; // the card was handled in the meantime
+  const sideMode = isSideAskInput($('#message-input')?.value ?? '');
   $('#scope-label').textContent = thread ? t('scopedRoute', { title: thread.title }) : t('autoRoute');
   $('#scope-chip').title = thread ? thread.title : t('routeHelp');
   $('#scope-chip').classList.toggle('scoped', Boolean(thread));
+  $('#composer-form')?.classList.toggle('is-side-ask', sideMode);
   $('#message-input').placeholder = state.replyTo ? t('replyPlaceholder') : t(thread ? 'scopedPlaceholder' : 'inputPlaceholder');
-  $('#composer-status').textContent = working() ? t('queueHelp') : t(thread ? 'scopeHelp' : 'routeHelp');
+  $('#composer-status').textContent = sideMode ? t('sideAskHint') : (isScopeBusy() ? t('queueHelp') : t(thread ? 'scopeHelp' : 'routeHelp'));
   const chip = $('#reply-chip');
   chip.hidden = !state.replyTo;
   chip.replaceChildren(...(target
@@ -549,8 +788,9 @@ function providerChoiceName(provider) {
 function renderComposerModels() {
   const node = $('#composer-model-controls');
   const model = state.settings?.model;
-  const busy = state.changingModel || working();
-  redraw('composer-model', [getLocale(), state.settings, busy], () => {
+  const scopeId = activeScopeId();
+  const busy = state.changingModel || isScopeBusy(scopeId);
+  redraw('composer-model', [getLocale(), scopeId, state.settings, busy], () => {
     if (!model?.apiKey) {
       // No usable key for the current selection. The control used to disappear, which reads as
       // "this has no settings"; it stays as the way into the same provider form instead.
@@ -583,12 +823,15 @@ function renderComposerModels() {
 }
 
 async function changeComposerModel(input) {
-  if (state.changingModel || working()) return;
+  if (state.changingModel || isScopeBusy()) return;
   state.changingModel = true;
   renderComposer();
   $('#send-button').disabled = true;
   try {
-    const { status, data } = await request('/app/api/settings/model/selection', input);
+    const { status, data } = await request('/app/api/settings/model/selection', {
+      ...input,
+      threadId: state.selected ?? null,
+    });
     if (status === 200 && data?.model) {
       const adjusted = thinkingAdjusted(input, data.model);
       state.settings = { ...state.settings, model: data.model };
@@ -2062,8 +2305,146 @@ function finishSetup() {
   else $('#message-input').focus();
 }
 
+function availableReposForPicker() {
+  const seen = new Map();
+  for (const machine of state.snapshot?.machines ?? []) {
+    if (machine.revoked) continue;
+    for (const repo of machine.repoPolicies ?? []) {
+      if (!seen.has(repo.repoId)) seen.set(repo.repoId, { repoId: repo.repoId, name: repo.name, machine: machine.name });
+    }
+  }
+  return [...seen.values()];
+}
+
+function openSubtopicDialog(mode = 'create', thread = null) {
+  state.subtopicDraft = {
+    mode,
+    threadId: thread?.id ?? null,
+    title: thread?.title ?? '',
+    goal: thread?.goal ?? '',
+    pinnedRepoId: thread?.pinnedRepoId ?? '',
+    firstMessage: '',
+    saving: false,
+    error: null,
+  };
+  state.dialog = { type: 'subtopic', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
+  drawn.delete('dialog');
+  renderDialog();
+  requestAnimationFrame(() => document.getElementById('subtopic-title-input')?.focus());
+}
+
+function subtopicSection() {
+  const draft = state.subtopicDraft;
+  if (!draft) return null;
+  const repos = availableReposForPicker();
+  const isEdit = draft.mode === 'edit';
+  return h('form', {
+    class: 'subtopic-form',
+    onsubmit: (event) => {
+      event.preventDefault();
+      void saveSubtopic();
+    },
+  },
+  h('p', { class: 'dialog-copy' }, t('subtopicCopy')),
+  h('label', { class: 'subtopic-field', for: 'subtopic-title-input' },
+    h('span', null, t('subtopicTitleLabel')),
+    h('input', {
+      id: 'subtopic-title-input',
+      type: 'text',
+      required: true,
+      maxlength: 160,
+      value: draft.title,
+      placeholder: t('subtopicTitlePlaceholder'),
+      disabled: draft.saving ? '' : null,
+      oninput: (e) => { draft.title = e.target.value; },
+    })),
+  h('label', { class: 'subtopic-field', for: 'subtopic-goal-input' },
+    h('span', null, t('subtopicGoalLabel')),
+    h('textarea', {
+      id: 'subtopic-goal-input',
+      rows: 3,
+      maxlength: 2000,
+      placeholder: t('subtopicGoalPlaceholder'),
+      disabled: draft.saving ? '' : null,
+      oninput: (e) => { draft.goal = e.target.value; },
+    }, draft.goal)),
+  h('label', { class: 'subtopic-field', for: 'subtopic-repo-select' },
+    h('span', null, t('subtopicRepoLabel')),
+    h('select', {
+      id: 'subtopic-repo-select',
+      disabled: draft.saving ? '' : null,
+      onchange: (e) => { draft.pinnedRepoId = e.target.value; },
+    },
+    h('option', { value: '', selected: !draft.pinnedRepoId ? '' : null }, t('subtopicRepoNone')),
+    repos.map((r) => h('option', { value: r.repoId, selected: draft.pinnedRepoId === r.repoId ? '' : null }, `${r.name} (${r.machine})`)))),
+  !isEdit ? h('label', { class: 'subtopic-field', for: 'subtopic-first-msg' },
+    h('span', null, t('subtopicFirstMsgLabel')),
+    h('textarea', {
+      id: 'subtopic-first-msg',
+      rows: 3,
+      maxlength: 16000,
+      placeholder: t('subtopicFirstMsgPlaceholder'),
+      disabled: draft.saving ? '' : null,
+      oninput: (e) => { draft.firstMessage = e.target.value; },
+    }, draft.firstMessage)) : null,
+  draft.error ? h('p', { class: 'directory-error' }, draft.error) : null,
+  h('div', { class: 'directory-footer' },
+    h('button', { type: 'button', class: 'button', dataset: { action: 'close-dialog' }, disabled: draft.saving ? '' : null }, t('close')),
+    h('button', { type: 'submit', class: 'button primary', disabled: draft.saving ? '' : null },
+      isEdit ? t(draft.saving ? 'subtopicSaving' : 'subtopicSaveBtn') : t(draft.saving ? 'subtopicCreating' : 'subtopicCreateBtn'))));
+}
+
+async function saveSubtopic() {
+  const draft = state.subtopicDraft;
+  if (!draft || draft.saving || !draft.title.trim()) return;
+  draft.saving = true;
+  draft.error = null;
+  bumpDialog();
+  try {
+    const isEdit = draft.mode === 'edit' && draft.threadId;
+    const body = {
+      id: uuid(),
+      title: draft.title.trim(),
+      goal: draft.goal.trim() || null,
+      pinnedRepoId: draft.pinnedRepoId || null,
+    };
+    const { status, data } = isEdit
+      ? await request(`/app/api/threads/${encodeURIComponent(draft.threadId)}`, body, 'PATCH')
+      : await request('/app/api/threads', body);
+    if ((status === 200 || status === 201) && data?.thread?.id) {
+      const createdId = data.thread.id;
+      const opening = !isEdit ? draft.firstMessage.trim() : '';
+      state.subtopicDraft = null;
+      closeDialog();
+      await refresh();
+      select(createdId);
+      toast(t(isEdit ? 'subtopicSaved' : 'subtopicCreated'));
+      if (opening) {
+        const entry = { id: uuid(), text: opening, threadId: createdId, replyTo: null, at: Date.now(), status: 'sending' };
+        state.pending.set(entry.id, entry);
+        void postMessage(entry);
+      }
+      return;
+    }
+    draft.error = t('subtopicFailed');
+  } catch {
+    draft.error = t('subtopicFailed');
+  } finally {
+    if (state.subtopicDraft === draft) {
+      draft.saving = false;
+      bumpDialog();
+    }
+  }
+}
+
 function dialogContent() {
   const snapshot = state.snapshot;
+  if (state.dialog.type === 'subtopic') {
+    return {
+      title: state.subtopicDraft?.mode === 'edit' ? t('editSubtopicTitle') : t('newSubtopicTitle'),
+      body: subtopicSection(),
+    };
+  }
   if (state.dialog.type === 'provider') {
     const provider = state.settings.providers.find((entry) => entry.id === state.modelDraft.provider);
     return { title: provider?.info?.familyName || provider?.name || state.modelDraft.provider || t('modelCustomOption'), body: providerSection() };
@@ -2306,7 +2687,7 @@ function renderDialog() {
   const { type, rev = 0, pairing = null, confirm = null } = state.dialog;
   const snapshot = state.snapshot;
   const signature = [type, rev, getLocale(), pairing, confirm,
-    type === 'machines' ? [state.settings, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
+    type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
     type === 'directory' ? snapshot.machines : null,
     type === 'scope' ? [state.selected, snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
@@ -2315,6 +2696,7 @@ function renderDialog() {
     type === 'pr-diagnosis' ? [prDiagnosisModal.signature()] : null,
     type === 'search' ? [searchPalette.signature(), snapshot?.threads?.length ?? 0] : null,
     type === 'archive-confirm' ? [state.dialog.threadId, state.dialog.unmergedWorkers, [...state.archivingThreads]] : null,
+    type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker()] : null,
     type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
@@ -2507,9 +2889,9 @@ function renderAll({ stick = false } = {}) {
 
 // ---- data ------------------------------------------------------------------------------------------------
 
-async function request(path, body) {
+async function request(path, body, method) {
   const response = await fetch(path, {
-    method: body === undefined ? 'GET' : 'POST',
+    method: method ?? (body === undefined ? 'GET' : 'POST'),
     credentials: 'same-origin',
     cache: 'no-store',
     // A sign-in that is no longer valid is answered 401 by our own Worker; anything that
@@ -2645,7 +3027,16 @@ function accept(data) {
   state.knownAttention = ids;
   // The words being written give way to the finished message the moment the snapshot has it.
   if (state.live && (state.live.ending || !data.busy)) state.live = null;
+  if (Array.isArray(data.busyScopes)) {
+    const busySet = new Set(data.busyScopes);
+    for (const [scope, entry] of state.liveByScope) {
+      if (entry.ending || !busySet.has(scope)) state.liveByScope.delete(scope);
+    }
+  } else if (!data.busy) {
+    state.liveByScope.clear();
+  }
   renderAll({ stick: first });
+  void ensureScopePage(Boolean(getScopePage().initialized));
   markSelectedRead();
   if (!socket) connect();
   subscribeThread();
@@ -2786,14 +3177,34 @@ function scheduleRefresh() {
 }
 
 let liveTimer;
+const liveTimers = new Map();
 
 /** A `stream` frame: the reply so far. An empty one means the run ended; the snapshot that carries the final message removes the words. */
 function showLive(frame) {
-  clearTimeout(liveTimer);
-  if (frame.text) state.live = { text: frame.text, threadId: frame.threadId ?? null, ending: false };
-  else if (state.live) {
-    state.live.ending = true;
-    liveTimer = setTimeout(() => { state.live = null; if (state.snapshot) renderFeed(false); }, 4000);
+  const hasExplicitScope = typeof frame.scope === 'string' && frame.scope.length > 0;
+  const scope = hasExplicitScope ? frame.scope : (frame.threadId ?? 'home');
+  clearTimeout(liveTimers.get(scope));
+  liveTimers.delete(scope);
+  if (frame.text) {
+    state.liveByScope.set(scope, { text: frame.text, threadId: scope === 'home' ? null : scope, ending: false });
+    if (!hasExplicitScope) {
+      state.live = { text: frame.text, threadId: frame.threadId ?? null, ending: false };
+    }
+  } else {
+    const existing = state.liveByScope.get(scope);
+    if (existing) {
+      existing.ending = true;
+      liveTimers.set(scope, setTimeout(() => {
+        state.liveByScope.delete(scope);
+        liveTimers.delete(scope);
+        if (state.snapshot) renderFeed(false);
+      }, 4000));
+    }
+    if (!hasExplicitScope && state.live) {
+      clearTimeout(liveTimer);
+      state.live.ending = true;
+      liveTimer = setTimeout(() => { state.live = null; if (state.snapshot) renderFeed(false); }, 4000);
+    }
   }
   if (state.snapshot) renderFeed(false);
 }
@@ -2822,11 +3233,53 @@ async function postMessage(entry) {
   renderComposer();
 }
 
+async function postSideAsk(rawText, threadId) {
+  const question = rawText.replace(/^\/btw\s*/i, '').trim();
+  if (!question) return;
+  const scope = threadId ?? 'home';
+  if (state.sideAskingScopes.has(scope)) return;
+  state.sideAskingScopes.add(scope);
+  renderFeed(true);
+  renderComposer();
+  try {
+    const { status } = await request('/app/api/side-ask', {
+      id: uuid(),
+      ...(threadId ? { threadId } : {}),
+      question,
+    });
+    if (status === 200 || status === 202) {
+      await refresh();
+      await ensureScopePage(true);
+      return;
+    }
+    if (status !== 401) toast(t('sideAskFailed'));
+  } catch {
+    toast(t('sideAskFailed'));
+  } finally {
+    state.sideAskingScopes.delete(scope);
+    if (state.snapshot) {
+      renderFeed(false);
+      renderComposer();
+    }
+  }
+}
+
 function send() {
   const input = $('#message-input');
   const text = input.value;
   if (!text.trim() || state.changingModel) return;
   state.historySlice = null;
+  if (isSideAskInput(text) && text.replace(/^\/btw\s*/i, '').trim()) {
+    const targetThread = state.selected;
+    input.value = '';
+    state.drafts.delete(scopeKey());
+    state.replyTo = null;
+    $('#send-button').disabled = true;
+    resizeInput();
+    renderComposer();
+    void postSideAsk(text, targetThread);
+    return;
+  }
   const entry = { id: uuid(), text, threadId: state.selected, replyTo: state.replyTo, at: Date.now(), status: 'sending' };
   state.pending.set(entry.id, entry);
   input.value = '';
@@ -2838,16 +3291,19 @@ function send() {
 }
 
 /**
- * ADR-0017: stop the turn that is running. The server answers what it stopped ('none' when the
- * turn had already finished), and the cancelled reply arrives through the ordinary feed — the
- * stop itself only has to clear the working row.
+ * ADR-0017 / ADR-0023: stop the turn that is running in the current scope (Home or open Thread).
  */
 async function stopTurn() {
-  if (state.stopping) return;
-  state.stopping = true;
+  const targetThread = state.selected ?? null;
+  const scope = targetThread ?? 'home';
+  if (state.stoppingScopes.has(scope)) return;
+  state.stoppingScopes.add(scope);
   renderFeed(false);
   try {
-    const { status, data } = await request('/app/api/turn/stop', { id: uuid() });
+    const { status, data } = await request('/app/api/turn/stop', {
+      id: uuid(),
+      threadId: targetThread,
+    });
     const copy = data?.stopped === 'none' ? 'stopTurnNone' : 'stopTurnDone';
     if (status !== 200) toast(t('stopTurnFailed'));
     else toast(t(copy));
@@ -2855,8 +3311,8 @@ async function stopTurn() {
   } catch {
     toast(t('stopTurnFailed'));
   } finally {
-    state.stopping = false;
-    renderFeed(false);
+    state.stoppingScopes.delete(scope);
+    if (state.snapshot) renderFeed(false);
   }
 }
 
@@ -3077,7 +3533,8 @@ async function loadSettings(initial = false) {
       }
     }
     renderSetup();
-    if (state.dialog?.type === 'account' || state.dialog?.type === 'machines') bumpDialog();
+    renderOnboarding();
+    if (state.dialog?.type === 'account' || state.dialog?.type === 'machines') renderDialog();
     if (state.dialog?.type === 'account') void refreshPushSubscription();
     return true;
   } catch {
@@ -3454,6 +3911,7 @@ function go({ thread = null, worker = null } = {}, { push = true } = {}) {
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
   renderAll({ stick: true });
+  void ensureScopePage();
   markSelectedRead();
   subscribeThread();
 }
@@ -3578,7 +4036,15 @@ $('#composer-form').addEventListener('submit', (event) => {
 $('#message-input').addEventListener('input', () => {
   $('#send-button').disabled = state.changingModel || !$('#message-input').value.trim();
   resizeInput();
+  renderComposer();
 });
+$('#feed').addEventListener('scroll', () => {
+  const feed = $('#feed');
+  if (feed.scrollTop < 36 && !state.historySlice) {
+    const page = state.threadPages.get(pageKeyFor());
+    if (page?.initialized && page.hasOlder && !page.loading) void loadOlderMessages();
+  }
+}, { passive: true });
 let lastImeEndAt = -Infinity;
 document.addEventListener('compositionend', (event) => {
   lastImeEndAt = event.timeStamp;
@@ -3746,10 +4212,30 @@ document.addEventListener('click', (event) => {
       drawn.delete('feed');
       return renderFeed(true);
     case 'all': return select(null);
-    case 'new':
-      select(null);
-      $('#message-input').focus();
-      return toast(t('newTaskHint'));
+    case 'new': return openSubtopicDialog('create');
+    case 'edit-thread': {
+      const target = dataset.thread ? threadById(dataset.thread) : (state.selected ? threadById(state.selected) : null);
+      if (target) openSubtopicDialog('edit', target);
+      return;
+    }
+    case 'toggle-thread-workers': {
+      const tid = dataset.thread;
+      if (!tid) return;
+      if (state.unfoldedThreads.has(tid)) state.unfoldedThreads.delete(tid);
+      else state.unfoldedThreads.add(tid);
+      return renderSidebar();
+    }
+    case 'set-home-mode': {
+      const nextMode = dataset.mode === 'all' ? 'all' : 'focused';
+      if (state.homeMode === nextMode) return;
+      state.homeMode = nextMode;
+      try { localStorage.setItem('otto.home.mode', nextMode); } catch { /* ignore */ }
+      drawn.delete('feed');
+      renderFeed(false);
+      void ensureScopePage();
+      return;
+    }
+    case 'load-older': return void loadOlderMessages();
     case 'control-plane': return openDialog('control-plane');
     case 'profiles':
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };

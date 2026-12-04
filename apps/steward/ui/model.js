@@ -39,8 +39,36 @@ export function groupThreads(threads, query) {
   return groups;
 }
 
-/** Messages belonging to a thread, or everything when no thread is selected. */
-export const messagesFor = (messages, threadId) => (threadId ? messages.filter((message) => message.threadId === threadId) : messages);
+/** Messages belonging to a thread, or Home messages (filtered when `homeMode === 'focused'`). */
+export const messagesFor = (messages, threadId, homeMode = 'all') => {
+  if (threadId) return messages.filter((message) => message.threadId === threadId);
+  if (homeMode === 'focused') return messages.filter((message) => message.surfaceScope !== 'thread');
+  return messages;
+};
+
+/** Merges paginated historical messages with live snapshot messages without duplicates, ordered chronologically. */
+export function mergeMessages(olderOrPaged, newerSnapshot) {
+  const byId = new Map();
+  for (const msg of olderOrPaged ?? []) {
+    if (msg?.id) byId.set(msg.id, msg);
+  }
+  for (const msg of newerSnapshot ?? []) {
+    if (msg?.id) byId.set(msg.id, msg);
+  }
+  return [...byId.values()].sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+/** Orders a thread's workers for the sidebar tree: active first, then gate-escalated, then newest. */
+export function orderThreadWorkers(workers) {
+  const rank = (w) => (isActiveWorker(w) ? 0 : w.gateStatus === 'escalated' || w.gateStatus === 'pending_review' ? 1 : 2);
+  return [...(workers ?? [])].sort((a, b) => rank(a) - rank(b) || b.createdAt - a.createdAt);
+}
+
+export function workerRelationKey(relation) {
+  if (relation === 'parallel_leg') return 'workerRelParallel';
+  if (relation === 'sibling') return 'workerRelSibling';
+  return 'workerRelRelay';
+}
 
 /**
  * The owner's sent-but-unconfirmed messages, shown right away. The server names a web message

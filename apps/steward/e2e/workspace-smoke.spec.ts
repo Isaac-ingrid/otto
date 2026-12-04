@@ -609,4 +609,55 @@ test.describe("Workspace browser smoke suite", () => {
     expect(spentResp?.status()).toBe(410);
     await expect(page.locator("#password-form")).toBeVisible();
   });
+
+  test("15. conversable thread subtopics: create subtopic modal, isolated thread session chat, /btw side-ask, and Home focused/all fold pills", async () => {
+    await server.scriptModel(
+      fauxAssistantMessage([fauxText("Subtopic isolated reply: schema plan ready.")]),
+      fauxAssistantMessage([fauxText("Side-ask read-only summary: goal is zero-downtime migration.")]),
+    );
+
+    await signInToWorkspace(page, server);
+
+    // 1. Open create-subtopic modal from the Home banner and create a pure discussion subtopic.
+    await page.locator('#scope-banner button[data-action="new"]').click();
+    const dialog = page.locator("#dialog");
+    await expect(dialog).toBeVisible();
+    await dialog.locator("#subtopic-title-input").fill("Zero-downtime Migration");
+    await dialog.locator("#subtopic-goal-input").fill("Plan dual-write rollout safely");
+    await dialog.locator('form.subtopic-form button[type="submit"]').click();
+    await expect(dialog).toBeHidden();
+
+    // Subtopic is selected with pure-topic badge.
+    await expect(page.locator("#conversation-title")).toHaveText("Zero-downtime Migration");
+    await expect(page.locator(".heading-line .state-badge.topic")).toBeVisible();
+
+    // 2. Chat inside the subtopic (isolated thread PiSession, surfaceScope='thread').
+    await page.locator("#message-input").fill("Draft the first migration step.");
+    await page.locator("#send-button").click();
+    await expect(page.locator("#feed")).toContainText("Draft the first migration step.");
+    await expect(page.locator("#feed")).toContainText("Subtopic isolated reply: schema plan ready.");
+
+    // 3. Send a tool-less /btw side-ask inside the subtopic.
+    await page.locator("#message-input").fill("/btw Remind me of the goal?");
+    await expect(page.locator("#composer-form")).toHaveClass(/is-side-ask/);
+    await page.locator("#send-button").click();
+    await expect(page.locator("#feed .message.is-side-ask .side-ask-badge")).toBeVisible();
+    await expect(page.locator("#feed")).toContainText("Side-ask read-only summary: goal is zero-downtime migration.");
+
+    // 4. Return to Home (default focused mode): thread-only chat is folded into a pill, not inline.
+    await page.locator('#scope-banner button[data-action="all"]').click();
+    await expect(page.locator('[data-action="set-home-mode"][data-mode="focused"]')).toHaveAttribute("aria-pressed", "true");
+    await expect(page.locator("#feed")).not.toContainText("Subtopic isolated reply: schema plan ready.");
+    const foldPill = page.locator("#feed .home-fold-pill");
+    await expect(foldPill).toContainText("Zero-downtime Migration");
+
+    // 5. Switch Home to 'all' mode -> thread messages appear inline; switch back to 'focused' and click fold pill -> enters subtopic.
+    await page.locator('[data-action="set-home-mode"][data-mode="all"]').click();
+    await expect(page.locator("#feed")).toContainText("Subtopic isolated reply: schema plan ready.");
+    await page.locator('[data-action="set-home-mode"][data-mode="focused"]').click();
+    await expect(page.locator("#feed")).not.toContainText("Subtopic isolated reply: schema plan ready.");
+    await foldPill.click();
+    await expect(page.locator("#conversation-title")).toHaveText("Zero-downtime Migration");
+    await expect(page.locator("#feed")).toContainText("Subtopic isolated reply: schema plan ready.");
+  });
 });
