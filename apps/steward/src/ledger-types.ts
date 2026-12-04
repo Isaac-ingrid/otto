@@ -99,6 +99,7 @@ export interface ThreadRow {
   lastMachine: string | null;
   lastActivityAt: number;
   archived: boolean;
+  archiving?: boolean;
   autoHops?: number;
   createdFromMsg: string | null;
   createdAt: number;
@@ -429,6 +430,7 @@ export interface RunRow {
   channel: string | null;
   routedThreadId: string | null;
   piSessionId?: string;
+  relaySource?: string | null;
   text: string;
   /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */
@@ -891,6 +893,7 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   lastMachine: (r.lastMachine as string | null) ?? null,
   lastActivityAt: r.lastActivityAt as number,
   archived: !!r.archived,
+  archiving: !!r.archiving,
   autoHops: typeof r.autoHops === "number" ? r.autoHops : 0,
   createdFromMsg: (r.createdFromMsg as string | null) ?? null,
   createdAt: r.createdAt as number,

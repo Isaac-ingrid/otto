@@ -12,6 +12,7 @@ import {
   pairFakeConnector,
   resetLedgerState,
   scriptModel,
+  streamRepliesAt,
   waitRunsSettled,
   waitWhileOutboundPending,
   webLogin,
@@ -283,4 +284,182 @@ describe("Stage 1: cursor pagination (>120 window), surfaceScope filtering, and 
     const focusedAfterCrash = await getJson<PageResponse>("messages/page?mode=focused&limit=50");
     expect(focusedAfterCrash.data.messages.some((m) => m.text?.includes("Recovered reply in crashTopic."))).toBe(false);
   });
+});
+
+describe("Hardening regressions: same-ms pagination tie-breaking (M7) & root-shared stop conflict (M2)", () => {
+  it("paginates mixed same-millisecond inbound and outbound rows around 'user:' without gaps or duplicates (M7)", async () => {
+    const { post, getJson } = await browser();
+    const res = await post("threads", { id: "req-m7-thread", title: "M7 Subtopic" });
+    const { thread } = (await res.json()) as { thread: { id: string } };
+
+    // Insert 8 Home-visible rows sharing exact same timestamp `ts = 5_000_000`, spanning < 'user:' and > 'user:',
+    // plus one 'thread'-scoped row that focused Home mode must exclude.
+    const sameTs = 5_000_000;
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const sql = (instance as unknown as {
+        sql: (s: TemplateStringsArray, ...v: unknown[]) => Array<Record<string, unknown>>;
+      }).sql.bind(instance);
+
+      const outboundSeed: Array<{ id: string; text: string; threadId: string | null; surfaceScope: "both" | "thread" }> = [
+        { id: "out_a", text: "1-out-a", threadId: null, surfaceScope: "both" },
+        { id: "out_b", text: "2-out-b", threadId: null, surfaceScope: "both" },
+        { id: "z_out_1", text: "7-z-1", threadId: null, surfaceScope: "both" },
+        { id: "z_out_2", text: "8-z-2", threadId: null, surfaceScope: "both" },
+        { id: "out_skip", text: "thread-only-skip", threadId: thread.id, surfaceScope: "thread" },
+      ];
+      for (const row of outboundSeed) {
+        sql`
+          INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, status, attempts, nextAttemptAt, createdAt)
+          VALUES (${row.id}, 'web', 'text', 'ou_owner', ${row.threadId}, NULL, ${JSON.stringify({ text: row.text })}, 'quiet', ${row.surfaceScope}, 'sent', 0, ${sameTs}, ${sameTs})
+        `;
+      }
+
+      const inboundSeed: Array<{ msgId: string; text: string }> = [
+        { msgId: "m_01", text: "3-in-01" },
+        { msgId: "m_02", text: "4-in-02" },
+        { msgId: "m_03", text: "5-in-03" },
+        { msgId: "m_04", text: "6-in-04" },
+      ];
+      for (const row of inboundSeed) {
+        sql`
+          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+          VALUES ('web', ${row.msgId}, ${row.msgId}, 'message', ${sameTs}, 1, ${row.text}, NULL, 'both')
+        `;
+      }
+    });
+
+    const p1 = await getJson<PageResponse>("messages/page?mode=focused&limit=5");
+    expect(p1.status).toBe(200);
+    expect(p1.data.hasOlder).toBe(true);
+    expect(p1.data.nextCursor).not.toBeNull();
+    expect(p1.data.messages.map((m) => m.text)).toEqual(["4-in-02", "5-in-03", "6-in-04", "7-z-1", "8-z-2"]);
+
+    // Page 2 crosses right through 'user:m_02' -> 'user:m_01' -> 'out_b' -> 'out_a' at the same millisecond.
+    const p2 = await getJson<PageResponse>(`messages/page?mode=focused&limit=5&before=${encodeURIComponent(p1.data.nextCursor!)}`);
+    expect(p2.status).toBe(200);
+    expect(p2.data.hasOlder).toBe(false);
+    expect(p2.data.messages.map((m) => m.text)).toEqual(["1-out-a", "2-out-b", "3-in-01"]);
+
+    // Mode='all' includes the 'thread'-scoped row too.
+    const allRes = await getJson<PageResponse>("messages/page?mode=all&limit=10");
+    expect(allRes.data.messages.map((m) => m.text)).toContain("thread-only-skip");
+  });
+
+  it("binds a stop id before awaiting and shares only the same signature", async () => {
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // Hold the normal stop path at its first await, without starting a Pi turn.
+      // @ts-expect-error internal request map access for the test barrier
+      const webInputs: Map<string, Promise<void>> = instance.webInputs;
+      // @ts-expect-error internal ledger access for the persisted reservation assertion
+      const ledger = instance.ledger;
+      let release!: () => void;
+      webInputs.set("stop-test-barrier", new Promise<void>((resolve) => { release = resolve; }));
+      const input = { id: "same-stop", threadId: "absent-thread" };
+      const first = instance.stopTurn(input);
+      const duplicate = instance.stopTurn(input);
+      try {
+        expect(ledger.webRequests.get("stop:same-stop")?.status).toBe("pending");
+        await expect(instance.stopTurn({ ...input, threadId: "other-thread" })).rejects.toMatchObject({ code: "id_conflict", status: 409 });
+        await expect(instance.stopTurn({ ...input, stopSharedHome: true })).rejects.toMatchObject({ code: "id_conflict", status: 409 });
+      } finally {
+        webInputs.delete("stop-test-barrier");
+        release();
+        await Promise.allSettled([first, duplicate]);
+      }
+      const result = await first;
+      expect(await duplicate).toBe(result);
+      expect(result).toEqual({ stopped: "none", cancelled: [] });
+      expect(await instance.stopTurn(input)).toEqual(result);
+      ledger.webRequests.start("stop:interrupted", JSON.stringify({ req: JSON.stringify({ threadId: null, stopSharedHome: false }) }));
+      await expect(instance.stopTurn({ id: "interrupted" })).rejects.toMatchObject({ code: "stop_outcome_unknown", status: 409 });
+    });
+  });
+
+  it("returns 409 stop_scope_conflict on shared-root running Thread without cancelling unrelated Home queue, and honors stopSharedHome (M2)", async () => {
+    const { post } = await browser();
+    const res = await post("threads", { id: "req-m2-legacy", title: "Legacy Root Thread" });
+    const { thread } = (await res.json()) as { thread: { id: string } };
+
+    // Stream a slow scripted reply on root session "1" for `thread.id`, alongside queued Home and Thread turns.
+    await streamRepliesAt(4);
+    await scriptModel(
+      fauxAssistantMessage([fauxText("long running legacy thread reply ".repeat(30))]),
+      fauxAssistantMessage([fauxText("home queued reply")]),
+      fauxAssistantMessage([fauxText("legacy queued reply")]),
+    );
+
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.ownerInputs.record("local", "m2-leg-1", "Start legacy turn", thread.id, "both");
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.runs.open("user:m2-leg-1", "user", "Start legacy turn", {
+        replyTo: "m2-leg-1",
+        channel: "local",
+        routedThreadId: thread.id,
+        piSessionId: "1",
+      });
+      await instance.piHarness.session("1").submit("Start legacy turn", { operationId: "user:m2-leg-1", whenBusy: "followUp" });
+
+      await new Promise((r) => setTimeout(r, 80));
+
+      // Queue an unrelated Home turn and a second targeted Thread turn behind the active root run.
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.ownerInputs.record("local", "m2-home-2", "Home queued turn", null, "both");
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.runs.open("user:m2-home-2", "user", "Home queued turn", {
+        replyTo: "m2-home-2",
+        channel: "local",
+        routedThreadId: null,
+        piSessionId: "1",
+      });
+      await instance.piHarness.session("1").submit("Home queued turn", { operationId: "user:m2-home-2", whenBusy: "followUp" });
+
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.ownerInputs.record("local", "m2-leg-3", "Legacy queued turn", thread.id, "both");
+      // @ts-expect-error internal ledger & harness access in test
+      instance.ledger.runs.open("user:m2-leg-3", "user", "Legacy queued turn", {
+        replyTo: "m2-leg-3",
+        channel: "local",
+        routedThreadId: thread.id,
+        piSessionId: "1",
+      });
+      await instance.piHarness.session("1").submit("Legacy queued turn", { operationId: "user:m2-leg-3", whenBusy: "followUp" });
+    });
+
+    // Scoped stop withdraws targeted queued run only and rejects whole-root abort with 409 stop_scope_conflict.
+    const conflictRes = await post("turn/stop", { id: "stop-m2-1", threadId: thread.id });
+    expect(conflictRes.status).toBe(409);
+    const conflictBody = (await conflictRes.json()) as { error: string; queuedCancelled?: string[] };
+    expect(conflictBody.error).toBe("stop_scope_conflict");
+    expect(conflictBody.queuedCancelled).toEqual(["user:m2-leg-3"]);
+
+    // Reusing the same stop id with a different scope triggers 409 id_conflict.
+    const reuseMismatch = await post("turn/stop", { id: "stop-m2-1", threadId: null });
+    expect(reuseMismatch.status).toBe(409);
+    expect(((await reuseMismatch.json()) as { error: string }).error).toBe("id_conflict");
+
+    // Verify Home queued turn and running root turn were NOT cancelled.
+    const midState = await runInDurableObject(ownerStub(), (instance: Steward) => ({
+      // @ts-expect-error internal ledger access in test
+      leg1: instance.ledger.runs.get("user:m2-leg-1")?.status,
+      // @ts-expect-error internal ledger access in test
+      home2: instance.ledger.runs.get("user:m2-home-2")?.status,
+      // @ts-expect-error internal ledger access in test
+      leg3: instance.ledger.runs.get("user:m2-leg-3")?.status,
+    }));
+    expect(midState.leg1).toBe("open");
+    expect(midState.home2).toBe("open");
+    expect(midState.leg3).toBe("cancelled");
+
+    // Confirming shared stop tears down the shared root run and queued Home turn.
+    const forceRes = await post("turn/stop", { id: "stop-m2-force", threadId: thread.id, stopSharedHome: true });
+    expect(forceRes.status).toBe(200);
+    const forceBody = (await forceRes.json()) as { stopped: string; cancelled: string[] };
+    expect(forceBody.stopped).toBe("running");
+    expect(forceBody.cancelled).toContain("user:m2-leg-1");
+    expect(forceBody.cancelled).toContain("user:m2-home-2");
+
+    await streamRepliesAt(undefined);
+    await waitRunsSettled();
+  }, 20_000);
 });

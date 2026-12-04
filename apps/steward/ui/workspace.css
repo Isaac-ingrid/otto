@@ -1420,7 +1420,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .home-mode-btn { padding: 2px 8px; border-radius: 2px; font: 10px/1.5 var(--mono); color: var(--muted-dim); }
 .home-mode-btn:hover { color: var(--ink); }
 .home-mode-btn.active { background: var(--green-wash); color: var(--green); }
-.home-thread-folds { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 18px; }
+.home-thread-folds { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px; }
 .home-fold-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); font-size: 11px; color: var(--muted); max-width: 100%; }
 .home-fold-pill:hover { border-color: var(--green-dark); color: var(--green); background: var(--hover); }
 .home-fold-pill svg { width: 12px; height: 12px; flex-shrink: 0; }

@@ -84,6 +84,8 @@ export const STRINGS = {
   stopTurnDone: ['Stopped this answer. Dispatched workers keep running.', '已停止这次回答。已派发的 worker 不受影响。'],
   stopTurnNone: ['Nothing is running.', '当前没有正在进行的回答。'],
   stopTurnFailed: ['Could not stop this answer. Try again.', '停止失败，请再试一次。'],
+  stopScopeConflictConfirm: ['This thread is currently running on the shared Home queue. Stop Home and cancel other queued Home turns too?', '该子话题当前在共享的主对话队列中运行。确认连同主对话队列中的其他排队回合一起停止吗？'],
+  stopScopeConflictNotice: ['Left running on the shared Home queue; any queued turns for this sub-topic were cancelled.', '已保留共享主对话中正在运行的回复，该子话题下的排队回合已取消。'],
   sending: ['Sending…', '发送中…'],
   notSent: ['Not sent', '未发送'],
   retry: ['Retry', '重试'],
@@ -1133,6 +1135,7 @@ export const STRINGS = {
   sideAskHint: ['Side ask (/btw): read-only answer, kept out of thread context', '旁路快问（/btw）：只读回答，不写入子话题上下文'],
   sideAskSending: ['Asking on the side…', '正在旁路快问…'],
   sideAskFailed: ['Side ask failed. Try again.', '旁路快问失败，请重试。'],
+  sideAskNeedsQuestion: ['Add a question after /btw, or leave the opening message blank.', '请在 /btw 后输入问题内容，或留空首条消息。'],
 };
 
 const LOCALE_KEY = 'pip.locale';

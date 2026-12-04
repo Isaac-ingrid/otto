@@ -53,6 +53,45 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
     await configureAndBind();
   });
 
+  it("resumes the original cleanup plan after only its first outbox row was committed", async () => {
+    const { deviceId } = await pairFakeConnector("mac-archive-replay", { autorun: false });
+    await runInDurableObject(ownerStub(), async (instance) => {
+      // @ts-expect-error internal ledger access for deterministic crash fixture
+      const ledger = instance.ledger;
+      const threadId = ledger.threads.create({ title: "Archive replay" }).threadId;
+      const workers = ["archive-replay-a", "archive-replay-b", "archive-replay-c"];
+      for (const workerId of workers) {
+        ledger.workers.register({ workerId, threadId, deviceId, repoId: "repo-a", agent: "pi", mode: "write" });
+        // @ts-expect-error internal SQL used to seed an idle, unmerged worktree
+        instance.sql`UPDATE sh_worker SET state = 'idle', branch = 'otto/unmerged' WHERE workerId = ${workerId}`;
+      }
+      const req = { id: "archive-replay", threadId, archived: true, cleanupPolicy: "force" } as const;
+      const cmdId = (workerId: string) => `cleanup:${threadId}:${workerId}:${req.id}`;
+      const enqueue = instance.enqueue;
+      let calls = 0;
+      instance.enqueue = async (...args: Parameters<typeof enqueue>) => {
+        if (++calls === 2) throw new Error("interrupted cleanup");
+        return enqueue.apply(instance, args);
+      };
+      try {
+        await expect(instance.archiveThread(req)).rejects.toThrow("interrupted cleanup");
+      } finally {
+        instance.enqueue = enqueue;
+      }
+      const first = (await Promise.all(workers.map((id) => instance.outboxRow(cmdId(id))))).filter(Boolean);
+      expect(first).toHaveLength(1);
+      await expect(instance.archiveThread({ ...req, id: "competing-archive", cleanupPolicy: "keep" }))
+        .rejects.toMatchObject({ code: "thread_archived", status: 409 });
+      // @ts-expect-error internal recovery hook
+      await instance.lifecycleSvc.recoverPendingArchives();
+      const out = await Promise.all(workers.map((id) => instance.outboxRow(cmdId(id))));
+      expect(out.every((row) => row?.state === "queued" && JSON.parse(row.payload).force === true)).toBe(true);
+      expect(out.find((row) => row?.cmdId === first[0]?.cmdId)?.cseq).toBe(first[0]?.cseq);
+      expect(await instance.archiveThread(req)).toMatchObject({ archived: true, queuedWorkers: expect.arrayContaining(workers) });
+      expect(ledger.threads.get(threadId)).toMatchObject({ archived: true, archiving: false });
+    });
+  });
+
   it("rejects archiving active threads (409 thread_active) and auto-cleans pushed or zero-change write worktrees", async () => {
     const connector = await pairFakeConnector("mac-archive", { autorun: false });
     await connector.connect();

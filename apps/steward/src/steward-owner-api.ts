@@ -185,9 +185,10 @@ export class StewardOwnerApiService {
     // must not be blocked by the user-turn queue limit.
     const command = parseOwnerCommand(parsed.text);
     if (command) {
+      const cmdScope: "both" | "thread" = command.kind === "stop" && targetThread ? "thread" : "both";
       this.deps.sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId)
-        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${cmdScope})
       `;
       this.deps.logChannel("owner_command", `${id} ${command.kind}`);
       if (command.kind === "stop") {

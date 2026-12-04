@@ -16,10 +16,21 @@ import { controlPlaneCounts, createControlPlane } from './control-plane.js';
 import { createPrDiagnosisModal } from './pr-diagnosis.js';
 import { applyThreadState, lastTimelineId, mergeTimeline } from './thread-frames.js';
 import { createSearchPalette } from './search-palette.js';
+import {
+  availableReposForPicker,
+  canSubmitComposerText,
+  createScopePager,
+  extractSideAskQuestion,
+  isSideAskInput,
+  pageKeyFor,
+  renderHomeFoldBar,
+  renderSubtopicSection,
+  renderThreadTreeNode,
+} from './subtopics.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, orderThreadWorkers, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn, workerRelationKey,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -82,6 +93,7 @@ const state = {
   subtopicDraft: null,
   liveByScope: new Map(), // 'home' | threadId -> { text, ending }
   sideAskingScopes: new Set(),
+  sideAskRetryIds: new Map(), // scope -> { text, id }
 };
 
 // ---- small pieces ---------------------------------------------------------------------------------
@@ -281,50 +293,18 @@ function renderSidebar() {
         const hasWorkers = thread.workers.length > 0;
         const expanded = hasWorkers && (state.unfoldedThreads.has(thread.id) || (state.selected === thread.id && Boolean(state.session)));
         const meta = [[...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ');
-        const isPureTopic = (thread.kind ?? 'matter') === 'topic' && !hasWorkers;
-        return h('div', { class: `thread-tree-node${expanded ? ' is-expanded' : ''}` },
-          h('div', { class: 'thread-row-shell' },
-            hasWorkers ? h('button', {
-              type: 'button',
-              class: 'thread-tree-toggle',
-              'aria-expanded': String(expanded),
-              'aria-label': t('toggleWorkersTree', { count: thread.workers.length }),
-              title: t('toggleWorkersTree', { count: thread.workers.length }),
-              dataset: { action: 'toggle-thread-workers', thread: thread.id, focus: `tree:${thread.id}` },
-            }, icon(expanded ? 'chevron-down' : 'chevron-right')) : null,
-            h('a', {
-              class: `thread-item${active ? ' active' : ''}${hasWorkers ? ' with-toggle' : ''}`,
-              href: `/app/threads/${thread.id}`,
-              dataset: { nav: thread.id, focus: `thread:${thread.id}` },
-              'aria-current': active ? 'page' : null,
-            },
-            h('div', { class: 'thread-title' },
-              h('span', null, thread.title),
-              isPureTopic ? h('span', { class: 'topic-pill' }, t('topicBadge')) : null,
-              thread.unread ? h('span', { class: 'unread', 'aria-label': t('unread') }) : null),
-            h('div', { class: 'thread-preview' }, previewOf(thread, snapshot.messages)),
-            h('div', { class: 'thread-meta' }, h('span', { title: meta }, meta), h('span', null, ago(thread.lastActivityAt))))),
-          expanded ? h('div', { class: 'thread-worker-tree' },
-            orderThreadWorkers(thread.workers).map((worker) => {
-              const workerActive = state.selected === thread.id && state.session === worker.id;
-              const dotClass = isActiveWorker(worker)
-                ? 'green pulse'
-                : (worker.gateStatus === 'escalated' ? 'amber' : 'gray');
-              const rel = worker.workerRelation && worker.workerRelation !== 'relay'
-                ? t(workerRelationKey(worker.workerRelation))
-                : null;
-              const sub = [rel, worker.branch ?? worker.machine].filter(Boolean).join(' / ');
-              return h('a', {
-                class: `thread-worker-row${workerActive ? ' active' : ''}`,
-                href: `/app/threads/${thread.id}/workers/${worker.id}`,
-                dataset: { nav: thread.id, worker: worker.id, focus: `worker-row:${worker.id}` },
-                'aria-current': workerActive ? 'page' : null,
-              },
-              h('span', { class: `status-dot ${dotClass}` }),
-              h('span', { class: 'thread-worker-agent' }, agentName(worker.agent)),
-              sub ? h('span', { class: 'thread-worker-sub', title: sub }, sub) : null,
-              h('span', { class: 'thread-worker-time' }, ago(worker.createdAt)));
-            })) : null);
+        return renderThreadTreeNode({
+          thread,
+          active,
+          hasWorkers,
+          expanded,
+          meta,
+          previewText: previewOf(thread, snapshot.messages),
+          selectedThread: state.selected,
+          selectedSession: state.session,
+          agentName,
+          ago,
+        });
       }))), ...(archivedToggle ? [archivedToggle] : []));
   }));
   $('.all-conversation').classList.toggle('active', !state.selected);
@@ -408,94 +388,13 @@ function threadContextBadge(thread) {
   return h('span', { class: `state-badge context-pill level-${ctx.level}` }, label);
 }
 
-function pageKeyFor(threadId = state.selected, homeMode = state.homeMode) {
-  return threadId ? `thread:${threadId}` : `home:${homeMode}`;
-}
-
-function getScopePage(key = pageKeyFor()) {
-  let page = state.threadPages.get(key);
-  if (!page) {
-    page = { messages: [], hasOlder: false, nextCursor: null, loading: false, initialized: false };
-    state.threadPages.set(key, page);
-  }
-  return page;
-}
-
-async function ensureScopePage(force = false) {
-  if (!state.snapshot) return;
-  const threadId = state.selected;
-  const mode = state.homeMode;
-  const key = pageKeyFor(threadId, mode);
-  const page = getScopePage(key);
-  if (page.loading || (page.initialized && !force)) return;
-  const wasInitialized = page.initialized;
-  if (!wasInitialized) {
-    page.loading = true;
-    renderFeed(false);
-  }
-  try {
-    const path = threadId
-      ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?limit=50`
-      : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&limit=60`;
-    const { status, data } = await request(path);
-    if (status === 200 && data && Array.isArray(data.messages)) {
-      page.messages = mergeMessages(page.messages, data.messages);
-      if (!wasInitialized) {
-        page.hasOlder = Boolean(data.hasOlder);
-        page.nextCursor = data.nextCursor ?? null;
-      } else if (!page.hasOlder && data.hasOlder && !page.nextCursor) {
-        page.hasOlder = true;
-        page.nextCursor = data.nextCursor ?? null;
-      }
-      page.initialized = true;
-      state.pagesRev += 1;
-    }
-  } catch {
-    // Keep snapshot fallback on transient network hiccup.
-  } finally {
-    page.loading = false;
-    if (state.snapshot) renderFeed(false);
-  }
-}
-
-async function loadOlderMessages() {
-  if (!state.snapshot || state.historySlice) return;
-  const threadId = state.selected;
-  const mode = state.homeMode;
-  const key = pageKeyFor(threadId, mode);
-  const page = getScopePage(key);
-  if (!page.initialized) return ensureScopePage();
-  if (page.loading || !page.hasOlder || !page.nextCursor) return;
-  const feed = $('#feed');
-  const prevHeight = feed.scrollHeight;
-  const prevTop = feed.scrollTop;
-  page.loading = true;
-  renderFeed(false);
-  try {
-    const cursor = encodeURIComponent(page.nextCursor);
-    const path = threadId
-      ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?before=${cursor}&limit=50`
-      : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&before=${cursor}&limit=60`;
-    const { status, data } = await request(path);
-    if (status === 200 && data && Array.isArray(data.messages)) {
-      page.messages = mergeMessages(data.messages, page.messages);
-      page.hasOlder = Boolean(data.hasOlder);
-      page.nextCursor = data.nextCursor ?? null;
-      state.pagesRev += 1;
-    }
-  } catch {
-    // Keep existing loaded slice.
-  } finally {
-    page.loading = false;
-    if (state.snapshot) {
-      drawn.delete('feed');
-      renderFeed(false);
-      if (key === pageKeyFor()) {
-        feed.scrollTop = Math.max(0, prevTop + (feed.scrollHeight - prevHeight));
-      }
-    }
-  }
-}
+const { getScopePage, ensureScopePage, loadOlderMessages, markScopeStale, markAllScopesStale } = createScopePager({
+  state,
+  request: (path, body, method) => request(path, body, method),
+  renderFeed: (stick) => renderFeed(stick),
+  clearFeedCache: () => drawn.delete('feed'),
+  getFeedNode: () => $('#feed'),
+});
 
 function activeScopeId() {
   return state.selected ?? 'home';
@@ -581,24 +480,6 @@ function renderFeed(stick) {
     const baseMessages = messagesFor(withPending(snapshot.messages, state.pending), state.selected, state.homeMode);
     const messages = slice ? slice.messages : mergeMessages(messagesFor(page.messages, state.selected, state.homeMode), baseMessages);
     const body = [];
-    if (!slice && !thread && state.homeMode === 'focused' && Array.isArray(snapshot.threadFolds) && snapshot.threadFolds.length > 0) {
-      const foldItems = snapshot.threadFolds
-        .map((fold) => ({ fold, target: threadById(fold.threadId) }))
-        .filter((item) => item.target && !item.target.archived)
-        .sort((a, b) => b.fold.lastAt - a.fold.lastAt)
-        .slice(0, 8);
-      if (foldItems.length > 0) {
-        body.push(h('div', { class: 'home-thread-folds' },
-          foldItems.map(({ fold, target }) => h('a', {
-            class: 'home-fold-pill',
-            href: `/app/threads/${target.id}`,
-            dataset: { nav: target.id },
-          },
-          icon('layers'),
-          h('strong', null, target.title),
-          h('span', null, t(fold.count === 1 ? 'homeFoldCountOne' : 'homeFoldCount', { count: fold.count }))))));
-      }
-    }
     if (slice) {
       body.push(h('div', { class: 'history-slice-banner', role: 'status' },
         h('span', { class: 'history-slice-copy' }, icon('clock'), t('historySliceNotice', { count: slice.messages.length })),
@@ -618,6 +499,10 @@ function renderFeed(stick) {
     for (const group of groupByDay(messages, dayKey)) {
       body.push(h('div', { class: 'date-divider' }, dayLabel(group.at)));
       for (const message of group.messages) body.push(message.role === 'user' ? userMessage(message) : assistantMessage(message));
+    }
+    if (!slice && !thread && state.homeMode === 'focused') {
+      const foldBar = renderHomeFoldBar(snapshot.threadFolds, threadById);
+      if (foldBar) body.push(foldBar);
     }
     if (!slice) {
       if (live) body.push(liveMessage(live));
@@ -757,16 +642,16 @@ function resizeInput() {
   input.style.height = `${Math.min(input.scrollHeight, 128)}px`;
 }
 
-function isSideAskInput(raw) {
-  return /^\/btw(?:\s+|$)/i.test(String(raw ?? '').trimStart());
-}
-
 function renderComposer() {
   renderComposerModels();
   const thread = state.selected ? threadById(state.selected) : null;
   const target = state.replyTo ? state.snapshot.attention.find((item) => item.id === state.replyTo) : null;
   if (state.replyTo && !target) state.replyTo = null; // the card was handled in the meantime
-  const sideMode = isSideAskInput($('#message-input')?.value ?? '');
+  const inputVal = $('#message-input')?.value ?? '';
+  const sideMode = isSideAskInput(inputVal);
+  const sideLocked = sideMode && state.sideAskingScopes.has(activeScopeId());
+  const sendBtn = $('#send-button');
+  if (sendBtn) sendBtn.disabled = state.changingModel || sideLocked || !canSubmitComposerText(inputVal);
   $('#scope-label').textContent = thread ? t('scopedRoute', { title: thread.title }) : t('autoRoute');
   $('#scope-chip').title = thread ? thread.title : t('routeHelp');
   $('#scope-chip').classList.toggle('scoped', Boolean(thread));
@@ -2305,17 +2190,6 @@ function finishSetup() {
   else $('#message-input').focus();
 }
 
-function availableReposForPicker() {
-  const seen = new Map();
-  for (const machine of state.snapshot?.machines ?? []) {
-    if (machine.revoked) continue;
-    for (const repo of machine.repoPolicies ?? []) {
-      if (!seen.has(repo.repoId)) seen.set(repo.repoId, { repoId: repo.repoId, name: repo.name, machine: machine.name });
-    }
-  }
-  return [...seen.values()];
-}
-
 function openSubtopicDialog(mode = 'create', thread = null) {
   state.subtopicDraft = {
     mode,
@@ -2333,75 +2207,20 @@ function openSubtopicDialog(mode = 'create', thread = null) {
   requestAnimationFrame(() => document.getElementById('subtopic-title-input')?.focus());
 }
 
-function subtopicSection() {
-  const draft = state.subtopicDraft;
-  if (!draft) return null;
-  const repos = availableReposForPicker();
-  const isEdit = draft.mode === 'edit';
-  return h('form', {
-    class: 'subtopic-form',
-    onsubmit: (event) => {
-      event.preventDefault();
-      void saveSubtopic();
-    },
-  },
-  h('p', { class: 'dialog-copy' }, t('subtopicCopy')),
-  h('label', { class: 'subtopic-field', for: 'subtopic-title-input' },
-    h('span', null, t('subtopicTitleLabel')),
-    h('input', {
-      id: 'subtopic-title-input',
-      type: 'text',
-      required: true,
-      maxlength: 160,
-      value: draft.title,
-      placeholder: t('subtopicTitlePlaceholder'),
-      disabled: draft.saving ? '' : null,
-      oninput: (e) => { draft.title = e.target.value; },
-    })),
-  h('label', { class: 'subtopic-field', for: 'subtopic-goal-input' },
-    h('span', null, t('subtopicGoalLabel')),
-    h('textarea', {
-      id: 'subtopic-goal-input',
-      rows: 3,
-      maxlength: 2000,
-      placeholder: t('subtopicGoalPlaceholder'),
-      disabled: draft.saving ? '' : null,
-      oninput: (e) => { draft.goal = e.target.value; },
-    }, draft.goal)),
-  h('label', { class: 'subtopic-field', for: 'subtopic-repo-select' },
-    h('span', null, t('subtopicRepoLabel')),
-    h('select', {
-      id: 'subtopic-repo-select',
-      disabled: draft.saving ? '' : null,
-      onchange: (e) => { draft.pinnedRepoId = e.target.value; },
-    },
-    h('option', { value: '', selected: !draft.pinnedRepoId ? '' : null }, t('subtopicRepoNone')),
-    repos.map((r) => h('option', { value: r.repoId, selected: draft.pinnedRepoId === r.repoId ? '' : null }, `${r.name} (${r.machine})`)))),
-  !isEdit ? h('label', { class: 'subtopic-field', for: 'subtopic-first-msg' },
-    h('span', null, t('subtopicFirstMsgLabel')),
-    h('textarea', {
-      id: 'subtopic-first-msg',
-      rows: 3,
-      maxlength: 16000,
-      placeholder: t('subtopicFirstMsgPlaceholder'),
-      disabled: draft.saving ? '' : null,
-      oninput: (e) => { draft.firstMessage = e.target.value; },
-    }, draft.firstMessage)) : null,
-  draft.error ? h('p', { class: 'directory-error' }, draft.error) : null,
-  h('div', { class: 'directory-footer' },
-    h('button', { type: 'button', class: 'button', dataset: { action: 'close-dialog' }, disabled: draft.saving ? '' : null }, t('close')),
-    h('button', { type: 'submit', class: 'button primary', disabled: draft.saving ? '' : null },
-      isEdit ? t(draft.saving ? 'subtopicSaving' : 'subtopicSaveBtn') : t(draft.saving ? 'subtopicCreating' : 'subtopicCreateBtn'))));
-}
-
 async function saveSubtopic() {
   const draft = state.subtopicDraft;
   if (!draft || draft.saving || !draft.title.trim()) return;
+  const isEdit = draft.mode === 'edit' && draft.threadId;
+  const openingRaw = !isEdit ? draft.firstMessage.trim() : '';
+  if (openingRaw && isSideAskInput(openingRaw) && !extractSideAskQuestion(openingRaw)) {
+    draft.error = t('sideAskNeedsQuestion');
+    bumpDialog();
+    return;
+  }
   draft.saving = true;
   draft.error = null;
   bumpDialog();
   try {
-    const isEdit = draft.mode === 'edit' && draft.threadId;
     const body = {
       id: uuid(),
       title: draft.title.trim(),
@@ -2413,16 +2232,19 @@ async function saveSubtopic() {
       : await request('/app/api/threads', body);
     if ((status === 200 || status === 201) && data?.thread?.id) {
       const createdId = data.thread.id;
-      const opening = !isEdit ? draft.firstMessage.trim() : '';
       state.subtopicDraft = null;
       closeDialog();
       await refresh();
       select(createdId);
       toast(t(isEdit ? 'subtopicSaved' : 'subtopicCreated'));
-      if (opening) {
-        const entry = { id: uuid(), text: opening, threadId: createdId, replyTo: null, at: Date.now(), status: 'sending' };
-        state.pending.set(entry.id, entry);
-        void postMessage(entry);
+      if (openingRaw) {
+        if (isSideAskInput(openingRaw)) {
+          void postSideAsk(openingRaw, createdId);
+        } else {
+          const entry = { id: uuid(), text: openingRaw, threadId: createdId, replyTo: null, at: Date.now(), status: 'sending' };
+          state.pending.set(entry.id, entry);
+          void postMessage(entry);
+        }
       }
       return;
     }
@@ -2442,7 +2264,7 @@ function dialogContent() {
   if (state.dialog.type === 'subtopic') {
     return {
       title: state.subtopicDraft?.mode === 'edit' ? t('editSubtopicTitle') : t('newSubtopicTitle'),
-      body: subtopicSection(),
+      body: renderSubtopicSection(state.subtopicDraft, snapshot?.machines, saveSubtopic),
     };
   }
   if (state.dialog.type === 'provider') {
@@ -2696,7 +2518,7 @@ function renderDialog() {
     type === 'pr-diagnosis' ? [prDiagnosisModal.signature()] : null,
     type === 'search' ? [searchPalette.signature(), snapshot?.threads?.length ?? 0] : null,
     type === 'archive-confirm' ? [state.dialog.threadId, state.dialog.unmergedWorkers, [...state.archivingThreads]] : null,
-    type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker()] : null,
+    type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
     type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
@@ -3036,7 +2858,30 @@ function accept(data) {
     state.liveByScope.clear();
   }
   renderAll({ stick: first });
-  void ensureScopePage(Boolean(getScopePage().initialized));
+  const activePage = getScopePage();
+  if (!activePage.initialized) {
+    void ensureScopePage(false);
+  } else if (activePage.dirty) {
+    void ensureScopePage(true);
+  } else if (activePage.messages.length > 0) {
+    const serverBase = messagesFor(data.messages, state.selected, state.homeMode);
+    if (serverBase.length > 0) {
+      const pageIds = new Set(activePage.messages.map((msg) => msg.id));
+      const overlaps = serverBase.some((msg) => pageIds.has(msg.id));
+      const topId = serverBase[serverBase.length - 1].id;
+      if (!overlaps && topId !== activePage.lastGapCheckId) {
+        activePage.lastGapCheckId = topId;
+        void ensureScopePage(true);
+      }
+    } else if (state.selected) {
+      const currentThread = threadById(state.selected);
+      const newestAt = activePage.messages[activePage.messages.length - 1]?.at ?? 0;
+      if (currentThread && currentThread.lastActivity > Math.max(newestAt, activePage.lastActivitySeen ?? 0)) {
+        activePage.lastActivitySeen = currentThread.lastActivity;
+        void ensureScopePage(true);
+      }
+    }
+  }
   markSelectedRead();
   if (!socket) connect();
   subscribeThread();
@@ -3073,7 +2918,9 @@ function connect() {
     attempts = 0;
     state.connection = 'live';
     renderConnection();
+    markAllScopesStale();
     refresh(); // anything that changed while the socket was down
+    if (state.snapshot && getScopePage().initialized) void ensureScopePage(true);
     if (state.setupChecked) void loadSettings();
   });
   current.addEventListener('message', (event) => {
@@ -3083,8 +2930,10 @@ function connect() {
     } catch {
       return; // not a frame of ours
     }
-    if (frame.t === 'workspace_changed') scheduleRefresh();
-    else if (frame.t === 'thread_events') showThreadRows(frame);
+    if (frame.t === 'workspace_changed') {
+      markAllScopesStale(pageKeyFor(state.selected, state.homeMode));
+      scheduleRefresh();
+    } else if (frame.t === 'thread_events') showThreadRows(frame);
     else if (frame.t === 'thread_state') showThreadState(frame);
     else if (frame.t === 'model_changed') void loadSettings();
     else if (frame.t === 'stream') showLive(frame);
@@ -3233,27 +3082,45 @@ async function postMessage(entry) {
   renderComposer();
 }
 
-async function postSideAsk(rawText, threadId) {
+function restoreSideAskDraft(rawText, draftScopeKey) {
+  if (!draftScopeKey) return;
+  if (!state.drafts.get(draftScopeKey)?.trim()) state.drafts.set(draftScopeKey, rawText);
+  if (scopeKey() === draftScopeKey) {
+    const input = $('#message-input');
+    if (input && !input.value.trim()) {
+      input.value = rawText;
+      resizeInput();
+    }
+  }
+}
+
+async function postSideAsk(rawText, threadId, { draftScopeKey = null } = {}) {
   const question = rawText.replace(/^\/btw\s*/i, '').trim();
   if (!question) return;
   const scope = threadId ?? 'home';
   if (state.sideAskingScopes.has(scope)) return;
+  const cachedRetry = state.sideAskRetryIds.get(scope);
+  const reqId = cachedRetry && cachedRetry.text === rawText ? cachedRetry.id : uuid();
+  state.sideAskRetryIds.set(scope, { text: rawText, id: reqId });
   state.sideAskingScopes.add(scope);
   renderFeed(true);
   renderComposer();
   try {
     const { status } = await request('/app/api/side-ask', {
-      id: uuid(),
+      id: reqId,
       ...(threadId ? { threadId } : {}),
       question,
     });
     if (status === 200 || status === 202) {
+      if (state.sideAskRetryIds.get(scope)?.id === reqId) state.sideAskRetryIds.delete(scope);
       await refresh();
       await ensureScopePage(true);
       return;
     }
+    restoreSideAskDraft(rawText, draftScopeKey);
     if (status !== 401) toast(t('sideAskFailed'));
   } catch {
+    restoreSideAskDraft(rawText, draftScopeKey);
     toast(t('sideAskFailed'));
   } finally {
     state.sideAskingScopes.delete(scope);
@@ -3267,19 +3134,23 @@ async function postSideAsk(rawText, threadId) {
 function send() {
   const input = $('#message-input');
   const text = input.value;
-  if (!text.trim() || state.changingModel) return;
-  state.historySlice = null;
-  if (isSideAskInput(text) && text.replace(/^\/btw\s*/i, '').trim()) {
+  if (!canSubmitComposerText(text) || state.changingModel) return;
+  if (isSideAskInput(text)) {
+    const sideQuestion = extractSideAskQuestion(text);
     const targetThread = state.selected;
+    const scope = targetThread ?? 'home';
+    if (!sideQuestion || state.sideAskingScopes.has(scope)) return;
+    state.historySlice = null;
+    const originScopeKey = scopeKey();
     input.value = '';
-    state.drafts.delete(scopeKey());
-    state.replyTo = null;
+    state.drafts.delete(originScopeKey);
     $('#send-button').disabled = true;
     resizeInput();
     renderComposer();
-    void postSideAsk(text, targetThread);
+    void postSideAsk(text, targetThread, { draftScopeKey: originScopeKey });
     return;
   }
+  state.historySlice = null;
   const entry = { id: uuid(), text, threadId: state.selected, replyTo: state.replyTo, at: Date.now(), status: 'sending' };
   state.pending.set(entry.id, entry);
   input.value = '';
@@ -3300,10 +3171,23 @@ async function stopTurn() {
   state.stoppingScopes.add(scope);
   renderFeed(false);
   try {
-    const { status, data } = await request('/app/api/turn/stop', {
+    let { status, data } = await request('/app/api/turn/stop', {
       id: uuid(),
       threadId: targetThread,
     });
+    if (status === 409 && data?.error === 'stop_scope_conflict') {
+      if (typeof window.confirm === 'function' && window.confirm(t('stopScopeConflictConfirm'))) {
+        ({ status, data } = await request('/app/api/turn/stop', {
+          id: uuid(),
+          threadId: targetThread,
+          stopSharedHome: true,
+        }));
+      } else {
+        toast(t('stopScopeConflictNotice'));
+        await refresh();
+        return;
+      }
+    }
     const copy = data?.stopped === 'none' ? 'stopTurnNone' : 'stopTurnDone';
     if (status !== 200) toast(t('stopTurnFailed'));
     else toast(t(copy));
@@ -3905,13 +3789,14 @@ function go({ thread = null, worker = null } = {}, { push = true } = {}) {
   state.selected = next;
   state.session = nextWorker;
   input.value = state.drafts.get(scopeKey()) ?? '';
-  $('#send-button').disabled = !input.value.trim();
+  const sideLocked = isSideAskInput(input.value) && state.sideAskingScopes.has(activeScopeId());
+  $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(input.value);
   if (push && changed) history.pushState(null, '', urlFor(next, nextWorker));
   setMobile('chat');
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
   renderAll({ stick: true });
-  void ensureScopePage();
+  void ensureScopePage(changed);
   markSelectedRead();
   subscribeThread();
 }
@@ -4034,14 +3919,16 @@ $('#composer-form').addEventListener('submit', (event) => {
   send();
 });
 $('#message-input').addEventListener('input', () => {
-  $('#send-button').disabled = state.changingModel || !$('#message-input').value.trim();
+  const val = $('#message-input').value;
+  const sideLocked = isSideAskInput(val) && state.sideAskingScopes.has(activeScopeId());
+  $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(val);
   resizeInput();
   renderComposer();
 });
 $('#feed').addEventListener('scroll', () => {
   const feed = $('#feed');
   if (feed.scrollTop < 36 && !state.historySlice) {
-    const page = state.threadPages.get(pageKeyFor());
+    const page = state.threadPages.get(pageKeyFor(state.selected, state.homeMode));
     if (page?.initialized && page.hasOlder && !page.loading) void loadOlderMessages();
   }
 }, { passive: true });
@@ -4232,7 +4119,7 @@ document.addEventListener('click', (event) => {
       try { localStorage.setItem('otto.home.mode', nextMode); } catch { /* ignore */ }
       drawn.delete('feed');
       renderFeed(false);
-      void ensureScopePage();
+      void ensureScopePage(true);
       return;
     }
     case 'load-older': return void loadOlderMessages();

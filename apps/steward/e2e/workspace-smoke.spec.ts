@@ -659,5 +659,19 @@ test.describe("Workspace browser smoke suite", () => {
     await foldPill.click();
     await expect(page.locator("#conversation-title")).toHaveText("Zero-downtime Migration");
     await expect(page.locator("#feed")).toContainText("Subtopic isolated reply: schema plan ready.");
+
+    // 6. Bare /btw keeps #send-button disabled; failed /btw preserves draft for retry cleanly (Minor 3).
+    await page.locator("#message-input").fill("/btw   ");
+    await expect(page.locator("#composer-form")).toHaveClass(/is-side-ask/);
+    await expect(page.locator("#send-button")).toBeDisabled();
+
+    await page.route("**/app/api/side-ask", async (route) => {
+      await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ error: "retry" }) });
+    });
+    await page.locator("#message-input").fill("/btw Retry preserving this draft?");
+    await expect(page.locator("#send-button")).toBeEnabled();
+    await page.locator("#send-button").click();
+    await expect(page.locator("#message-input")).toHaveValue("/btw Retry preserving this draft?");
+    await page.unroute("**/app/api/side-ask");
   });
 });

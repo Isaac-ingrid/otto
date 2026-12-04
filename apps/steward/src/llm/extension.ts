@@ -42,6 +42,7 @@ import type { PrWatchFailureBrief, PrWatchRow } from "../pr-watch.ts";
 import { approvalText, type PrWatchRequest, type PrWatchApproval } from "../pr-watch-approval.ts";
 import { hasExplicitPrWatchIntent, hasExplicitPrCancelIntent, hasExplicitPrUntilMergeIntent, mentionsFullPrCi, withoutPrUrls } from "../pr-watch-intent.ts";
 import { MAX_CONCLUSION, MAX_DID_ITEM, MAX_DID_ITEMS, MAX_NEEDS_YOU, type Tone } from "../report-template.ts";
+import { createSessionGuardStore, defineRelayToThreadTool, enforceThreadSessionScope } from "./scope-guard.ts";
 
 /** What the tools may reach. Implemented by the Steward DO; faked nowhere else. */
 export interface StewardExtensionContext {
@@ -62,7 +63,7 @@ export interface StewardExtensionContext {
    *  deterministic service — the outcomes tell the model how the message will be delivered. */
   sendToWorker(input: SendToWorkerInput, session?: string): Promise<SendToWorkerOutcome>;
   interruptWorker(input: InterruptWorkerInput, session?: string): Promise<InterruptWorkerOutcome>;
-  archiveThread(input: ThreadArchiveInput, session?: string): Promise<ThreadArchiveResult>;
+  archiveThread(input: ThreadArchiveInput, session?: string, callerOperationId?: string): Promise<ThreadArchiveResult>;
   inspectWorkerCheckpoint?(workerId: string): Promise<WorkerCheckpointPayload>;
   listRepoSkills?(deviceId: string, repoId: string): Promise<RepoSkillData>;
   /** Verify a model-claimed provenance reference (§7.2): `user:<msgId>` must be a message
@@ -125,7 +126,14 @@ export interface StewardExtensionContext {
   /** Records an explicit in-run outcome (no_action) on the firing routine/follow-up (§8.6). */
   recordProactiveOutcome(operationId: string, outcome: string): void;
   /** ADR-0023 Stage 2b: relay a message from Home into a Thread that owns its own PiSession. */
-  relayToThread?(input: { threadId: string; text: string; provenance: string; taskId: string; session?: string }): Promise<{ ok: true } | { ok: false; reason: string }>;
+  relayToThread?(input: {
+    threadId: string;
+    text: string;
+    originKind: "user" | "event" | "routine" | "followup";
+    provenance: string;
+    taskId: string;
+    session?: string;
+  }): Promise<{ ok: true } | { ok: false; reason: string }>;
 }
 
 const SITUATION_SECTION = "otto-situation";
@@ -190,24 +198,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   // Run-scoped routing memo (review #48 finding 1) & ADR-0023 Stage 2a per-session isolation:
   // partitioned by conversationId/sessionId so concurrent Home and Thread sessions never share
   // or clobber guard state.
-  interface SessionGuardState {
-    explicitFindThreadId?: string;
-    guardProvenance?: string;
-    dispatchedTarget?: string;
-    searchedOperationId?: string;
-    actionAttemptedOperationId?: string;
-    prWatchAttemptedOperationId?: string;
-    prAlternativeAttemptedOperationId?: string;
-  }
-  const guardStates = new Map<string, SessionGuardState>();
-  const getGuardState = (session: string): SessionGuardState => {
-    let state = guardStates.get(session);
-    if (!state) {
-      state = {};
-      guardStates.set(session, state);
-    }
-    return state;
-  };
+  const { syncRunScope } = createSessionGuardStore();
   const prAlternatives = new Set(["start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "set_followup", "create_routine", "suggest_routine"]);
   const externalActionTools = new Set([
     "start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "update_thread", "archive_thread", "answer_worker",
@@ -215,19 +206,6 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     "create_routine", "suggest_routine", "set_followup", "cancel_schedule", "pause_schedule",
     "create_pr_watch", "cancel_pr_watch", "relay_to_thread",
   ]);
-  const syncRunScope = (session: string, run: { provenance: string } | null): SessionGuardState => {
-    const state = getGuardState(session);
-    if (run && run.provenance !== state.guardProvenance) {
-      state.guardProvenance = run.provenance;
-      state.dispatchedTarget = undefined;
-      state.explicitFindThreadId = undefined;
-      state.searchedOperationId = undefined;
-      state.actionAttemptedOperationId = undefined;
-      state.prWatchAttemptedOperationId = undefined;
-      state.prAlternativeAttemptedOperationId = undefined;
-    }
-    return state;
-  };
 
   const findThreads = defineTool({
     name: "find_threads",
@@ -417,7 +395,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           threadId: args.threadId,
           archived: args.archived,
           cleanupPolicy: policy,
-        }, session);
+        }, session, run.operationId);
         if (!outcome.archived) {
           return ok(`已取消归档 ${outcome.threadId}。后续若继续派发任务，系统会自动开启新棒会话并附交接简报。`);
         }
@@ -983,6 +961,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       if (args.questionId !== undefined && (notifyQuestion === null || notifyQuestion.status !== "open" || notifyQuestion.workerId === null)) {
         return err(`refused: questionId ${args.questionId} 不存在、已回答或不是 worker 的问题。`);
       }
+      if (notifyQuestion !== null && args.threadId !== undefined && notifyQuestion.threadId !== null && notifyQuestion.threadId !== args.threadId) {
+        return err(`refused: questionId ${args.questionId} 属于事项 ${notifyQuestion.threadId}，与 threadId ${args.threadId} 不一致。`);
+      }
       const tone: Tone = args.tone === "failure" ? "failure" : args.tone === "info" ? "success" : "attention";
       await ctx.notifyUser({
         conclusion: args.conclusion,
@@ -1027,6 +1008,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       const question = args.questionId !== undefined ? ctx.ledger.questions.get(args.questionId) : null;
       if (args.questionId !== undefined && (question === null || question.status !== "open" || question.workerId === null)) {
         return err(`refused: questionId ${args.questionId} 不存在、已回答或不是 worker 的问题。`);
+      }
+      if (question !== null && args.threadId !== undefined && question.threadId !== null && question.threadId !== args.threadId) {
+        return err(`refused: questionId ${args.questionId} 属于事项 ${question.threadId}，与 threadId ${args.threadId} 不一致。`);
       }
       if (question !== null && (args.candidates?.length ?? 0) > 0) {
         return err("refused: 转问 worker 的问题不要带 candidates（那是路由歧义专用的）。");
@@ -1697,181 +1681,16 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     },
   });
 
-  const relayToThread = defineTool({
-    name: "relay_to_thread",
-    description:
-      "在「主对话」中把用户的明确指令转交给已开启独立会话的子话题（Thread）执行。当子话题已有独立会话时，主对话不直接改写它，而是调用本工具将指令排入该子话题自己的会话队列。",
-    parameters: Type.Object({
-      threadId: Type.String({ description: "目标子话题 ID（如 t_01J…）" }),
-      text: Type.String({ minLength: 1, description: "转交给该子话题会话执行的自包含指令" }),
-      provenanceRef: Type.Optional(Type.String({ description: "例行/事件运行必填：user:<msgId> 或 routine:<id>" })),
-      basis: Type.Union([
-        Type.Literal("user_explicit"),
-        Type.Literal("user_reply_to"),
-        Type.Literal("routine"),
-      ]),
-    }),
-    replay: "unsafe",
-    execute: async (args, api) => {
-      if (!ctx.relayToThread) return err("当前环境未启用 relay_to_thread。");
-      const session = sessionOf(api);
-      if (session !== "1") {
-        return err("refused: relay_to_thread 只能在主对话中调用，子话题会话内不可跨话题转发。");
-      }
-      const run = await ctx.currentRun(session);
-      if (!run) return err("refused: 无法确定当前运行上下文（fail-closed），禁止转发。");
-      const userAuthorized = run.kind === "user" || (run.kind === "verify" && run.provenance.startsWith("user:"));
-      let provenance = run.provenance;
-      if (!userAuthorized) {
-        if (!args.provenanceRef) {
-          return err("refused: 非用户直接运行必须提供 provenanceRef（user:<msgId> 或 routine:<id>）。");
-        }
-        if (!(await ctx.checkProvenanceRef(args.provenanceRef))) {
-          return err(`refused: provenanceRef ${args.provenanceRef} 无法验证。`);
-        }
-        provenance = args.provenanceRef;
-      }
-      const target = ctx.ledger.threads.get(args.threadId);
-      if (!target) return err(`Thread ${args.threadId} 不存在。`);
-      if (target.archived) return err(`Thread ${args.threadId} 已归档，请先取消归档。`);
-      if (!target.piSessionId) {
-        return err(`Thread ${args.threadId} 尚未开启独立子话题会话，无需 relay_to_thread，请在主对话直接调用派发/干预工具。`);
-      }
-      const out = await ctx.relayToThread({
-        threadId: target.threadId,
-        text: args.text.trim(),
-        provenance,
-        taskId: String(api.taskId),
-        session,
-      });
-      if (!out.ok) return err(`refused: ${out.reason}`);
-      return ok(`已将指令转交给子话题「${target.title}」（${target.threadId}）的独立会话处理，进展会记录在该子话题中。`);
-    },
-  });
-
-  const threadScopedWriteTools = new Set([
-    "start_worker", "spawn_committee", "dispatch_plan",
-    "update_thread", "archive_thread",
-    "send_to_worker", "interrupt_worker", "answer_worker",
-    "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
-    "create_pr_watch", "cancel_pr_watch",
-    "notify_user", "ask_user",
-  ]);
-  const threadAutoFillTools = new Set([
-    "start_worker", "spawn_committee", "dispatch_plan",
-    "update_thread", "archive_thread",
-    "set_followup", "create_routine", "suggest_routine",
-    "create_pr_watch",
-  ]);
-  const homeBlockedOnActiveThreadSession = new Set([
-    "start_worker", "spawn_committee", "dispatch_plan",
-    "update_thread", "archive_thread",
-    "send_to_worker", "interrupt_worker", "answer_worker",
-    "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
-    "create_pr_watch", "cancel_pr_watch",
-  ]);
-  const resolveToolTargetThreadId = (toolName: string, toolArgs: Record<string, unknown>): string | null => {
-    if (
-      toolName === "start_worker" || toolName === "spawn_committee" || toolName === "dispatch_plan" ||
-      toolName === "update_thread" || toolName === "archive_thread" ||
-      toolName === "set_followup" || toolName === "create_routine" || toolName === "suggest_routine" ||
-      toolName === "create_pr_watch"
-    ) {
-      return typeof toolArgs.threadId === "string" && toolArgs.threadId.length > 0 ? toolArgs.threadId : null;
-    }
-    if (toolName === "send_to_worker" || toolName === "interrupt_worker" || toolName === "answer_worker") {
-      return typeof toolArgs.workerId === "string" ? (ctx.ledger.workers.get(toolArgs.workerId)?.threadId ?? null) : null;
-    }
-    if (toolName === "cancel_pr_watch") {
-      return typeof toolArgs.watchId === "string" ? (ctx.prWatches.list().find((w) => w.id === toolArgs.watchId)?.threadId ?? null) : null;
-    }
-    if (toolName === "cancel_schedule" || toolName === "pause_schedule") {
-      if (typeof toolArgs.scheduleId !== "string") return null;
-      return ctx.ledger.routines.get(toolArgs.scheduleId)?.threadId ?? ctx.ledger.followups.get(toolArgs.scheduleId)?.threadId ?? null;
-    }
-    if (toolName === "notify_user" || toolName === "ask_user") {
-      if (typeof toolArgs.threadId === "string" && toolArgs.threadId.length > 0) return toolArgs.threadId;
-      if (typeof toolArgs.questionId === "string" && toolArgs.questionId.length > 0) {
-        return ctx.ledger.questions.get(toolArgs.questionId)?.threadId ?? null;
-      }
-      return null;
-    }
-    return null;
-  };
+  const relayToThread = defineRelayToThreadTool(ctx, sessionOf);
 
   // Policy hook (§7.2 + §3.3, issue #7, plus ADR-0023 §5.3 per-session write-scope lock):
   const guard = hook(ToolTask, {
     beforeTool: async (call, api) => {
       const session = sessionOf(api);
       const rawArgs = (call as { arguments?: Record<string, unknown> }).arguments ?? {};
-      let args: Record<string, unknown> = rawArgs;
-      let mutatedArgs = false;
-      const boundThread = session !== "1" ? ctx.ledger.threads.byPiSessionId(session) : null;
-
-      if (boundThread !== null) {
-        if (call.name === "relay_to_thread") {
-          return {
-            block: `作用域限制：当前已在子话题「${boundThread.title}」（${boundThread.threadId}）独立会话内，禁止调用 relay_to_thread 跨话题转发。如需跨话题操作，请提示用户回到主对话或切换到目标子话题。`,
-          };
-        }
-        if (call.name === "start_worker" || call.name === "spawn_committee" || call.name === "dispatch_plan") {
-          if (typeof args.newTitle === "string" && args.newTitle.trim().length > 0) {
-            return {
-              block: `作用域限制：当前会话绑定在子话题「${boundThread.title}」（${boundThread.threadId}），禁止在此用 newTitle 新建其他事项。若是本子话题的任务，请省略 newTitle 直接派发到 ${boundThread.threadId}；若要开启新事项，请提示用户回主对话或新建子话题。`,
-            };
-          }
-        }
-        if (threadAutoFillTools.has(call.name) && !args.threadId) {
-          args = { ...args, threadId: boundThread.threadId };
-          mutatedArgs = true;
-        }
-        if (call.name === "notify_user" || call.name === "ask_user") {
-          if (call.name === "ask_user" && Array.isArray(args.candidates) && args.candidates.length > 0) {
-            return {
-              block: `作用域限制：当前会话已绑定子话题「${boundThread.title}」（${boundThread.threadId}），无需也不允许发起 candidates 跨事项路由提问。`,
-            };
-          }
-          if (!args.threadId && !args.questionId) {
-            args = { ...args, threadId: boundThread.threadId };
-            mutatedArgs = true;
-          }
-        }
-        if (call.name === "cancel_schedule" || call.name === "pause_schedule") {
-          const scheduleId = typeof args.scheduleId === "string" ? args.scheduleId : "";
-          const existingSchedule = scheduleId
-            ? (ctx.ledger.routines.get(scheduleId) ?? ctx.ledger.followups.get(scheduleId))
-            : null;
-          if (existingSchedule && existingSchedule.threadId !== boundThread.threadId) {
-            return {
-              block: `作用域限制：当前会话绑定在子话题「${boundThread.title}」（${boundThread.threadId}），禁止修改全局或其他事项的日程（${scheduleId}）。`,
-            };
-          }
-        }
-        if (threadScopedWriteTools.has(call.name)) {
-          const targetThreadId = resolveToolTargetThreadId(call.name, args);
-          if (targetThreadId !== null && targetThreadId !== boundThread.threadId) {
-            return {
-              block: `作用域限制：当前会话绑定在子话题「${boundThread.title}」（${boundThread.threadId}），禁止对其他事项（${targetThreadId}）执行写操作（${call.name}）。只允许读取其他事项状态，写操作请引导用户切换到对应子话题或回到主对话。`,
-            };
-          }
-        }
-      } else if (homeBlockedOnActiveThreadSession.has(call.name) || call.name === "notify_user" || call.name === "ask_user") {
-        const targetThreadId = resolveToolTargetThreadId(call.name, args);
-        if (targetThreadId !== null) {
-          const targetThread = ctx.ledger.threads.get(targetThreadId);
-          if (targetThread && targetThread.piSessionId && !targetThread.archived) {
-            const isNotificationTool = call.name === "notify_user" || call.name === "ask_user";
-            const run = isNotificationTool ? await ctx.currentRun("1") : null;
-            // Multi-thread event wakes fall back to session "1" (§5.4) and may deliver summary/question
-            // cards; user/routine turns on Home must use relay_to_thread instead of intervening directly.
-            if (!isNotificationTool || run?.kind !== "event") {
-              return {
-                block: `作用域保护：子话题「${targetThread.title}」（${targetThread.threadId}）已拥有独立对话会话，主对话不能直接对它调用 ${call.name}。若用户明确指示推进或干预该子话题，请改用 relay_to_thread(threadId="${targetThread.threadId}", text="...") 把指令转交给该子话题会话执行。`,
-              };
-            }
-          }
-        }
-      }
+      const scopeCheck = await enforceThreadSessionScope(ctx, session, call.name, rawArgs);
+      if (scopeCheck.block) return { block: scopeCheck.block };
+      const { args, mutatedArgs, boundThread } = scopeCheck;
 
       // A web result is untrusted, even when the owner requested the search. Require a fresh
       // owner turn before it can influence persistent state or a connector command.

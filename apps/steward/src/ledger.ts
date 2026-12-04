@@ -300,11 +300,26 @@ export function createLedger(deps: LedgerDeps) {
       sql`
         UPDATE sh_thread
         SET archived = ${flag},
+            archiving = 0,
             unread = CASE WHEN ${flag} = 1 THEN 0 ELSE unread END,
             lastActivityAt = ${now()}
         WHERE threadId = ${threadId}
       `;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+    setArchiving(threadId: string, archiving: boolean): boolean {
+      const flag = archiving ? 1 : 0;
+      sql`
+        UPDATE sh_thread
+        SET archiving = ${flag}
+        WHERE threadId = ${threadId} AND archived = 0
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+    listArchiving(): ThreadRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_thread WHERE archiving = 1 AND archived = 0 ORDER BY lastActivityAt, threadId
+      `.map(threadFromRow);
     },
     repoIds(threadId: string): string[] {
       return sql<{ repoId: string }>`SELECT repoId FROM sh_thread_repo WHERE threadId = ${threadId}`.map((r) => r.repoId);
@@ -326,10 +341,22 @@ export function createLedger(deps: LedgerDeps) {
     resetAutoHops(threadId: string): void {
       sql`UPDATE sh_thread SET autoHops = 0 WHERE threadId = ${threadId}`;
     },
-    /** ADR-0023 Stage 2b: atomically bind a dedicated PiSessionId to a Thread (idempotent winner wins). */
+    /** ADR-0023 Stage 2b: atomically bind a dedicated PiSessionId only if still active & not archiving/archived. */
     setPiSessionId(threadId: string, piSessionId: string): string | null {
-      sql`UPDATE sh_thread SET piSessionId = ${piSessionId} WHERE threadId = ${threadId} AND piSessionId IS NULL`;
-      return threads.get(threadId)?.piSessionId ?? null;
+      sql`
+        UPDATE sh_thread
+        SET piSessionId = ${piSessionId}
+        WHERE threadId = ${threadId}
+          AND piSessionId IS NULL
+          AND archived = 0
+          AND archiving = 0
+      `;
+      const row = threads.get(threadId);
+      if (!row || row.archived || row.archiving) return null;
+      return row.piSessionId ?? null;
+    },
+    hasRunsForSession(piSessionId: string): boolean {
+      return sql`SELECT 1 FROM sh_run WHERE piSessionId = ${piSessionId} LIMIT 1`.length > 0;
     },
     byPiSessionId(piSessionId: string): ThreadRow | null {
       if (!piSessionId || piSessionId === "1") return null;
@@ -1923,7 +1950,7 @@ export function createLedger(deps: LedgerDeps) {
       let resolvedSession = opts.targetSession;
       if (!resolvedSession && opts.threadId) {
         const bound = threads.get(opts.threadId);
-        if (bound && !bound.archived && bound.piSessionId) {
+        if (bound && !bound.archived && !bound.archiving && bound.piSessionId) {
           resolvedSession = bound.piSessionId;
         }
       }
@@ -1988,13 +2015,18 @@ export function createLedger(deps: LedgerDeps) {
       text: string | null,
       threadId: string | null = null,
       surfaceScope: SurfaceScope = "both",
+      eventType: "message" | "api" | "sideask" = "message",
     ): void {
       sql`
         INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
-        VALUES (${channel}, ${msgId}, ${msgId}, 'message', ${now()}, 1, ${text}, ${threadId}, ${surfaceScope})
+        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope})
         ON CONFLICT(channel, msgId) DO UPDATE SET text = COALESCE(sh_inbound.text, excluded.text),
           threadId = COALESCE(sh_inbound.threadId, excluded.threadId),
           surfaceScope = CASE WHEN sh_inbound.surfaceScope = 'thread' THEN 'thread' ELSE excluded.surfaceScope END,
+          eventType = CASE
+            WHEN sh_inbound.eventType IN ('message', 'api') THEN sh_inbound.eventType
+            ELSE excluded.eventType
+          END,
           ownerAuthorized = 1
       `;
     },
@@ -2019,6 +2051,15 @@ export function createLedger(deps: LedgerDeps) {
     start(id: string, payload: string): void {
       sql`INSERT OR IGNORE INTO sh_web_request (id, payload, createdAt) VALUES (${id}, ${payload}, ${now()})`;
     },
+    finish(id: string, payload: string): void {
+      sql`
+        INSERT INTO sh_web_request (id, payload, status, createdAt) VALUES (${id}, ${payload}, 'done', ${now()})
+        ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, status = 'done'
+      `;
+    },
+    abandon(id: string): void {
+      sql`DELETE FROM sh_web_request WHERE id = ${id} AND status = 'pending'`;
+    },
     complete(id: string): void {
       sql`UPDATE sh_web_request SET status = 'done' WHERE id = ${id}`;
     },
@@ -2033,16 +2074,16 @@ export function createLedger(deps: LedgerDeps) {
       operationId: string,
       kind: RunRow["kind"],
       text: string,
-      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string } = {},
+      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null } = {},
     ): boolean {
       const exists = sql`SELECT 1 AS one FROM sh_run WHERE operationId = ${operationId}`;
       if (exists.length > 0) return false;
       const autoHops = kind === "user" ? 0 : Math.max(0, Math.trunc(opts.autoHops ?? 0));
       const piSessionId = opts.piSessionId ?? "1";
       sql`
-        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, text, status, autoHops, createdAt)
+        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, text, status, autoHops, createdAt)
         VALUES (${operationId}, ${kind}, ${opts.replyTo ?? null}, ${opts.channel ?? null}, ${opts.routedThreadId ?? null},
-                ${piSessionId}, ${text}, 'open', ${autoHops}, ${now()})
+                ${piSessionId}, ${opts.relaySource ?? null}, ${text}, 'open', ${autoHops}, ${now()})
       `;
       return true;
     },

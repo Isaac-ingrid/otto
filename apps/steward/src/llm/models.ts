@@ -313,10 +313,19 @@ export function providerWithInlineKey(base: Provider, apiKey: string | undefined
 
 /** The catalog provider a conversation runs on: inline key, endpoint override, and the
  *  configured model registered too when the catalog does not ship it (resolveCatalogModel). */
-export function providerForConfig(base: Provider, config: StewardModelConfig, apiKey: string | undefined): Provider {
+export function providerForConfig(
+  base: Provider,
+  config: StewardModelConfig,
+  apiKey: string | undefined,
+  preserveModels: readonly Model<Api>[] = [],
+): Provider {
   const model = resolveCatalogModel(config);
   const extra = model !== undefined && (config.provider.endsWith("-compatible") || !base.getModels().some((entry) => entry.id === model.id)) ? [model] : [];
-  return providerWithInlineKey(base, apiKey, config.baseUrl, extra, config.headers);
+  const mergedExtra = [...extra];
+  for (const kept of preserveModels) {
+    if (!mergedExtra.some((m) => m.id === kept.id)) mergedExtra.push(kept);
+  }
+  return providerWithInlineKey(base, apiKey, config.baseUrl, mergedExtra, config.headers);
 }
 
 /** One captured model request, as the test scaffolding sees it (after beforeRequest). */
@@ -355,11 +364,23 @@ export interface StewardModels {
  * key (readable only after migrations) is installed onto that same object later. Idempotent;
  * the faux provider is never touched (its in-memory script is per-isolate state).
  */
-export function installModel(models: MutableModels, config: StewardModelConfig, apiKey: string | undefined): void {
+export function installModel(
+  models: MutableModels,
+  config: StewardModelConfig,
+  apiKey: string | undefined,
+  preserveModels: readonly Model<Api>[] = [],
+): void {
   if (config.provider === "faux") return;
   const base = stewardProviders().find((p) => p.id === config.provider);
   if (!base) return; // unknown provider: registers nothing — runs fail visibly as no_model
-  models.setProvider(providerForConfig(base, config, apiKey));
+  models.setProvider(providerForConfig(base, config, apiKey, preserveModels));
+}
+
+/** Builds an isolated `Models` registry for single background calls (`/btw`, PR diagnosis) without mutating shared `pi` providers. */
+export function buildIsolatedModels(config: StewardModelConfig, apiKey: string | undefined): MutableModels {
+  const models = createModels();
+  installModel(models, config, apiKey);
+  return models;
 }
 
 const textOf = (content: unknown): string => {
