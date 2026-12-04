@@ -26,6 +26,7 @@ export interface StewardLifecycleDeps {
   enqueue: StewardEnqueueFn;
   notifyWorkspaces: () => void;
   logChannel: (reason: string, detail: string) => void;
+  abortThreadSession?: (threadId: string, piSessionId: string) => Promise<void>;
 }
 
 export class StewardLifecycleService {
@@ -151,6 +152,10 @@ export class StewardLifecycleService {
 
     if (unmergedWorkers.length > 0) {
       throw new WorkspaceError("worktree_unmerged", 409, { unmergedWorkers });
+    }
+
+    if (thread.piSessionId && this.deps.abortThreadSession) {
+      await this.deps.abortThreadSession(thread.threadId, thread.piSessionId);
     }
 
     const cleanedWorkers: string[] = [];

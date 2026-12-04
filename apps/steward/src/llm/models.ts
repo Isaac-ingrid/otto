@@ -254,7 +254,10 @@ export interface ModelSaveResult {
   testError?: string;
   acceptedThinkingLevels?: ModelThinkingLevel[];
 }
-export type ComposerModelInput = Pick<StewardModelConfig, "provider" | "modelId"> & { thinkingLevel: StewardThinkingLevel };
+export type ComposerModelInput = Pick<StewardModelConfig, "provider" | "modelId"> & {
+  thinkingLevel: StewardThinkingLevel;
+  threadId?: string | null;
+};
 
 /** Parses `vars.STEWARD_MODEL`; anything malformed falls back to the default. */
 export function resolveModelConfig(raw: unknown): StewardModelConfig {

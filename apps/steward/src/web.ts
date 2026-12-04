@@ -266,6 +266,7 @@ export interface WebDeps {
     | "submitMessage"
     | "submitAction"
     | "stopTurn"
+    | "sideAsk"
     | "settings"
     | "saveModel"
     | "modelDraftAction"
