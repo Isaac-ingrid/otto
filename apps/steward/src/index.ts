@@ -229,7 +229,7 @@ export default {
       return routeOwnerSocket(request, env, url);
     }
 
-    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST")) {
+    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST" || request.method === "PATCH")) {
       const stub = await getAgentByName(env.Steward, "owner");
       const response = await stub.fetch(request);
       if (request.method === "GET" && response.status === 204 && response.headers.get("x-otto-workspace-shell") === "1") {

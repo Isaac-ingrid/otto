@@ -142,3 +142,103 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
     ? `${body}${SUFFIX}`
     : `${body.slice(0, SITUATION_BUDGET - SUFFIX.length)}${SUFFIX}`;
 }
+
+export const FOCUSED_BRIEF_BUDGET = 2_400;
+
+/**
+ * ADR-0023 Stage 2b (§5.5): focused situation brief for a Thread-bound PiSession.
+ * Gives full context on the bound Thread (goal, summary, workers, project notes, recent timeline)
+ * plus a one-line count of other active Threads so the model stays oriented without cross-topic clutter.
+ */
+export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: number = Date.now()): string {
+  const thread = ledger.threads.get(threadId);
+  if (!thread) return buildSituationBrief(ledger, now);
+
+  const header = `当前时间：${new Date(now).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const machines = ledger.machines.list();
+  const machineLine =
+    machines.length === 0
+      ? "机器：没有任何机器连接过。派发前需要先在机器上安装并连接 connector。"
+      : `机器：${machines
+          .map((m) => {
+            const free = Math.max(0, m.maxWorkers - ledger.machines.runningCount(m.deviceId));
+            return `${m.online ? "🟢" : "⚫️"} ${m.name}${m.online ? `（${free}/${m.maxWorkers} 空闲）` : "（离线）"}`;
+          })
+          .join("，")}`;
+
+  const repoRows = ledger.repos.list();
+  const repoLine =
+    repoRows.length === 0
+      ? "仓库：机器上还没有登记任何仓库。"
+      : `仓库：${repoRows
+          .slice(0, 8)
+          .map((r) => {
+            const machineLabel = `${machines.find((m) => m.deviceId === r.deviceId)?.name ?? r.deviceId}${r.online ? "" : "，离线"}`;
+            return `${r.name}（${machineLabel}）`;
+          })
+          .join("、")}${repoRows.length > 8 ? ` 等 ${repoRows.length} 个` : ""}`;
+
+  const enabledProfiles = ledger.profiles?.list ? ledger.profiles.list({ enabledOnly: true }).slice(0, 6) : [];
+  const profileLine =
+    enabledProfiles.length > 0
+      ? `角色画像：${enabledProfiles.map((p) => `${p.profileId}[${p.agent}/${p.defaultMode}]（${clip(p.notes, 32)}）`).join("；")}`
+      : null;
+
+  const scopeLines: string[] = [
+    `当前子话题（本会话专属作用域，写操作仅限本子话题）：${thread.threadId}「${thread.title}」[${STATE_LABEL[thread.state] ?? thread.state}${thread.kind === "topic" ? "，纯话题" : ""}]`,
+  ];
+  if (thread.pinnedRepoId) {
+    const repoName = repoRows.find((r) => r.repoId === thread.pinnedRepoId)?.name ?? thread.pinnedRepoId;
+    scopeLines.push(`默认关联仓库：${repoName}（${thread.pinnedRepoId}）`);
+  }
+  if (thread.goal) scopeLines.push(`目标：${clip(thread.goal, 240)}`);
+  if (thread.summary) scopeLines.push(`摘要：${clip(thread.summary, 600)}`);
+
+  const openQ = ledger.questions.openForThread(thread.threadId);
+  if (openQ) scopeLines.push(`未决问题（${openQ.qid}）：${clip(openQ.text, 200)}`);
+
+  const workers = ledger.workers.listByThread(thread.threadId);
+  if (workers.length > 0) {
+    scopeLines.push(
+      `本子话题 Workers（共 ${workers.length}）：` +
+        workers
+          .slice(-6)
+          .map((w) => `${w.workerId}[${w.agent}/${w.mode}，${w.state}${w.branch ? `，${w.branch}` : ""}${w.lastOutcome ? `，${w.lastOutcome}` : ""}]`)
+          .join("；"),
+    );
+  }
+
+  const repoIds = [...new Set([...(thread.pinnedRepoId ? [thread.pinnedRepoId] : []), ...ledger.threads.repoIds(thread.threadId)])];
+  const projectNotes = repoIds.length > 0 && ledger.notes?.forRepos ? ledger.notes.forRepos(repoIds) : [];
+  if (projectNotes.length > 0) {
+    scopeLines.push(
+      "关联仓库记忆：" +
+        projectNotes
+          .slice(0, 6)
+          .map((n) => `${n.noteId}${n.confirmed ? "" : "(待确认)"}：${clip(n.text, 80)}`)
+          .join("；"),
+    );
+  }
+
+  const timeline = ledger.timeline.list(thread.threadId).slice(-15);
+  if (timeline.length > 0) {
+    scopeLines.push("最近时间线：");
+    for (const entry of timeline) {
+      scopeLines.push(`- [${entry.kind}] ${clip(entry.text, 120)}`);
+    }
+  }
+
+  const others = ledger.threads.list().filter((t) => t.threadId !== thread.threadId);
+  const runningCount = others.filter((t) => t.state === "running").length;
+  const waitingCount = others.filter((t) => t.state === "waiting_you").length;
+  const idleCount = others.length - runningCount - waitingCount;
+  const othersLine =
+    others.length === 0
+      ? "其余事项：无。"
+      : `其余事项概览：共 ${others.length} 件（等你 ${waitingCount}、进行中 ${runningCount}、空闲 ${idleCount}；如需跨事项查询可调 get_thread，禁止跨事项写入）。`;
+
+  const full = [header, machineLine, repoLine, ...(profileLine ? [profileLine] : []), ...scopeLines, othersLine].join("\n");
+  if (full.length <= FOCUSED_BRIEF_BUDGET) return full;
+  const SUFFIX = "…（已截断，用 get_thread 看完整细节）";
+  return `${full.slice(0, FOCUSED_BRIEF_BUDGET - SUFFIX.length)}${SUFFIX}`;
+}

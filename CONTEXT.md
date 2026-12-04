@@ -25,12 +25,12 @@ One rendered item the owner reads (text plus optional opaque-action buttons) —
 _Avoid_: "card" for anything chat-provider-specific.
 
 **Turn**:
-One owner message together with the steward’s answer to it, from the moment it is queued to the moment it is answered. Turns in the root conversation are **serial** ([ADR-0017](docs/adr/0017-turns-are-serial-and-cancellable.md)): a message sent while one is running queues behind it, and the owner can end the running turn, which cancels it — a cancelled turn is not a failed one, and work already dispatched keeps running. A turn is durable before it can run, so a queued turn survives a restart.
+One owner message together with the steward’s answer to it, from the moment it is queued to the moment it is answered. Turns are **serial within each session** ([ADR-0017](docs/adr/0017-turns-are-serial-and-cancellable.md), [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)): a message sent while one is running in that scope queues behind it, while independent Thread sub-topic sessions do not wait on Home or on one another. The owner can end the running turn of the active scope, which cancels it — a cancelled turn is not a failed one, and work already dispatched keeps running. A turn is durable before it can run, so a queued turn survives a restart.
 _Avoid_: request, job; a *task* is the work a worker does.
 
 **Thread (事项)**:
-An ongoing matter with a goal and history, potentially carried by several worker sessions. It remains available for follow-up when idle.
-_Avoid_: A separate chat, completed task.
+An ongoing matter or conversable sub-topic with a goal and history, which may carry its own working `pi` conversation with Otto (`piSessionId`, [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)) as well as several worker sessions over the shared ledger and channel. A Thread created purely for discussion (`kind='topic'`) promotes to `'matter'` once a worker is dispatched, and remains available for follow-up when idle.
+_Avoid_: Completed task, a second deployment channel.
 
 **Worker session**:
 One coding agent’s execution session (`pi`, Claude Code, Codex CLI, ACP v1 `opencode` / `agentica`, or locally allowlisted `dsh` / `zcode` / `command` presets) started by Otto on a machine, attached to a Thread. The interface calls it an **Agent session**. Workers record `promptAccepted` before recovery can `--resume` headless sessions, run at most one read-only report-salvage pass on clean `unreported` exits, and may emit live context/compaction/tool telemetry, deterministic checkpoints, and bounded `readonly_probe` proposals.
@@ -79,7 +79,7 @@ _Avoid_: "monitor" or "subscription" as the noun; cancelling a watch is a separa
 **Inbound sources** (`/owner/in/github`, `/owner/in/gitlab`) seal secrets at rest (`secretbox`), enforce a dedicated `WEBHOOK_RATE_LIMITER` (120 req/60s per IP) plus per-IP bad-signature throttling, verify HMAC-SHA256 or token headers synchronously, sanitize untrusted text against Steward wake markers, record events in `sh_skipped_event` while paused, and support deduplicated replay. **Outbound webhooks** (`sh_outbound_webhook`, secrets sealed at rest) fan out non-blocking notifications with SSRF protection to Feishu Schema 2.0 interactive cards, Generic HMAC-SHA256 endpoints, DingTalk, WeCom, and Slack, stripping any one-time `/link/wl1.*` sign-in tokens and emitting non-authenticated `/app/...` deep links only.
 
 **Three-way stop (三路独立停止)**:
-Stopping an in-progress Steward **turn**, stopping or inline-interrupting a running **worker** (with 5-state stop diagnostics), and cancelling a **PR watch** are strictly separate actions; none implicitly triggers the others.
+Stopping an in-progress Steward **turn** (scoped independently to Home or to one Thread's session, [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)), stopping or inline-interrupting a running **worker** (with 5-state stop diagnostics), and cancelling a **PR watch** are strictly separate actions; none implicitly triggers the others.
 
 **Budget & Telemetry (预算与遥测)**:
 Dual-ledger accounting that keeps Steward's own LLM spend separate from local coding-agent worker token/cost usage, surfaced alongside live worker context watermarks and compaction counts.

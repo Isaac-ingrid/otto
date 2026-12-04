@@ -32,6 +32,7 @@ import {
   type RoutineOfferRow,
   type RoutineRow,
   type RunRow,
+  type SurfaceScope,
   type ThreadListEntry,
   type ThreadRow,
   type TimelineRow,
@@ -265,18 +266,56 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         }),
         machines: machines.list().map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
         repos: repos.list(),
-        inputs: sql<{ id: string; text: string; threadId: string | null; at: number; channel: string }>`
-          SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
+        inputs: sql<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope: SurfaceScope }>`
+          SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                 CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
           FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
           WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${WORKSPACE_MESSAGES}
         `.reverse(),
         outbound: sql<Record<string, unknown>>`
           SELECT * FROM sh_outbound ORDER BY createdAt DESC, id DESC LIMIT ${WORKSPACE_MESSAGES}
         `.reverse(),
+        threadFolds: sql<{ threadId: string; count: number; lastAt: number }>`
+          SELECT threadId, SUM(cnt) AS count, MAX(lastAt) AS lastAt
+          FROM (
+            SELECT COALESCE(r.routedThreadId, i.threadId) AS threadId, COUNT(*) AS cnt, MAX(i.receivedAt) AS lastAt
+            FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+            WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL AND i.surfaceScope = 'thread'
+              AND COALESCE(r.routedThreadId, i.threadId) IS NOT NULL
+            GROUP BY COALESCE(r.routedThreadId, i.threadId)
+            UNION ALL
+            SELECT threadId, COUNT(*) AS cnt, MAX(createdAt) AS lastAt
+            FROM sh_outbound
+            WHERE surfaceScope = 'thread' AND threadId IS NOT NULL
+              AND json_valid(payload) AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+            GROUP BY threadId
+          )
+          GROUP BY threadId
+        `,
         decisionCards: outbound.decisionCards(now() - WORKSPACE_DECISION_WINDOW_MS),
         activity: sql<TimelineRow>`SELECT id, threadId, ts, kind, text FROM sh_timeline ORDER BY id DESC LIMIT 20`.reverse(),
-        /** The steward is working on something the owner asked for. */
-        busy: runs.openRows().some((run) => run.kind === "user" || run.kind === "verify"),
+        /** The steward is working on something the owner asked for (globally and per scope). */
+        ...(() => {
+          const openUserRuns = runs.openRows().filter((run) => run.kind === "user" || run.kind === "verify");
+          const sessionToThread = new Map<string, string>();
+          for (const t of threads.list({ includeArchived: true })) {
+            if (t.piSessionId) sessionToThread.set(t.piSessionId, t.threadId);
+          }
+          const scopes = new Set<string>();
+          for (const run of openUserRuns) {
+            const sid = run.piSessionId ?? "1";
+            if (sid === "1") scopes.add("home");
+            else {
+              const tid = run.routedThreadId ?? sessionToThread.get(sid);
+              if (tid) scopes.add(tid);
+              else scopes.add("home");
+            }
+          }
+          return {
+            busy: openUserRuns.length > 0,
+            busyScopes: [...scopes],
+          };
+        })(),
       };
     },
     /** `views.timeline` — the L2 page: thread, summary events, workers, the open question. */
@@ -465,6 +504,204 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         outbound,
         hasOlder: olderMerged.length > beforeTake,
         hasNewer: newerMerged.length > afterTake,
+      };
+    },
+    /**
+     * Cursor-paginated message history (`GET /app/api/threads/:id/messages` and `GET /app/api/messages`).
+     * Fetches up to `limit` chronological visible messages strictly before `(beforeAt, beforeId)` (or the
+     * newest page when cursor is omitted), plus `hasOlder`.
+     */
+    messagesPage(input: {
+      threadId?: string | null;
+      mode?: "focused" | "all";
+      beforeAt?: number;
+      beforeId?: string;
+      limit?: number;
+    }) {
+      type InputPageRow = { id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope: SurfaceScope };
+      type MergedItem =
+        | { sortId: string; at: number; kind: "in"; inRow: InputPageRow }
+        | { sortId: string; at: number; kind: "out"; outRow: Record<string, unknown> };
+
+      const limit = Math.max(5, Math.min(100, Math.trunc(input.limit ?? 50)));
+      const fetchCap = limit + 1;
+      const scopeThreadId = input.threadId?.trim() ? input.threadId.trim() : null;
+      const focused = scopeThreadId === null && input.mode === "focused";
+      const hasCursor =
+        typeof input.beforeAt === "number" &&
+        Number.isFinite(input.beforeAt) &&
+        typeof input.beforeId === "string" &&
+        input.beforeId.length > 0;
+      const cursorAt = hasCursor ? Math.trunc(input.beforeAt!) : 0;
+      const cursorId = hasCursor ? input.beforeId! : "";
+      const effectiveInCursorAt = !hasCursor
+        ? 0
+        : cursorId.startsWith("user:") || cursorId < "user:"
+          ? cursorAt
+          : cursorAt + 1;
+      const effectiveInCursorMsgId = !hasCursor
+        ? ""
+        : cursorId.startsWith("user:")
+          ? cursorId.slice("user:".length)
+          : "";
+
+      let inRows: InputPageRow[];
+      let outRows: Array<Record<string, unknown>>;
+
+      if (scopeThreadId !== null) {
+        const directInRows = hasCursor
+          ? sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, ${scopeThreadId} AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_inbound i
+              WHERE i.threadId = ${scopeThreadId}
+                AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `
+          : sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, ${scopeThreadId} AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_inbound i
+              WHERE i.threadId = ${scopeThreadId}
+                AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `;
+        const unbackfilledInRows = hasCursor
+          ? sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, ${scopeThreadId} AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_run r
+              CROSS JOIN sh_inbound i ON i.msgId = substr(r.operationId, 6)
+              WHERE r.routedThreadId = ${scopeThreadId}
+                AND r.operationId LIKE 'user:%'
+                AND +i.threadId IS NULL
+                AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `
+          : sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, ${scopeThreadId} AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_run r
+              CROSS JOIN sh_inbound i ON i.msgId = substr(r.operationId, 6)
+              WHERE r.routedThreadId = ${scopeThreadId}
+                AND r.operationId LIKE 'user:%'
+                AND +i.threadId IS NULL
+                AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `;
+        inRows = [...directInRows, ...unbackfilledInRows];
+        outRows = hasCursor
+          ? sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE threadId = ${scopeThreadId}
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+                AND (createdAt, id) < (${cursorAt}, ${cursorId})
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `
+          : sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE threadId = ${scopeThreadId}
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `;
+      } else if (focused) {
+        inRows = hasCursor
+          ? sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     'both' AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND i.surfaceScope = 'both'
+                AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `
+          : sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     'both' AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND i.surfaceScope = 'both'
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `;
+        outRows = hasCursor
+          ? sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE surfaceScope = 'both'
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+                AND (createdAt, id) < (${cursorAt}, ${cursorId})
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `
+          : sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE surfaceScope = 'both'
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `;
+      } else {
+        inRows = hasCursor
+          ? sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `
+          : sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `;
+        outRows = hasCursor
+          ? sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+                AND (createdAt, id) < (${cursorAt}, ${cursorId})
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `
+          : sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `;
+      }
+
+      const cmpDesc = (a: MergedItem, b: MergedItem): number =>
+        b.at - a.at || (a.sortId < b.sortId ? 1 : a.sortId > b.sortId ? -1 : 0);
+
+      const mergedDesc: MergedItem[] = [
+        ...inRows.map((inRow): MergedItem => ({ sortId: `user:${inRow.id}`, at: Number(inRow.at), kind: "in", inRow })),
+        ...outRows.map((outRow): MergedItem => ({ sortId: String(outRow.id), at: Number(outRow.createdAt), kind: "out", outRow })),
+      ]
+        .sort(cmpDesc)
+        .slice(0, fetchCap);
+
+      const hasOlder = mergedDesc.length > limit;
+      const pageItems = mergedDesc.slice(0, limit).reverse();
+      const inputs: InputPageRow[] = [];
+      const outboundRows: Array<Record<string, unknown>> = [];
+      for (const item of pageItems) {
+        if (item.kind === "in") inputs.push(item.inRow);
+        else outboundRows.push(item.outRow);
+      }
+      const oldest = pageItems[0] ?? null;
+      return {
+        threadId: scopeThreadId,
+        mode: focused ? ("focused" as const) : ("all" as const),
+        inputs,
+        outbound: outboundRows,
+        hasOlder,
+        nextCursor: hasOlder && oldest ? `${oldest.at}:${oldest.sortId}` : null,
       };
     },
   };

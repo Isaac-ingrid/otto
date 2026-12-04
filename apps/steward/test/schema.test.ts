@@ -459,5 +459,99 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
     });
   });
+
+  it("066–068_thread_subtopics: backfills sh_inbound.threadId from sh_run.routedThreadId and enforces unique sh_thread.piSessionId", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      runMigrations(
+        sql,
+        MIGRATIONS.filter((m) => !["066_thread_pages_and_surface", "067_run_pi_session", "068_thread_sessions"].includes(m.id)),
+        tx,
+      );
+      sql`INSERT INTO sh_thread (threadId, title, state, unread, lastActivityAt, archived, createdAt) VALUES ('t_sub_1', '子话题一', 'idle', 0, 1, 0, 1)`;
+      sql`INSERT INTO sh_thread (threadId, title, state, unread, lastActivityAt, archived, createdAt) VALUES ('t_sub_2', '子话题二', 'idle', 0, 1, 0, 1)`;
+      sql`INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId) VALUES ('feishu', 'om_backfill', 'om_backfill', 'message', 10, 1, '历史归属消息', NULL)`;
+      sql`INSERT INTO sh_run (operationId, kind, text, status, routedThreadId, createdAt) VALUES ('user:om_backfill', 'user', '历史归属消息', 'settled', 't_sub_1', 10)`;
+
+      runMigrations(sql, MIGRATIONS, tx);
+
+      expect(
+        sql<{ threadId: string | null; surfaceScope: string }>`SELECT threadId, surfaceScope FROM sh_inbound WHERE msgId = 'om_backfill'`,
+      ).toEqual([{ threadId: "t_sub_1", surfaceScope: "both" }]);
+      expect(
+        sql<{ piSessionId: string }>`SELECT piSessionId FROM sh_run WHERE operationId = 'user:om_backfill'`,
+      ).toEqual([{ piSessionId: "1" }]);
+
+      sql`UPDATE sh_thread SET piSessionId = 'sess_shared' WHERE threadId = 't_sub_1'`;
+      expect(() => {
+        sql`UPDATE sh_thread SET piSessionId = 'sess_shared' WHERE threadId = 't_sub_2'`;
+      }).toThrow(/UNIQUE/i);
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
+
+  it("069_subtopic_hardening: defers unready 066–069 without recording _migrations and installs hardening columns & indexes", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      // Running 066–069 on an empty schema must skip cleanly (returning false) without recording _migrations.
+      const subtopicMigrations = MIGRATIONS.filter((m) =>
+        [
+          "066_thread_pages_and_surface",
+          "067_run_pi_session",
+          "068_thread_sessions",
+          "069_subtopic_hardening",
+        ].includes(m.id),
+      );
+      expect(() => runMigrations(sql, subtopicMigrations, tx)).not.toThrow();
+      const recordedEarly = sql<{ id: string }>`SELECT id FROM _migrations`.map((r) => r.id);
+      expect(recordedEarly).toEqual([]);
+
+      // Apply migrations up through 068, insert legacy NULL surfaceScope row, then run full MIGRATIONS (including 069).
+      runMigrations(
+        sql,
+        MIGRATIONS.filter((m) => m.id !== "069_subtopic_hardening"),
+        tx,
+      );
+      sql`INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope) VALUES ('web', 'm_legacy_null', 'm_legacy_null', 'message', 100, 1, 'legacy noncanonical scope', NULL, 'legacy_unknown')`;
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+
+      const recordedAll = new Set(sql<{ id: string }>`SELECT id FROM _migrations`.map((r) => r.id));
+      for (const m of subtopicMigrations) {
+        expect(recordedAll.has(m.id)).toBe(true);
+      }
+
+      const threadCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_thread')`.map((r) => r.name));
+      expect(threadCols.has("archiving")).toBe(true);
+      const runCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name));
+      expect(runCols.has("relaySource")).toBe(true);
+
+      expect(
+        sql<{ surfaceScope: string | null }>`SELECT surfaceScope FROM sh_inbound WHERE msgId = 'm_legacy_null'`,
+      ).toEqual([{ surfaceScope: "both" }]);
+
+      const indexes = new Set(sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'index'`.map((r) => r.name));
+      for (const idx of [
+        "idx_sh_inbound_msg",
+        "idx_sh_inbound_home_all",
+        "idx_sh_inbound_home_focused",
+        "idx_sh_outbound_home_all",
+        "idx_sh_outbound_home_focused",
+        "idx_sh_run_routed_thread",
+      ]) {
+        expect(indexes.has(idx)).toBe(true);
+      }
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
 });
 

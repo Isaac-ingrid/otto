@@ -81,8 +81,8 @@ export interface LlmStateView {
   raw: unknown[];
 }
 
-export async function llmState(): Promise<LlmStateView> {
-  return ownerStub().llmState();
+export async function llmState(session?: string): Promise<LlmStateView> {
+  return ownerStub().llmState(session);
 }
 
 // ---- The scripted steward model (issue #6) -------------------------------------------------------

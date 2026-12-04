@@ -68,6 +68,8 @@ export type { BriefDecision };
 // ---- domain shapes (subset of steward.md §2.2 columns) -----------------------------------------
 
 export type ThreadState = "running" | "waiting_you" | "idle";
+export type ThreadKind = "matter" | "topic";
+export type SurfaceScope = "both" | "thread";
 /** Worker states that keep a Thread `running` (steward.md §5.2); lost/broken do not count. */
 export const ACTIVE_WORKER_STATES = ["queued", "starting", "running", "recovering"] as const;
 
@@ -90,10 +92,14 @@ export interface ThreadRow {
   summary: string | null;
   summaryAt: number | null;
   state: ThreadState;
+  kind?: ThreadKind;
+  pinnedRepoId?: string | null;
+  piSessionId?: string | null;
   unread: boolean;
   lastMachine: string | null;
   lastActivityAt: number;
   archived: boolean;
+  archiving?: boolean;
   autoHops?: number;
   createdFromMsg: string | null;
   createdAt: number;
@@ -409,6 +415,7 @@ export interface WakeRow {
   /** 'skipped' = the daily budget cap or autoHops circuit breaker kept this wake from the model. */
   status: "pending" | "merged" | "submitted" | "skipped";
   autoHops?: number;
+  targetSession?: string;
   dueAt: number;
   mergedInto: number | null;
   createdAt: number;
@@ -422,6 +429,8 @@ export interface RunRow {
   replyTo: string | null;
   channel: string | null;
   routedThreadId: string | null;
+  piSessionId?: string;
+  relaySource?: string | null;
   text: string;
   /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */
@@ -617,6 +626,8 @@ export interface NewThreadInput {
   threadId?: string;
   createdFromMsg?: string;
   repoIds?: string[];
+  kind?: ThreadKind;
+  pinnedRepoId?: string | null;
 }
 
 export interface NewWorkerInput {
@@ -875,10 +886,14 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   summary: (r.summary as string | null) ?? null,
   summaryAt: (r.summaryAt as number | null) ?? null,
   state: r.state as ThreadState,
+  kind: r.kind === "topic" ? "topic" : "matter",
+  pinnedRepoId: (r.pinnedRepoId as string | null) ?? null,
+  piSessionId: (r.piSessionId as string | null) ?? null,
   unread: !!r.unread,
   lastMachine: (r.lastMachine as string | null) ?? null,
   lastActivityAt: r.lastActivityAt as number,
   archived: !!r.archived,
+  archiving: !!r.archiving,
   autoHops: typeof r.autoHops === "number" ? r.autoHops : 0,
   createdFromMsg: (r.createdFromMsg as string | null) ?? null,
   createdAt: r.createdAt as number,

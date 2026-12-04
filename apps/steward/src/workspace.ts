@@ -284,9 +284,9 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
   return qid !== null && qid !== undefined && ledger.questions.get(qid)?.status === "open";
 }
 
-const parsePayload = (row: { payload: string }): { text?: string; card?: unknown; private?: boolean } => {
+const parsePayload = (row: { payload: string }): { text?: string; card?: unknown; private?: boolean; sideAsk?: boolean } => {
   try {
-    return obj(JSON.parse(row.payload)) as { text?: string; card?: unknown; private?: boolean };
+    return obj(JSON.parse(row.payload)) as { text?: string; card?: unknown; private?: boolean; sideAsk?: boolean };
   } catch {
     return {};
   }
@@ -329,6 +329,8 @@ export interface WorkspaceMessage {
   channel: OwnerChannel;
   at: number;
   threadId: string | null;
+  surfaceScope?: "both" | "thread";
+  sideAsk?: boolean;
   text?: string;
   card?: CardView & { kind: CardKind };
   /** A card whose decision is still pending. */
@@ -387,7 +389,7 @@ function createSkillOfferMetaResolver(
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
-  inputs: ReadonlyArray<{ id: string; text: string; threadId: string | null; at: number; channel: string }>,
+  inputs: ReadonlyArray<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope?: "both" | "thread" }>,
   outbound: ReadonlyArray<Record<string, unknown>>,
 ): WorkspaceMessage[] {
   return [
@@ -397,6 +399,7 @@ function formatWorkspaceMessages(
       channel: (row.channel as OwnerChannel) ?? "local",
       at: row.at,
       threadId: row.threadId,
+      surfaceScope: row.surfaceScope === "thread" ? ("thread" as const) : ("both" as const),
       text: row.text,
     })),
     ...outbound
@@ -404,12 +407,15 @@ function formatWorkspaceMessages(
       .map((row): WorkspaceMessage => {
         const id = String(row.id);
         const payload = parsePayload({ payload: String(row.payload) });
+        const surfaceScope = row.surfaceScope === "thread" ? ("thread" as const) : ("both" as const);
         const base = {
           id,
           role: "assistant" as const,
           channel: (row.channel as OwnerChannel) ?? "local",
           at: Number(row.createdAt),
           threadId: (row.threadId as string | null) ?? null,
+          surfaceScope,
+          ...(payload.sideAsk ? { sideAsk: true } : {}),
           status: String(row.status),
         };
         if (row.kind === "card") {
@@ -428,6 +434,42 @@ function formatWorkspaceMessages(
         return { ...base, text: payload.text ?? "" };
       }),
   ].sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+}
+
+export interface WorkspaceMessagesPageResult {
+  threadId: string | null;
+  mode: "focused" | "all";
+  messages: WorkspaceMessage[];
+  hasOlder: boolean;
+  nextCursor: string | null;
+}
+
+export function workspaceMessagesPage(input: {
+  ledger: Ledger;
+  threadId?: string | null;
+  mode?: "focused" | "all";
+  beforeAt?: number;
+  beforeId?: string;
+  limit?: number;
+}): WorkspaceMessagesPageResult {
+  const { ledger } = input;
+  const page = ledger.views.messagesPage({
+    ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+    ...(input.mode !== undefined ? { mode: input.mode } : {}),
+    ...(input.beforeAt !== undefined ? { beforeAt: input.beforeAt } : {}),
+    ...(input.beforeId !== undefined ? { beforeId: input.beforeId } : {}),
+    ...(input.limit !== undefined ? { limit: input.limit } : {}),
+  });
+  const repoName = new Map(ledger.repos.list().map((repo) => [repo.repoId, repo.name]));
+  const skillOfferMetaFor = createSkillOfferMetaResolver(ledger, repoName);
+  const messages = formatWorkspaceMessages(ledger, skillOfferMetaFor, page.inputs, page.outbound);
+  return {
+    threadId: page.threadId,
+    mode: page.mode,
+    messages,
+    hasOlder: page.hasOlder,
+    nextCursor: page.nextCursor,
+  };
 }
 
 export interface WorkspaceMessagesAroundResult {
@@ -534,6 +576,7 @@ export function workspaceSnapshot(input: {
   return {
     now,
     busy: view.busy,
+    busyScopes: view.busyScopes,
     archivedCount: view.archivedCount,
     controlPlaneSummary: buildControlPlaneSummary(ledger, view.activePrWatches),
     threads: view.threads.map((thread) => ({
@@ -542,6 +585,9 @@ export function workspaceSnapshot(input: {
       goal: thread.goal,
       summary: thread.summary,
       state: thread.state,
+      kind: thread.kind ?? "matter",
+      pinnedRepoId: thread.pinnedRepoId ?? null,
+      piSessionId: thread.piSessionId ?? null,
       unread: thread.unread,
       archived: thread.archived,
       createdAt: thread.createdAt,
@@ -623,6 +669,11 @@ export function workspaceSnapshot(input: {
       };
     }),
     messages,
+    threadFolds: (view.threadFolds ?? []).map((fold) => ({
+      threadId: fold.threadId,
+      count: Number(fold.count),
+      lastAt: Number(fold.lastAt),
+    })),
     attention,
     activity: view.activity.map((entry) => ({ id: entry.id, threadId: entry.threadId, at: entry.ts, kind: entry.kind, text: entry.text })),
     budget: {
