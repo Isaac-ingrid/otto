@@ -37,6 +37,7 @@ export async function runSweepOrchestration(
         deps.ledger.wakes.queue("event", `committee:${ready.committeeId}`, ready.wakeText, {
           priority: "normal",
           autoHops: (cmtThread?.autoHops ?? 0) + 1,
+          threadId: ready.threadId,
         });
         deps.ledger.timeline.add(
           ready.threadId,

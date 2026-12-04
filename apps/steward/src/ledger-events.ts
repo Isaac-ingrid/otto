@@ -98,7 +98,15 @@ export interface LedgerEventReducerDeps {
       kind: WakeRow["kind"],
       dedupeKey: string,
       text: string,
-      opts?: { priority?: WakeRow["priority"]; mergeMs?: number; operationId?: string; dueAt?: number; autoHops?: number },
+      opts?: {
+        priority?: WakeRow["priority"];
+        mergeMs?: number;
+        operationId?: string;
+        dueAt?: number;
+        autoHops?: number;
+        threadId?: string | null;
+        targetSession?: string;
+      },
     ) => void;
   };
   prConsent: {
@@ -287,7 +295,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                 "event",
                 `corrupt_event:${workerId}:${next.seq}`,
                 `⟦event corrupt_event workerId=${workerId} seq=${next.seq}⟧\n检测到损坏的 worker 事件载荷，已隔离跳过：${escapeMarkers(detail.slice(0, 200))}`,
-                { priority: "high" },
+                { priority: "high", threadId: w.threadId },
               );
             }
           });
@@ -342,7 +350,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                     "event",
                     `event_apply_failed:${workerId}:${next.seq}`,
                     `⟦event event_apply_failed workerId=${workerId} seq=${next.seq} attempts=${attempts}⟧\nworker 事件应用连续失败 ${attempts} 次（已保留 processedUpTo 未跳过）：${escapeMarkers(detail.slice(0, 200))}`,
-                    { priority: "high" },
+                    { priority: "high", threadId: w.threadId },
                   );
                 }
               });
@@ -649,7 +657,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               ...(status === "done" && !isSibling && threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
               ...(status !== "done" ? { questionId: `q_${workerId}_${seq}` } : {}),
             }),
-            { priority: status === "done" ? "normal" : "high", autoHops: nextReportAutoHops },
+            { priority: status === "done" ? "normal" : "high", autoHops: nextReportAutoHops, threadId: worker.threadId },
           );
         }
         if (advisorMeta) {
@@ -784,7 +792,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               notified: !unreported,
               questionId: qid,
             }),
-            { priority: "high", autoHops: (settledThreadRow?.autoHops ?? 0) + 1 },
+            { priority: "high", autoHops: (settledThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
           );
         }
         if (event.usage) {
@@ -808,7 +816,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             "event",
             `committee:${readyCommittee.committeeId}`,
             readyCommittee.wakeText,
-            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1, threadId: readyCommittee.threadId },
           );
           timeline.add(
             readyCommittee.threadId,
@@ -839,7 +847,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             "event",
             `committee:${readyCommittee.committeeId}`,
             readyCommittee.wakeText,
-            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1 },
+            { priority: "normal", autoHops: (cmtThread?.autoHops ?? 0) + 1, threadId: readyCommittee.threadId },
           );
         }
         break;
@@ -877,6 +885,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               machine: machines.get(worker.deviceId),
               texts,
             }),
+            { threadId: worker.threadId },
           );
         }
         break;
@@ -909,7 +918,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             changedFiles,
             summary,
           }),
-          { priority: "low", mergeMs: EXTERNAL_ACTIVITY_MERGE_MS, autoHops: (threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
+          { priority: "low", mergeMs: EXTERNAL_ACTIVITY_MERGE_MS, autoHops: (threads.get(worker.threadId)?.autoHops ?? 0) + 1, threadId: worker.threadId },
         );
         break;
       }

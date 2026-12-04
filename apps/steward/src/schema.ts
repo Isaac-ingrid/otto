@@ -865,6 +865,28 @@ export const MIGRATIONS: readonly Migration[] = [
         const text = run.text.replace(/^（系统注：[^\n]*）\n/, "");
         sql`UPDATE sh_inbound SET text = ${text} WHERE msgId = ${run.operationId.slice("user:".length)} AND text IS NULL`;
       }
+      if (sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '066_thread_pages_and_surface'`.length > 0) {
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_thread_page ON sh_inbound (threadId, receivedAt DESC, msgId DESC)`;
+        if (hasTable(sql, "sh_run")) {
+          const runCols = new Set(
+            sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name),
+          );
+          if (runCols.has("routedThreadId")) {
+            sql`
+              UPDATE sh_inbound
+              SET threadId = (
+                SELECT r.routedThreadId FROM sh_run r WHERE r.operationId = 'user:' || sh_inbound.msgId
+              )
+              WHERE threadId IS NULL
+                AND EXISTS (
+                  SELECT 1 FROM sh_run r
+                  WHERE r.operationId = 'user:' || sh_inbound.msgId
+                    AND r.routedThreadId IS NOT NULL
+                )
+            `;
+          }
+        }
+      }
       sql`CREATE TABLE IF NOT EXISTS sh_web_request (
         id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', createdAt INTEGER NOT NULL
       )`;
@@ -2031,6 +2053,83 @@ export const MIGRATIONS: readonly Migration[] = [
         ignoringDuplicateColumn(() => {
           sql`ALTER TABLE sh_parallel_group ADD COLUMN premergeStartedAt INTEGER`;
         });
+      }
+    },
+  },
+  {
+    id: "066_thread_pages_and_surface",
+    up(sql) {
+      if (hasTable(sql, "sh_thread")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_thread ADD COLUMN kind TEXT NOT NULL DEFAULT 'matter'`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_thread ADD COLUMN pinnedRepoId TEXT`;
+        });
+      }
+      if (hasTable(sql, "sh_outbound")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_outbound ADD COLUMN surfaceScope TEXT NOT NULL DEFAULT 'both'`;
+        });
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_thread_page ON sh_outbound (threadId, createdAt DESC, id DESC)`;
+      }
+      if (hasTable(sql, "sh_inbound")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_inbound ADD COLUMN surfaceScope TEXT NOT NULL DEFAULT 'both'`;
+        });
+        const inboundCols = new Set(
+          sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_inbound')`.map((r) => r.name),
+        );
+        if (inboundCols.has("threadId")) {
+          sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_thread_page ON sh_inbound (threadId, receivedAt DESC, msgId DESC)`;
+          if (hasTable(sql, "sh_run")) {
+            const runCols = new Set(
+              sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name),
+            );
+            if (runCols.has("routedThreadId")) {
+              sql`
+                UPDATE sh_inbound
+                SET threadId = (
+                  SELECT r.routedThreadId FROM sh_run r WHERE r.operationId = 'user:' || sh_inbound.msgId
+                )
+                WHERE threadId IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM sh_run r
+                    WHERE r.operationId = 'user:' || sh_inbound.msgId
+                      AND r.routedThreadId IS NOT NULL
+                  )
+              `;
+            }
+          }
+        }
+      }
+    },
+  },
+  {
+    id: "067_run_pi_session",
+    up(sql) {
+      if (hasTable(sql, "sh_run")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_run ADD COLUMN piSessionId TEXT NOT NULL DEFAULT '1'`;
+        });
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_run_status_session ON sh_run (status, piSessionId, createdAt, operationId)`;
+      }
+    },
+  },
+  {
+    id: "068_thread_sessions",
+    up(sql) {
+      if (hasTable(sql, "sh_thread")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_thread ADD COLUMN piSessionId TEXT`;
+        });
+        sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_thread_pi_session ON sh_thread (piSessionId) WHERE piSessionId IS NOT NULL`;
+      }
+      if (hasTable(sql, "sh_wake")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_wake ADD COLUMN targetSession TEXT NOT NULL DEFAULT '1'`;
+        });
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_wake_pending_target ON sh_wake (status, targetSession, kind, dueAt)`;
       }
     },
   },

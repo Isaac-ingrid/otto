@@ -495,7 +495,7 @@ export class RoutineService {
         sourceRef: followup.sourceRef,
         createdBy: followup.createdBy,
       }),
-      { operationId: `followup:${followupId}`, autoHops: nextHops },
+      { operationId: `followup:${followupId}`, autoHops: nextHops, threadId: followup.threadId },
     );
     this.ledger.timeline.add(
       followup.threadId,
