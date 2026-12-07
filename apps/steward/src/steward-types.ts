@@ -2,6 +2,7 @@
 // Kept in a separate file to avoid circular imports: the service modules import these
 // types/helpers, and Steward imports the service modules.
 import type { ConnState } from "./history-subscriptions.ts";
+import type { SurfaceScope } from "@isaac2ingrid/protocol";
 import type { QuietSection } from "./report-template.ts";
 
 export type { ConnState };
@@ -44,7 +45,8 @@ export interface EnqueueOutboundInput {
   part?: QuietSection;
   private?: boolean;
   sideAsk?: boolean;
-  surfaceScope?: "both" | "thread";
+  surfaceScope?: SurfaceScope;
+  roleId?: string | null;
   id?: string;
 }
 

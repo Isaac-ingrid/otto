@@ -1,5 +1,5 @@
 // Owner /api/* and /owner/in/* HTTP handlers extracted from steward.ts.
-import { AgentProfileSchema, ARTIFACT_KINDS, ulid, type ArtifactKind, type ServerKey } from "@isaac2ingrid/protocol";
+import { AgentProfileSchema, ARTIFACT_KINDS, ROLE_ID_RE, ulid, type ArtifactKind, type ServerKey, type SurfaceScope } from "@isaac2ingrid/protocol";
 import type { OutboundWebhookKind, OutboundWebhookStore } from "./channel/webhooks.ts";
 import { ownerAuthorized } from "./deployment-auth.ts";
 import { parseOwnerCommand, type Dispatcher } from "./dispatch.ts";
@@ -18,7 +18,7 @@ import { openSecret, sealSecret } from "./secretbox.ts";
 import { MAX_OPEN_USER_RUNS, readJsonObject, type EnqueueOutboundInput } from "./steward-types.ts";
 import { escapeMarkers } from "./wake-text.ts";
 import type { WebApp } from "./web.ts";
-import { WorkspaceError } from "./workspace.ts";
+import { resolveMessageTarget, WorkspaceError } from "./workspace.ts";
 import { MAX_BODY_BYTES, parseApiMessage, readJson, THREAD_ID } from "./workspace-api.ts";
 
 export interface StewardOwnerApiDeps {
@@ -44,9 +44,10 @@ export interface StewardOwnerApiDeps {
     parentId?: string;
     prefilledNote?: string;
     routedThreadId?: string | null;
-    surfaceScope?: "both" | "thread";
+    roleId?: string | null;
+    surfaceScope?: SurfaceScope;
   }) => Promise<void>;
-  handleInlineStopCommand: (reqId: string, threadId: string | null) => Promise<void>;
+  handleInlineStopCommand: (reqId: string, threadId: string | null, roleId?: string | null) => Promise<void>;
   dispatchCardAction: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
   configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => Promise<void> | void;
   pauseInboundSource: (source: InboundWebhookSource, pausedUntil: number | null) => boolean;
@@ -148,23 +149,37 @@ export class StewardOwnerApiService {
    *  outbound row id / merged group id), which routes deterministically before the model ever
    *  sees the text (§3.1 signal 1). Idempotent on the client-chosen `id`. */
   async handleApiMessage(request: Request): Promise<Response> {
-    let parsed: { id?: string; text: string; replyTo?: string; threadId?: string };
+    let parsed: { id?: string; text: string; replyTo?: string; threadId?: string; roleId?: string };
     try {
       parsed = parseApiMessage(await readJson(request, MAX_BODY_BYTES));
     } catch (error) {
       if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
-    const targetThread = parsed.threadId ? this.deps.ledger.threads.get(parsed.threadId) : null;
-    if (parsed.threadId && !targetThread) {
-      return Response.json({ error: "thread_not_found" }, { status: 404 });
+    let targetThread: ReturnType<Ledger["threads"]["get"]> = null;
+    let targetRole: ReturnType<Ledger["roles"]["get"]> = null;
+    let surfaceScope: SurfaceScope = "both";
+    try {
+      const resolved = resolveMessageTarget(this.deps.ledger, {
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+        ...(parsed.roleId ? { roleId: parsed.roleId } : {}),
+        ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
+      });
+      targetThread = resolved.thread;
+      targetRole = resolved.role;
+      surfaceScope = resolved.surfaceScope;
+    } catch (error) {
+      if (error instanceof WorkspaceError) return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+      throw error;
     }
     const id = parsed.id ?? ulid();
     const key = `api:${id}`;
+    const effectiveRoleId = targetRole?.roleId;
     const payload = JSON.stringify({
       text: parsed.text,
       ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
-      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+      ...(targetThread ? { threadId: targetThread.threadId } : {}),
+      ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
     });
     const previous = this.deps.ledger.webRequests.get(key);
     if (previous && previous.payload !== payload) return Response.json({ error: "id_conflict" }, { status: 409 });
@@ -185,28 +200,31 @@ export class StewardOwnerApiService {
     // must not be blocked by the user-turn queue limit.
     const command = parseOwnerCommand(parsed.text);
     if (command) {
-      const cmdScope: "both" | "thread" = command.kind === "stop" && targetThread ? "thread" : "both";
+      if (targetRole && command.kind !== "stop") {
+        return Response.json({ error: "role_runtime_not_enabled" }, { status: 501 });
+      }
+      const cmdScope: SurfaceScope =
+        command.kind === "stop" && targetThread ? "thread" : targetRole ? "role" : "both";
       this.deps.sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
-        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${cmdScope})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, roleId, surfaceScope)
+        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${targetRole?.roleId ?? null}, ${cmdScope})
       `;
       this.deps.logChannel("owner_command", `${id} ${command.kind}`);
       if (command.kind === "stop") {
-        await this.deps.handleInlineStopCommand(id, targetThread?.threadId ?? null);
+        await this.deps.handleInlineStopCommand(id, targetThread?.threadId ?? null, targetRole?.roleId ?? null);
       } else {
         await this.deps.dispatcher.handleOwnerCommand(command);
       }
       return Response.json({ id });
     }
-    const quoted = parsed.replyTo ? this.deps.ledger.outbound.row(parsed.replyTo) : null;
-    const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
-    const surfaceScope: "both" | "thread" =
-      targetThread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
+    if (targetRole) {
+      return Response.json({ error: "role_runtime_not_enabled" }, { status: 501 });
+    }
     try {
       const admitted = this.admitMessageRequest(key, payload, () => {
         this.deps.sql`
-          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
-          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${surfaceScope})
+          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, roleId, surfaceScope)
+          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, NULL, ${surfaceScope})
         `;
       });
       if (admitted === "duplicate") return Response.json({ id, deduped: true });
@@ -220,6 +238,7 @@ export class StewardOwnerApiService {
       text: parsed.text,
       parentId: parsed.replyTo,
       routedThreadId: targetThread?.threadId ?? null,
+      roleId: null,
       surfaceScope,
       ...(targetThread ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(targetThread.title)}」（${targetThread.threadId}）。）\n` } : {}),
     })
@@ -256,18 +275,34 @@ export class StewardOwnerApiService {
     if (rawThreadId !== null && rawThreadId !== "" && !THREAD_ID.test(rawThreadId)) {
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
+    const rawRoleId = url.searchParams.get("roleId");
+    if (rawRoleId !== null && rawRoleId !== "" && !ROLE_ID_RE.test(rawRoleId)) {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
     const filterThreadId = rawThreadId && rawThreadId !== "" ? rawThreadId : null;
+    const filterRoleId = rawRoleId && rawRoleId !== "" ? rawRoleId : null;
+    if (filterThreadId && filterRoleId) {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
     type SentRow = { id: string; providerMsgId: string | null; kind: string; payload: string; threadId: string | null; questionId: string | null; sentAt: number };
-    const rows = filterThreadId
+    const rows = filterRoleId
       ? this.deps.sql<SentRow>`
           SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
-          WHERE status = 'sent' AND threadId = ${filterThreadId} AND sentAt > ${after}
+          WHERE status = 'sent' AND roleId = ${filterRoleId} AND surfaceScope = 'role' AND sentAt > ${after}
           ORDER BY sentAt, id LIMIT ${limit + 1}
         `
-      : this.deps.sql<SentRow>`
-          SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
-          WHERE status = 'sent' AND sentAt > ${after} ORDER BY sentAt, id LIMIT ${limit + 1}
-        `;
+      : filterThreadId
+        ? this.deps.sql<SentRow>`
+            SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
+            WHERE status = 'sent' AND threadId = ${filterThreadId}
+              AND COALESCE(surfaceScope, 'both') != 'role' AND sentAt > ${after}
+            ORDER BY sentAt, id LIMIT ${limit + 1}
+          `
+        : this.deps.sql<SentRow>`
+            SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
+            WHERE status = 'sent' AND COALESCE(surfaceScope, 'both') != 'role' AND sentAt > ${after}
+            ORDER BY sentAt, id LIMIT ${limit + 1}
+          `;
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     // A merged quiet group shares one providerMsgId across text AND card members — the group

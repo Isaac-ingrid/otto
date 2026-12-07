@@ -33,6 +33,8 @@ import type { LedgerSql } from "./ledger.ts";
 export const RESIDENT_CAP = 2_400;
 /** steward.md §2.3: project-layer cap, per repo. */
 export const PROJECT_CAP_PER_REPO = 1_500;
+/** ADR-0024 §5.6: role-layer cap, per resident role. */
+export const ROLE_CAP_PER_ROLE = 1_500;
 /** steward.md §2.5: retention score source weights — the lower, the earlier evicted. */
 export const SOURCE_WEIGHT: Record<NoteSource, number> = {
   user_said: 1.0,
@@ -64,7 +66,8 @@ const CONTEXT_MAX_CHARS = RESIDENT_CAP + 3 * PROJECT_CAP_PER_REPO;
  *  pass or the next reply, never dropped, never a burst (PR #53 review finding 7). */
 const MAX_MAINTENANCE_BATCH = 20;
 
-export type NoteLayer = "resident" | "project" | "archive";
+export type NoteLayer = "resident" | "project" | "role" | "archive";
+export type ActiveNoteLayer = "resident" | "project" | "role";
 export type NoteKind = "preference" | "convention" | "environment" | "fact";
 export type NoteSource = "user_said" | "connector" | "worker_reported" | "inferred";
 export type NoteStatus = "active" | "superseded" | "removed";
@@ -82,9 +85,11 @@ export interface NoteDraft {
   kind: NoteKind;
   source: NoteSource;
   /** Target layer at write time; `archive` is reached only by the module's own moves. */
-  layer: "resident" | "project";
+  layer: ActiveNoteLayer;
   /** Required for (and only meaningful at) the project layer. */
   scopeRepoId?: string;
+  /** Required for (and only meaningful at) the role layer (ADR-0024). */
+  scopeRoleId?: string;
   /** Where it came from: a `user:<msgId>` for user_said, a worker/report reference, … */
   evidence?: string | null;
   /** Set only when the owner has affirmed a low-trust entry (the tool layer verifies the ref). */
@@ -113,6 +118,7 @@ export interface NoteRow {
    *  mark, so a stored/compared row is untouched. */
   stale?: StaleMark | null;
   scopeRepoId: string | null;
+  scopeRoleId?: string | null;
   kind: NoteKind;
   text: string;
   bytes: number;
@@ -217,8 +223,9 @@ export interface CommitIntent {
 
 export interface NotePressureView {
   id: number;
-  layer: "resident" | "project";
+  layer: ActiveNoteLayer;
   scopeRepoId: string | null;
+  scopeRoleId?: string | null;
   text: string;
   chars: number;
   kind: NoteKind;
@@ -230,6 +237,7 @@ export interface NotePressureView {
 export interface NotesUsageSummary {
   resident: { usedChars: number; capChars: number; activeCount: number; pinnedCount: number };
   projects: Array<{ scopeRepoId: string; usedChars: number; capChars: number; activeCount: number; pinnedCount: number }>;
+  roles?: Array<{ scopeRoleId: string; usedChars: number; capChars: number; activeCount: number; pinnedCount: number }>;
   unconfirmedCount: number;
   pressure: NotePressureView[];
 }
@@ -261,6 +269,7 @@ const viewNote = (r: Record<string, unknown>): NoteRow => ({
   noteId: r.noteId as string,
   layer: r.layer as NoteLayer,
   scopeRepoId: (r.scope_repoId as string | null) ?? null,
+  ...(r.scope_roleId ? { scopeRoleId: r.scope_roleId as string } : {}),
   kind: r.kind as NoteKind,
   text: r.text as string,
   bytes: r.bytes as number,
@@ -353,7 +362,7 @@ export function renderChangeReports(changes: readonly ChangeReport[]): string {
 }
 
 type DraftCheck =
-  | { ok: true; text: string; scopeRepoId: string | null; confirmed: number }
+  | { ok: true; text: string; scopeRepoId: string | null; scopeRoleId: string | null; confirmed: number }
   | { ok: false; code: "invalid" | "trust"; message: string };
 
 export function createNotes(deps: NotesDeps) {
@@ -500,23 +509,36 @@ export function createNotes(deps: NotesDeps) {
     return row === null ? null : withStaleMarks([row])[0]!;
   };
 
-  const loadedNotes = (): NoteRow[] =>
-    sql<Record<string, unknown>>`
-      SELECT * FROM sh_note WHERE status = 'active' AND layer IN ('resident', 'project')
-      ORDER BY createdAt, noteId
-    `.map(viewNote);
+  const loadedNotes = (scope?: { roleId?: string | null }): NoteRow[] =>
+    scope?.roleId
+      ? sql<Record<string, unknown>>`
+          SELECT * FROM sh_note
+          WHERE status = 'active'
+            AND (layer IN ('resident', 'project') OR (layer = 'role' AND scope_roleId = ${scope.roleId}))
+          ORDER BY createdAt, noteId
+        `.map(viewNote)
+      : sql<Record<string, unknown>>`
+          SELECT * FROM sh_note WHERE status = 'active' AND layer IN ('resident', 'project')
+          ORDER BY createdAt, noteId
+        `.map(viewNote);
 
-  const usageOf = (layer: "resident" | "project", scopeRepoId: string | null): number =>
+  const usageOf = (layer: ActiveNoteLayer, scopeId: string | null): number =>
     layer === "resident"
       ? sql<{ total: number }>`SELECT COALESCE(SUM(bytes), 0) AS total FROM sh_note WHERE layer = 'resident' AND status = 'active'`[0]!.total
-      : sql<{ total: number }>`
-          SELECT COALESCE(SUM(bytes), 0) AS total FROM sh_note
-          WHERE layer = 'project' AND status = 'active' AND scope_repoId = ${scopeRepoId}
-        `[0]!.total;
+      : layer === "role"
+        ? sql<{ total: number }>`
+            SELECT COALESCE(SUM(bytes), 0) AS total FROM sh_note
+            WHERE layer = 'role' AND status = 'active' AND scope_roleId = ${scopeId}
+          `[0]!.total
+        : sql<{ total: number }>`
+            SELECT COALESCE(SUM(bytes), 0) AS total FROM sh_note
+            WHERE layer = 'project' AND status = 'active' AND scope_repoId = ${scopeId}
+          `[0]!.total;
 
-  const capFor = (layer: "resident" | "project"): number =>
-    layer === "resident" ? RESIDENT_CAP : PROJECT_CAP_PER_REPO;
-  const layerLabel = (layer: "resident" | "project") => (layer === "resident" ? "常驻层" : "项目层");
+  const capFor = (layer: ActiveNoteLayer): number =>
+    layer === "resident" ? RESIDENT_CAP : layer === "role" ? ROLE_CAP_PER_ROLE : PROJECT_CAP_PER_REPO;
+  const layerLabel = (layer: ActiveNoteLayer) =>
+    layer === "resident" ? "常驻层" : layer === "role" ? "角色层" : "项目层";
 
   const log = (
     op: NoteOp,
@@ -531,26 +553,36 @@ export function createNotes(deps: NotesDeps) {
     return { op, noteId: note.noteId, text: note.text, reason, ...(opts.supersededBy !== undefined ? { supersededBy: opts.supersededBy } : {}) };
   };
 
-  const findExact = (text: string, layer: "resident" | "project", scopeRepoId: string | null): NoteRow | null =>
+  const findExact = (text: string, layer: ActiveNoteLayer, scopeId: string | null): NoteRow | null =>
     layer === "resident"
       ? (sql<Record<string, unknown>>`
           SELECT * FROM sh_note WHERE status = 'active' AND layer = 'resident' AND text = ${text}
         `.map(viewNote)[0] ?? null)
-      : (sql<Record<string, unknown>>`
-          SELECT * FROM sh_note
-          WHERE status = 'active' AND layer = 'project' AND scope_repoId = ${scopeRepoId} AND text = ${text}
-        `.map(viewNote)[0] ?? null);
+      : layer === "role"
+        ? (sql<Record<string, unknown>>`
+            SELECT * FROM sh_note
+            WHERE status = 'active' AND layer = 'role' AND scope_roleId = ${scopeId} AND text = ${text}
+          `.map(viewNote)[0] ?? null)
+        : (sql<Record<string, unknown>>`
+            SELECT * FROM sh_note
+            WHERE status = 'active' AND layer = 'project' AND scope_repoId = ${scopeId} AND text = ${text}
+          `.map(viewNote)[0] ?? null);
 
   /** §2.5 score, ascending; pinned entries never participate in eviction. */
-  const evictableSorted = (layer: "resident" | "project", scopeRepoId: string | null, at: number): NoteRow[] =>
+  const evictableSorted = (layer: ActiveNoteLayer, scopeId: string | null, at: number): NoteRow[] =>
     (layer === "resident"
       ? sql<Record<string, unknown>>`
           SELECT * FROM sh_note WHERE layer = 'resident' AND status = 'active' AND pinned = 0
         `
-      : sql<Record<string, unknown>>`
-          SELECT * FROM sh_note
-          WHERE layer = 'project' AND status = 'active' AND pinned = 0 AND scope_repoId = ${scopeRepoId}
-        `
+      : layer === "role"
+        ? sql<Record<string, unknown>>`
+            SELECT * FROM sh_note
+            WHERE layer = 'role' AND status = 'active' AND pinned = 0 AND scope_roleId = ${scopeId}
+          `
+        : sql<Record<string, unknown>>`
+            SELECT * FROM sh_note
+            WHERE layer = 'project' AND status = 'active' AND pinned = 0 AND scope_repoId = ${scopeId}
+          `
     )
       .map(viewNote)
       .sort((a, b) => retentionScore(a, at) - retentionScore(b, at));
@@ -561,15 +593,15 @@ export function createNotes(deps: NotesDeps) {
    *  and counting them twice would overstate the room (review finding 4). */
   const evictionCandidates = (
     needed: number,
-    layer: "resident" | "project",
-    scopeRepoId: string | null,
+    layer: ActiveNoteLayer,
+    scopeId: string | null,
     at: number,
     exclude?: ReadonlySet<string>,
   ): NoteRow[] => {
     if (needed <= 0) return [];
     const picked: NoteRow[] = [];
     let freed = 0;
-    for (const note of evictableSorted(layer, scopeRepoId, at)) {
+    for (const note of evictableSorted(layer, scopeId, at)) {
       if (freed >= needed) break;
       if (exclude?.has(note.noteId) === true) continue;
       picked.push(note);
@@ -578,23 +610,36 @@ export function createNotes(deps: NotesDeps) {
     return picked;
   };
 
-  const similarTo = (text: string): NoteRow[] =>
-    loadedNotes()
+  const similarTo = (text: string, scope?: { roleId?: string | null }): NoteRow[] =>
+    loadedNotes(scope)
       .map((note) => ({ note, score: noteSimilarity(text, note.text) }))
       .filter((e) => e.score >= SIMILAR_MIN)
       .sort((a, b) => b.score - a.score || a.note.createdAt - b.note.createdAt)
       .slice(0, MAX_SIMILAR)
       .map((e) => e.note);
 
-  /** Validates draft shape + trust rules (steward.md §2.3's layer table). */
+  /** Validates draft shape + trust rules (steward.md §2.3's layer table & ADR-0024 §5.6). */
   const checkDraft = (draft: NoteDraft): DraftCheck => {
     const text = normalizeNoteText(draft.text);
     if (text.length === 0) return { ok: false, code: "invalid", message: "笔记内容为空。" };
-    if (draft.layer === "project" && !(draft.scopeRepoId ?? "").trim()) {
-      return { ok: false, code: "invalid", message: "项目层笔记必须指明 repoId。" };
+    if (draft.layer === "project") {
+      if (!(draft.scopeRepoId ?? "").trim()) {
+        return { ok: false, code: "invalid", message: "项目层笔记必须指明 repoId。" };
+      }
+      if ((draft.scopeRoleId ?? "").trim()) {
+        return { ok: false, code: "invalid", message: "项目层笔记不能带 scopeRoleId。" };
+      }
     }
-    if (draft.layer === "resident" && draft.scopeRepoId) {
-      return { ok: false, code: "invalid", message: "常驻层笔记是全局的，不能带 repoId。" };
+    if (draft.layer === "role") {
+      if (!(draft.scopeRoleId ?? "").trim()) {
+        return { ok: false, code: "invalid", message: "角色层笔记必须指明 scopeRoleId。" };
+      }
+      if ((draft.scopeRepoId ?? "").trim()) {
+        return { ok: false, code: "invalid", message: "角色层笔记不能同时带 repoId。" };
+      }
+    }
+    if (draft.layer === "resident" && (draft.scopeRepoId || draft.scopeRoleId)) {
+      return { ok: false, code: "invalid", message: "常驻层笔记是全局的，不能带 repoId 或 scopeRoleId。" };
     }
     if (draft.layer === "resident") {
       // user_said may reside; connector facts never do (live reports are the source of
@@ -616,9 +661,13 @@ export function createNotes(deps: NotesDeps) {
       ok: true,
       text,
       scopeRepoId: draft.layer === "project" ? (draft.scopeRepoId ?? "").trim() : null,
+      scopeRoleId: draft.layer === "role" ? (draft.scopeRoleId ?? "").trim() : null,
       confirmed,
     };
   };
+
+  const scopeIdOf = (check: { scopeRepoId: string | null; scopeRoleId: string | null }, layer: ActiveNoteLayer): string | null =>
+    layer === "role" ? check.scopeRoleId : layer === "project" ? check.scopeRepoId : null;
 
   const bumpUse = (noteId: string, at: number): void => {
     sql`UPDATE sh_note SET useCount = useCount + 1, lastUsedAt = ${at} WHERE noteId = ${noteId}`;
@@ -637,7 +686,7 @@ export function createNotes(deps: NotesDeps) {
     supersedes: string[],
     evicts: string[],
   ): void => {
-    const scopeKey = draft.scopeRepoId?.trim() ?? "";
+    const scopeKey = draft.layer === "role" ? (draft.scopeRoleId?.trim() ?? "") : (draft.scopeRepoId?.trim() ?? "");
     const seen = sql<{ n: number }>`
       SELECT COUNT(*) AS n FROM sh_note_pressure WHERE layer = ${draft.layer} AND scope_repoId = ${scopeKey} AND text = ${text}
     `[0]!.n;
@@ -649,7 +698,16 @@ export function createNotes(deps: NotesDeps) {
         evidence = excluded.evidence, supersedes = excluded.supersedes, evicts = excluded.evicts
     `;
     if (seen === 0) {
-      log("room_needed", pressureShadow({ layer: draft.layer, scopeRepoId: scopeKey === "" ? null : scopeKey, text }), `over_by:${overBy}`);
+      log(
+        "room_needed",
+        pressureShadow({
+          layer: draft.layer,
+          scopeRepoId: draft.layer === "project" ? (scopeKey === "" ? null : scopeKey) : null,
+          scopeRoleId: draft.layer === "role" ? (scopeKey === "" ? null : scopeKey) : null,
+          text,
+        }),
+        `over_by:${overBy}`,
+      );
     }
   };
 
@@ -658,8 +716,8 @@ export function createNotes(deps: NotesDeps) {
    *  it neither written nor reported). Nothing else clears at commit time: a write never
    *  makes room, and the daily pass's own satisfaction check covers removals and
    *  supersessions that genuinely do. */
-  const clearPressureForClaim = (layer: "resident" | "project", scopeRepoId: string | null, text: string): void => {
-    const scopeKey = scopeRepoId ?? "";
+  const clearPressureForClaim = (layer: ActiveNoteLayer, scopeId: string | null, text: string): void => {
+    const scopeKey = scopeId ?? "";
     for (const row of sql<{ text: string }>`
       SELECT text FROM sh_note_pressure WHERE layer = ${layer} AND scope_repoId = ${scopeKey}
     `) {
@@ -670,8 +728,8 @@ export function createNotes(deps: NotesDeps) {
   };
 
   /** A specific parked request is settled (the maintenance pass resolved or abandoned it). */
-  const clearPressure = (layer: "resident" | "project", scopeRepoId: string | null, text: string): void => {
-    sql`DELETE FROM sh_note_pressure WHERE layer = ${layer} AND scope_repoId = ${scopeRepoId ?? ""} AND text = ${text}`;
+  const clearPressure = (layer: ActiveNoteLayer, scopeId: string | null, text: string): void => {
+    sql`DELETE FROM sh_note_pressure WHERE layer = ${layer} AND scope_repoId = ${scopeId ?? ""} AND text = ${text}`;
   };
 
   /** Parse a JSON id list stored in a pressure column; null/blank/invalid → []. */
@@ -687,8 +745,8 @@ export function createNotes(deps: NotesDeps) {
 
   /** The pressure rows, oldest first (rowid = insertion order). */
   const pressureRows = (): Array<{
-    layer: "resident" | "project";
-    scopeRepoId: string;
+    layer: ActiveNoteLayer;
+    scopeKey: string;
     text: string;
     kind: string;
     evidence: string | null;
@@ -708,8 +766,8 @@ export function createNotes(deps: NotesDeps) {
       SELECT layer, scope_repoId, text, kind, evidence, supersedes, evicts, replaces
       FROM sh_note_pressure ORDER BY rowid
     `.map((r) => ({
-      layer: r.layer as "resident" | "project",
-      scopeRepoId: r.scope_repoId,
+      layer: (r.layer === "role" ? "role" : r.layer === "project" ? "project" : "resident") as ActiveNoteLayer,
+      scopeKey: r.scope_repoId,
       text: r.text,
       kind: r.kind,
       evidence: r.evidence,
@@ -720,10 +778,11 @@ export function createNotes(deps: NotesDeps) {
     }));
 
   /** A pressure row as a loggable stand-in (the log's text snapshot is what relays). */
-  const pressureShadow = (p: { layer: "resident" | "project"; scopeRepoId: string | null; text: string }): NoteRow => ({
+  const pressureShadow = (p: { layer: ActiveNoteLayer; scopeRepoId: string | null; scopeRoleId?: string | null; text: string }): NoteRow => ({
     noteId: "",
     layer: p.layer,
     scopeRepoId: p.scopeRepoId,
+    ...(p.scopeRoleId ? { scopeRoleId: p.scopeRoleId } : {}),
     kind: "fact",
     text: p.text,
     bytes: p.text.length,
@@ -750,9 +809,11 @@ export function createNotes(deps: NotesDeps) {
   /** Same placement = the same active layer (resident, or the same repo's project layer).
    *  Only these free capacity and only these may be evicted; a supersession may cross layers. */
   const placementMatch =
-    (layer: "resident" | "project", scopeRepoId: string | null) =>
+    (layer: ActiveNoteLayer, scopeId: string | null) =>
     (note: NoteRow): boolean =>
-      note.layer === layer && (layer === "resident" || note.scopeRepoId === scopeRepoId);
+      note.layer === layer &&
+      (layer === "resident" ||
+        (layer === "role" ? (note.scopeRoleId ?? null) === scopeId : note.scopeRepoId === scopeId));
 
   const propose = (draft: NoteDraft): ProposeResult => {
     const check = checkDraft(draft);
@@ -771,16 +832,17 @@ export function createNotes(deps: NotesDeps) {
       };
     }
     const at = now();
-    const dup = findExact(check.text, draft.layer, check.scopeRepoId);
+    const scopeId = scopeIdOf(check, draft.layer);
+    const dup = findExact(check.text, draft.layer, scopeId);
     if (dup) {
       bumpUse(dup.noteId, at);
       return { duplicate: noteById(dup.noteId)!, similar: [], needsEviction: [] };
     }
-    const overBy = usageOf(draft.layer, check.scopeRepoId) + check.text.length - capFor(draft.layer);
+    const overBy = usageOf(draft.layer, scopeId) + check.text.length - capFor(draft.layer);
     return {
       duplicate: null,
-      similar: similarTo(check.text),
-      needsEviction: overBy > 0 ? evictionCandidates(overBy, draft.layer, check.scopeRepoId, at) : [],
+      similar: similarTo(check.text, draft.layer === "role" ? { roleId: scopeId } : undefined),
+      needsEviction: overBy > 0 ? evictionCandidates(overBy, draft.layer, scopeId, at) : [],
     };
   };
 
@@ -789,14 +851,15 @@ export function createNotes(deps: NotesDeps) {
       const check = checkDraft(draft);
       if (!check.ok) return { ok: false, code: check.code, message: check.message, needsEviction: [] };
       const at = now();
+      const scopeId = scopeIdOf(check, draft.layer);
 
       // An exact match among the loaded layers absorbs the write: bump, nothing new noted.
       // (This is also what makes a replayed commit converge instead of duplicating.)
-      const dup = findExact(check.text, draft.layer, check.scopeRepoId);
+      const dup = findExact(check.text, draft.layer, scopeId);
       if (dup) {
         bumpUse(dup.noteId, at);
         // A re-landed same-claim write satisfies the parked request it answers (finding 2).
-        clearPressureForClaim(draft.layer, check.scopeRepoId, check.text);
+        clearPressureForClaim(draft.layer, scopeId, check.text);
         return { ok: true, note: noteById(dup.noteId)!, changes: [], bumped: true };
       }
 
@@ -831,7 +894,18 @@ export function createNotes(deps: NotesDeps) {
       }
       // Eviction cannot cross placement: only the same active layer frees room here. A
       // cross-layer need is a supersession (the promotion path), never a silent eviction.
-      const inPlace = placementMatch(draft.layer, check.scopeRepoId);
+      if (check.confirmed === 0) {
+        const confirmedTarget = targets.find((t) => t.confirmed);
+        if (confirmedTarget !== undefined) {
+          return {
+            ok: false,
+            code: "trust",
+            message: `未确认的 ${draft.source} 来源条目不能取代或腾挪已确认记忆「${clip(confirmedTarget.text, 30)}」，请先经用户确认。`,
+            needsEviction: [],
+          };
+        }
+      }
+      const inPlace = placementMatch(draft.layer, scopeId);
       const strayEvict = evictTargets.find((t) => !inPlace(t));
       if (strayEvict !== undefined) {
         return {
@@ -844,7 +918,7 @@ export function createNotes(deps: NotesDeps) {
       const freed =
         supersedeTargets.filter(inPlace).reduce((sum, n) => sum + n.bytes, 0) +
         evictTargets.reduce((sum, n) => sum + n.bytes, 0);
-      const overBy = usageOf(draft.layer, check.scopeRepoId) + check.text.length - freed - capFor(draft.layer);
+      const overBy = usageOf(draft.layer, scopeId) + check.text.length - freed - capFor(draft.layer);
       if (overBy > 0) {
         // The module enforces the cap (§2.4): a write that does not fit is refused until the
         // steward names what to supersede (supersedes) or evict (evicts).
@@ -854,7 +928,7 @@ export function createNotes(deps: NotesDeps) {
         const candidates = evictionCandidates(
           overBy,
           draft.layer,
-          check.scopeRepoId,
+          scopeId,
           at,
           new Set(targets.map((t) => t.noteId)),
         );
@@ -892,12 +966,12 @@ export function createNotes(deps: NotesDeps) {
 
       // A same-claim write satisfies the parked request it answers (finding 2: an UNRELATED
       // write must not silently delete the promise — a write never makes room).
-      clearPressureForClaim(draft.layer, check.scopeRepoId, check.text);
+      clearPressureForClaim(draft.layer, scopeId, check.text);
 
       const noteId = `n_${ulid()}`;
       sql`
-        INSERT INTO sh_note (noteId, layer, scope_repoId, kind, text, bytes, source, evidence, confirmed, pinned, createdAt, lastUsedAt, useCount, status)
-        VALUES (${noteId}, ${draft.layer}, ${check.scopeRepoId}, ${draft.kind}, ${check.text}, ${check.text.length},
+        INSERT INTO sh_note (noteId, layer, scope_repoId, scope_roleId, kind, text, bytes, source, evidence, confirmed, pinned, createdAt, lastUsedAt, useCount, status)
+        VALUES (${noteId}, ${draft.layer}, ${check.scopeRepoId}, ${check.scopeRoleId}, ${draft.kind}, ${check.text}, ${check.text.length},
                 ${draft.source}, ${draft.evidence ?? null}, ${check.confirmed}, 0, ${at}, ${at}, 0, 'active')
       `;
       const note = noteById(noteId)!;
@@ -978,7 +1052,7 @@ export function createNotes(deps: NotesDeps) {
     tx(() => {
       const note = noteById(noteId);
       if (!note) return { ok: false as const, reason: "missing" as const };
-      if (note.status !== "active" || (note.layer !== "resident" && note.layer !== "project")) {
+      if (note.status !== "active" || (note.layer !== "resident" && note.layer !== "project" && note.layer !== "role")) {
         return { ok: false as const, reason: "inactive" as const };
       }
       if (note.pinned) return { ok: false as const, reason: "pinned" as const };
@@ -1004,9 +1078,15 @@ export function createNotes(deps: NotesDeps) {
       FROM sh_note WHERE layer = 'project' AND status = 'active' AND scope_repoId IS NOT NULL
       GROUP BY scope_repoId ORDER BY scope_repoId
     `;
+    const roleRows = sql<{ scope_roleId: string; usedChars: number; activeCount: number; pinnedCount: number }>`
+      SELECT scope_roleId, COALESCE(SUM(bytes), 0) AS usedChars, COUNT(*) AS activeCount,
+             COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinnedCount
+      FROM sh_note WHERE layer = 'role' AND status = 'active' AND scope_roleId IS NOT NULL
+      GROUP BY scope_roleId ORDER BY scope_roleId
+    `;
     const unconfirmedCount = sql<{ n: number }>`
       SELECT COUNT(*) AS n FROM sh_note
-      WHERE status = 'active' AND layer IN ('resident', 'project')
+      WHERE status = 'active' AND layer IN ('resident', 'project', 'role')
         AND source IN ('worker_reported', 'inferred') AND confirmed = 0
     `[0]!.n;
     const pressure = sql<{
@@ -1017,8 +1097,9 @@ export function createNotes(deps: NotesDeps) {
       FROM sh_note_pressure ORDER BY rowid
     `.map((r) => ({
       id: r.id,
-      layer: r.layer as "resident" | "project",
-      scopeRepoId: r.scope_repoId === "" ? null : r.scope_repoId,
+      layer: (r.layer === "role" ? "role" : r.layer === "project" ? "project" : "resident") as ActiveNoteLayer,
+      scopeRepoId: r.layer === "project" && r.scope_repoId !== "" ? r.scope_repoId : null,
+      ...(r.layer === "role" && r.scope_repoId !== "" ? { scopeRoleId: r.scope_repoId } : {}),
       text: r.text,
       chars: r.chars,
       kind: isNoteKind(r.kind) ? r.kind : "fact",
@@ -1029,56 +1110,58 @@ export function createNotes(deps: NotesDeps) {
     return {
       resident: { usedChars: resRow.usedChars, capChars: RESIDENT_CAP, activeCount: resRow.activeCount, pinnedCount: resRow.pinnedCount },
       projects: projRows.map((r) => ({ scopeRepoId: r.scope_repoId, usedChars: r.usedChars, capChars: PROJECT_CAP_PER_REPO, activeCount: r.activeCount, pinnedCount: r.pinnedCount })),
+      roles: roleRows.map((r) => ({ scopeRoleId: r.scope_roleId, usedChars: r.usedChars, capChars: ROLE_CAP_PER_ROLE, activeCount: r.activeCount, pinnedCount: r.pinnedCount })),
       unconfirmedCount,
       pressure,
     };
   };
 
-  const list = (filter: { layer?: NoteLayer | "all"; scopeRepoId?: string; includeRemoved?: boolean } = {}): NoteRow[] => {
-    // The tagged template interpolates only values, so every shape is spelled out; never text.
-    // Semantics (review finding 7): a scope filter narrows that layer's repo rows — except
-    // with "all", where resident (global) rows stay in the listing alongside the repo's own.
+  const list = (
+    filter: { layer?: NoteLayer | "all"; scopeRepoId?: string; scopeRoleId?: string; includeRemoved?: boolean } = {},
+  ): NoteRow[] => {
+    const scopeRole = filter.scopeRoleId?.trim() || null;
+    const scopeRepo = filter.scopeRepoId?.trim() || null;
     const rows =
-      filter.layer === "archive"
-        ? filter.scopeRepoId
+      filter.layer === undefined
+        ? scopeRole
           ? sql<Record<string, unknown>>`
-              SELECT * FROM sh_note WHERE layer = 'archive' AND scope_repoId = ${filter.scopeRepoId}
+              SELECT * FROM sh_note
+              WHERE layer IN ('resident', 'project') OR (layer = 'role' AND scope_roleId = ${scopeRole})
               ORDER BY pinned DESC, createdAt, noteId
             `
           : sql<Record<string, unknown>>`
-              SELECT * FROM sh_note WHERE layer = 'archive' ORDER BY pinned DESC, createdAt, noteId
+              SELECT * FROM sh_note WHERE layer IN ('resident', 'project')
+              ORDER BY pinned DESC, createdAt, noteId
             `
         : filter.layer === "all"
-          ? filter.scopeRepoId
-            ? sql<Record<string, unknown>>`
-                SELECT * FROM sh_note
-                WHERE layer = 'resident' OR (layer != 'resident' AND scope_repoId = ${filter.scopeRepoId})
-                ORDER BY pinned DESC, createdAt, noteId
-              `
-            : sql<Record<string, unknown>>`
-                SELECT * FROM sh_note ORDER BY pinned DESC, createdAt, noteId
-              `
-          : filter.layer === "project" && filter.scopeRepoId
-            ? sql<Record<string, unknown>>`
-                SELECT * FROM sh_note WHERE layer = 'project' AND scope_repoId = ${filter.scopeRepoId}
-                ORDER BY pinned DESC, createdAt, noteId
-              `
-            : filter.layer !== undefined
-              ? sql<Record<string, unknown>>`
-                  SELECT * FROM sh_note WHERE layer = ${filter.layer}
-                  ORDER BY pinned DESC, createdAt, noteId
-                `
-              : filter.scopeRepoId
-                ? sql<Record<string, unknown>>`
-                    SELECT * FROM sh_note
-                    WHERE layer = 'resident' OR (layer = 'project' AND scope_repoId = ${filter.scopeRepoId})
-                    ORDER BY pinned DESC, createdAt, noteId
-                  `
-                : sql<Record<string, unknown>>`
-                    SELECT * FROM sh_note WHERE layer IN ('resident', 'project')
-                    ORDER BY pinned DESC, createdAt, noteId
-                  `;
-    return withStaleMarks(rows.map(viewNote).filter((n) => n.status !== "removed" || filter.includeRemoved === true));
+          ? sql<Record<string, unknown>>`SELECT * FROM sh_note ORDER BY pinned DESC, createdAt, noteId`
+          : sql<Record<string, unknown>>`
+              SELECT * FROM sh_note WHERE layer = ${filter.layer}
+              ORDER BY pinned DESC, createdAt, noteId
+            `;
+    return withStaleMarks(
+      rows
+        .map(viewNote)
+        .filter((n) => n.status !== "removed" || filter.includeRemoved === true)
+        .filter((n) => {
+          if (filter.layer === "all") {
+            if (scopeRepo && n.layer !== "resident" && n.scopeRepoId !== scopeRepo) return false;
+            if (n.layer === "role" && scopeRole !== null && (n.scopeRoleId ?? null) !== scopeRole) return false;
+            return true;
+          }
+          if (filter.layer === "role") {
+            return scopeRole === null || (n.scopeRoleId ?? null) === scopeRole;
+          }
+          if (filter.layer === "archive") {
+            if (scopeRole !== null && (n.scopeRoleId ?? null) !== scopeRole) return false;
+            if (scopeRepo !== null && n.scopeRepoId !== scopeRepo) return false;
+            return true;
+          }
+          if (scopeRepo !== null && n.layer === "project" && n.scopeRepoId !== scopeRepo) return false;
+          if (n.layer === "role" && (scopeRole === null || (n.scopeRoleId ?? null) !== scopeRole)) return false;
+          return true;
+        }),
+    );
   };
 
   /** Search: multi-term OR recall over the FTS index (LIKE fallback when every term is too
@@ -1089,7 +1172,10 @@ export function createNotes(deps: NotesDeps) {
    *  characters, so no query can flood the context (memory-trust review). */
   const SEARCH_MAX_TERMS = 12;
 
-  const search = (q: string, opts: { layers?: NoteLayer[]; repoIds?: string[] } = {}): NoteRow[] => {
+  const search = (
+    q: string,
+    opts: { layers?: NoteLayer[]; repoIds?: string[]; roleIds?: string[]; includeAllRoles?: boolean } = {},
+  ): NoteRow[] => {
     const terms = [...new Set(q.split(/\s+/).map((t) => t.trim()).filter((t) => t.length > 0))].slice(0, SEARCH_MAX_TERMS);
     if (terms.length === 0) return [];
     // Terms of <3 characters cannot be matched by the trigram tokenizer; long terms use FTS
@@ -1115,9 +1201,20 @@ export function createNotes(deps: NotesDeps) {
     const ranked = [...byId.values()]
       .map(viewNote)
       .filter((n) => (opts.layers && opts.layers.length > 0 ? opts.layers.includes(n.layer) : true))
-      .filter((n) =>
-        opts.repoIds && opts.repoIds.length > 0 && n.layer !== "resident" ? opts.repoIds.includes(n.scopeRepoId ?? "") : true,
-      )
+      .filter((n) => {
+        if (n.layer === "role" || (n.scopeRoleId ?? null) !== null) {
+          if (opts.repoIds && opts.repoIds.length > 0) return false;
+          if (opts.roleIds && opts.roleIds.length > 0) return opts.roleIds.includes(n.scopeRoleId ?? "");
+          return opts.includeAllRoles === true;
+        }
+        if (opts.roleIds && opts.roleIds.length > 0 && opts.layers?.length === 1 && (opts.layers[0] === "role" || opts.layers[0] === "archive")) {
+          return false;
+        }
+        if (opts.repoIds && opts.repoIds.length > 0 && n.layer !== "resident") {
+          return opts.repoIds.includes(n.scopeRepoId ?? "");
+        }
+        return true;
+      })
       .sort((a, b) => {
         const live = Number(b.status === "active") - Number(a.status === "active");
         if (live !== 0) return live;
@@ -1219,6 +1316,28 @@ export function createNotes(deps: NotesDeps) {
     return ["这些是用户的偏好与全局约定，影响你如何派发与回复（每轮可见）：", ...lines].join("\n");
   };
 
+  /** Role-scoped notes section body (ADR-0024 §5.1); empty string omits it. */
+  const renderRoleNotesSection = (roleId: string): string => {
+    const notes = withStaleMarks(
+      sql<Record<string, unknown>>`
+        SELECT * FROM sh_note WHERE layer = 'role' AND status = 'active' AND scope_roleId = ${roleId}
+        ORDER BY pinned DESC, createdAt, noteId
+      `.map(viewNote),
+    );
+    if (notes.length === 0) return "";
+    const label: Record<NoteSource, string> = {
+      user_said: "用户说的",
+      connector: "连接器上报",
+      worker_reported: "worker 汇报",
+      inferred: "推断",
+    };
+    const lines = notes.map(
+      (n) =>
+        `- ${n.pinned ? "📌 " : ""}${n.text}（${label[n.source]}${n.confirmed ? "" : "，待确认"}${n.stale ? `；${n.stale.text}` : ""}）`,
+    );
+    return ["当前岗位的私有工作记忆（仅本 Role 可见）：", ...lines].join("\n");
+  };
+
   const pendingChanges = (): ChangeReport[] =>
     sql<{ op: string; noteId: string; text: string; reason: string | null }>`
       SELECT op, noteId, text, reason FROM sh_note_log WHERE reportedAt IS NULL ORDER BY id
@@ -1252,16 +1371,38 @@ export function createNotes(deps: NotesDeps) {
    *  30-day quiet window would then block the re-ask. It waits for the daily pass's own
    *  durable delivery (or its decision). Informational maintenance rows may ride a reply —
    *  earlier is fine, and the daily flush then finds nothing left. */
-  const renderPendingForReply = (): { text: string; upTo: number } => {
-    const rows = sql<{
-      id: number;
-      op: string;
-      noteId: string;
-      text: string;
-      reason: string | null;
-      delivery: string;
-      decision: string | null;
-    }>`SELECT id, op, noteId, text, reason, delivery, decision FROM sh_note_log WHERE reportedAt IS NULL ORDER BY id`;
+  const renderPendingForReply = (scopeRoleId?: string | null): { text: string; upTo: number } => {
+    const rows = scopeRoleId
+      ? sql<{
+          id: number;
+          op: string;
+          noteId: string;
+          text: string;
+          reason: string | null;
+          delivery: string;
+          decision: string | null;
+        }>`
+          SELECT l.id, l.op, l.noteId, l.text, l.reason, l.delivery, l.decision
+          FROM sh_note_log l LEFT JOIN sh_note n ON n.noteId = l.noteId
+          WHERE l.reportedAt IS NULL
+            AND (n.noteId IS NULL OR (n.layer != 'role' AND n.scope_roleId IS NULL) OR n.scope_roleId = ${scopeRoleId})
+          ORDER BY l.id
+        `
+      : sql<{
+          id: number;
+          op: string;
+          noteId: string;
+          text: string;
+          reason: string | null;
+          delivery: string;
+          decision: string | null;
+        }>`
+          SELECT l.id, l.op, l.noteId, l.text, l.reason, l.delivery, l.decision
+          FROM sh_note_log l LEFT JOIN sh_note n ON n.noteId = l.noteId
+          WHERE l.reportedAt IS NULL
+            AND (n.noteId IS NULL OR (n.layer != 'role' AND n.scope_roleId IS NULL))
+          ORDER BY l.id
+        `;
     if (rows.length === 0) return { text: "", upTo: 0 };
     const relatable = rows
       .filter((r) => !(r.delivery === "maintenance" && r.op === "suggest_demote" && r.decision === null))
@@ -1270,13 +1411,30 @@ export function createNotes(deps: NotesDeps) {
   };
 
   /** Marks pending rows up to and including `upTo` as relayed — never an undecided
-   *  actionable suggestion (finding 6): those belong to their decision card. */
-  const markPendingReported = (upTo: number): void => {
+   *  actionable suggestion (finding 6), and never role-scoped rows outside that role. */
+  const markPendingReported = (upTo: number, scopeRoleId?: string | null): void => {
     if (upTo <= 0) return;
+    if (scopeRoleId) {
+      sql`
+        UPDATE sh_note_log SET reportedAt = ${now()}
+        WHERE reportedAt IS NULL AND id <= ${upTo}
+          AND NOT (delivery = 'maintenance' AND op = 'suggest_demote' AND decision IS NULL)
+          AND NOT EXISTS (
+            SELECT 1 FROM sh_note n WHERE n.noteId = sh_note_log.noteId
+              AND (n.layer = 'role' OR n.scope_roleId IS NOT NULL)
+              AND COALESCE(n.scope_roleId, '') != ${scopeRoleId}
+          )
+      `;
+      return;
+    }
     sql`
       UPDATE sh_note_log SET reportedAt = ${now()}
       WHERE reportedAt IS NULL AND id <= ${upTo}
         AND NOT (delivery = 'maintenance' AND op = 'suggest_demote' AND decision IS NULL)
+        AND NOT EXISTS (
+          SELECT 1 FROM sh_note n WHERE n.noteId = sh_note_log.noteId
+            AND (n.layer = 'role' OR n.scope_roleId IS NOT NULL)
+        )
     `;
   };
 
@@ -1289,9 +1447,9 @@ export function createNotes(deps: NotesDeps) {
   };
 
   /** Render + mark in one step (tests, and callers that have nothing to lose by marking). */
-  const drainPendingForReply = (): string => {
-    const { text, upTo } = renderPendingForReply();
-    markPendingReported(upTo);
+  const drainPendingForReply = (scopeRoleId?: string | null): string => {
+    const { text, upTo } = renderPendingForReply(scopeRoleId);
+    markPendingReported(upTo, scopeRoleId);
     return text;
   };
 
@@ -1376,11 +1534,11 @@ export function createNotes(deps: NotesDeps) {
 
       // 2. Capacity backstop (drift — e.g. a lowered cap or writes from older code): evict
       //    the lowest-scored unpinned entries until the layer fits again.
-      const enforceCap = (layer: "resident" | "project", scopeRepoId: string | null): void => {
+      const enforceCap = (layer: ActiveNoteLayer, scopeId: string | null): void => {
         for (;;) {
-          const over = usageOf(layer, scopeRepoId) - capFor(layer);
+          const over = usageOf(layer, scopeId) - capFor(layer);
           if (over <= 0) return;
-          const [victim] = evictionCandidates(over, layer, scopeRepoId, at);
+          const [victim] = evictionCandidates(over, layer, scopeId, at);
           if (!victim) return; // all pinned: leave it over rather than break a pin promise
           sql`UPDATE sh_note SET layer = 'archive', supersededBy = NULL WHERE noteId = ${victim.noteId}`;
           changes.push(log("evicted", victim, "maintenance_cap", { delivery: "maintenance" }));
@@ -1392,6 +1550,11 @@ export function createNotes(deps: NotesDeps) {
         WHERE layer = 'project' AND status = 'active' AND scope_repoId IS NOT NULL
       `;
       for (const { repoId } of repos) enforceCap("project", repoId);
+      const roleScopes = sql<{ roleId: string }>`
+        SELECT DISTINCT scope_roleId AS roleId FROM sh_note
+        WHERE layer = 'role' AND status = 'active' AND scope_roleId IS NOT NULL
+      `;
+      for (const { roleId } of roleScopes) enforceCap("role", roleId);
 
       // 3. Ignored capacity pressure (issue #19, §2.4): a user asked for room, the write
       //    was refused with needsEviction, and nobody came back. Honour each parked request
@@ -1401,15 +1564,17 @@ export function createNotes(deps: NotesDeps) {
       //    (finding 5). If even that cannot free enough, the request is honestly reported
       //    as unmet instead of rotting in the pressure table forever.
       for (const pressure of pressureRows()) {
-        const scopeRepoId = pressure.scopeRepoId === "" ? null : pressure.scopeRepoId;
-        const inPlace = placementMatch(pressure.layer, scopeRepoId);
+        const scopeId = pressure.scopeKey === "" ? null : pressure.scopeKey;
+        const scopeRepo = pressure.layer === "project" ? scopeId : null;
+        const scopeRole = pressure.layer === "role" ? scopeId : null;
+        const inPlace = placementMatch(pressure.layer, scopeId);
         if (
-          loadedNotes().some(
+          loadedNotes(scopeRole ? { roleId: scopeRole } : undefined).some(
             (note) => note.status === "active" && inPlace(note) && sameClaimText(pressure.text, note.text),
           )
         ) {
           // A same-claim write landed (the steward retried successfully): satisfied.
-          clearPressure(pressure.layer, scopeRepoId, pressure.text);
+          clearPressure(pressure.layer, scopeId, pressure.text);
           continue;
         }
         // Honour both intents the refused write declared: superseded predecessors become
@@ -1438,20 +1603,27 @@ export function createNotes(deps: NotesDeps) {
         const freed =
           namedSupersede.reduce((sum, n) => sum + (inPlace(n) ? n.bytes : 0), 0) +
           namedEvict.reduce((sum, n) => sum + n.bytes, 0);
-        const overBy = usageOf(pressure.layer, scopeRepoId) + pressure.text.length - freed - capFor(pressure.layer);
+        const overBy = usageOf(pressure.layer, scopeId) + pressure.text.length - freed - capFor(pressure.layer);
         const namedIds = new Set(named.map((n) => n.noteId));
-        const victims = overBy > 0 ? evictionCandidates(overBy, pressure.layer, scopeRepoId, at, namedIds) : [];
+        const victims = overBy > 0 ? evictionCandidates(overBy, pressure.layer, scopeId, at, namedIds) : [];
         if (overBy > 0 && victims.reduce((sum, n) => sum + n.bytes, 0) < overBy) {
           // Even the score-ranked candidates cannot free enough (all pinned, or not enough
           // room): report the request as unmet instead of letting it rot in the table.
-          clearPressure(pressure.layer, scopeRepoId, pressure.text);
-          changes.push(log("room_refused", pressureShadow(pressure), "no_room", { delivery: "maintenance" }));
+          clearPressure(pressure.layer, scopeId, pressure.text);
+          changes.push(
+            log(
+              "room_refused",
+              pressureShadow({ layer: pressure.layer, scopeRepoId: scopeRepo, scopeRoleId: scopeRole, text: pressure.text }),
+              "no_room",
+              { delivery: "maintenance" },
+            ),
+          );
           continue;
         }
         const noteId = `n_${ulid()}`;
         sql`
-          INSERT INTO sh_note (noteId, layer, scope_repoId, kind, text, bytes, source, evidence, confirmed, pinned, createdAt, lastUsedAt, useCount, status)
-          VALUES (${noteId}, ${pressure.layer}, ${scopeRepoId}, ${pressure.kind}, ${pressure.text}, ${pressure.text.length},
+          INSERT INTO sh_note (noteId, layer, scope_repoId, scope_roleId, kind, text, bytes, source, evidence, confirmed, pinned, createdAt, lastUsedAt, useCount, status)
+          VALUES (${noteId}, ${pressure.layer}, ${scopeRepo}, ${scopeRole}, ${pressure.kind}, ${pressure.text}, ${pressure.text.length},
                   'user_said', ${pressure.evidence}, 1, 0, ${at}, ${at}, 0, 'active')
         `;
         const note = noteById(noteId)!;
@@ -1474,7 +1646,7 @@ export function createNotes(deps: NotesDeps) {
           sql`UPDATE sh_note SET layer = 'archive', supersededBy = ${noteId} WHERE noteId = ${victim.noteId}`;
           changes.push(log("evicted", victim, "ignored_needsEviction", { supersededBy: noteId, delivery: "maintenance" }));
         }
-        clearPressure(pressure.layer, scopeRepoId, pressure.text);
+        clearPressure(pressure.layer, scopeId, pressure.text);
       }
 
       // 4. Resident entries unused for 90 days: suggest, never demote on our own (§2.5 —
@@ -1542,6 +1714,7 @@ export function createNotes(deps: NotesDeps) {
     context,
     forRepos,
     renderResidentSection,
+    renderRoleNotesSection,
     pendingChanges,
     pendingMaintenance,
     renderPendingForReply,

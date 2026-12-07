@@ -4,12 +4,11 @@ import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow } from "./ledger.ts";
 import type { FtsIntegrityResult, StorageHealthReport } from "./ledger-retention.ts";
+import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
 import { isNoteKind, type NoteKind, type NoteLayer, type NoteRow, type NotesUsageSummary } from "./notes.ts";
 import type { PrWatchFailureBrief, PrWatchRow } from "./pr-watch.ts";
 import { WorkspaceError } from "./workspace.ts";
 
-const REQUEST_ID = /^[\w-]{8,128}$/;
-const ENTITY_ID = /^[\w:-]{1,128}$/;
 const ARCHIVE_LIST_LIMIT = 50;
 const HISTORY_LIMIT = 20;
 
@@ -77,26 +76,35 @@ export interface MemoryViewResult {
 
 export function readMemoryControlPlane(ledger: Ledger, searchParams: URLSearchParams): MemoryViewResult {
   const rawLayer = searchParams.get("layer") ?? "active";
-  if (rawLayer !== "active" && rawLayer !== "all" && rawLayer !== "resident" && rawLayer !== "project" && rawLayer !== "archive") {
+  if (rawLayer !== "active" && rawLayer !== "all" && rawLayer !== "resident" && rawLayer !== "project" && rawLayer !== "role" && rawLayer !== "archive") {
     throw new WorkspaceError("bad_request", 400);
   }
   const repoId = searchParams.get("repoId")?.trim() || undefined;
   if (repoId !== undefined && !ENTITY_ID.test(repoId)) throw new WorkspaceError("bad_request", 400);
+  const roleId = searchParams.get("roleId")?.trim() || undefined;
+  if (roleId !== undefined && !ENTITY_ID.test(roleId)) throw new WorkspaceError("bad_request", 400);
   const q = searchParams.get("q")?.trim() ?? "";
   if (q.length > 256) throw new WorkspaceError("bad_request", 400);
 
   let notes: NoteRow[];
   if (q.length > 0) {
     const layers: NoteLayer[] | undefined =
-      rawLayer === "all" ? undefined : rawLayer === "active" ? ["resident", "project"] : [rawLayer];
+      rawLayer === "all"
+        ? undefined
+        : rawLayer === "active"
+          ? roleId
+            ? ["resident", "project", "role"]
+            : ["resident", "project"]
+          : [rawLayer];
     notes = ledger.notes.search(q, {
       ...(layers ? { layers } : {}),
       ...(repoId ? { repoIds: [repoId] } : {}),
+      ...(roleId ? { roleIds: [roleId] } : rawLayer === "role" || rawLayer === "all" ? { includeAllRoles: true } : {}),
     });
   } else if (rawLayer === "active") {
-    notes = ledger.notes.list({ ...(repoId ? { scopeRepoId: repoId } : {}) });
+    notes = ledger.notes.list({ ...(repoId ? { scopeRepoId: repoId } : {}), ...(roleId ? { scopeRoleId: roleId } : {}) });
   } else {
-    const listed = ledger.notes.list({ layer: rawLayer, ...(repoId ? { scopeRepoId: repoId } : {}) });
+    const listed = ledger.notes.list({ layer: rawLayer, ...(repoId ? { scopeRepoId: repoId } : {}), ...(roleId ? { scopeRoleId: roleId } : {}) });
     notes =
       rawLayer === "archive"
         ? [...listed].sort((a, b) => (b.lastUsedAt ?? b.createdAt) - (a.lastUsedAt ?? a.createdAt)).slice(0, ARCHIVE_LIST_LIMIT)
@@ -122,20 +130,6 @@ const parseIdList = (raw: unknown): string[] | undefined => {
   }
   return raw as string[];
 };
-
-function checkReplay<T>(ledger: Ledger, key: string, reqSig: string): T | null {
-  const previous = ledger.webRequests.get(key);
-  if (!previous) return null;
-  const parsed = JSON.parse(previous.payload) as { req?: string; res?: T };
-  if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
-  if (previous.status === "done" && parsed.res !== undefined) return parsed.res;
-  return null;
-}
-
-function saveReplay(ledger: Ledger, key: string, reqSig: string, res: unknown): void {
-  ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
-  ledger.webRequests.complete(key);
-}
 
 export function mutateMemoryControlPlane(deps: Pick<ControlPlaneDeps, "ledger" | "tx" | "audit" | "onChanged">, body: Record<string, unknown>): unknown {
   const { id, action } = body;
@@ -175,12 +169,21 @@ export function mutateMemoryControlPlane(deps: Pick<ControlPlaneDeps, "ledger" |
   const result = deps.tx(() => {
     switch (action) {
       case "create": {
-        const { layer, scopeRepoId, kind, text, pinned, supersedes, evicts } = body;
-        if ((layer !== "resident" && layer !== "project") || typeof kind !== "string" || !isNoteKind(kind) || typeof text !== "string") {
+        const { layer, scopeRepoId, scopeRoleId, kind, text, pinned, supersedes, evicts } = body;
+        if ((layer !== "resident" && layer !== "project" && layer !== "role") || typeof kind !== "string" || !isNoteKind(kind) || typeof text !== "string") {
           throw new WorkspaceError("bad_request", 400);
         }
         if (scopeRepoId !== undefined && (typeof scopeRepoId !== "string" || !ENTITY_ID.test(scopeRepoId))) {
           throw new WorkspaceError("bad_request", 400);
+        }
+        if (scopeRoleId !== undefined && (typeof scopeRoleId !== "string" || !ENTITY_ID.test(scopeRoleId))) {
+          throw new WorkspaceError("bad_request", 400);
+        }
+        if (layer === "role") {
+          if (typeof scopeRoleId !== "string") throw new WorkspaceError("role_not_found", 404);
+          const targetRole = deps.ledger.roles.get(scopeRoleId);
+          if (!targetRole) throw new WorkspaceError("role_not_found", 404);
+          if (targetRole.status === "archived") throw new WorkspaceError("role_archived", 409);
         }
         if (pinned !== undefined && typeof pinned !== "boolean") throw new WorkspaceError("bad_request", 400);
         const committed = commitOrThrow(
@@ -190,6 +193,7 @@ export function mutateMemoryControlPlane(deps: Pick<ControlPlaneDeps, "ledger" |
             source: "user_said",
             layer,
             ...(layer === "project" && typeof scopeRepoId === "string" ? { scopeRepoId } : {}),
+            ...(layer === "role" && typeof scopeRoleId === "string" ? { scopeRoleId } : {}),
             evidence: "web:owner",
             confirmed: true,
           },

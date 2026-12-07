@@ -61,6 +61,9 @@ const COST = {
   "autoloop-stage3.test.ts": 5,
   "thread-subtopics-api.test.ts": 5,
   "thread-conversations.test.ts": 12,
+  "roles-ledger.test.ts": 3,
+  "roles-api.test.ts": 4,
+  "roles-messages.test.ts": 3,
 };
 const DEFAULT_COST = 3;
 

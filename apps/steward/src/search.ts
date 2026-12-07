@@ -766,6 +766,7 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
           FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
           WHERE i.ownerAuthorized = 1
             AND i.text IS NOT NULL
+            AND COALESCE(i.surfaceScope, 'both') != 'role'
             AND COALESCE(r.routedThreadId, i.threadId) = ${filterThreadId}
           ORDER BY i.receivedAt DESC LIMIT 200
         `;
@@ -775,6 +776,7 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
         const outScoped = sql<{ id: string }>`
           SELECT id FROM sh_outbound
           WHERE threadId = ${filterThreadId}
+            AND COALESCE(surfaceScope, 'both') != 'role'
             AND json_valid(payload)
             AND COALESCE(json_extract(payload, '$.private'), 0) = 0
           ORDER BY createdAt DESC LIMIT 200
@@ -796,14 +798,17 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
               const pat = escapeLikePattern(term);
               for (const r of sql<{ channel: string; msgId: string }>`
                 SELECT channel, msgId FROM sh_inbound
-                WHERE ownerAuthorized = 1 AND text IS NOT NULL AND text LIKE ${pat} ESCAPE '!'
+                WHERE ownerAuthorized = 1 AND text IS NOT NULL
+                  AND COALESCE(surfaceScope, 'both') != 'role'
+                  AND text LIKE ${pat} ESCAPE '!'
                 ORDER BY receivedAt DESC LIMIT 120
               `) {
                 inboundKeys.add(`${r.channel}:${r.msgId}`);
               }
               for (const r of sql<{ id: string }>`
                 SELECT id FROM sh_outbound
-                WHERE json_valid(payload)
+                WHERE COALESCE(surfaceScope, 'both') != 'role'
+                  AND json_valid(payload)
                   AND COALESCE(json_extract(payload, '$.private'), 0) = 0
                   AND payload LIKE ${pat} ESCAPE '!'
                 ORDER BY createdAt DESC LIMIT 120
@@ -816,7 +821,9 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
         for (const pat of parsed.likePatterns) {
           const inRows = sql<{ channel: string; msgId: string }>`
             SELECT channel, msgId FROM sh_inbound
-            WHERE ownerAuthorized = 1 AND text IS NOT NULL AND text LIKE ${pat} ESCAPE '!'
+            WHERE ownerAuthorized = 1 AND text IS NOT NULL
+              AND COALESCE(surfaceScope, 'both') != 'role'
+              AND text LIKE ${pat} ESCAPE '!'
             ORDER BY receivedAt DESC LIMIT 200
           `;
           if (inRows.length >= 200) hitInternalCap = true;
@@ -824,7 +831,8 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
 
           const outRows = sql<{ id: string }>`
             SELECT id FROM sh_outbound
-            WHERE json_valid(payload)
+            WHERE COALESCE(surfaceScope, 'both') != 'role'
+              AND json_valid(payload)
               AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               AND payload LIKE ${pat} ESCAPE '!'
             ORDER BY createdAt DESC LIMIT 200
@@ -843,16 +851,17 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
           msgId: string;
           text: string | null;
           resolvedThreadId: string | null;
+          surfaceScope: string | null;
           receivedAt: number;
           ownerAuthorized: number;
         }>`
           SELECT i.msgId, i.text, COALESCE(r.routedThreadId, i.threadId) AS resolvedThreadId,
-                 i.receivedAt, i.ownerAuthorized
+                 i.surfaceScope, i.receivedAt, i.ownerAuthorized
           FROM sh_inbound i
           LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
           WHERE i.channel = ${channel} AND i.msgId = ${msgId}
         `[0];
-        if (!row || row.ownerAuthorized !== 1 || !row.text) continue;
+        if (!row || row.ownerAuthorized !== 1 || !row.text || row.surfaceScope === "role") continue;
         if (filterThreadId && row.resolvedThreadId !== filterThreadId) continue;
 
         const meta = getThreadMeta(row.resolvedThreadId);
@@ -907,13 +916,14 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
           id: string;
           kind: string;
           threadId: string | null;
+          surfaceScope: string | null;
           payload: string;
           createdAt: number;
         }>`
-          SELECT id, kind, threadId, payload, createdAt
+          SELECT id, kind, threadId, surfaceScope, payload, createdAt
           FROM sh_outbound WHERE id = ${outId}
         `[0];
-        if (!row) continue;
+        if (!row || row.surfaceScope === "role") continue;
         if (filterThreadId && row.threadId !== filterThreadId) continue;
 
         const extracted = extractOutboundReadable(row, githubToken);
@@ -1535,6 +1545,7 @@ export function createWorkspaceSearch(deps: WorkspaceSearchDeps) {
         // `notes.get` is strictly read-only: attaches `StaleMark` without touching `useCount` or `lastUsedAt`.
         const note: NoteRow | null = notes.get(noteId);
         if (!note || note.status === "removed") continue;
+        if (note.layer === "role") continue;
         if (scopedRepoIds !== null && note.layer !== "resident") {
           if (!note.scopeRepoId || !scopedRepoIds.has(note.scopeRepoId)) continue;
         }

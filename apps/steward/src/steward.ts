@@ -189,7 +189,7 @@ import { StewardOwnerApiService } from "./steward-owner-api.ts";
 import { StewardPrIntelligenceService } from "./steward-pr-intelligence.ts";
 import { PushService } from "./push.ts";
 import { escapeMarkers, verifyWakeText, wakeOwnerNotified, watchdogWakeText } from "./wake-text.ts";
-import { WorkspaceError, cardOpen, cardView, type WorkspaceActionInput, type WorkspaceInput } from "./workspace.ts";
+import { WorkspaceError, cardOpen, cardView, resolveMessageTarget, type WorkspaceActionInput, type WorkspaceInput } from "./workspace.ts";
 import {
   MAX_BODY_BYTES,
   parseApiMessage,
@@ -505,7 +505,7 @@ export class Steward extends Agent<Env> {
       drainWakes: () => this.drainWakes(),
       enqueueOutbound: (input) => this.enqueueOutbound(input),
       submitUserMessage: (input) => this.submitUserMessage(input),
-      handleInlineStopCommand: (reqId, threadId) => this.handleInlineStopCommand(reqId, threadId),
+      handleInlineStopCommand: (reqId, threadId, roleId) => this.handleInlineStopCommand(reqId, threadId, roleId),
       dispatchCardAction: (input) => this.dispatchCardAction(input),
       configureInboundSource: (source, secret, pausedUntil) => this.configureInboundSource(source, secret, pausedUntil),
       pauseInboundSource: (source, pausedUntil) => this.pauseInboundSource(source, pausedUntil),
@@ -1152,6 +1152,19 @@ export class Steward extends Agent<Env> {
           summarizePrWatchFailure: (watch) => this.prWatches.summaryForWatch(watch),
           cancelPrWatch: (watchId) => this.prWatches.cancel(watchId),
           onChanged: () => this.notifyWorkspaces(),
+        },
+        rolesApi: {
+          startWorker: (input) => this.dispatcher.startWorker(input),
+          createPrWatch: (input) => this.prWatches.create(input),
+          armPrWatches: () => this.armPrWatches(),
+          abortPiSession: async (sessionId) => {
+            try {
+              await this.piHarness.session(sessionId).abort();
+            } catch (err) {
+              this.logChannel("role_session_abort_failed", errorText(err));
+            }
+          },
+          completeBackgroundText: (input) => this.completeBackgroundText(input),
         },
         webauthnRegisterOptions: (sid: string, rpId: string) => this.web.webauthnRegisterOptions(sid, rpId),
         webauthnRegisterVerify: async (sid: string, rpId: string, origin: string, label: string, attestation: unknown) => {
@@ -3070,7 +3083,8 @@ export class Steward extends Agent<Env> {
       parentId?: string;
       prefilledNote?: string;
       routedThreadId?: string | null;
-      surfaceScope?: "both" | "thread";
+      roleId?: string | null;
+      surfaceScope?: "both" | "thread" | "role";
     },
   ): Promise<void> {
     const operationId = `user:${input.msgId}`;
@@ -3091,8 +3105,15 @@ export class Steward extends Agent<Env> {
     // What the owner said belongs to the conversation the workspace shows (ADR-0004): a
     // typed message, a card choice, or an answer to a worker, with the Thread it landed on.
     // Idempotent on (channel, msgId); the COALESCE keeps a row already inserted without text.
-    const surfaceScope = routedThread && input.surfaceScope === "thread" ? "thread" : "both";
-    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null, surfaceScope);
+    if (routedThread && input.roleId) throw new WorkspaceError("bad_request", 400);
+    const roleId = input.roleId ?? null;
+    const surfaceScope: "both" | "thread" | "role" =
+      routedThread && input.surfaceScope === "thread"
+        ? "thread"
+        : roleId && input.surfaceScope === "role"
+          ? "role"
+          : "both";
+    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null, surfaceScope, "message", roleId);
     if (routedRow?.questionId && this.prWatchApprovals.get(routedRow.questionId)) {
       await this.dispatcher.replyToCard(input.parentId!, '此 PR 操作尚未因文字回复执行；请使用该消息上的专用确认/不执行按钮。其他提问与 worker 不受影响。', routedThread?.threadId);
       return;
@@ -3163,6 +3184,7 @@ export class Steward extends Agent<Env> {
     if (routedThread && surfaceScope === "thread" && (routedThread.archived || routedThread.archiving)) {
       throw new WorkspaceError("thread_archived", 409);
     }
+    if (roleId) throw new WorkspaceError("role_runtime_not_enabled", 501);
     let session = "1";
     let seedPrefix = "";
     if (routedThread && !routedThread.archived && !routedThread.archiving && (surfaceScope === "thread" || routedThread.piSessionId)) {
@@ -3179,7 +3201,7 @@ export class Steward extends Agent<Env> {
       }
     }
     const text = `${seedPrefix}${note}${escaped}`;
-    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId, piSessionId: session })) {
+    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId, piSessionId: session, roleId })) {
       return; // already submitted (sh_inbound dedup normally catches this first)
     }
     try {
@@ -3218,12 +3240,14 @@ export class Steward extends Agent<Env> {
     if (previous?.status === "done") return;
     const pending = this.webInputs.get(input.id);
     if (pending) return pending;
-    const thread = input.threadId ? this.ledger.threads.get(input.threadId) : null;
-    if (input.threadId && !thread) throw new WorkspaceError("thread_not_found", 404);
     // Answering a card or message quotes it, exactly like an API `replyTo`: the card's
-    // Thread (and a worker question bound to it) decide where the answer goes.
-    const quoted = input.replyTo ? this.ledger.outbound.row(input.replyTo) : null;
-    if (input.replyTo && !quoted) throw new WorkspaceError("reply_target_not_found", 404);
+    // Thread/Role (and a worker question bound to it) decide where the answer goes.
+    const { thread, role, quoted, surfaceScope } = resolveMessageTarget(this.ledger, {
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.roleId ? { roleId: input.roleId } : {}),
+      ...(input.replyTo ? { replyTo: input.replyTo } : {}),
+      requireReplyTarget: true,
+    });
     const parentId = typeof quoted?.providerMsgId === "string" ? quoted.providerMsgId : undefined;
     const msgId = `web:${input.id}`;
     // ADR-0017 (Feature F9): deterministic inline `/停止` / `/stop` bypasses the user-turn queue
@@ -3232,19 +3256,28 @@ export class Steward extends Agent<Env> {
     if (inlineCmd?.kind === "stop") {
       this.ctx.storage.transactionSync(() => {
         this.ledger.webRequests.start(input.id, payload);
-        this.ledger.ownerInputs.record("local", msgId, input.text, thread?.threadId ?? null, thread ? "thread" : "both");
+        this.ledger.ownerInputs.record(
+          "local",
+          msgId,
+          input.text,
+          thread?.threadId ?? null,
+          thread ? "thread" : role ? "role" : "both",
+          "message",
+          role?.roleId ?? null,
+        );
       });
-      await this.handleInlineStopCommand(input.id, thread?.threadId ?? null);
+      await this.handleInlineStopCommand(input.id, thread?.threadId ?? null, role?.roleId ?? null);
       this.ledger.webRequests.complete(input.id);
       return;
     }
+    if (role) {
+      throw new WorkspaceError("role_runtime_not_enabled", 501);
+    }
     this.admitMessageRequest(input.id, payload);
-    const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
-    const surfaceScope: "both" | "thread" =
-      thread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
     const work = this.submitUserMessage({
       msgId, text: input.text, ...(parentId ? { parentId } : {}),
       routedThreadId: thread?.threadId ?? null,
+      roleId: null,
       surfaceScope,
       ...(thread ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(thread.title)}」（${thread.threadId}）。）\n` } : {}),
     }).then(() => { this.ledger.webRequests.complete(input.id); }).finally(() => { this.webInputs.delete(input.id); });
@@ -3263,10 +3296,10 @@ export class Steward extends Agent<Env> {
    * verdict instead of aborting a turn the owner has since started.
    */
   /** Deterministic inline `/停止` / `/stop` handler (ADR-0017 / Feature F9): zero LLM tokens. */
-  private async handleInlineStopCommand(reqId: string, threadId: string | null): Promise<void> {
+  private async handleInlineStopCommand(reqId: string, threadId: string | null, roleId: string | null = null): Promise<void> {
     let notice: string;
     try {
-      const res = await this.stopTurn({ id: `cmd:${reqId}`, threadId });
+      const res = await this.stopTurn({ id: `cmd:${reqId}`, threadId, ...(roleId ? { roleId } : {}) });
       notice =
         res.stopped === "running"
           ? "已停止当前回复与排队任务。运行中的本地 Agent 不受影响，如需中断请在右侧面板操作。"
@@ -3289,7 +3322,8 @@ export class Steward extends Agent<Env> {
         text: notice,
         threadId,
         urgency: "push",
-        surfaceScope: threadId ? "thread" : "both",
+        surfaceScope: threadId ? "thread" : roleId ? "role" : "both",
+        ...(roleId ? { roleId } : {}),
       });
     }
     this.notifyWorkspaces();
@@ -3297,10 +3331,11 @@ export class Steward extends Agent<Env> {
 
   private readonly turnStops = new Map<string, { reqSig: string; promise: Promise<TurnStopResult> }>();
 
-  async stopTurn(input: { id: string; threadId?: string | null; stopSharedHome?: boolean }): Promise<TurnStopResult> {
+  async stopTurn(input: { id: string; threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean }): Promise<TurnStopResult> {
     const key = `stop:${input.id}`;
     const reqSig = JSON.stringify({
       threadId: input.threadId ?? null,
+      ...(input.roleId ? { roleId: input.roleId } : {}),
       stopSharedHome: Boolean(input.stopSharedHome),
     });
     const active = this.turnStops.get(key);
@@ -3336,7 +3371,7 @@ export class Steward extends Agent<Env> {
   private async performTurnStop(
     key: string,
     reqSig: string,
-    input: { threadId?: string | null; stopSharedHome?: boolean },
+    input: { threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean },
   ): Promise<TurnStopResult> {
     // A submission still in flight has not reached pi yet. Let it land first, so the abort can see
     // it — otherwise the settler's crash repair (§11) would faithfully resubmit the very turn the
@@ -3345,7 +3380,14 @@ export class Steward extends Agent<Env> {
     let session = "1";
     let open: RunRow[];
     let scopedOnRoot = false;
-    if (input.threadId) {
+    if (input.roleId) {
+      const role = this.ledger.roles.get(input.roleId);
+      if (!role || !role.piSessionId) {
+        return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+      }
+      session = role.piSessionId;
+      open = this.ledger.runs.openRows(session);
+    } else if (input.threadId) {
       const thread = this.ledger.threads.get(input.threadId);
       if (!thread) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
       if (thread.piSessionId) {
@@ -3464,7 +3506,9 @@ export class Steward extends Agent<Env> {
     if (!owner) return;
     const inputScope = run.replyTo ? this.ledger.ownerInputs.surfaceScopeOf(run.replyTo) : "both";
     const isThreadScopedRun = inputScope === "thread" || run.operationId.startsWith("relay:");
-    const surfaceScope: "both" | "thread" = run.routedThreadId && isThreadScopedRun ? "thread" : "both";
+    const isRoleScopedRun = Boolean(run.roleId) && inputScope === "role";
+    const surfaceScope: "both" | "thread" | "role" =
+      run.routedThreadId && isThreadScopedRun ? "thread" : isRoleScopedRun ? "role" : "both";
     void this.enqueueOutbound({
       id: `reply:${run.operationId}`,
       kind: "text",
@@ -3473,6 +3517,7 @@ export class Steward extends Agent<Env> {
       threadId: run.routedThreadId,
       urgency: "push",
       surfaceScope,
+      ...(isRoleScopedRun ? { roleId: run.roleId } : {}),
     }).catch((err) => this.logChannel("reply_enqueue_failed", `${run.operationId} ${errorText(err)}`));
   }
 
@@ -3681,24 +3726,26 @@ export class Steward extends Agent<Env> {
         row.id.startsWith("worktree-cleanup:") ||
         row.id.startsWith("thread-create:") ||
         row.id.startsWith("thread-patch:") ||
-        row.id.startsWith("sideask:")
+        row.id.startsWith("sideask:") ||
+        row.id.startsWith("role-sug:")
       ) {
         continue;
       }
       if (row.id.startsWith("api:")) {
         const msgId = row.id.slice("api:".length);
-        const parsed = JSON.parse(row.payload) as { text: string; replyTo?: string; threadId?: string };
-        const targetThread = parsed.threadId ? this.ledger.threads.get(parsed.threadId) : null;
-        const quoted = parsed.replyTo ? this.ledger.outbound.row(parsed.replyTo) : null;
-        const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
-        const surfaceScope: "both" | "thread" =
-          targetThread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
+        const parsed = JSON.parse(row.payload) as { text: string; replyTo?: string; threadId?: string; roleId?: string };
         try {
+          const { thread: targetThread, role: targetRole, surfaceScope } = resolveMessageTarget(this.ledger, {
+            ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+            ...(parsed.roleId ? { roleId: parsed.roleId } : {}),
+            ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
+          });
           await this.submitUserMessage({
             msgId,
             text: parsed.text,
             parentId: parsed.replyTo,
             routedThreadId: targetThread?.threadId ?? null,
+            roleId: targetRole?.roleId ?? null,
             surfaceScope,
             ...(targetThread
               ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(targetThread.title)}」（${targetThread.threadId}）。）\n` }
@@ -3861,7 +3908,9 @@ export class Steward extends Agent<Env> {
       // most a duplicate announcement (the outbound queue owns delivery retries), never a
       // silent one. `upTo` bounds the marking: a change landing between render and mark
       // stays pending and rides the reply after it.
-      const relay = this.ledger.notes.renderPendingForReply();
+      const inputScope = run.replyTo ? this.ledger.ownerInputs.surfaceScopeOf(run.replyTo) : "both";
+      const isRoleScopedRun = Boolean(run.roleId) && inputScope === "role";
+      const relay = this.ledger.notes.renderPendingForReply(isRoleScopedRun ? run.roleId : null);
       // Issue #28 (steward.md §12 "with the budget state noted"): over the cap, a one-line
       // notice rides exactly ONE reply per day — same durability discipline as the relay
       // (rendered here, marked only after the reply row is durably enqueued; a crash in the
@@ -3875,8 +3924,7 @@ export class Steward extends Agent<Env> {
       // notify_user cards went out mid-run). Only a silent empty answer is treated as a
       // failure the user must hear about.
       const alreadyNotified = Boolean(run.notified);
-      const inputScope = run.replyTo ? this.ledger.ownerInputs.surfaceScopeOf(run.replyTo) : "both";
-      const reply = async (text: string, surfaceScope: "both" | "thread" = "both"): Promise<void> => {
+      const reply = async (text: string, surfaceScope: "both" | "thread" | "role" = "both"): Promise<void> => {
         // §6.2 source 3: the final text of a user-triggered run IS the reply. The outbound
         // id is keyed to the run (review #6): concurrent polls and interrupted settle windows
         // converge on one message. The enqueue's insert is synchronous inside the call, so
@@ -3890,8 +3938,9 @@ export class Steward extends Agent<Env> {
             threadId: run.routedThreadId,
             urgency: "push",
             surfaceScope,
+            ...(surfaceScope === "role" && run.roleId ? { roleId: run.roleId } : {}),
           });
-          this.ledger.notes.markPendingReported(relay.upTo);
+          this.ledger.notes.markPendingReported(relay.upTo, isRoleScopedRun ? run.roleId : null);
           if (budgetNote !== null) this.ledger.budget.markNoted(budgetNote.day);
           this.ledger.runs.settle(run.operationId, result, id);
         } catch (err) {
@@ -3903,10 +3952,12 @@ export class Steward extends Agent<Env> {
       const isThreadScopedRun = inputScope === "thread" || run.operationId.startsWith("relay:");
       const routedThread = run.routedThreadId ? this.ledger.threads.get(run.routedThreadId) : null;
       const routedClosed = Boolean(routedThread?.archived || routedThread?.archiving);
-      const replyScope: "both" | "thread" =
+      const replyScope: "both" | "thread" | "role" =
         run.routedThreadId && !routedClosed && isThreadScopedRun && relay.text === "" && budgetNote === null
           ? "thread"
-          : "both";
+          : isRoleScopedRun
+            ? "role"
+            : "both";
       if (owner && result.status === "done" && hasText) {
         await reply(withRelay(result.text!), replyScope);
         if (!routedClosed && run.dispatchCount === 0 && claimsDispatch(result.text!)) {
@@ -3915,12 +3966,15 @@ export class Steward extends Agent<Env> {
         return;
       }
       if (owner && result.status !== "done") {
-        // Spec & Minor 2: failure notifications always surface in both focused Home and Thread.
-        await reply(withRelay(failedNotice), "both");
+        // Spec & Minor 2: failure notifications surface in both focused Home and Thread, or Role feed when Role-scoped.
+        await reply(withRelay(failedNotice), isRoleScopedRun ? "role" : "both");
         return;
       }
       if (owner && result.status === "done" && !hasText && !alreadyNotified) {
-        await reply(withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"), "both");
+        await reply(
+          withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"),
+          isRoleScopedRun ? "role" : "both",
+        );
         return;
       }
 
@@ -4398,7 +4452,8 @@ export class Steward extends Agent<Env> {
      *  one row (INSERT OR IGNORE) — the id doubles as the provider-side uuid, so a repeated
      *  enqueue can never double-send. Omitted: a fresh one-of message. */
     id?: string;
-    surfaceScope?: "both" | "thread";
+    surfaceScope?: "both" | "thread" | "role";
+    roleId?: string | null;
   }): Promise<{ id: string }> {
     const id = this.ledger.outbound.enqueue(input);
     void this.deliverOutbound();

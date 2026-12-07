@@ -1,0 +1,340 @@
+// Role suggestion approval/snooze/dismiss HTTP handler with single-flight and replay safety (ADR-0024).
+import {
+  ProposedRoleActionSchema,
+  ROLE_ID_RE,
+  ROLE_SUGGESTION_QUIET_MS,
+  ROLE_SUGGESTION_SNOOZE_MS,
+} from "@isaac2ingrid/protocol";
+import type { BudgetState } from "./budget.ts";
+import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
+import type { StartWorkerInput, StartWorkerOutcome } from "./dispatch.ts";
+import { RoleStoreError, roleCoversRepo, type Ledger } from "./ledger.ts";
+import { PrWatchInputError } from "./pr-watch.ts";
+import { formatRoleSuggestionSummary, resolveStartWorkerRepoTarget } from "./role-templates.ts";
+import type { SpendAttribution } from "./telemetry.ts";
+import { WorkspaceError } from "./workspace.ts";
+
+export { formatRoleSuggestionSummary };
+
+export interface RolesApiDeps {
+  ledger: Ledger;
+  tx: <T>(fn: () => T) => T;
+  budget?: () => BudgetState;
+  audit: (reason: string, detail: string) => void;
+  onChanged?: () => void;
+  startWorker?: (input: StartWorkerInput, session?: string) => Promise<StartWorkerOutcome>;
+  createPrWatch?: (input: {
+    id: string;
+    threadId: string;
+    url: string;
+    evidenceMode?: "checks-and-statuses" | "statuses-only";
+  }) => unknown;
+  armPrWatches?: () => Promise<void>;
+  abortPiSession?: (sessionId: string) => Promise<void>;
+  completeBackgroundText?: (input: {
+    systemPrompt: string;
+    userPrompt: string;
+    signal: AbortSignal;
+    maxTokens?: number;
+    telemetry?: SpendAttribution;
+  }) => Promise<string>;
+}
+
+export function mapRoleStoreError(err: unknown): never {
+  if (!(err instanceof RoleStoreError)) throw err;
+  switch (err.code) {
+    case "role_not_found":
+    case "template_not_found":
+    case "route_not_found":
+    case "suggestion_not_found":
+      throw new WorkspaceError(err.code, 404, err.details);
+    case "role_archived":
+    case "slug_conflict":
+    case "successor_scope_mismatch":
+    case "suggestion_not_open":
+      throw new WorkspaceError(err.code, 409, err.details);
+    default:
+      throw new WorkspaceError(err.code, 400, err.details);
+  }
+}
+
+const inFlightByRequest = new WeakMap<object, Map<string, { reqSig: string; promise: Promise<unknown> }>>();
+const inFlightBySuggestion = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+function ledgerMap<V>(store: WeakMap<object, Map<string, V>>, ledger: Ledger): Map<string, V> {
+  let map = store.get(ledger);
+  if (!map) {
+    map = new Map<string, V>();
+    store.set(ledger, map);
+  }
+  return map;
+}
+
+export async function mutateRoleSuggestionControlPlane(
+  deps: RolesApiDeps,
+  roleId: string,
+  body: Record<string, unknown>,
+): Promise<unknown> {
+  if (!ROLE_ID_RE.test(roleId)) throw new WorkspaceError("bad_request", 400);
+  if (!deps.ledger.roles.get(roleId)) throw new WorkspaceError("role_not_found", 404);
+
+  const { id, action, suggestionId } = body;
+  if (
+    typeof id !== "string" ||
+    !REQUEST_ID.test(id) ||
+    typeof suggestionId !== "string" ||
+    !ENTITY_ID.test(suggestionId) ||
+    (action !== "accept" && action !== "snooze" && action !== "dismiss")
+  ) {
+    throw new WorkspaceError("bad_request", 400);
+  }
+
+  const key = `role-sug:${id}`;
+  const { id: _ignored, ...rest } = body;
+  const reqSig = JSON.stringify({ roleId, ...rest });
+  const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
+  if (replayed !== null) return replayed;
+
+  const reqMap = ledgerMap(inFlightByRequest, deps.ledger);
+  const activeReq = reqMap.get(key);
+  if (activeReq) {
+    if (activeReq.reqSig !== reqSig) throw new WorkspaceError("id_conflict", 409);
+    return await activeReq.promise;
+  }
+
+  const withSuggestionLock = async (fn: () => Promise<unknown>): Promise<unknown> => {
+    const sugMap = ledgerMap(inFlightBySuggestion, deps.ledger);
+    while (sugMap.has(suggestionId)) {
+      await sugMap.get(suggestionId)!.catch(() => undefined);
+    }
+    const exec = fn();
+    sugMap.set(suggestionId, exec);
+    try {
+      return await exec;
+    } finally {
+      if (sugMap.get(suggestionId) === exec) sugMap.delete(suggestionId);
+    }
+  };
+
+  const runPromise = withSuggestionLock(async () => {
+    if (action === "snooze") {
+      const durationMs = typeof body.durationMs === "number" && Number.isFinite(body.durationMs)
+        ? Math.max(60_000, Math.min(30 * 86_400_000, Math.trunc(body.durationMs)))
+        : ROLE_SUGGESTION_SNOOZE_MS;
+      try {
+        const res = deps.tx(() => {
+          const suggestion = deps.ledger.roleSuggestions.snooze(roleId, suggestionId, durationMs);
+          const out = { ok: true, id, suggestion };
+          saveReplay(deps.ledger, key, reqSig, out);
+          return out;
+        });
+        deps.onChanged?.();
+        return res;
+      } catch (err) {
+        mapRoleStoreError(err);
+      }
+    }
+
+    if (action === "dismiss") {
+      const quietMs = typeof body.quietMs === "number" && Number.isFinite(body.quietMs)
+        ? Math.max(0, Math.min(365 * 86_400_000, Math.trunc(body.quietMs)))
+        : ROLE_SUGGESTION_QUIET_MS;
+      try {
+        const out = deps.tx(() => {
+          const suggestion = deps.ledger.roleSuggestions.dismiss(roleId, suggestionId, quietMs);
+          const res = { ok: true, id, suggestion };
+          saveReplay(deps.ledger, key, reqSig, res);
+          return res;
+        });
+        deps.onChanged?.();
+        return out;
+      } catch (err) {
+        mapRoleStoreError(err);
+      }
+    }
+
+    return executeAcceptSuggestion(deps, roleId, id, key, reqSig, suggestionId);
+  });
+
+  reqMap.set(key, { reqSig, promise: runPromise });
+  try {
+    return await runPromise;
+  } finally {
+    if (reqMap.get(key)?.promise === runPromise) reqMap.delete(key);
+  }
+}
+
+async function executeAcceptSuggestion(
+  deps: RolesApiDeps,
+  roleId: string,
+  id: string,
+  key: string,
+  reqSig: string,
+  suggestionId: string,
+): Promise<unknown> {
+  const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
+  if (replayed !== null) return replayed;
+
+  const role = deps.ledger.roles.get(roleId);
+  if (!role) throw new WorkspaceError("role_not_found", 404);
+
+  const suggestion = deps.ledger.roleSuggestions.get(suggestionId);
+  if (!suggestion || suggestion.roleId !== roleId) throw new WorkspaceError("suggestion_not_found", 404);
+  if (suggestion.status !== "pending" && suggestion.status !== "snoozed") {
+    throw new WorkspaceError("suggestion_not_open", 409, { status: suggestion.status });
+  }
+  if (role.status !== "active") {
+    throw new WorkspaceError("role_not_active", 409, { status: role.status });
+  }
+  if (!suggestion.proposedActionJson) throw new WorkspaceError("invalid_proposed_action", 400);
+
+  let parsedRaw: unknown;
+  try {
+    parsedRaw = JSON.parse(suggestion.proposedActionJson);
+  } catch {
+    throw new WorkspaceError("invalid_proposed_action", 400);
+  }
+  const parsedAction = ProposedRoleActionSchema.safeParse(parsedRaw);
+  if (!parsedAction.success) {
+    throw new WorkspaceError("invalid_proposed_action", 400, { issues: parsedAction.error.issues });
+  }
+  const act = parsedAction.data;
+  const rendered = formatRoleSuggestionSummary(deps.ledger, role, act);
+
+  if (act.kind === "start_worker") {
+    if (act.threadId) {
+      const target = deps.ledger.threads.get(act.threadId);
+      if (!target) throw new WorkspaceError("thread_not_found", 404);
+      if (target.archived || target.archiving) throw new WorkspaceError("thread_archived", 409);
+    }
+    const repoTarget = resolveStartWorkerRepoTarget(deps.ledger, role, act.repoRef);
+    if (!repoTarget.ok) {
+      throw new WorkspaceError(repoTarget.code, repoTarget.status, repoTarget.details);
+    }
+    if (act.profileId && !deps.ledger.profiles.get(act.profileId)) {
+      throw new WorkspaceError("profile_not_found", 404, { profileId: act.profileId });
+    }
+    if (!deps.startWorker) throw new WorkspaceError("dispatch_unavailable", 503);
+
+    deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
+    let outcome: StartWorkerOutcome;
+    try {
+      outcome = await deps.startWorker({
+        prompt: act.prompt,
+        repoRef: repoTarget.dispatchRepoRef,
+        ...(act.threadId ? { threadId: act.threadId } : {}),
+        ...(act.newTitle ? { newTitle: act.newTitle } : {}),
+        ...(act.profileId ? { profile: act.profileId } : {}),
+        mode: act.mode,
+        provenance: `user:web:${id}`,
+        cmdId: `role-sug:${suggestion.suggestionId}`,
+        createdFromMsg: null,
+      });
+    } catch (err) {
+      deps.ledger.webRequests.abandon(key);
+      throw err;
+    }
+    if (outcome.kind === "refused") {
+      deps.ledger.webRequests.abandon(key);
+      throw new WorkspaceError("dispatch_refused", 409, { reason: outcome.reason });
+    }
+    const resolvedThreadId = outcome.threadId;
+    const accepted = deps.tx(() => {
+      if (!act.threadId) {
+        const th = deps.ledger.threads.get(resolvedThreadId);
+        if (th && !th.ownerRoleId) {
+          deps.ledger.threads.update(resolvedThreadId, { ownerRoleId: role.roleId });
+        }
+      }
+      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, resolvedThreadId);
+      const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, outcome };
+      saveReplay(deps.ledger, key, reqSig, out);
+      return out;
+    });
+    deps.onChanged?.();
+    deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+    return accepted;
+  }
+
+  if (act.kind === "create_thread") {
+    if (act.repoId) {
+      const known = deps.ledger.repos.list().some((r) => r.repoId === act.repoId);
+      if (!known) throw new WorkspaceError("repo_not_found", 404);
+      if (!roleCoversRepo(role, act.repoId)) throw new WorkspaceError("scope_violation", 403, { repoId: act.repoId });
+    }
+    const accepted = deps.tx(() => {
+      const created = deps.ledger.threads.create({
+        title: act.title,
+        goal: act.goal ?? "",
+        kind: "topic",
+        pinnedRepoId: act.repoId ?? null,
+        ownerRoleId: role.roleId,
+        createdFromMsg: `user:web:${id}`,
+      });
+      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, created.threadId);
+      const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, thread: created };
+      saveReplay(deps.ledger, key, reqSig, out);
+      return out;
+    });
+    deps.onChanged?.();
+    deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+    return accepted;
+  }
+
+  if (act.kind === "confirm_note") {
+    const note = deps.ledger.notes.get(act.noteId);
+    if (!note || note.status !== "active") throw new WorkspaceError("note_not_found", 404);
+    if (note.layer === "role" && (note.scopeRoleId ?? null) !== role.roleId) {
+      throw new WorkspaceError("scope_violation", 403);
+    }
+    if (note.layer === "project" && !roleCoversRepo(role, note.scopeRepoId)) {
+      throw new WorkspaceError("scope_violation", 403);
+    }
+    const accepted = deps.tx(() => {
+      deps.ledger.notes.confirm(note.noteId, `user:web:${id}`, { reported: true });
+      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, suggestion.threadId);
+      const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, noteId: note.noteId };
+      saveReplay(deps.ledger, key, reqSig, out);
+      return out;
+    });
+    deps.onChanged?.();
+    deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+    return accepted;
+  }
+
+  // act.kind === "create_pr_watch" (`PrWatchService.create` requires `^[A-Za-z0-9_-]{1,80}$` id)
+  const target = deps.ledger.threads.get(act.threadId);
+  if (!target) throw new WorkspaceError("thread_not_found", 404);
+  if (target.archived || target.archiving) throw new WorkspaceError("thread_archived", 409);
+  if (target.pinnedRepoId && !roleCoversRepo(role, target.pinnedRepoId)) {
+    throw new WorkspaceError("scope_violation", 403);
+  }
+  if (!deps.createPrWatch) throw new WorkspaceError("pr_watch_unavailable", 503);
+
+  deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
+  let watch: unknown;
+  try {
+    watch = deps.createPrWatch({
+      id: `role-sug_${suggestion.suggestionId}`,
+      threadId: act.threadId,
+      url: act.url,
+      ...(act.evidenceMode ? { evidenceMode: act.evidenceMode } : {}),
+    });
+  } catch (err) {
+    deps.ledger.webRequests.abandon(key);
+    if (err instanceof PrWatchInputError) {
+      throw new WorkspaceError(err.message, err.message === "id_conflict" ? 409 : 400);
+    }
+    throw err;
+  }
+  await deps.armPrWatches?.();
+  const accepted = deps.tx(() => {
+    const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId);
+    const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, watch };
+    saveReplay(deps.ledger, key, reqSig, out);
+    return out;
+  });
+  deps.onChanged?.();
+  deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+  return accepted;
+}

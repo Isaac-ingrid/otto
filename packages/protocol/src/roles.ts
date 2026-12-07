@@ -1,0 +1,195 @@
+// Resident Roles (ADR-0024): protocol constants, strict schemas, and deterministic repo/event
+// pattern matching shared across Steward and tests.
+import { z } from "zod";
+import { PROFILE_ID_RE } from "./orchestration.ts";
+
+export const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const ROLE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
+export const ROUTE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+export const ROLE_SOUL_MAX_CHARS = 4_000;
+export const ROLE_SUGGESTION_QUIET_MS = 30 * 86_400_000;
+export const ROLE_SUGGESTION_SNOOZE_MS = 24 * 3_600_000;
+
+export const ROLE_STATUSES = ["active", "paused", "archived"] as const;
+export const RoleStatusSchema = z.enum(ROLE_STATUSES);
+export type RoleStatus = (typeof ROLE_STATUSES)[number];
+
+export const ROLE_SCOPE_MODES = ["all_repos", "selected_repos"] as const;
+export const RoleScopeModeSchema = z.enum(ROLE_SCOPE_MODES);
+export type RoleScopeMode = (typeof ROLE_SCOPE_MODES)[number];
+
+// `delegated_ops` is intentionally omitted until Stage 4 evaluation (ADR-0024 decision 6).
+export const ROLE_TOOL_PRESETS = ["observer", "triage_readonly"] as const;
+export const RoleToolPresetSchema = z.enum(ROLE_TOOL_PRESETS);
+export type RoleToolPreset = (typeof ROLE_TOOL_PRESETS)[number];
+
+export const SUGGESTION_SEVERITIES = ["info", "warn", "urgent"] as const;
+export const SuggestionSeveritySchema = z.enum(SUGGESTION_SEVERITIES);
+export type SuggestionSeverity = (typeof SUGGESTION_SEVERITIES)[number];
+
+export const SUGGESTION_STATUSES = ["pending", "accepted", "dismissed", "snoozed"] as const;
+export const SuggestionStatusSchema = z.enum(SUGGESTION_STATUSES);
+export type SuggestionStatus = (typeof SUGGESTION_STATUSES)[number];
+
+export const INBOUND_THREAD_STRATEGIES = ["by_external_ref", "role_home"] as const;
+export const InboundThreadStrategySchema = z.enum(INBOUND_THREAD_STRATEGIES);
+export type InboundThreadStrategy = (typeof INBOUND_THREAD_STRATEGIES)[number];
+
+export const INBOUND_ROUTE_SOURCES = ["github", "gitlab"] as const;
+export const InboundRouteSourceSchema = z.enum(INBOUND_ROUTE_SOURCES);
+export type InboundRouteSource = (typeof INBOUND_ROUTE_SOURCES)[number];
+
+export const SURFACE_SCOPES = ["both", "thread", "role"] as const;
+export const SurfaceScopeSchema = z.enum(SURFACE_SCOPES);
+export type SurfaceScope = (typeof SURFACE_SCOPES)[number];
+
+export const ResidentRoleUpsertSchema = z.strictObject({
+  roleId: z.string().trim().regex(ROLE_ID_RE).optional(),
+  slug: z.string().trim().toLowerCase().regex(ROLE_SLUG_RE),
+  name: z.string().trim().min(1).max(80),
+  soulText: z.string().trim().min(1).max(ROLE_SOUL_MAX_CHARS),
+  scopeMode: RoleScopeModeSchema.default("all_repos"),
+  scopedRepoIds: z.array(z.string().trim().min(1).max(512)).max(64).default([]),
+  allowedToolPreset: RoleToolPresetSchema.default("triage_readonly"),
+  workerProfileId: z.string().trim().regex(PROFILE_ID_RE).nullable().optional(),
+  dailyTokenCap: z.number().int().positive().max(100_000_000).nullable().optional(),
+});
+export type ResidentRoleUpsert = z.infer<typeof ResidentRoleUpsertSchema>;
+
+export const InboundRouteUpsertSchema = z.strictObject({
+  routeId: z.string().trim().regex(ROUTE_ID_RE).optional(),
+  source: InboundRouteSourceSchema,
+  repoId: z.string().trim().min(1).max(512).nullable().optional(),
+  repoPattern: z.string().trim().min(1).max(256).default("*"),
+  eventTypes: z.array(z.string().trim().min(1).max(64)).min(1).max(32).default(["*"]),
+  targetRoleId: z.string().trim().regex(ROLE_ID_RE),
+  threadStrategy: InboundThreadStrategySchema.default("by_external_ref"),
+  priority: z.number().int().min(0).max(10_000).default(100),
+  enabled: z.boolean().default(true),
+});
+export type InboundRouteUpsert = z.infer<typeof InboundRouteUpsertSchema>;
+
+export const ProposedStartWorkerActionSchema = z.strictObject({
+  kind: z.literal("start_worker"),
+  threadId: z.string().trim().min(1).max(128).optional(),
+  newTitle: z.string().trim().min(1).max(160).optional(),
+  repoRef: z.string().trim().min(1).max(512),
+  prompt: z.string().trim().min(1).max(16_000),
+  profileId: z.string().trim().regex(PROFILE_ID_RE).optional(),
+  mode: z.enum(["readonly", "write"]),
+});
+
+export const ProposedCreatePrWatchActionSchema = z.strictObject({
+  kind: z.literal("create_pr_watch"),
+  threadId: z.string().trim().min(1).max(128),
+  url: z.string().trim().min(1).max(512),
+  evidenceMode: z.enum(["checks-and-statuses", "statuses-only"]).optional(),
+});
+
+export const ProposedConfirmNoteActionSchema = z.strictObject({
+  kind: z.literal("confirm_note"),
+  noteId: z.string().trim().min(1).max(128),
+});
+
+export const ProposedCreateThreadActionSchema = z.strictObject({
+  kind: z.literal("create_thread"),
+  title: z.string().trim().min(1).max(160),
+  goal: z.string().trim().max(2_000).optional(),
+  repoId: z.string().trim().min(1).max(512).optional(),
+});
+
+export const ProposedRoleActionSchema = z.discriminatedUnion("kind", [
+  ProposedStartWorkerActionSchema,
+  ProposedCreatePrWatchActionSchema,
+  ProposedConfirmNoteActionSchema,
+  ProposedCreateThreadActionSchema,
+]);
+export type ProposedRoleAction = z.infer<typeof ProposedRoleActionSchema>;
+
+const SAFE_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;
+
+/**
+ * Extracts a canonical lowercase `owner/repo` (or `group/subgroup/repo` for GitLab) slug from a
+ * Git remote URL or bare `owner/repo` string. Returns `null` for malformed, relative, or
+ * path-traversal inputs so repository-scope checks can fail closed.
+ */
+export function normalizeRemoteSlug(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  let value = raw.trim();
+  if (!value || value.length > 512 || value.includes("\0") || value.includes("\\") || /\s/.test(value)) {
+    return null;
+  }
+  if (/(?:^|[/:])(?:\.\.?|%2e)(?:$|[/])/i.test(value)) {
+    return null;
+  }
+
+  let pathPart: string | null = null;
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value)) {
+    try {
+      const parsed = new URL(value);
+      if (!parsed.hostname || parsed.search || parsed.hash) return null;
+      pathPart = parsed.pathname;
+    } catch {
+      return null;
+    }
+  } else {
+    // SCP-like SSH remote syntax: git@github.com:owner/repo.git or host.tld:owner/repo
+    const scp = /^(?:[^@:/]+@)?[^:/]+:(.+)$/.exec(value);
+    if (scp) {
+      pathPart = scp[1]!;
+    } else if (!value.includes(":")) {
+      pathPart = value;
+    } else {
+      return null;
+    }
+    if (pathPart.includes("?") || pathPart.includes("#")) return null;
+  }
+
+  let cleaned = pathPart.replace(/^\/+/, "").replace(/\/+$/, "");
+  if (cleaned.toLowerCase().endsWith(".git")) {
+    cleaned = cleaned.slice(0, -4);
+  }
+  cleaned = cleaned.replace(/\/+$/, "");
+  if (!cleaned) return null;
+
+  const segments = cleaned.split("/");
+  if (segments.length < 2) return null;
+  const lowerSegments: string[] = [];
+  for (const seg of segments) {
+    const lower = seg.toLowerCase();
+    if (!lower || lower === "." || lower === ".." || !SAFE_SLUG_SEGMENT_RE.test(lower)) {
+      return null;
+    }
+    lowerSegments.push(lower);
+  }
+  return lowerSegments.join("/");
+}
+
+function globMatch(value: string, pattern: string): boolean {
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`).test(value);
+}
+
+/** Matches a canonical `owner/repo` slug against a route's `repoPattern` (case-insensitive). */
+export function matchesRepoPattern(repoSlug: string | null | undefined, pattern: string): boolean {
+  const cleanPattern = pattern.trim().toLowerCase();
+  if (!cleanPattern) return false;
+  if (cleanPattern === "*") return true;
+  const norm = normalizeRemoteSlug(repoSlug);
+  if (!norm) return false;
+  const normalizedPattern = cleanPattern.endsWith(".git") ? cleanPattern.slice(0, -4) : cleanPattern;
+  return globMatch(norm, normalizedPattern);
+}
+
+/** Matches an inbound webhook `eventType` (e.g. `pull_request`, `workflow_run.failure`) against allowed patterns. */
+export function matchesEventPattern(eventType: string, allowedPatterns: ReadonlyArray<string>): boolean {
+  const cleanEvent = eventType.trim().toLowerCase();
+  if (!cleanEvent || allowedPatterns.length === 0) return false;
+  for (const raw of allowedPatterns) {
+    const clean = raw.trim().toLowerCase();
+    if (!clean) continue;
+    if (clean === "*") return true;
+    if (globMatch(cleanEvent, clean)) return true;
+  }
+  return false;
+}

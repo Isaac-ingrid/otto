@@ -553,5 +553,56 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
     });
   });
+
+  it("070_resident_roles: defers when prerequisites are missing, installs tables/columns/indexes idempotently, and enforces partial unique constraints", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      const m70 = MIGRATIONS.filter((m) => m.id === "070_resident_roles");
+      expect(() => runMigrations(sql, m70, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
+      runMigrations(sql, MIGRATIONS, tx);
+      expect(sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '070_resident_roles'`).toEqual([
+        { id: "070_resident_roles" },
+      ]);
+
+      const tables = new Set(sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`.map((r) => r.name));
+      expect(tables.has("sh_resident_role")).toBe(true);
+      expect(tables.has("sh_role_suggestion")).toBe(true);
+      expect(tables.has("sh_inbound_route")).toBe(true);
+
+      const colsOf = (t: string) => new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info(${t})`.map((r) => r.name));
+      expect(colsOf("sh_thread").has("ownerRoleId")).toBe(true);
+      expect(colsOf("sh_thread").has("externalRef")).toBe(true);
+      expect(colsOf("sh_routine").has("roleId")).toBe(true);
+      expect(colsOf("sh_wake").has("targetRoleId")).toBe(true);
+      expect(colsOf("sh_wake").has("relaySource")).toBe(true);
+      expect(colsOf("sh_run").has("roleId")).toBe(true);
+      expect(colsOf("sh_inbound").has("roleId")).toBe(true);
+      expect(colsOf("sh_outbound").has("roleId")).toBe(true);
+      expect(colsOf("sh_note").has("scope_roleId")).toBe(true);
+      expect(colsOf("sh_outbound_webhook").has("roleFilterJson")).toBe(true);
+      expect(colsOf("sh_inbound_route").has("repoId")).toBe(true);
+
+      sql`INSERT INTO sh_resident_role (roleId, slug, name, status, soulText, createdAt, updatedAt) VALUES ('r1', 'pr-guard', 'PR Guard 1', 'archived', 'old', 1, 1)`;
+      sql`INSERT INTO sh_resident_role (roleId, slug, name, status, soulText, createdAt, updatedAt) VALUES ('r2', 'pr-guard', 'PR Guard 2', 'active', 'new', 2, 2)`;
+      expect(() => {
+        sql`INSERT INTO sh_resident_role (roleId, slug, name, status, soulText, createdAt, updatedAt) VALUES ('r3', 'pr-guard', 'PR Guard 3', 'paused', 'dup', 3, 3)`;
+      }).toThrow(/UNIQUE/i);
+
+      sql`INSERT INTO sh_thread (threadId, title, state, unread, lastActivityAt, archived, externalRef, createdAt) VALUES ('t_old', 'Old PR', 'idle', 0, 1, 1, 'github:o/r#pr:1', 1)`;
+      sql`INSERT INTO sh_thread (threadId, title, state, unread, lastActivityAt, archived, externalRef, createdAt) VALUES ('t_new', 'New PR', 'idle', 0, 2, 0, 'github:o/r#pr:1', 2)`;
+      expect(() => {
+        sql`INSERT INTO sh_thread (threadId, title, state, unread, lastActivityAt, archived, externalRef, createdAt) VALUES ('t_dup', 'Dup PR', 'idle', 0, 3, 0, 'github:o/r#pr:1', 3)`;
+      }).toThrow(/UNIQUE/i);
+
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
 });
 

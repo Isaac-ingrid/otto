@@ -2,9 +2,10 @@
 // browser draws — the continuous conversation, Threads, machines, and the decisions waiting
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
 // ledger keeps private (run text, wake text, worker transcripts, command ids) is exposed.
+import type { SurfaceScope } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import { buildControlPlaneSummary } from "./control-plane.ts";
-import type { Ledger } from "./ledger.ts";
+import type { Ledger, ResidentRoleRow, ThreadRow } from "./ledger.ts";
 
 /** Where a message entered the conversation. New rows are all `local` (ADR-0003: the owner
  *  API and the web workspace are two views of one local channel); `feishu`/`web` remain only
@@ -19,6 +20,8 @@ export interface WorkspaceInput {
   threadId?: string;
   /** The id of the card or message being answered (an outbound row id). */
   replyTo?: string;
+  /** Optional Resident Role target (mutually exclusive with threadId). */
+  roleId?: string;
 }
 
 /** A button the owner pressed on a card. `cardId` is the outbound row id of that card. */
@@ -43,6 +46,64 @@ export class WorkspaceError extends Error {
     this.status = status;
     this.details = details;
   }
+}
+
+/** Resolves and validates `(threadId, roleId, replyTo)` routing across Home, Thread, and Role feeds. */
+export function resolveMessageTarget(
+  ledger: Ledger,
+  input: { threadId?: string; roleId?: string; replyTo?: string; requireReplyTarget?: boolean },
+): {
+  thread: ThreadRow | null;
+  role: ResidentRoleRow | null;
+  quoted: Record<string, unknown> | null;
+  surfaceScope: SurfaceScope;
+} {
+  if (input.threadId && input.roleId) {
+    throw new WorkspaceError("bad_request", 400);
+  }
+  const thread = input.threadId ? ledger.threads.get(input.threadId) : null;
+  if (input.threadId && !thread) {
+    throw new WorkspaceError("thread_not_found", 404);
+  }
+  let role = input.roleId ? ledger.roles.get(input.roleId) : null;
+  if (input.roleId) {
+    if (!role) throw new WorkspaceError("role_not_found", 404);
+    if (role.status === "archived") throw new WorkspaceError("role_archived", 409);
+  }
+  const quoted = input.replyTo ? ledger.outbound.row(input.replyTo) : null;
+  if (input.replyTo && input.requireReplyTarget && !quoted) {
+    throw new WorkspaceError("reply_target_not_found", 404);
+  }
+  const rawQS = quoted ? String(quoted.surfaceScope ?? "both") : null;
+  const quotedSurface: SurfaceScope | null =
+    rawQS === "role" ? "role" : rawQS === "thread" ? "thread" : rawQS ? "both" : null;
+  const quotedRoleId =
+    quoted && typeof quoted.roleId === "string" && quoted.roleId.trim() ? quoted.roleId.trim() : null;
+
+  if (quotedSurface === "role") {
+    if (thread) throw new WorkspaceError("bad_request", 400);
+    if (role && quotedRoleId && role.roleId !== quotedRoleId) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    if (!role && quotedRoleId) {
+      const inherited = ledger.roles.get(quotedRoleId);
+      if (!inherited) throw new WorkspaceError("role_not_found", 404);
+      if (inherited.status === "archived") throw new WorkspaceError("role_archived", 409);
+      role = inherited;
+    }
+  } else if (role && quoted) {
+    if (quotedSurface === "thread" || (typeof quoted.threadId === "string" && quoted.threadId.length > 0)) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+  }
+
+  const surfaceScope: SurfaceScope = role
+    ? "role"
+    : thread && (quotedSurface === null || quotedSurface === "thread")
+      ? "thread"
+      : "both";
+
+  return { thread, role, quoted, surfaceScope };
 }
 
 // ---- cards ----------------------------------------------------------------------------------------
@@ -329,7 +390,7 @@ export interface WorkspaceMessage {
   channel: OwnerChannel;
   at: number;
   threadId: string | null;
-  surfaceScope?: "both" | "thread";
+  surfaceScope?: "both" | "thread" | "role";
   sideAsk?: boolean;
   text?: string;
   card?: CardView & { kind: CardKind };
@@ -389,7 +450,7 @@ function createSkillOfferMetaResolver(
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
-  inputs: ReadonlyArray<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope?: "both" | "thread" }>,
+  inputs: ReadonlyArray<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope?: "both" | "thread" | "role" }>,
   outbound: ReadonlyArray<Record<string, unknown>>,
 ): WorkspaceMessage[] {
   return [
@@ -399,7 +460,7 @@ function formatWorkspaceMessages(
       channel: (row.channel as OwnerChannel) ?? "local",
       at: row.at,
       threadId: row.threadId,
-      surfaceScope: row.surfaceScope === "thread" ? ("thread" as const) : ("both" as const),
+      surfaceScope: (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role",
       text: row.text,
     })),
     ...outbound
@@ -407,7 +468,7 @@ function formatWorkspaceMessages(
       .map((row): WorkspaceMessage => {
         const id = String(row.id);
         const payload = parsePayload({ payload: String(row.payload) });
-        const surfaceScope = row.surfaceScope === "thread" ? ("thread" as const) : ("both" as const);
+        const surfaceScope = (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role";
         const base = {
           id,
           role: "assistant" as const,
@@ -438,6 +499,7 @@ function formatWorkspaceMessages(
 
 export interface WorkspaceMessagesPageResult {
   threadId: string | null;
+  roleId?: string | null;
   mode: "focused" | "all";
   messages: WorkspaceMessage[];
   hasOlder: boolean;
@@ -447,6 +509,7 @@ export interface WorkspaceMessagesPageResult {
 export function workspaceMessagesPage(input: {
   ledger: Ledger;
   threadId?: string | null;
+  roleId?: string | null;
   mode?: "focused" | "all";
   beforeAt?: number;
   beforeId?: string;
@@ -455,6 +518,7 @@ export function workspaceMessagesPage(input: {
   const { ledger } = input;
   const page = ledger.views.messagesPage({
     ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
+    ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
     ...(input.mode !== undefined ? { mode: input.mode } : {}),
     ...(input.beforeAt !== undefined ? { beforeAt: input.beforeAt } : {}),
     ...(input.beforeId !== undefined ? { beforeId: input.beforeId } : {}),
@@ -465,6 +529,7 @@ export function workspaceMessagesPage(input: {
   const messages = formatWorkspaceMessages(ledger, skillOfferMetaFor, page.inputs, page.outbound);
   return {
     threadId: page.threadId,
+    ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
     mode: page.mode,
     messages,
     hasOlder: page.hasOlder,

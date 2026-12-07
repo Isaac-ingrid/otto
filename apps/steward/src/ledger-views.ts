@@ -270,10 +270,11 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
                  CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
           FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
-          WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${WORKSPACE_MESSAGES}
+          WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL AND COALESCE(i.surfaceScope, 'both') != 'role'
+          ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${WORKSPACE_MESSAGES}
         `.reverse(),
         outbound: sql<Record<string, unknown>>`
-          SELECT * FROM sh_outbound ORDER BY createdAt DESC, id DESC LIMIT ${WORKSPACE_MESSAGES}
+          SELECT * FROM sh_outbound WHERE COALESCE(surfaceScope, 'both') != 'role' ORDER BY createdAt DESC, id DESC LIMIT ${WORKSPACE_MESSAGES}
         `.reverse(),
         threadFolds: sql<{ threadId: string; count: number; lastAt: number }>`
           SELECT threadId, SUM(cnt) AS count, MAX(lastAt) AS lastAt
@@ -361,6 +362,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
           FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
           WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL AND i.msgId = ${rawMsgId}
+            AND COALESCE(i.surfaceScope, 'both') != 'role'
           ORDER BY (i.channel = 'local') DESC, i.receivedAt DESC LIMIT 1
         `[0];
         if (!inRow) return null;
@@ -370,6 +372,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         const outRow = sql<Record<string, unknown>>`
           SELECT * FROM sh_outbound
           WHERE id = ${input.messageId}
+            AND COALESCE(surfaceScope, 'both') != 'role'
             AND json_valid(payload)
             AND COALESCE(json_extract(payload, '$.private'), 0) = 0
           LIMIT 1
@@ -394,6 +397,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
             SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
             FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
             WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(i.surfaceScope, 'both') != 'role'
               AND COALESCE(r.routedThreadId, i.threadId) = ${scopeThreadId}
               AND (i.receivedAt < ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) < ${anchorId}))
             ORDER BY i.receivedAt DESC, ('user:' || i.msgId) DESC LIMIT ${fetchCap}
@@ -402,6 +406,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
             SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
             FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
             WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(i.surfaceScope, 'both') != 'role'
               AND (i.receivedAt < ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) < ${anchorId}))
             ORDER BY i.receivedAt DESC, ('user:' || i.msgId) DESC LIMIT ${fetchCap}
           `;
@@ -410,6 +415,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         ? sql<Record<string, unknown>>`
             SELECT * FROM sh_outbound
             WHERE threadId = ${scopeThreadId}
+              AND COALESCE(surfaceScope, 'both') != 'role'
               AND json_valid(payload)
               AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               AND (createdAt < ${anchorAt} OR (createdAt = ${anchorAt} AND id < ${anchorId}))
@@ -417,7 +423,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           `
         : sql<Record<string, unknown>>`
             SELECT * FROM sh_outbound
-            WHERE json_valid(payload)
+            WHERE COALESCE(surfaceScope, 'both') != 'role'
+              AND json_valid(payload)
               AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               AND (createdAt < ${anchorAt} OR (createdAt = ${anchorAt} AND id < ${anchorId}))
             ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
@@ -435,6 +442,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
             SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
             FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
             WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(i.surfaceScope, 'both') != 'role'
               AND COALESCE(r.routedThreadId, i.threadId) = ${scopeThreadId}
               AND (i.receivedAt > ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) > ${anchorId}))
             ORDER BY i.receivedAt ASC, ('user:' || i.msgId) ASC LIMIT ${fetchCap}
@@ -443,6 +451,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
             SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel
             FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
             WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+              AND COALESCE(i.surfaceScope, 'both') != 'role'
               AND (i.receivedAt > ${anchorAt} OR (i.receivedAt = ${anchorAt} AND ('user:' || i.msgId) > ${anchorId}))
             ORDER BY i.receivedAt ASC, ('user:' || i.msgId) ASC LIMIT ${fetchCap}
           `;
@@ -451,6 +460,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         ? sql<Record<string, unknown>>`
             SELECT * FROM sh_outbound
             WHERE threadId = ${scopeThreadId}
+              AND COALESCE(surfaceScope, 'both') != 'role'
               AND json_valid(payload)
               AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               AND (createdAt > ${anchorAt} OR (createdAt = ${anchorAt} AND id > ${anchorId}))
@@ -458,7 +468,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           `
         : sql<Record<string, unknown>>`
             SELECT * FROM sh_outbound
-            WHERE json_valid(payload)
+            WHERE COALESCE(surfaceScope, 'both') != 'role'
+              AND json_valid(payload)
               AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               AND (createdAt > ${anchorAt} OR (createdAt = ${anchorAt} AND id > ${anchorId}))
             ORDER BY createdAt ASC, id ASC LIMIT ${fetchCap}
@@ -513,6 +524,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
      */
     messagesPage(input: {
       threadId?: string | null;
+      roleId?: string | null;
       mode?: "focused" | "all";
       beforeAt?: number;
       beforeId?: string;
@@ -525,8 +537,9 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
 
       const limit = Math.max(5, Math.min(100, Math.trunc(input.limit ?? 50)));
       const fetchCap = limit + 1;
-      const scopeThreadId = input.threadId?.trim() ? input.threadId.trim() : null;
-      const focused = scopeThreadId === null && input.mode === "focused";
+      const scopeRoleId = input.roleId?.trim() ? input.roleId.trim() : null;
+      const scopeThreadId = scopeRoleId === null && input.threadId?.trim() ? input.threadId.trim() : null;
+      const focused = scopeThreadId === null && scopeRoleId === null && input.mode === "focused";
       const hasCursor =
         typeof input.beforeAt === "number" &&
         Number.isFinite(input.beforeAt) &&
@@ -548,13 +561,49 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
       let inRows: InputPageRow[];
       let outRows: Array<Record<string, unknown>>;
 
-      if (scopeThreadId !== null) {
+      if (scopeRoleId !== null) {
+        inRows = hasCursor
+          ? sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     'role' AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND i.roleId = ${scopeRoleId} AND i.surfaceScope = 'role'
+                AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `
+          : sql<InputPageRow>`
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
+                     'role' AS surfaceScope
+              FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
+              WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND i.roleId = ${scopeRoleId} AND i.surfaceScope = 'role'
+              ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
+            `;
+        outRows = hasCursor
+          ? sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE roleId = ${scopeRoleId} AND surfaceScope = 'role'
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+                AND (createdAt, id) < (${cursorAt}, ${cursorId})
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `
+          : sql<Record<string, unknown>>`
+              SELECT * FROM sh_outbound
+              WHERE roleId = ${scopeRoleId} AND surfaceScope = 'role'
+                AND json_valid(payload)
+                AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+              ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
+            `;
+      } else if (scopeThreadId !== null) {
         const directInRows = hasCursor
           ? sql<InputPageRow>`
               SELECT i.msgId AS id, i.text, ${scopeThreadId} AS threadId, i.receivedAt AS at, i.channel,
                      CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
               FROM sh_inbound i
               WHERE i.threadId = ${scopeThreadId}
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
                 AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
                 AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
@@ -564,6 +613,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
                      CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
               FROM sh_inbound i
               WHERE i.threadId = ${scopeThreadId}
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
                 AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
             `;
@@ -576,6 +626,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
               WHERE r.routedThreadId = ${scopeThreadId}
                 AND r.operationId LIKE 'user:%'
                 AND +i.threadId IS NULL
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
                 AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
                 AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
@@ -588,6 +639,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
               WHERE r.routedThreadId = ${scopeThreadId}
                 AND r.operationId LIKE 'user:%'
                 AND +i.threadId IS NULL
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
                 AND i.ownerAuthorized = 1 AND i.text IS NOT NULL
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
             `;
@@ -596,6 +648,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           ? sql<Record<string, unknown>>`
               SELECT * FROM sh_outbound
               WHERE threadId = ${scopeThreadId}
+                AND COALESCE(surfaceScope, 'both') != 'role'
                 AND json_valid(payload)
                 AND COALESCE(json_extract(payload, '$.private'), 0) = 0
                 AND (createdAt, id) < (${cursorAt}, ${cursorId})
@@ -604,6 +657,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           : sql<Record<string, unknown>>`
               SELECT * FROM sh_outbound
               WHERE threadId = ${scopeThreadId}
+                AND COALESCE(surfaceScope, 'both') != 'role'
                 AND json_valid(payload)
                 AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
@@ -650,6 +704,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
                      CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
               FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
               WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
                 AND (i.receivedAt, i.msgId) < (${effectiveInCursorAt}, ${effectiveInCursorMsgId})
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
             `
@@ -658,19 +713,22 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
                      CASE WHEN i.surfaceScope = 'thread' THEN 'thread' ELSE 'both' END AS surfaceScope
               FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
               WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
+                AND COALESCE(i.surfaceScope, 'both') != 'role'
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
             `;
         outRows = hasCursor
           ? sql<Record<string, unknown>>`
               SELECT * FROM sh_outbound
-              WHERE json_valid(payload)
+              WHERE COALESCE(surfaceScope, 'both') != 'role'
+                AND json_valid(payload)
                 AND COALESCE(json_extract(payload, '$.private'), 0) = 0
                 AND (createdAt, id) < (${cursorAt}, ${cursorId})
               ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
             `
           : sql<Record<string, unknown>>`
               SELECT * FROM sh_outbound
-              WHERE json_valid(payload)
+              WHERE COALESCE(surfaceScope, 'both') != 'role'
+                AND json_valid(payload)
                 AND COALESCE(json_extract(payload, '$.private'), 0) = 0
               ORDER BY createdAt DESC, id DESC LIMIT ${fetchCap}
             `;

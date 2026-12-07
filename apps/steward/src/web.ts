@@ -292,6 +292,7 @@ export interface WebDeps {
     | "diagnosePrWatch"
     | "githubToken"
     | "controlPlane"
+    | "rolesApi"
     | "webauthnRegisterOptions"
     | "webauthnRegisterVerify"
     | "webauthnRemove"

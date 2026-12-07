@@ -2,6 +2,7 @@
 import {
   ulid,
   capabilityOf,
+  normalizeRemoteSlug,
   REPO_SKILL_HELLO_MAX_ITEMS,
   RepoSkillBriefSchema,
   type AgentModelCatalog,
@@ -197,6 +198,21 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
         FROM sh_repo r LEFT JOIN sh_machine m ON m.deviceId = r.deviceId
         ORDER BY r.name, r.repoId
       `.map(viewRepoSummary);
+    },
+    /** All distinct repoIds matching a canonical `owner/repo` slug across registered machines (ADR-0024). */
+    resolveBySlug(slug: string): string[] {
+      const target = normalizeRemoteSlug(slug);
+      if (!target) return [];
+      const matched = new Set<string>();
+      for (const row of sql<{ repoId: string; remote: string | null }>`SELECT repoId, remote FROM sh_repo ORDER BY repoId`) {
+        if (normalizeRemoteSlug(row.remote) === target) matched.add(row.repoId);
+      }
+      return [...matched];
+    },
+    /** Deterministic slug lookup across registered repos (ADR-0024). */
+    resolveUniqueBySlug(slug: string): string | null {
+      const matched = repos.resolveBySlug(slug);
+      return matched.length === 1 ? matched[0]! : null;
     },
     /** Cached pi project approval + whitelisted skill briefs for dispatch injection. */
     contextFor(repoId: string, deviceId?: string): RepoContextRow {

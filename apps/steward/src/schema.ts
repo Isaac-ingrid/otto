@@ -2180,4 +2180,124 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX IF NOT EXISTS idx_sh_run_routed_thread ON sh_run (routedThreadId) WHERE routedThreadId IS NOT NULL`;
     },
   },
+  {
+    id: "070_resident_roles",
+    up(sql) {
+      if (
+        !hasTable(sql, "sh_thread") ||
+        !hasTable(sql, "sh_routine") ||
+        !hasTable(sql, "sh_wake") ||
+        !hasTable(sql, "sh_run") ||
+        !hasTable(sql, "sh_inbound") ||
+        !hasTable(sql, "sh_outbound") ||
+        !hasTable(sql, "sh_note") ||
+        !hasTable(sql, "sh_outbound_webhook")
+      ) {
+        return false;
+      }
+      const threadCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_thread')`.map((r) => r.name));
+      if (!threadCols.has("archived") || !threadCols.has("lastActivityAt")) {
+        return false;
+      }
+
+      sql`CREATE TABLE IF NOT EXISTS sh_resident_role (
+        roleId TEXT PRIMARY KEY,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        soulText TEXT NOT NULL,
+        piSessionId TEXT,
+        scopeMode TEXT NOT NULL DEFAULT 'all_repos',
+        scopedRepoIdsJson TEXT NOT NULL DEFAULT '[]',
+        allowedToolPreset TEXT NOT NULL DEFAULT 'triage_readonly',
+        workerProfileId TEXT,
+        dailyTokenCap INTEGER,
+        lastActiveAt INTEGER,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_role_slug_active ON sh_resident_role (slug) WHERE status != 'archived'`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_role_pi_session ON sh_resident_role (piSessionId) WHERE piSessionId IS NOT NULL`;
+
+      sql`CREATE TABLE IF NOT EXISTS sh_role_suggestion (
+        suggestionId TEXT PRIMARY KEY,
+        roleId TEXT NOT NULL,
+        dedupeKey TEXT NOT NULL,
+        severity TEXT NOT NULL DEFAULT 'info',
+        title TEXT NOT NULL,
+        rationale TEXT NOT NULL,
+        repoId TEXT,
+        threadId TEXT,
+        proposedActionJson TEXT,
+        provenance TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        snoozedUntil INTEGER,
+        quietUntil INTEGER,
+        resolvedThreadId TEXT,
+        createdAt INTEGER NOT NULL,
+        decidedAt INTEGER
+      )`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_role_suggestion_key ON sh_role_suggestion (roleId, dedupeKey)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_role_suggestion_list ON sh_role_suggestion (roleId, status, createdAt DESC)`;
+
+      sql`CREATE TABLE IF NOT EXISTS sh_inbound_route (
+        routeId TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        repoId TEXT,
+        repoPattern TEXT NOT NULL DEFAULT '*',
+        eventTypesJson TEXT NOT NULL DEFAULT '["*"]',
+        targetRoleId TEXT NOT NULL,
+        threadStrategy TEXT NOT NULL DEFAULT 'by_external_ref',
+        priority INTEGER NOT NULL DEFAULT 100,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_route_match ON sh_inbound_route (source, enabled, priority, routeId)`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN ownerRoleId TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN externalRef TEXT`;
+      });
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_thread_external_ref ON sh_thread (externalRef) WHERE externalRef IS NOT NULL AND archived = 0`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_owner_role ON sh_thread (ownerRoleId, lastActivityAt DESC) WHERE ownerRoleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_routine ADD COLUMN roleId TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN targetRoleId TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN relaySource TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_wake_pending_role ON sh_wake (status, targetRoleId, dueAt) WHERE targetRoleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_run ADD COLUMN roleId TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_run_role ON sh_run (roleId, createdAt DESC) WHERE roleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_inbound ADD COLUMN roleId TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_role_page ON sh_inbound (roleId, receivedAt DESC, msgId DESC) WHERE roleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_outbound ADD COLUMN roleId TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_role_page ON sh_outbound (roleId, createdAt DESC, id DESC) WHERE roleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_note ADD COLUMN scope_roleId TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_note_role ON sh_note (scope_roleId, status) WHERE scope_roleId IS NOT NULL`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT`;
+      });
+    },
+  },
 ];

@@ -38,6 +38,17 @@ import { createLedgerEventReducer } from "./ledger-events.ts";
 import { createLedgerViews } from "./ledger-views.ts";
 import { createRetentionStore } from "./ledger-retention.ts";
 import {
+  ROLE_BUILTIN_TEMPLATES,
+  RoleStoreError,
+  createRoleStores,
+  resolveRepoForSlugOrId,
+  roleCoversRepo,
+  type InboundRouteRow,
+  type ResidentRoleRow,
+  type RoleBuiltinTemplate,
+  type RoleSuggestionRow,
+} from "./ledger-roles.ts";
+import {
   ACTIVE_WORKER_STATES,
   CANDIDATE_CAP,
   EXTERNAL_ACTIVITY_MERGE_MS,
@@ -139,6 +150,10 @@ export {
   ftsMatchExpression,
   recallScore,
   wakeQuestionId,
+  ROLE_BUILTIN_TEMPLATES,
+  RoleStoreError,
+  resolveRepoForSlugOrId,
+  roleCoversRepo,
 };
 
 export type {
@@ -188,6 +203,10 @@ export type {
   WorkerEventGap,
   WorkerRow,
   WorktreeStatus,
+  InboundRouteRow,
+  ResidentRoleRow,
+  RoleBuiltinTemplate,
+  RoleSuggestionRow,
 };
 
 export function createLedger(deps: LedgerDeps) {
@@ -259,6 +278,14 @@ export function createLedger(deps: LedgerDeps) {
     timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs),
   });
 
+  const { roles, roleSuggestions, inboundRoutes } = createRoleStores({
+    sql,
+    tx,
+    now,
+    timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs ?? null),
+    resolveReposBySlug: (slug) => repos.resolveBySlug(slug),
+  });
+
   // ---- threads / workers -----------------------------------------------------------------------
 
   const threads = {
@@ -267,9 +294,15 @@ export function createLedger(deps: LedgerDeps) {
       const ts = now();
       const kind: ThreadKind = input.kind === "topic" ? "topic" : "matter";
       const pinnedRepoId = input.pinnedRepoId ?? null;
+      const ownerRoleId = input.ownerRoleId ?? null;
+      const externalRef = input.externalRef ?? null;
+      if (externalRef) {
+        // Clear any previously archived holder so manual unarchive later never trips idx_sh_thread_external_ref.
+        sql`UPDATE sh_thread SET externalRef = NULL WHERE externalRef = ${externalRef} AND archived = 1`;
+      }
       sql`
-        INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, unread, lastActivityAt, createdFromMsg, createdAt)
-        VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
+        INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, ownerRoleId, externalRef, unread, lastActivityAt, createdFromMsg, createdAt)
+        VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, ${ownerRoleId}, ${externalRef}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
       `;
       const allRepos = new Set<string>(input.repoIds ?? []);
       if (pinnedRepoId) allRepos.add(pinnedRepoId);
@@ -297,6 +330,23 @@ export function createLedger(deps: LedgerDeps) {
     },
     setArchived(threadId: string, archived: boolean): boolean {
       const flag = archived ? 1 : 0;
+      if (!archived) {
+        const before = threads.get(threadId);
+        if (before?.externalRef) {
+          const occupied = sql<{ threadId: string }>`
+            SELECT threadId FROM sh_thread
+            WHERE externalRef = ${before.externalRef} AND archived = 0 AND threadId != ${threadId}
+            LIMIT 1
+          `[0];
+          if (occupied) {
+            sql`UPDATE sh_thread SET externalRef = NULL WHERE threadId = ${threadId}`;
+            timeline.add(threadId, "note", `外部关联 ${before.externalRef} 已由新 Thread（${occupied.threadId}）接管，恢复为独立 Thread`, {
+              detachedExternalRef: before.externalRef,
+              supersededByThreadId: occupied.threadId,
+            });
+          }
+        }
+      }
       sql`
         UPDATE sh_thread
         SET archived = ${flag},
@@ -397,7 +447,7 @@ export function createLedger(deps: LedgerDeps) {
      *  landed summary is versioned (last 5 kept) and the Nth-bounded updates trigger the
      *  from-scratch rewrite prompt. A blank or unchanged summary does not count as an
      *  update — only real rewrites move the counter. */
-    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind }): boolean {
+    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind; ownerRoleId?: string | null; externalRef?: string | null }): boolean {
       if (patch.summary !== undefined && patch.summary.length > MAX_THREAD_SUMMARY) return false;
       if (patch.summary !== undefined && patch.summary.trim().length === 0) return false;
       const before = sql<ThreadRow>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
@@ -405,6 +455,8 @@ export function createLedger(deps: LedgerDeps) {
       const changedSummary = patch.summary !== undefined && patch.summary !== before.summary;
       const nextGoal = patch.goal !== undefined ? patch.goal : (before.goal ?? null);
       const nextPinnedRepoId = patch.pinnedRepoId !== undefined ? patch.pinnedRepoId : (before.pinnedRepoId ?? null);
+      const nextOwnerRoleId = patch.ownerRoleId !== undefined ? patch.ownerRoleId : (before.ownerRoleId ?? null);
+      const nextExternalRef = patch.externalRef !== undefined ? patch.externalRef : (before.externalRef ?? null);
       const nextKind: ThreadKind = patch.kind !== undefined ? patch.kind : (before.kind === "topic" ? "topic" : "matter");
       sql`
         UPDATE sh_thread SET
@@ -413,6 +465,8 @@ export function createLedger(deps: LedgerDeps) {
           summary = COALESCE(${patch.summary ?? null}, summary),
           summaryAt = CASE WHEN ${patch.summary ?? null} IS NULL THEN summaryAt ELSE ${now()} END,
           pinnedRepoId = ${nextPinnedRepoId},
+          ownerRoleId = ${nextOwnerRoleId},
+          externalRef = ${nextExternalRef},
           kind = ${nextKind}
         WHERE threadId = ${threadId}
       `;
@@ -1784,8 +1838,10 @@ export function createLedger(deps: LedgerDeps) {
       /** Stable dedupe key (review #6): same id → same row (INSERT OR IGNORE), never a second
        *  message; the id doubles as the provider-side uuid. Omitted: a fresh one-of message. */
       id?: string;
-      /** ADR-0023 Stage 1: `'thread'` keeps ordinary Thread-view replies out of Home's focused feed. */
+      /** ADR-0023 / ADR-0024: `'thread'` and `'role'` keep non-Home replies out of Home's focused feed. */
       surfaceScope?: SurfaceScope;
+      /** ADR-0024: Resident Role owner when scoped to a Role Home feed. */
+      roleId?: string | null;
     }): string {
       // Issue #11 (steward.md §6.4): `urgency: push` is due NOW; a quiet row holds for the
       // merge window, ANCHORED at the oldest still-open quiet row for this channel+receiver —
@@ -1800,7 +1856,8 @@ export function createLedger(deps: LedgerDeps) {
         `[0]?.at;
         dueAt = anchor !== null && anchor !== undefined ? anchor + windowMs : now() + windowMs;
       }
-      const surfaceScope: SurfaceScope = input.surfaceScope === "thread" ? "thread" : "both";
+      const surfaceScope: SurfaceScope =
+        input.surfaceScope === "role" ? "role" : input.surfaceScope === "thread" ? "thread" : "both";
       const payload = JSON.stringify({
         text: input.text,
         card: input.card,
@@ -1810,17 +1867,17 @@ export function createLedger(deps: LedgerDeps) {
       });
       if (input.id !== undefined) {
         sql`
-          INSERT OR IGNORE INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, status, attempts, nextAttemptAt, createdAt)
+          INSERT OR IGNORE INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, roleId, status, attempts, nextAttemptAt, createdAt)
           VALUES (${input.id}, 'local', ${input.kind}, ${input.to}, ${input.threadId ?? null}, ${input.questionId ?? null},
-                  ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, 'queued', 0, ${dueAt}, ${now()})
+                  ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, ${input.roleId ?? null}, 'queued', 0, ${dueAt}, ${now()})
         `;
         return input.id;
       }
       const id = ulid(); // stable across retries; doubles as the provider-side uuid
       sql`
-        INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, status, attempts, nextAttemptAt, createdAt)
+        INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, roleId, status, attempts, nextAttemptAt, createdAt)
         VALUES (${id}, 'local', ${input.kind}, ${input.to}, ${input.threadId ?? null}, ${input.questionId ?? null},
-                ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, 'queued', 0, ${dueAt}, ${now()})
+                ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, ${input.roleId ?? null}, 'queued', 0, ${dueAt}, ${now()})
       `;
       return id;
     },
@@ -1964,32 +2021,45 @@ export function createLedger(deps: LedgerDeps) {
         autoHops?: number;
         threadId?: string | null;
         targetSession?: string;
+        targetRoleId?: string | null;
+        relaySource?: string | null;
       } = {},
     ): void {
       const ts = now();
       const autoHops = Math.max(0, Math.trunc(opts.autoHops ?? 0));
       let resolvedSession = opts.targetSession;
+      let resolvedRoleId = opts.targetRoleId ?? null;
       if (!resolvedSession && opts.threadId) {
         const bound = threads.get(opts.threadId);
-        if (bound && !bound.archived && !bound.archiving && bound.piSessionId) {
-          resolvedSession = bound.piSessionId;
+        if (bound && !bound.archived && !bound.archiving) {
+          if (bound.piSessionId) {
+            resolvedSession = bound.piSessionId;
+          } else if (!resolvedRoleId && bound.ownerRoleId) {
+            const ownerRole = roles.get(bound.ownerRoleId);
+            if (ownerRole && ownerRole.status !== "archived") {
+              resolvedRoleId = ownerRole.roleId;
+            }
+          }
         }
       }
       const targetSession = resolvedSession || "1";
+      const relaySource = opts.relaySource ?? null;
       if (sql`SELECT 1 FROM sh_wake WHERE dedupeKey = ${dedupeKey}`.length > 0) return;
       if (opts.operationId !== undefined) {
         sql`
-          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, createdAt)
-          VALUES (${opts.operationId}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${opts.dueAt ?? ts}, ${ts})
+          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, targetRoleId, relaySource, dueAt, createdAt)
+          VALUES (${opts.operationId}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${resolvedRoleId}, ${relaySource}, ${opts.dueAt ?? ts}, ${ts})
         `;
         return;
       }
       const mergeMs = opts.mergeMs ?? WAKE_MERGE_MS;
-      // Merge only within the same window class AND same targetSession (§5.4 / ADR-0023):
-      // wakes targeting a sub-topic session never swallow or merge into Home or another Thread.
+      // Merge only within the same window class AND same (targetSession, targetRoleId) (§5.4 / ADR-0024):
+      // wakes targeting different Roles or sub-topic sessions never swallow or merge into Home or each other.
       const open = sql<{ id: number; text: string }>`
         SELECT id, text FROM sh_wake
-        WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession} AND dueAt > ${ts}
+        WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession}
+          AND COALESCE(targetRoleId, '') = ${resolvedRoleId ?? ""}
+          AND dueAt > ${ts}
           AND dueAt - createdAt >= ${Math.max(mergeMs - 1, 1)} AND dueAt - createdAt <= ${mergeMs + 1}
         ORDER BY id LIMIT 1
       `[0];
@@ -1997,16 +2067,17 @@ export function createLedger(deps: LedgerDeps) {
         sql`UPDATE sh_wake SET text = ${open.text + "\n" + text},
           priority = CASE WHEN ${opts.priority ?? 'normal'} = 'high' THEN 'high' ELSE priority END,
           autoHops = MAX(autoHops, ${autoHops}),
+          relaySource = COALESCE(relaySource, ${relaySource}),
           dueAt = MIN(dueAt, ${ts + mergeMs}) WHERE id = ${open.id}`;
         sql`
-          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, mergedInto, createdAt)
-          VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'merged', ${autoHops}, ${targetSession}, ${ts + mergeMs}, ${open.id}, ${ts})
+          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, targetRoleId, relaySource, dueAt, mergedInto, createdAt)
+          VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'merged', ${autoHops}, ${targetSession}, ${resolvedRoleId}, ${relaySource}, ${ts + mergeMs}, ${open.id}, ${ts})
         `;
         return;
       }
       sql`
-        INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, createdAt)
-        VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${ts + mergeMs}, ${ts})
+        INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, targetRoleId, relaySource, dueAt, createdAt)
+        VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${resolvedRoleId}, ${relaySource}, ${ts + mergeMs}, ${ts})
       `;
     },
     due(nowMs: number): WakeRow[] {
@@ -2037,13 +2108,18 @@ export function createLedger(deps: LedgerDeps) {
       threadId: string | null = null,
       surfaceScope: SurfaceScope = "both",
       eventType: "message" | "api" | "sideask" = "message",
+      roleId: string | null = null,
     ): void {
       sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
-        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope, roleId)
+        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope}, ${roleId})
         ON CONFLICT(channel, msgId) DO UPDATE SET text = COALESCE(sh_inbound.text, excluded.text),
           threadId = COALESCE(sh_inbound.threadId, excluded.threadId),
-          surfaceScope = CASE WHEN sh_inbound.surfaceScope = 'thread' THEN 'thread' ELSE excluded.surfaceScope END,
+          roleId = COALESCE(sh_inbound.roleId, excluded.roleId),
+          surfaceScope = CASE
+            WHEN sh_inbound.surfaceScope IN ('thread', 'role') THEN sh_inbound.surfaceScope
+            ELSE excluded.surfaceScope
+          END,
           eventType = CASE
             WHEN sh_inbound.eventType IN ('message', 'api') THEN sh_inbound.eventType
             ELSE excluded.eventType
@@ -2058,7 +2134,7 @@ export function createLedger(deps: LedgerDeps) {
         ORDER BY (channel = 'local') DESC, receivedAt DESC
         LIMIT 1
       `[0];
-      return row?.surfaceScope === "thread" ? "thread" : "both";
+      return row?.surfaceScope === "role" ? "role" : row?.surfaceScope === "thread" ? "thread" : "both";
     },
     backfillThread(msgId: string, threadId: string): void {
       sql`UPDATE sh_inbound SET threadId = ${threadId} WHERE msgId = ${msgId} AND threadId IS NULL`;
@@ -2095,16 +2171,16 @@ export function createLedger(deps: LedgerDeps) {
       operationId: string,
       kind: RunRow["kind"],
       text: string,
-      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null } = {},
+      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null; roleId?: string | null } = {},
     ): boolean {
       const exists = sql`SELECT 1 AS one FROM sh_run WHERE operationId = ${operationId}`;
       if (exists.length > 0) return false;
       const autoHops = kind === "user" ? 0 : Math.max(0, Math.trunc(opts.autoHops ?? 0));
       const piSessionId = opts.piSessionId ?? "1";
       sql`
-        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, text, status, autoHops, createdAt)
+        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, roleId, text, status, autoHops, createdAt)
         VALUES (${operationId}, ${kind}, ${opts.replyTo ?? null}, ${opts.channel ?? null}, ${opts.routedThreadId ?? null},
-                ${piSessionId}, ${opts.relaySource ?? null}, ${text}, 'open', ${autoHops}, ${now()})
+                ${piSessionId}, ${opts.relaySource ?? null}, ${opts.roleId ?? null}, ${text}, 'open', ${autoHops}, ${now()})
       `;
       return true;
     },
@@ -2167,12 +2243,13 @@ export function createLedger(deps: LedgerDeps) {
       pausedUntil?: number | null;
       threadId?: string | null;
       repoId?: string | null;
+      roleId?: string | null;
     }): RoutineRow {
       const ts = now();
       sql`
-        INSERT OR IGNORE INTO sh_routine (routineId, kind, createdFromMsg, scheduleKind, cron, onceAt, instruction, probeName, deviceId, pausedUntil, repoId, threadId, status, createdAt)
+        INSERT OR IGNORE INTO sh_routine (routineId, kind, createdFromMsg, scheduleKind, cron, onceAt, instruction, probeName, deviceId, pausedUntil, repoId, threadId, roleId, status, createdAt)
         VALUES (${input.routineId}, ${input.kind}, ${input.createdFromMsg}, ${input.scheduleKind}, ${input.cron ?? null}, ${input.onceAt ?? null},
-                ${input.instruction}, ${input.probeName ?? null}, ${input.deviceId ?? null}, ${input.pausedUntil ?? null}, ${input.repoId ?? null}, ${input.threadId ?? null}, 'active', ${ts})
+                ${input.instruction}, ${input.probeName ?? null}, ${input.deviceId ?? null}, ${input.pausedUntil ?? null}, ${input.repoId ?? null}, ${input.threadId ?? null}, ${input.roleId ?? null}, 'active', ${ts})
       `;
       return routines.get(input.routineId)!;
     },
@@ -2568,6 +2645,9 @@ export function createLedger(deps: LedgerDeps) {
     advisorProposalForSpawnedWorker: committeesAndAdvisor.advisorProposalForSpawnedWorker,
     qualityGates,
     parallelGroups,
+    roles,
+    roleSuggestions,
+    inboundRoutes,
   };
 }
 

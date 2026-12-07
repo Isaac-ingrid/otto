@@ -12,6 +12,7 @@ import {
   isSafeRelativeGitPath,
   isValidSkillSlug,
   REPO_SKILL_MAX_BYTES,
+  ROLE_ID_RE,
   RegisterRepoArgsSchema,
   RepoSkillOpArgsSchema,
   WorkerDiffArgsSchema,
@@ -69,6 +70,15 @@ import {
   handleSideAskRequest,
   readWorkspaceMessagesPage,
 } from "./workspace-subtopics-api.ts";
+import {
+  mutateInboundRoutesControlPlane,
+  mutateRoleSuggestionControlPlane,
+  mutateRolesControlPlane,
+  readInboundRoutesControlPlane,
+  readRoleMessagesPage,
+  readRolesControlPlane,
+  type RolesApiDeps,
+} from "./roles-api.ts";
 
 export interface MachineDirectoryInput {
   id: string;
@@ -195,7 +205,7 @@ export interface WorkspaceApiDeps {
   submitAction(input: WorkspaceActionInput): Promise<void>;
   /** ADR-0017 / ADR-0023: stop the turn the owner is watching in the given scope (`null`/omitted = Home).
    *  Absent in deployments/test doubles that never open a model session. */
-  stopTurn?(input: { id: string; threadId?: string | null; stopSharedHome?: boolean }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
+  stopTurn?(input: { id: string; threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
   /** ADR-0023 Stage 4: tool-less read-only `/btw` side-ask that never enters any pi session transcript. */
   sideAsk?(input: { id: string; threadId?: string | null; question: string }, signal: AbortSignal): Promise<{ ok: true; id: string; answer: string; threadId: string | null }>;
   endSession(sid: string): void;
@@ -248,6 +258,7 @@ export interface WorkspaceApiDeps {
   diagnosePrWatch?(input: PrWatchDiagnosisInput, signal: AbortSignal): Promise<PrWatchDiagnosisResponse>;
   githubToken?(): string | undefined;
   controlPlane?: Omit<ControlPlaneDeps, "ledger" | "budget" | "audit">;
+  rolesApi?: Omit<RolesApiDeps, "ledger" | "tx" | "budget" | "audit" | "onChanged">;
   /** `attestation`/the WebAuthn wire fields stay `unknown` here on purpose (synthesis graft 1):
    *  only webauthn.ts's verifyRegistrationResponse/verifyAssertionResponse ever assert their
    *  shape — this layer validates only that the JSON body is an object with the right keys
@@ -320,24 +331,27 @@ export async function readJson(request: Request, maxBytes = MAX_BODY_BYTES): Pro
   }
 }
 
-export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string; threadId?: string } {
-  const { id, text, replyTo, threadId } = body;
+export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string; threadId?: string; roleId?: string } {
+  const { id, text, replyTo, threadId, roleId } = body;
   if (id !== undefined && (typeof id !== "string" || !REQUEST_ID.test(id))) throw new WorkspaceError("bad_request");
   if (typeof text !== "string" || text.trim() === "" || text.length > MAX_MESSAGE_CHARS) throw new WorkspaceError("bad_request");
   if (replyTo !== undefined && (typeof replyTo !== "string" || !CARD_ID.test(replyTo))) throw new WorkspaceError("bad_request");
   if (threadId !== undefined && (typeof threadId !== "string" || !THREAD_ID.test(threadId))) throw new WorkspaceError("bad_request");
+  if (roleId !== undefined && (typeof roleId !== "string" || !ROLE_ID_RE.test(roleId))) throw new WorkspaceError("bad_request");
+  if (threadId !== undefined && roleId !== undefined) throw new WorkspaceError("bad_request");
   return {
     ...(id !== undefined ? { id } : {}),
     text,
     ...(replyTo !== undefined ? { replyTo } : {}),
     ...(threadId !== undefined ? { threadId } : {}),
+    ...(roleId !== undefined ? { roleId } : {}),
   };
 }
 
 function parseMessage(body: Record<string, unknown>): WorkspaceInput {
-  const { id, text, replyTo, threadId } = parseApiMessage(body);
+  const { id, text, replyTo, threadId, roleId } = parseApiMessage(body);
   if (id === undefined) throw new WorkspaceError("bad_request");
-  return { id, text, ...(threadId ? { threadId } : {}), ...(replyTo ? { replyTo } : {}) };
+  return { id, text, ...(threadId ? { threadId } : {}), ...(roleId ? { roleId } : {}), ...(replyTo ? { replyTo } : {}) };
 }
 
 function parseAction(body: Record<string, unknown>): WorkspaceActionInput {
@@ -563,6 +577,28 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
+  if (url.pathname === "/app/api/roles") {
+    if (request.method === "GET") {
+      return json(readRolesControlPlane(deps.ledger));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  const roleMessagesMatch = /^\/app\/api\/roles\/([\w-]{1,128})\/messages$/.exec(url.pathname);
+  if (roleMessagesMatch) {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    try {
+      return json(readRoleMessagesPage(deps.ledger, roleMessagesMatch[1]!, url.searchParams, parseBoundedIntParam));
+    } catch (error) {
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      throw error;
+    }
+  }
+  if (url.pathname === "/app/api/inbound-routes") {
+    if (request.method === "GET") {
+      return json(readInboundRoutesControlPlane(deps.ledger));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
   if (url.pathname === "/app/api/ops") {
     if (request.method === "GET") {
       const limit = parseBoundedIntParam(url.searchParams.get("limit"), 1, 100, 30);
@@ -628,6 +664,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     deps.requireOrigin ||
     url.pathname === "/app/api/memory" ||
     url.pathname === "/app/api/profiles" ||
+    url.pathname === "/app/api/roles" ||
+    /^\/app\/api\/roles\/[\w-]{1,128}\/suggestions$/.test(url.pathname) ||
+    url.pathname === "/app/api/inbound-routes" ||
     url.pathname === "/app/api/ops" ||
     url.pathname === "/app/api/schedules" ||
     url.pathname === "/app/api/threads" ||
@@ -803,7 +842,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       return json({ id: input.id, accepted: true }, 202);
     }
     if (url.pathname === "/app/api/turn/stop" && deps.stopTurn) {
-      const { id, threadId, stopSharedHome } = await readJson(request);
+      const { id, threadId, roleId, stopSharedHome } = await readJson(request);
       if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request");
       if (stopSharedHome !== undefined && typeof stopSharedHome !== "boolean") throw new WorkspaceError("bad_request");
       let cleanThreadId: string | null = null;
@@ -811,9 +850,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         if (typeof threadId !== "string" || !THREAD_ID.test(threadId)) throw new WorkspaceError("bad_request");
         cleanThreadId = threadId;
       }
+      let cleanRoleId: string | null = null;
+      if (roleId !== undefined && roleId !== null && roleId !== "") {
+        if (typeof roleId !== "string" || !ROLE_ID_RE.test(roleId)) throw new WorkspaceError("bad_request");
+        cleanRoleId = roleId;
+      }
+      if (cleanThreadId && cleanRoleId) throw new WorkspaceError("bad_request");
       // 200, not 202: the abort has already settled the run by the time this returns, and the
       // answer (what was stopped) is the point of the call.
-      return json(await deps.stopTurn({ id, threadId: cleanThreadId, ...(stopSharedHome !== undefined ? { stopSharedHome } : {}) }), 200);
+      return json(
+        await deps.stopTurn({
+          id,
+          threadId: cleanThreadId,
+          ...(cleanRoleId ? { roleId: cleanRoleId } : {}),
+          ...(stopSharedHome !== undefined ? { stopSharedHome } : {}),
+        }),
+        200,
+      );
     }
     if (url.pathname === "/app/api/side-ask" && deps.sideAsk) {
       const out = await handleSideAskRequest(request, deps);
@@ -1094,6 +1147,27 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
           body,
         ),
       );
+    }
+    const buildRolesDeps = (): RolesApiDeps => ({
+      ledger: deps.ledger,
+      tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+      budget: deps.budget,
+      ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+      audit: deps.audit,
+      ...(deps.rolesApi ?? {}),
+    });
+    if (url.pathname === "/app/api/roles") {
+      const body = await readJson(request);
+      return json(await mutateRolesControlPlane(buildRolesDeps(), body, request.signal));
+    }
+    const roleSuggestMatch = /^\/app\/api\/roles\/([\w-]{1,128})\/suggestions$/.exec(url.pathname);
+    if (roleSuggestMatch) {
+      const body = await readJson(request);
+      return json(await mutateRoleSuggestionControlPlane(buildRolesDeps(), roleSuggestMatch[1]!, body));
+    }
+    if (url.pathname === "/app/api/inbound-routes") {
+      const body = await readJson(request);
+      return json(mutateInboundRoutesControlPlane(buildRolesDeps(), body));
     }
     if (url.pathname === "/app/api/ops") {
       const body = await readJson(request);

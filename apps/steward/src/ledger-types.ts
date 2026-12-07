@@ -13,6 +13,7 @@ import {
   type RepoSkillTarget,
   type ReportLabel,
   type SquadRecipe,
+  type SurfaceScope,
   type WorkerContract,
   type WorkerGateStatus,
 } from "@isaac2ingrid/protocol";
@@ -69,7 +70,7 @@ export type { BriefDecision };
 
 export type ThreadState = "running" | "waiting_you" | "idle";
 export type ThreadKind = "matter" | "topic";
-export type SurfaceScope = "both" | "thread";
+export type { SurfaceScope };
 /** Worker states that keep a Thread `running` (steward.md §5.2); lost/broken do not count. */
 export const ACTIVE_WORKER_STATES = ["queued", "starting", "running", "recovering"] as const;
 
@@ -95,6 +96,8 @@ export interface ThreadRow {
   kind?: ThreadKind;
   pinnedRepoId?: string | null;
   piSessionId?: string | null;
+  ownerRoleId?: string | null;
+  externalRef?: string | null;
   unread: boolean;
   lastMachine: string | null;
   lastActivityAt: number;
@@ -416,6 +419,8 @@ export interface WakeRow {
   status: "pending" | "merged" | "submitted" | "skipped";
   autoHops?: number;
   targetSession?: string;
+  targetRoleId?: string | null;
+  relaySource?: string | null;
   dueAt: number;
   mergedInto: number | null;
   createdAt: number;
@@ -431,6 +436,7 @@ export interface RunRow {
   routedThreadId: string | null;
   piSessionId?: string;
   relaySource?: string | null;
+  roleId?: string | null;
   text: string;
   /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */
@@ -554,6 +560,7 @@ export interface RoutineRow {
   pausedUntil: number | null;
   repoId: string | null;
   threadId: string | null;
+  roleId?: string | null;
   status: RoutineStatus;
   scheduleId: string | null;
   lastRunAt: number | null;
@@ -628,6 +635,8 @@ export interface NewThreadInput {
   repoIds?: string[];
   kind?: ThreadKind;
   pinnedRepoId?: string | null;
+  ownerRoleId?: string | null;
+  externalRef?: string | null;
 }
 
 export interface NewWorkerInput {
@@ -846,6 +855,7 @@ export const viewRoutine = (r: Record<string, unknown>): RoutineRow => ({
   pausedUntil: typeof r.pausedUntil === "number" ? r.pausedUntil : null,
   repoId: (r.repoId as string | null) ?? null,
   threadId: (r.threadId as string | null) ?? null,
+  roleId: (r.roleId as string | null) ?? null,
   status: r.status as RoutineStatus,
   scheduleId: (r.scheduleId as string | null) ?? null,
   lastRunAt: (r.lastRunAt as number | null) ?? null,
@@ -889,6 +899,8 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   kind: r.kind === "topic" ? "topic" : "matter",
   pinnedRepoId: (r.pinnedRepoId as string | null) ?? null,
   piSessionId: (r.piSessionId as string | null) ?? null,
+  ownerRoleId: (r.ownerRoleId as string | null) ?? null,
+  externalRef: (r.externalRef as string | null) ?? null,
   unread: !!r.unread,
   lastMachine: (r.lastMachine as string | null) ?? null,
   lastActivityAt: r.lastActivityAt as number,
