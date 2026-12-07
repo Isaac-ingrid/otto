@@ -482,4 +482,115 @@ describe("Stage 4 (057): Multi-Topology Parallel Fan-Out & Pre-Merge Integration
 
     mac.close();
   });
+
+  it("skips storing combined patch artifact or completing premerge if cancelled/archiving while premerge_verify is in flight", async () => {
+    const mac = await pairFakeConnector("macbook-cancel-premerge", {
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-mac", name: "otto" }],
+    });
+    mac.patchRelay = true;
+    mac.premergeVerify = true;
+
+    const pLeg1 = makePatch("src/a.ts", "export const a = 1;");
+    const pLeg2 = makePatch("src/b.ts", "export const b = 2;");
+    mac.exportPatchResponder = (req) => {
+      const p = String(req.workerId).endsWith("1") ? pLeg1 : pLeg2;
+      return {
+        ok: true,
+        export: {
+          workerId: String(req.workerId),
+          baseSha: "1111111111111111111111111111111111111111",
+          headSha: "2222222222222222222222222222222222222222",
+          files: [{ path: "src/a.ts", status: "A", insertions: 1, deletions: 0 }],
+          patch: p.patch,
+          byteLength: p.patch.length,
+          sha256: p.sha256,
+          truncated: false,
+        },
+      };
+    };
+    // Leave `mac.premergeVerifyResponder` unset so we can cancel mid-flight before replying.
+    await mac.connect();
+
+    let groupId = "";
+    let threadId = "";
+    let legIds: string[] = [];
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const out = await instance.dispatcher.dispatchPlan({
+        topology: "split",
+        repoRef: "otto",
+        newTitle: "预合并期间取消",
+        legs: [
+          { legId: "legA", prompt: "实现 A", agent: "codex", contract: { inScope: ["src/a.ts"] } },
+          { legId: "legB", prompt: "实现 B", agent: "pi", contract: { inScope: ["src/b.ts"] } },
+        ],
+        provenance: "user:msg_cancel_premerge",
+        cmdId: "tool:cancel_premerge_1",
+      });
+      expect(out.kind).toBe("dispatched");
+      if (out.kind === "dispatched") {
+        groupId = out.groupId;
+        threadId = out.threadId;
+        legIds = out.legs.map((l) => l.workerId);
+      }
+    });
+
+    await mac.waitForCmds(2);
+    for (const wid of legIds) {
+      await mac.emit("started", wid, { sessionId: `s-${wid}`, cwd: `/tmp/${wid}`, branch: `otto/${wid}` });
+      await mac.emit("report", wid, { status: "done", summary: "已完成" });
+      await mac.emit("settled", wid, { outcome: "reported" });
+    }
+
+    const deadline = Date.now() + 5_000;
+    while (mac.premergeVerifyRequests.length === 0) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for premerge_verify request");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const verifyReq = mac.premergeVerifyRequests[0]!;
+
+    // Cancel the parallel group while `premerge_verify` is still in flight on the connector.
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      await (raw as unknown as {
+        lifecycleSvc: { stopThreadByOwner(i: { id: string; threadId: string; cancelOrchestration: boolean }): Promise<unknown> };
+      }).lifecycleSvc.stopThreadByOwner({
+        id: "stop-mid-premerge",
+        threadId,
+        cancelOrchestration: true,
+      });
+    });
+
+    mac.send({
+      t: "premerge_verify_result",
+      re: String(verifyReq.id),
+      ok: true,
+      result: {
+        passed: true,
+        headSha: "3333333333333333333333333333333333333333",
+        combinedPatch: `${pLeg1.patch}${pLeg2.patch}`,
+        combinedFiles: [
+          { path: "src/a.ts", status: "A" },
+          { path: "src/b.ts", status: "A" },
+        ],
+        summary: "Late pre-merge result after cancellation",
+      },
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    await runInDurableObject(ownerStub(), async (raw: Steward) => {
+      const instance = raw as unknown as InternalSteward;
+      const grp = instance.ledger.parallelGroups.get(groupId)!;
+      expect(grp.status).toBe("failed");
+      const patches = instance.ledger.artifacts.listByThread(threadId, "patch");
+      expect(patches.some((a) => a.summary.includes("总补丁"))).toBe(false);
+      const passedWake = instance.sql<{ dedupeKey: string }>`
+        SELECT dedupeKey FROM sh_wake WHERE dedupeKey = ${`pgroup:${groupId}:passed`}
+      `;
+      expect(passedWake).toHaveLength(0);
+    });
+
+    mac.close();
+  });
 });

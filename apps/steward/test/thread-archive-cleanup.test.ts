@@ -770,4 +770,53 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
     macSrc.close();
     macDst.close();
   });
+
+  it("allows unarchiving a thread stuck in archiving=true, resets unqueued cleaning worktrees, and clears stale archive requests", async () => {
+    const { deviceId } = await pairFakeConnector("mac-unarchive-stuck", { autorun: false });
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error internal ledger access for deterministic crash fixture
+      const ledger = instance.ledger;
+      const threadId = ledger.threads.create({ title: "Stuck archiving recovery", goal: "" }).threadId;
+      const workers = ["stuck-w-1", "stuck-w-2", "stuck-w-3"];
+      for (const workerId of workers) {
+        ledger.workers.register({ workerId, threadId, deviceId, repoId: "repo-a", agent: "pi", mode: "write" });
+        instance.sql`UPDATE sh_worker SET state = 'idle', branch = 'otto/unmerged' WHERE workerId = ${workerId}`;
+      }
+      const crashReq = { id: "archive-stuck-1", threadId, archived: true, cleanupPolicy: "force" } as const;
+      const origEnqueue = instance.enqueue;
+      let calls = 0;
+      instance.enqueue = async (...args: Parameters<typeof origEnqueue>) => {
+        if (++calls === 2) throw new Error("simulated crash before 2nd cleanup_worktree");
+        return origEnqueue.apply(instance, args);
+      };
+      try {
+        await expect(instance.archiveThread(crashReq)).rejects.toThrow("simulated crash before 2nd cleanup_worktree");
+      } finally {
+        instance.enqueue = origEnqueue;
+      }
+
+      // Competing `archived: true` request MUST still be refused while pending cleanupPlan exists.
+      await expect(instance.archiveThread({ id: "competing-arch-2", threadId, archived: true, cleanupPolicy: "keep" }))
+        .rejects.toMatchObject({ code: "thread_archived", status: 409 });
+
+      // Explicit `archived: false` MUST rescue the stuck archiving thread cleanly.
+      const unarchiveRes = await instance.archiveThread({ id: "unarchive-stuck-1", threadId, archived: false });
+      expect(unarchiveRes).toMatchObject({ archived: false, threadId });
+      expect(ledger.threads.get(threadId)).toMatchObject({ archived: false, archiving: false });
+
+      // `stuck-w-1` already had a queued `cleanup_worktree` in outbox -> stays `cleaning`;
+      // `stuck-w-2` & `stuck-w-3` had no outbox row -> reset back to `active`.
+      expect(ledger.workers.get("stuck-w-1")?.worktreeStatus).toBe("cleaning");
+      expect(ledger.workers.get("stuck-w-2")?.worktreeStatus).toBe("active");
+      expect(ledger.workers.get("stuck-w-3")?.worktreeStatus).toBe("active");
+
+      // Stale pending `archive:*` request was abandoned so reboot recovery never re-archives the thread.
+      expect(ledger.webRequests.pending().some((r) => r.id === `archive:${crashReq.id}`)).toBe(false);
+      // @ts-expect-error internal recovery hook
+      await instance.lifecycleSvc.recoverPendingArchives();
+      expect(ledger.threads.get(threadId)).toMatchObject({ archived: false, archiving: false });
+      expect(await instance.outboxRow(`cleanup:${threadId}:stuck-w-2:${crashReq.id}`)).toBeNull();
+      expect(await instance.outboxRow(`cleanup:${threadId}:stuck-w-3:${crashReq.id}`)).toBeNull();
+    });
+  });
 });

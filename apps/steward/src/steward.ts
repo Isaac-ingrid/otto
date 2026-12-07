@@ -4087,22 +4087,39 @@ export class Steward extends Agent<Env> {
           this.skipWake(wake, budget);
           continue;
         }
-        const initialBound = wake.targetSession && wake.targetSession !== "1" ? this.ledger.threads.byPiSessionId(wake.targetSession) : null;
-        const initialActive = initialBound !== null && !initialBound.archived && !initialBound.archiving;
-        const preSession = initialActive ? wake.targetSession! : "1";
+        const resolveWakeTarget = () => {
+          const boundThread = wake.targetSession && wake.targetSession !== "1" ? this.ledger.threads.byPiSessionId(wake.targetSession) : null;
+          const activeTarget = boundThread !== null && !boundThread.archived && !boundThread.archiving;
+          return {
+            boundThread,
+            activeTarget,
+            targetSession: activeTarget ? wake.targetSession! : "1",
+          };
+        };
+        let target = resolveWakeTarget();
         try {
-          const modelReady = await this.ensureSessionModel(preSession);
-          if (!modelReady) {
+          const preSession = target.targetSession;
+          if (!(await this.ensureSessionModel(preSession))) {
             void this.pollRuns();
             continue;
           }
-          const boundThread = wake.targetSession && wake.targetSession !== "1" ? this.ledger.threads.byPiSessionId(wake.targetSession) : null;
-          const activeTarget = boundThread !== null && !boundThread.archived && !boundThread.archiving;
-          const targetSession = activeTarget ? wake.targetSession! : "1";
+          target = resolveWakeTarget();
+          if (target.targetSession !== preSession) {
+            const fallbackSession = target.targetSession;
+            if (!(await this.ensureSessionModel(fallbackSession))) {
+              void this.pollRuns();
+              continue;
+            }
+            target = resolveWakeTarget();
+            if (target.targetSession !== fallbackSession) {
+              void this.pollRuns();
+              continue;
+            }
+          }
           const opened = this.ledger.runs.open(wake.operationId, wake.kind, wake.text, {
             autoHops: Math.max(1, wake.autoHops ?? 1),
-            routedThreadId: activeTarget ? boundThread!.threadId : null,
-            piSessionId: targetSession,
+            routedThreadId: target.activeTarget ? target.boundThread!.threadId : null,
+            piSessionId: target.targetSession,
           });
           if (!opened) {
             const existing = this.ledger.runs.get(wake.operationId);
@@ -4111,11 +4128,11 @@ export class Steward extends Agent<Env> {
               continue;
             }
           }
-          if (!this.canSubmitToSession(targetSession, wake.operationId)) {
+          if (!this.canSubmitToSession(target.targetSession, wake.operationId)) {
             this.ledger.wakes.markSkipped(wake.id);
             continue;
           }
-          await this.piHarness.submit(wake.text, { session: targetSession, operationId: wake.operationId, whenBusy: "followUp" });
+          await this.piHarness.submit(wake.text, { session: target.targetSession, operationId: wake.operationId, whenBusy: "followUp" });
           this.ledger.wakes.markSubmitted(wake.id);
           submitted = true;
         } catch (err) {

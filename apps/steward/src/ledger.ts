@@ -696,6 +696,22 @@ export function createLedger(deps: LedgerDeps) {
       sql`UPDATE sh_worker SET worktreeStatus = ${status}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
+    /** Clears stuck `cleaning` states on unarchive when no active `cleanup_worktree` outbox row exists. */
+    resetUnqueuedCleaningWorktrees(threadId: string): number {
+      sql`
+        UPDATE sh_worker
+        SET worktreeStatus = 'active', updatedAt = ${now()}
+        WHERE threadId = ${threadId}
+          AND worktreeStatus = 'cleaning'
+          AND NOT EXISTS (
+            SELECT 1 FROM outbox
+            WHERE outbox.workerId = sh_worker.workerId
+              AND outbox.kind = 'cleanup_worktree'
+              AND outbox.state IN ('queued', 'sent', 'done')
+          )
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+    },
     get(workerId: string): WorkerRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_worker WHERE workerId = ${workerId}`[0];
       return row ? viewWorker(row) : null;

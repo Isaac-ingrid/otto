@@ -46,6 +46,24 @@ export class StewardLifecycleService {
 
   constructor(private readonly deps: StewardLifecycleDeps) {}
 
+  private pendingArchiveRequestsFor(threadId: string, excludeKey?: string): Array<{ id: string; hasPlan: boolean }> {
+    const matches: Array<{ id: string; hasPlan: boolean }> = [];
+    for (const row of this.deps.ledger.webRequests.pending()) {
+      if (!row.id.startsWith("archive:") || row.id === excludeKey) continue;
+      try {
+        const pending = JSON.parse(row.payload) as { req?: string; cleanupPlan?: ArchiveCleanupPlan };
+        if (!pending.req) continue;
+        const req = JSON.parse(pending.req) as { threadId?: string; archived?: boolean };
+        if (req.threadId === threadId && req.archived === true) {
+          matches.push({ id: row.id, hasPlan: Boolean(pending.cleanupPlan) });
+        }
+      } catch {
+        // Ignore malformed pending archive payloads.
+      }
+    }
+    return matches;
+  }
+
   async archiveThread(input: ThreadArchiveInput, opts?: ArchiveSessionAbortOptions): Promise<ThreadArchiveResult> {
     const key = `archive:${input.id}`;
     const policy: ThreadCleanupPolicy = input.cleanupPolicy ?? "auto";
@@ -76,24 +94,11 @@ export class StewardLifecycleService {
 
     const thread = this.deps.ledger.threads.get(input.threadId);
     if (!thread) throw new WorkspaceError("thread_not_found", 404);
-    if (thread.archiving && !savedPlan && this.deps.ledger.webRequests.pending().some((row) => {
-      if (!row.id.startsWith("archive:") || row.id === key) return false;
-      const pending = JSON.parse(row.payload) as { req?: string; cleanupPlan?: ArchiveCleanupPlan };
-      return pending.cleanupPlan && pending.req && JSON.parse(pending.req).threadId === thread.threadId;
-    })) {
+    if (input.archived && thread.archiving && !savedPlan && this.pendingArchiveRequestsFor(thread.threadId, key).some((r) => r.hasPlan)) {
       throw new WorkspaceError("thread_archived", 409);
     }
 
     if (!input.archived) {
-      if (thread.archived || thread.archiving) {
-        this.deps.ledger.threads.setArchived(thread.threadId, false);
-        this.deps.ledger.timeline.add(
-          thread.threadId,
-          "note",
-          "Thread 已取消归档（后续派发将自动开启新棒会话）",
-          { unarchived: true },
-        );
-      }
       const res: ThreadArchiveResult = {
         id: input.id,
         threadId: thread.threadId,
@@ -102,10 +107,27 @@ export class StewardLifecycleService {
         queuedWorkers: [],
         keptWorkers: [],
       };
+      const changed = Boolean(thread.archived || thread.archiving);
       this.deps.ctx.storage.transactionSync(() => {
+        if (changed) {
+          this.deps.ledger.threads.setArchived(thread.threadId, false);
+          if (thread.archiving) {
+            for (const pending of this.pendingArchiveRequestsFor(thread.threadId, key)) {
+              this.deps.ledger.webRequests.abandon(pending.id);
+            }
+            this.deps.ledger.workers.resetUnqueuedCleaningWorktrees(thread.threadId);
+          }
+          this.deps.ledger.timeline.add(
+            thread.threadId,
+            "note",
+            "Thread 已取消归档（后续派发将自动开启新棒会话）",
+            { unarchived: true },
+          );
+        }
         this.deps.ledger.webRequests.finish(key, JSON.stringify({ req: reqSig, res }));
       });
       this.deps.logChannel("thread_unarchived", thread.threadId);
+      if (changed) this.deps.notifyWorkspaces();
       return res;
     }
 

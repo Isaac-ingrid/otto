@@ -1133,6 +1133,18 @@ export async function settleParallelGroupWorker(
   }
 }
 
+function isPremergeActive(ledger: Ledger, groupId: string, threadId: string): boolean {
+  const freshGroup = ledger.parallelGroups.get(groupId);
+  const freshThread = ledger.threads.get(threadId);
+  return Boolean(
+    freshGroup &&
+      freshGroup.status === "premerging" &&
+      freshThread &&
+      !freshThread.archived &&
+      !freshThread.archiving,
+  );
+}
+
 async function runClaimedPremerge(
   deps: ParallelOrchestratorDeps,
   group: ParallelGroupRow,
@@ -1149,8 +1161,7 @@ async function runClaimedPremerge(
 ): Promise<void> {
   const { ledger } = deps;
   const refreshedGroup = ledger.parallelGroups.get(group.groupId);
-  const initialThread = ledger.threads.get(group.threadId);
-  if (!refreshedGroup || refreshedGroup.status !== "premerging" || !initialThread || initialThread.archived || initialThread.archiving) {
+  if (!refreshedGroup || !isPremergeActive(ledger, group.groupId, group.threadId)) {
     return;
   }
 
@@ -1178,9 +1189,7 @@ async function runClaimedPremerge(
   let baseSha: string | null = null;
   for (const leg of legSummaries) {
     const exported = await deps.exportWorkerPatch(leg.worker.deviceId, { workerId: leg.workerId });
-    const freshGroup = ledger.parallelGroups.get(group.groupId);
-    const freshThread = ledger.threads.get(group.threadId);
-    if (!freshGroup || freshGroup.status !== "premerging" || !freshThread || freshThread.archived || freshThread.archiving) {
+    if (!isPremergeActive(ledger, group.groupId, group.threadId)) {
       return;
     }
     if (!exported.ok) {
@@ -1233,6 +1242,10 @@ async function runClaimedPremerge(
     ...(refreshedGroup.verifyCommands.length > 0 ? { verifyCommands: refreshedGroup.verifyCommands } : {}),
     ...(refreshedGroup.keepBranchName ? { keepBranchName: refreshedGroup.keepBranchName } : {}),
   });
+
+  if (!isPremergeActive(ledger, group.groupId, group.threadId)) {
+    return;
+  }
 
   if (!premergeRes.ok) {
     const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated", baseSha });

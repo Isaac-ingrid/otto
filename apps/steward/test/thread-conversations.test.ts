@@ -1256,4 +1256,67 @@ describe("PR #5 hardening regressions (B1, B2, M1, M3, M4, M5, Minor 1-2)", () =
     expect(JSON.stringify(topicPage.data.messages)).not.toContain("Borrow peer active routine authority");
     expect(JSON.stringify(topicPage.data.messages)).not.toContain("Retry without provenanceRef");
   }, 20_000);
+
+  it("re-syncs fallback Home session model in drainWakes when target Thread archives mid-ensureSessionModel", async () => {
+    await pairFakeConnector("mac-wake-fallback", { run: null, autorun: false });
+    const { post } = await browser();
+
+    const rTopic = await post("threads", { id: "wake-fallback-topic-req", title: "Fallback Topic", goal: "Sync Home model" });
+    const topicId = ((await rTopic.json()) as { thread: { id: string } }).thread.id;
+    await scriptModel(fauxAssistantMessage([fauxText("Topic initialized.")]));
+    expect((await post("messages", { id: "wake-fb-init", text: "Start topic", threadId: topicId })).status).toBe(202);
+    await waitRunsSettled();
+
+    // Update global model config (Home `"1"` has not synced this new signature yet).
+    await ownerStub().setModelConfig("faux", "key-fallback", "faux-1", "https://fallback-gw.invalid/v1", "off");
+    await scriptModel(fauxAssistantMessage([fauxText("Fallback handled on Home.")]));
+
+    const result = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error inspect internal ledger & ensureSessionModel
+      const ledger = instance.ledger;
+      const sid = ledger.threads.get(topicId)?.piSessionId as string;
+      const ensuredCalls: string[] = [];
+      // @ts-expect-error wrap private ensureSessionModel for deterministic race injection
+      const origEnsure = instance.ensureSessionModel.bind(instance);
+      let flipped = false;
+      // @ts-expect-error override private ensureSessionModel during test
+      instance.ensureSessionModel = async (session: string) => {
+        ensuredCalls.push(session);
+        const ok = await origEnsure(session);
+        if (!flipped && session === sid) {
+          flipped = true;
+          ledger.threads.setArchiving(topicId, true);
+        }
+        return ok;
+      };
+      try {
+        ledger.wakes.queue("event", "wake-fallback-sync-test", "⟦event⟧ 测试归档回落模型同步", {
+          operationId: "evt:wake-fallback-sync-test",
+          targetSession: sid,
+          threadId: topicId,
+          mergeMs: 0,
+        });
+        await instance.drainWakes();
+      } finally {
+        // @ts-expect-error restore private method
+        instance.ensureSessionModel = origEnsure;
+      }
+      // @ts-expect-error inspect applied model & opened run
+      const homeApplied = instance.appliedSessionModels.get("1");
+      const run = ledger.runs.get("evt:wake-fallback-sync-test");
+      return {
+        sid,
+        ensuredCalls,
+        homeBaseUrl: homeApplied?.config.baseUrl ?? null,
+        runSession: run?.piSessionId ?? null,
+        runRoutedThread: run?.routedThreadId ?? null,
+      };
+    });
+
+    await waitRunsSettled();
+    expect(result.ensuredCalls).toEqual([result.sid, "1"]);
+    expect(result.homeBaseUrl).toBe("https://fallback-gw.invalid/v1");
+    expect(result.runSession).toBe("1");
+    expect(result.runRoutedThread).toBeNull();
+  });
 });
