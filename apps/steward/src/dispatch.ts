@@ -376,6 +376,9 @@ export class Dispatcher {
     if (!attach && !input.newTitle) {
       return { kind: "refused", reason: "需要 threadId（接续）或 newTitle（新开一件事）" };
     }
+    if (attach?.archiving) {
+      return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止派发新任务（thread_archiving）` };
+    }
     if (attach?.archived) {
       this.ledger.threads.setArchived(attach.threadId, false);
       this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
@@ -578,6 +581,15 @@ export class Dispatcher {
           };
         } else if (this.#deps.exportWorkerPatch) {
           const exported = await this.#deps.exportWorkerPatch(candidateBase.deviceId, { workerId: candidateBase.workerId });
+          const freshAttach = this.ledger.threads.get(attach.threadId);
+          if (!freshAttach || freshAttach.archiving || freshAttach.archived) {
+            return {
+              kind: "refused",
+              reason: freshAttach?.archived
+                ? `Thread ${attach.threadId} 在派发预检期间已完成归档，禁止继续写入（thread_archived）`
+                : `Thread ${attach.threadId} 在派发预检期间正在归档清理中，禁止派发新任务（thread_archiving）`,
+            };
+          }
           if (exported.ok) {
             const storedPatch = this.ledger.artifacts.store({
               threadId: attach.threadId,
@@ -606,7 +618,15 @@ export class Dispatcher {
     }
 
     const selection = { model: model ?? undefined, modelSource };
-    let thread = attach;
+    let thread = attach ? this.ledger.threads.get(attach.threadId) : null;
+    if (attach && (!thread || thread.archiving || thread.archived)) {
+      return {
+        kind: "refused",
+        reason: thread?.archived
+          ? `Thread ${attach.threadId} 在派发预检期间已完成归档，禁止继续写入（thread_archived）`
+          : `Thread ${attach.threadId} 在派发预检期间正在归档清理中，禁止派发新任务（thread_archiving）`,
+      };
+    }
     let created = false;
     if (!thread) {
       thread = this.ledger.threads.create({
@@ -687,6 +707,13 @@ export class Dispatcher {
     if (!worker) {
       return { kind: "refused", reason: `worker ${input.workerId} 不存在。先 get_thread 拿到最新的 workerId。` };
     }
+    const thread = this.ledger.threads.get(worker.threadId);
+    if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
+      return {
+        kind: "refused",
+        reason: `Thread ${thread.threadId} 正在归档清理中，禁止向 worker ${input.workerId} 追加指令（thread_archiving）`,
+      };
+    }
     const machine = this.ledger.machines.get(worker.deviceId);
     const offline = !(machine?.online ?? false);
     // PR #45 review #6: the connector rejects a broken worker's sends (broken_worker) —
@@ -736,6 +763,13 @@ export class Dispatcher {
     const worker = this.ledger.workers.get(input.workerId);
     if (!worker) {
       return { kind: "refused", reason: `worker ${input.workerId} 不存在。先 get_thread 拿到最新的 workerId。` };
+    }
+    const thread = this.ledger.threads.get(worker.threadId);
+    if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
+      return {
+        kind: "refused",
+        reason: `Thread ${thread.threadId} 正在归档清理中，禁止向 worker ${input.workerId} 追加指令（thread_archiving）`,
+      };
     }
     const machine = this.ledger.machines.get(worker.deviceId);
     const offline = !(machine?.online ?? false);
@@ -1387,6 +1421,9 @@ export class Dispatcher {
     if (!attach && !input.newTitle) {
       return { kind: "refused", reason: "需要 threadId（接续）或 newTitle（新开一件事）" };
     }
+    if (attach?.archiving) {
+      return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发会诊（thread_archiving）` };
+    }
     const repoRows = this.ledger.repos.machinesHaving(input.repoRef);
     if (repoRows.length === 0) {
       return { kind: "refused", reason: `没有机器登记过仓库「${input.repoRef}」。` };
@@ -1808,7 +1845,7 @@ export class Dispatcher {
     }
 
     const thread = this.ledger.threads.get(builder.threadId);
-    if (!thread) return;
+    if (!thread || thread.archived || thread.archiving) return;
 
     const crossMachine = target.deviceId !== builder.deviceId;
     const hasDirtyEdits = (report.git?.dirty ?? 0) > 0;
@@ -1819,6 +1856,8 @@ export class Dispatcher {
 
     if (needsPatch && this.#deps.exportWorkerPatch) {
       const exported = await this.#deps.exportWorkerPatch(builder.deviceId, { workerId: builderWorkerId });
+      const freshThread = this.ledger.threads.get(builder.threadId);
+      if (!freshThread || freshThread.archived || freshThread.archiving) return;
       if (exported.ok) {
         const stored = this.ledger.artifacts.store({
           threadId: builder.threadId,

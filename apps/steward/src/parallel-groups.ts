@@ -683,6 +683,9 @@ export async function executeDispatchPlan(
   if (!attach && !input.newTitle) {
     return { kind: "refused", reason: "需要提供 threadId（挂靠已有事项）或 newTitle（新建事项）。" };
   }
+  if (attach?.archiving) {
+    return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发派发（thread_archiving）。` };
+  }
   const normalizedKeepBranch = input.keepBranchName?.trim();
   if (input.keepBranchName !== undefined && (!normalizedKeepBranch || !isSafeOttoBranchName(normalizedKeepBranch))) {
     return {
@@ -1145,7 +1148,11 @@ async function runClaimedPremerge(
   }>,
 ): Promise<void> {
   const { ledger } = deps;
-  const refreshedGroup = ledger.parallelGroups.get(group.groupId)!;
+  const refreshedGroup = ledger.parallelGroups.get(group.groupId);
+  const initialThread = ledger.threads.get(group.threadId);
+  if (!refreshedGroup || refreshedGroup.status !== "premerging" || !initialThread || initialThread.archived || initialThread.archiving) {
+    return;
+  }
 
   if (!deps.exportWorkerPatch || !deps.premergeVerify) {
     const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "completed" });
@@ -1171,6 +1178,11 @@ async function runClaimedPremerge(
   let baseSha: string | null = null;
   for (const leg of legSummaries) {
     const exported = await deps.exportWorkerPatch(leg.worker.deviceId, { workerId: leg.workerId });
+    const freshGroup = ledger.parallelGroups.get(group.groupId);
+    const freshThread = ledger.threads.get(group.threadId);
+    if (!freshGroup || freshGroup.status !== "premerging" || !freshThread || freshThread.archived || freshThread.archiving) {
+      return;
+    }
     if (!exported.ok) {
       const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
       if (!esc) return;

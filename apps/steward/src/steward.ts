@@ -4036,7 +4036,7 @@ export class Steward extends Agent<Env> {
         const worker = this.ledger.workers.get(workerId);
         if (!worker || worker.state !== "idle" || worker.lastOutcome !== "error:rate_limited" || !worker.sessionId) continue;
         const thread = this.ledger.threads.get(worker.threadId);
-        if (!thread || thread.archived) continue;
+        if (!thread || thread.archived || thread.archiving) continue;
         const cmdId = `cooldown_resume:${entry.deviceId}:${entry.scopeKey}:${workerId}:${entry.provider ?? entry.agent}:${Date.now()}`;
         await this.enqueue(worker.deviceId, "send", {
           workerId,

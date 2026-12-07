@@ -1334,8 +1334,13 @@ export function createLedger(deps: LedgerDeps) {
         };
 
         const thread = threads.get(current.threadId);
-        if (!thread || thread.archived) {
-          return rejectLive("thread_archived", "批准跨机只读探针失败（thread_archived）：所属 Thread 已归档或不存在");
+        if (!thread || thread.archived || thread.archiving) {
+          return rejectLive(
+            "thread_archived",
+            thread?.archiving
+              ? "批准跨机只读探针失败（thread_archiving）：所属 Thread 正在归档清理中"
+              : "批准跨机只读探针失败（thread_archived）：所属 Thread 已归档或不存在",
+          );
         }
         const machine = current.targetDeviceId ? machines.get(current.targetDeviceId) : null;
         if (!machine || !machine.online) {

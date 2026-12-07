@@ -1,6 +1,7 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { Steward } from "../src/steward.ts";
 import {
   configureAndBind,
   messageEvent,
@@ -55,14 +56,13 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
 
   it("resumes the original cleanup plan after only its first outbox row was committed", async () => {
     const { deviceId } = await pairFakeConnector("mac-archive-replay", { autorun: false });
-    await runInDurableObject(ownerStub(), async (instance) => {
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
       // @ts-expect-error internal ledger access for deterministic crash fixture
       const ledger = instance.ledger;
-      const threadId = ledger.threads.create({ title: "Archive replay" }).threadId;
+      const threadId = ledger.threads.create({ title: "Archive replay", goal: "" }).threadId;
       const workers = ["archive-replay-a", "archive-replay-b", "archive-replay-c"];
       for (const workerId of workers) {
         ledger.workers.register({ workerId, threadId, deviceId, repoId: "repo-a", agent: "pi", mode: "write" });
-        // @ts-expect-error internal SQL used to seed an idle, unmerged worktree
         instance.sql`UPDATE sh_worker SET state = 'idle', branch = 'otto/unmerged' WHERE workerId = ${workerId}`;
       }
       const req = { id: "archive-replay", threadId, archived: true, cleanupPolicy: "force" } as const;
@@ -367,5 +367,407 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
         brief: true,
       },
     });
+  });
+
+  it("blocks Home write tools and direct worker dispatch/send while thread.archiving cleanup is in flight", async () => {
+    const connector = await pairFakeConnector("mac-arch-guard", {
+      run: { pushed: true, ahead: 1, dirty: 0 },
+    });
+    await connector.connect();
+    const d1 = await ownerStub().dispatchForTest({
+      prompt: "pushed work before archive guard check",
+      repoRef: "repo-a",
+      newTitle: "归档期间禁止派发",
+    });
+    expect(d1.kind).toBe("dispatched");
+    const { threadId, workerId } = await waitForWorkerState("idle");
+
+    let notifyCleanupEntered!: () => void;
+    const cleanupEntered = new Promise<void>((r) => {
+      notifyCleanupEntered = r;
+    });
+    let releaseCleanup!: () => void;
+    const cleanupGate = new Promise<void>((r) => {
+      releaseCleanup = r;
+    });
+
+    let origEnqueue: Steward["enqueue"] | undefined;
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      origEnqueue = instance.enqueue;
+      const baseEnqueue = instance.enqueue;
+      instance.enqueue = async (...args: Parameters<typeof baseEnqueue>) => {
+        if (args[1] === "cleanup_worktree") {
+          notifyCleanupEntered();
+          await cleanupGate;
+        }
+        return baseEnqueue.apply(instance, args);
+      };
+    });
+
+    const { cookie, csrf, getWorkspace } = await openSession();
+    const archivePromise = runInDurableObject(ownerStub(), async (instance: Steward) =>
+      instance.archiveThread({ id: "req-mid-arch-guard", threadId, archived: true }),
+    );
+    try {
+      await cleanupEntered;
+
+      // Home LLM run attempting `start_worker` onto an `archiving` Thread without a `piSessionId`
+      // MUST be blocked by scope-guard (`!targetThread.archiving` bypass regression).
+      await scriptModel(
+        fauxAssistantMessage(
+          [
+            fauxToolCall(
+              "start_worker",
+              {
+                threadId,
+                prompt: "Sneak worker onto archiving thread from Home",
+                repoRef: "repo-a",
+                basis: "user_explicit",
+              },
+              { id: "tc_home_arch_start" },
+            ),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("归档清理期间禁止继续派发新任务。"),
+      );
+      const msgRes = await SELF.fetch(`${ORIGIN}/app/api/messages`, {
+        method: "POST",
+        headers: {
+          cookie,
+          origin: ORIGIN,
+          "content-type": "application/json",
+          "x-csrf-token": csrf,
+        },
+        body: JSON.stringify({ id: "msg-home-while-archiving", text: "给这个正在归档的事项加一个 worker" }),
+      });
+      expect(msgRes.status).toBe(202);
+      await waitRunsSettled();
+
+      const fauxReqs = await ownerStub().fauxRequests();
+      expect(JSON.stringify(fauxReqs)).toContain("正在归档清理中");
+
+      // Direct service entrypoints (dispatch.ts & parallel-groups.ts) MUST also refuse while archiving=true.
+      const directChecks = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+        // @ts-expect-error inspect internal ledger & dispatcher during archiving pause
+        const ledger = instance.ledger;
+        // @ts-expect-error inspect internal dispatcher
+        const dispatcher = instance.dispatcher;
+        const startRes = await dispatcher.startWorker({
+          threadId,
+          prompt: "Direct start during archiving",
+          repoRef: "repo-a",
+          provenance: "user:web:msg-home-while-archiving",
+          cmdId: "direct-start-archiving",
+        });
+        const sendRes = await dispatcher.sendToWorker({
+          workerId,
+          text: "Direct send during archiving",
+          intent: "auto",
+          provenance: "user:web:msg-home-while-archiving",
+          cmdId: "direct-send-archiving",
+        });
+        const commRes = await dispatcher.spawnCommittee({
+          threadId,
+          topic: "archiving guard",
+          prompt: "Direct committee during archiving",
+          repoRef: "repo-a",
+          provenance: "user:web:msg-home-while-archiving",
+          cmdId: "direct-comm-archiving",
+        });
+        const planRes = await dispatcher.dispatchPlan({
+          threadId,
+          repoRef: "repo-a",
+          topology: "split",
+          legs: [
+            { legId: "leg-1", prompt: "leg 1" },
+            { legId: "leg-2", prompt: "leg 2" },
+          ],
+          provenance: "user:web:msg-home-while-archiving",
+          cmdId: "direct-plan-archiving",
+        });
+        const workerCount = ledger.workers.listByThread(threadId).length;
+        const threadState = ledger.threads.get(threadId);
+        const blockedOutbox = await Promise.all([
+          instance.outboxRow("direct-start-archiving"),
+          instance.outboxRow("direct-send-archiving"),
+          instance.outboxRow("direct-comm-archiving"),
+          instance.outboxRow("direct-plan-archiving"),
+        ]);
+        return {
+          startRes,
+          sendRes,
+          commRes,
+          planRes,
+          workerCount,
+          archiving: threadState?.archiving,
+          archived: threadState?.archived,
+          blockedOutbox: blockedOutbox.filter(Boolean),
+        };
+      });
+
+      expect(directChecks.archiving).toBe(true);
+      expect(directChecks.archived).toBe(false);
+      expect(directChecks.startRes).toMatchObject({ kind: "refused", reason: expect.stringContaining("正在归档清理中") });
+      expect(directChecks.sendRes).toMatchObject({ kind: "refused", reason: expect.stringContaining("正在归档清理中") });
+      expect(directChecks.commRes).toMatchObject({ kind: "refused", reason: expect.stringContaining("正在归档清理中") });
+      expect(directChecks.planRes).toMatchObject({ kind: "refused", reason: expect.stringContaining("正在归档清理中") });
+      expect(directChecks.workerCount).toBe(1);
+      expect(directChecks.blockedOutbox).toHaveLength(0);
+    } finally {
+      releaseCleanup();
+      if (origEnqueue) {
+        await runInDurableObject(ownerStub(), async (instance: Steward) => {
+          instance.enqueue = origEnqueue!;
+        });
+      }
+    }
+
+    const archResult = await archivePromise;
+    expect(archResult).toMatchObject({
+      archived: true,
+      cleanedWorkers: [workerId],
+    });
+
+    const cmds = await connector.waitForCmds(2);
+    expect(cmds).toHaveLength(2);
+    expect(cmds[1]).toMatchObject({ kind: "cleanup_worktree", workerId });
+
+    const settledState = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error inspect internal ledger after cleanup finishes
+      return instance.ledger.threads.get(threadId);
+    });
+    expect(settledState).toMatchObject({ archived: true, archiving: false });
+    const allView = await getWorkspace(true);
+    expect(allView.threads.find((t) => t.id === threadId)).toMatchObject({ id: threadId, archived: true });
+    connector.close();
+  });
+
+  it("refuses cross-machine startWorker when archive completes while export_worker_patch is in flight", async () => {
+    const macSrc = await pairFakeConnector("mac-export-src", {
+      run: { pushed: true, ahead: 1, dirty: 0 },
+      repos: [{ repoId: "/srv/src/repo-a", name: "repo-a" }],
+    });
+    macSrc.patchRelay = true;
+    await macSrc.connect();
+
+    const macDst = await pairFakeConnector("mac-export-dst", {
+      run: null,
+      autorun: false,
+      repos: [{ repoId: "/srv/dst/repo-a", name: "repo-a" }],
+    });
+    macDst.patchRelay = true;
+    await macDst.connect();
+
+    const d1 = await ownerStub().dispatchForTest({
+      prompt: "initial pushed work on src machine",
+      repoRef: "repo-a",
+      machineHint: "mac-export-src",
+      newTitle: "跨机导出与已完成归档竞争",
+    });
+    expect(d1.kind).toBe("dispatched");
+    const { threadId, workerId } = await waitForWorkerState("idle");
+
+    // Leave macSrc.exportPatchResponder unset so export_worker_patch suspends in flight.
+    const crossCmdId = "cross-race-completed-arch";
+    const crossDispatchPromise = ownerStub().dispatchForTest({
+      threadId,
+      prompt: "Relay to mac-export-dst while archiving completes",
+      repoRef: "repo-a",
+      machineHint: "mac-export-dst",
+      cmdId: crossCmdId,
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (macSrc.exportPatchRequests.length === 0) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for export_worker_patch request");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const exportReq = macSrc.exportPatchRequests[0]!;
+    expect(exportReq.workerId).toBe(workerId);
+
+    // Archive starts and completes cleanup while startWorker is still awaiting export_worker_patch.
+    const { archive } = await openSession();
+    const archRes = await archive(threadId, { id: "req-arch-completed-mid-export", archived: true });
+    expect(archRes.status).toBe(200);
+    expect(await archRes.json()).toMatchObject({ archived: true, cleanedWorkers: [workerId] });
+
+    const srcCmds = await macSrc.waitForCmds(2);
+    expect(srcCmds[1]).toMatchObject({ kind: "cleanup_worktree", workerId });
+    macSrc.send({ t: "cmd_ack", re: srcCmds[1]!.id, status: "accepted" });
+    macSrc.send({ t: "cmd_result", re: srcCmds[1]!.id, ok: true, data: {} });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Now release the pending export_worker_patch with ok=true.
+    const patch =
+      "diff --git a/src/race.ts b/src/race.ts\nnew file mode 100644\nindex 0000000..1111111\n--- /dev/null\n+++ b/src/race.ts\n@@ -0,0 +1 @@\n+export const race = 1;\n";
+    const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(patch))))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    macSrc.send({
+      t: "export_worker_patch_result",
+      re: String(exportReq.id),
+      ok: true,
+      export: {
+        workerId,
+        baseSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        files: [{ path: "src/race.ts", status: "A", insertions: 1, deletions: 0 }],
+        patch,
+        byteLength: patch.length,
+        sha256,
+        truncated: false,
+      },
+    });
+
+    const raceOutcome = await crossDispatchPromise;
+    expect(raceOutcome).toMatchObject({
+      kind: "refused",
+      reason: expect.stringContaining("已完成归档"),
+    });
+
+    const dbChecks = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error inspect internal ledger after post-await refusal
+      const ledger = instance.ledger;
+      return {
+        thread: ledger.threads.get(threadId),
+        patchArtifacts: ledger.artifacts.listByThread(threadId, "patch"),
+        workers: ledger.workers.listByThread(threadId),
+        outbox: await instance.outboxRow(crossCmdId),
+      };
+    });
+    expect(dbChecks.thread).toMatchObject({ archived: true, archiving: false });
+    expect(dbChecks.patchArtifacts).toHaveLength(0);
+    expect(dbChecks.workers).toHaveLength(1);
+    expect(dbChecks.outbox).toBeNull();
+    expect(macDst.cmds).toHaveLength(0);
+
+    macSrc.close();
+    macDst.close();
+  });
+
+  it("refuses cross-machine startWorker when archive enters archiving=true while export_worker_patch is in flight", async () => {
+    const macSrc = await pairFakeConnector("mac-export-src-2", {
+      run: { pushed: true, ahead: 1, dirty: 0 },
+      repos: [{ repoId: "/srv/src2/repo-a", name: "repo-a" }],
+    });
+    macSrc.patchRelay = true;
+    await macSrc.connect();
+
+    const macDst = await pairFakeConnector("mac-export-dst-2", {
+      run: null,
+      autorun: false,
+      repos: [{ repoId: "/srv/dst2/repo-a", name: "repo-a" }],
+    });
+    macDst.patchRelay = true;
+    await macDst.connect();
+
+    const d1 = await ownerStub().dispatchForTest({
+      prompt: "initial pushed work on src2",
+      repoRef: "repo-a",
+      machineHint: "mac-export-src-2",
+      newTitle: "跨机导出与归档中竞争",
+    });
+    expect(d1.kind).toBe("dispatched");
+    const { threadId, workerId } = await waitForWorkerState("idle");
+
+    const crossCmdId = "cross-race-inflight-arch";
+    const crossDispatchPromise = ownerStub().dispatchForTest({
+      threadId,
+      prompt: "Relay to mac-export-dst-2 while archiving is in flight",
+      repoRef: "repo-a",
+      machineHint: "mac-export-dst-2",
+      cmdId: crossCmdId,
+    });
+
+    const deadline = Date.now() + 5_000;
+    while (macSrc.exportPatchRequests.length === 0) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for export_worker_patch request");
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    const exportReq = macSrc.exportPatchRequests[0]!;
+
+    // Pause archive cleanup in flight so thread remains archiving=true, archived=false when export completes.
+    let notifyCleanupEntered!: () => void;
+    const cleanupEntered = new Promise<void>((r) => {
+      notifyCleanupEntered = r;
+    });
+    let releaseCleanup!: () => void;
+    const cleanupGate = new Promise<void>((r) => {
+      releaseCleanup = r;
+    });
+    let origEnqueue: Steward["enqueue"] | undefined;
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      origEnqueue = instance.enqueue;
+      const baseEnqueue = instance.enqueue;
+      instance.enqueue = async (...args: Parameters<typeof baseEnqueue>) => {
+        if (args[1] === "cleanup_worktree") {
+          notifyCleanupEntered();
+          await cleanupGate;
+        }
+        return baseEnqueue.apply(instance, args);
+      };
+    });
+
+    const archivePromise = runInDurableObject(ownerStub(), async (instance: Steward) =>
+      instance.archiveThread({ id: "req-arch-inflight-mid-export", threadId, archived: true }),
+    );
+    try {
+      await cleanupEntered;
+
+      const patch =
+        "diff --git a/src/inflight.ts b/src/inflight.ts\nnew file mode 100644\nindex 0000000..2222222\n--- /dev/null\n+++ b/src/inflight.ts\n@@ -0,0 +1 @@\n+export const inflight = true;\n";
+      const sha256 = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(patch))))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      macSrc.send({
+        t: "export_worker_patch_result",
+        re: String(exportReq.id),
+        ok: true,
+        export: {
+          workerId,
+          baseSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          headSha: "cccccccccccccccccccccccccccccccccccccccc",
+          files: [{ path: "src/inflight.ts", status: "A", insertions: 1, deletions: 0 }],
+          patch,
+          byteLength: patch.length,
+          sha256,
+          truncated: false,
+        },
+      });
+
+      const raceOutcome = await crossDispatchPromise;
+      expect(raceOutcome).toMatchObject({
+        kind: "refused",
+        reason: expect.stringContaining("正在归档清理中"),
+      });
+
+      const midChecks = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+        // @ts-expect-error inspect internal ledger while archiving is paused
+        const ledger = instance.ledger;
+        return {
+          thread: ledger.threads.get(threadId),
+          patchArtifacts: ledger.artifacts.listByThread(threadId, "patch"),
+          workers: ledger.workers.listByThread(threadId),
+          outbox: await instance.outboxRow(crossCmdId),
+        };
+      });
+      expect(midChecks.thread).toMatchObject({ archived: false, archiving: true });
+      expect(midChecks.patchArtifacts).toHaveLength(0);
+      expect(midChecks.workers).toHaveLength(1);
+      expect(midChecks.outbox).toBeNull();
+      expect(macDst.cmds).toHaveLength(0);
+    } finally {
+      releaseCleanup();
+      if (origEnqueue) {
+        await runInDurableObject(ownerStub(), async (instance: Steward) => {
+          instance.enqueue = origEnqueue!;
+        });
+      }
+    }
+
+    expect(await archivePromise).toMatchObject({ archived: true, cleanedWorkers: [workerId] });
+    macSrc.close();
+    macDst.close();
   });
 });

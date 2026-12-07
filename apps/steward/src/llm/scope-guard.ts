@@ -90,14 +90,20 @@ export function defineRelayToThreadTool(
           return err("refused: 事件/例行任务触发的转交不能把历史用户消息提升为用户授权回合；如需代用户执行写操作，请改用 ask_user 请用户确认。");
         }
         if (run.kind === "routine" || run.kind === "followup") {
-          const baseRef = args.provenanceRef ?? (run.kind === "routine"
+          const expectedRef = run.kind === "routine"
             ? (/^(routine:r_[^:]+):\d+$/.exec(run.operationId)?.[1] ?? run.operationId)
-            : run.operationId);
-          if (!(await ctx.checkProvenanceRef(baseRef))) {
-            return err(`refused: provenanceRef ${baseRef} 不存在或已暂停/撤销，禁止转发。`);
+            : run.operationId;
+          const matchesExpected = args.provenanceRef === undefined
+            || args.provenanceRef === expectedRef
+            || (run.kind === "routine" && args.provenanceRef === run.operationId);
+          if (!matchesExpected) {
+            return err(`refused: provenanceRef ${args.provenanceRef} 与当前触发来源 ${expectedRef} 不一致，禁止改用其他日程或任务授权。`);
+          }
+          if (!(await ctx.checkProvenanceRef(expectedRef))) {
+            return err(`refused: provenanceRef ${expectedRef} 不存在或已暂停/撤销，禁止转发。`);
           }
           originKind = run.kind;
-          provenance = baseRef;
+          provenance = expectedRef;
         } else {
           originKind = "event";
           provenance = run.operationId;
@@ -291,6 +297,14 @@ export async function enforceThreadSessionScope(
     }
     if (targetThreadId !== null) {
       const targetThread = ctx.ledger.threads.get(targetThreadId);
+      if (targetThread && targetThread.archiving && !(callName === "archive_thread" && args.archived === false)) {
+        return {
+          block: `作用域保护：子话题「${targetThread.title}」（${targetThread.threadId}）正在归档清理中，禁止对其执行写操作或派发新任务（${callName}）。请等待归档完成或先取消归档。`,
+          args,
+          mutatedArgs,
+          boundThread,
+        };
+      }
       if (targetThread && targetThread.piSessionId && !targetThread.archived && !targetThread.archiving) {
         const isNotificationTool = callName === "notify_user" || callName === "ask_user";
         const run = isNotificationTool ? await ctx.currentRun("1") : null;

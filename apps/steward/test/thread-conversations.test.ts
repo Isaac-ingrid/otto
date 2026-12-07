@@ -1132,4 +1132,128 @@ describe("PR #5 hardening regressions (B1, B2, M1, M3, M4, M5, Minor 1-2)", () =
     expect(failMsg?.surfaceScope).toBe("both");
     expect(failMsg?.text).toMatch(/暂时无法回复|没有给出回复/);
   }, 30_000);
+
+  it("refuses mismatched provenanceRef from another active routine during a routine run", async () => {
+    const fake = await pairFakeConnector("mac-m2-routine", { run: null, autorun: false });
+    await fake.connect();
+    const { post, getJson } = await browser();
+
+    const rTopic = await post("threads", { id: "m2-topic-req", title: "Protected Topic", goal: "Isolation" });
+    const topicId = ((await rTopic.json()) as { thread: { id: string } }).thread.id;
+    await scriptModel(fauxAssistantMessage([fauxText("Topic session ready.")]));
+    expect((await post("messages", { id: "m2-init-topic", text: "Open topic", threadId: topicId })).status).toBe(202);
+    await waitRunsSettled();
+
+    await scriptModel(fauxAssistantMessage([fauxText("Home session ready.")]));
+    expect((await post("messages", { id: "m2-init-home", text: "Open home" })).status).toBe(202);
+    await waitRunsSettled();
+
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error seed active + peer routines on Home
+      instance.ledger.routines.create({
+        routineId: "r_m2_current",
+        kind: "instruction",
+        createdFromMsg: "user:web:m2-init-home",
+        scheduleKind: "cron",
+        cron: "0 * * * *",
+        instruction: "Current routine whose trigger will pause before execution",
+        threadId: null,
+      });
+      // @ts-expect-error seed peer active routine
+      instance.ledger.routines.create({
+        routineId: "r_m2_other_active",
+        kind: "instruction",
+        createdFromMsg: "user:web:m2-init-home",
+        scheduleKind: "cron",
+        cron: "0 * * * *",
+        instruction: "Unrelated active peer routine",
+        threadId: null,
+      });
+    });
+
+    // Hold Home busy with a streamed reply so `r_m2_current` queues while active,
+    // then pause `r_m2_current` before its queued run executes.
+    await scriptModel(
+      fauxAssistantMessage([
+        fauxText("Hold Home queue briefly. ".repeat(2)),
+      ]),
+    );
+    await streamRepliesAt(6);
+    expect((await post("messages", { id: "m2-hold-home", text: "Hold Home queue" })).status).toBe(202);
+
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const status = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+        // @ts-expect-error inspect open Home run
+        return instance.ledger.runs.get("user:web:m2-hold-home")?.status;
+      });
+      if (status === "open") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    await ownerStub().fireRoutine({ routineId: "r_m2_current" }, { id: "sched_m2_1", time: 1760000101 });
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error pause triggering routine while queued wake waits
+      instance.ledger.routines.setStatus("r_m2_current", "paused");
+    });
+
+    await scriptModel(
+      fauxAssistantMessage(
+        [
+          fauxToolCall(
+            "relay_to_thread",
+            {
+              threadId: topicId,
+              text: "Borrow peer active routine authority",
+              provenanceRef: "routine:r_m2_other_active",
+              basis: "routine",
+            },
+            { id: "tc_m2_borrow_other" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage(
+        [
+          fauxToolCall(
+            "relay_to_thread",
+            {
+              threadId: topicId,
+              text: "Retry without provenanceRef",
+              basis: "routine",
+            },
+            { id: "tc_m2_omitted_ref" },
+          ),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxText("Both routine relays blocked cleanly.")]),
+    );
+
+    await streamRepliesAt(undefined);
+    await waitRunsSettled(12_000);
+    await waitWhileOutboundPending();
+
+    const rawReqs = JSON.stringify(await modelRequests());
+    expect(rawReqs).toContain("与当前触发来源 routine:r_m2_current 不一致");
+    expect(rawReqs).toContain("routine:r_m2_current 不存在或已暂停/撤销");
+
+    const checkTopic = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error inspect runs & thread transcript isolation
+      const topicSid = instance.ledger.threads.get(topicId)?.piSessionId as string;
+      const topicLlm = await instance.llmState(topicSid);
+      const sql = (instance as unknown as { sql: (s: TemplateStringsArray, ...v: unknown[]) => Array<{ operationId: string }> }).sql.bind(instance);
+      const relays = sql`SELECT operationId FROM sh_run WHERE routedThreadId = ${topicId} AND operationId LIKE 'relay:%'`;
+      return { topicInputs: topicLlm.inputs, relays };
+    });
+    expect(checkTopic.relays).toHaveLength(0);
+    expect(JSON.stringify(checkTopic.topicInputs)).not.toContain("Borrow peer active routine authority");
+    expect(JSON.stringify(checkTopic.topicInputs)).not.toContain("Retry without provenanceRef");
+
+    const topicPage = await getJson<{ messages: Array<{ text?: string }> }>(`threads/${topicId}/messages?limit=50`);
+    expect(topicPage.status).toBe(200);
+    expect(topicPage.data.messages.some((m) => (m.text ?? "").includes("Open topic"))).toBe(true);
+    expect(JSON.stringify(topicPage.data.messages)).not.toContain("Borrow peer active routine authority");
+    expect(JSON.stringify(topicPage.data.messages)).not.toContain("Retry without provenanceRef");
+  }, 20_000);
 });
