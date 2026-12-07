@@ -1,8 +1,8 @@
-// Live replies (ADR-0004): while the agent is writing an answer, an open workspace shows the words as
-// they arrive. This is the only place that touches pi's experimental agent-event stream
-// (`session.events()`, pinned at 1.3.0): everything else in the workspace is plain ledger data
-// that a "something changed" nudge tells the page to refetch. If the stream changes shape or
-// fails, replies still appear — whole, a moment later — exactly as they do without it.
+// Live replies (ADR-0004 / ADR-0023 Stage 3): while the agent is writing an answer, an open
+// workspace shows the words as they arrive, scoped to `"home"` or the bound `threadId`.
+// This is the only place that touches pi's experimental agent-event stream (`session.events()`,
+// pinned at 1.3.0): everything else in the workspace is plain ledger data that a "something changed"
+// nudge tells the page to refetch.
 import type { AgentEvent, AgentEventStream } from "@earendil-works/pi-durable";
 
 /** What a block of an assistant message contributes: its text, when it is text. */
@@ -35,7 +35,6 @@ export class LiveReply {
     for (const event of events) {
       switch (event.type) {
         case "snapshot":
-          // Attachment, or an overflow that replaced undelivered batches: start from what is in flight.
           this.#reset();
           if (event.generation?.message) this.#begin(event.generation.message.content);
           break;
@@ -52,11 +51,8 @@ export class LiveReply {
           }
           break;
         case "message_end": {
-          // The finished message is the whole truth, including words the last update batch never carried.
           const finished = (event.entry as { model?: Array<{ role?: string; content?: unknown }> }).model?.[0];
           if (finished?.role === "assistant" && Array.isArray(finished.content)) this.#begin(finished.content);
-          // The words stay on screen until the next message starts or the run ends: the final reply
-          // takes their place a moment later, and a gap in between would only flicker.
           this.#writing = false;
           break;
         }
@@ -89,21 +85,26 @@ export class LiveReply {
 }
 
 export interface WorkspaceStreamDeps {
-  /** Opens pi's event stream for the steward conversation. */
-  open(): Promise<AgentEventStream>;
-  /** How many workspaces are connected; the stream is held only while someone is watching. */
+  /** Opens pi's event stream for `session` (`"1"` when omitted). */
+  open(session?: string): Promise<AgentEventStream>;
+  /** Active sessions that currently warrant a live watcher; defaults to `["1"]`. */
+  sessions?(): string[];
+  /** Optional scope label for a session (`"home"` or `threadId`); when omitted, frames keep legacy 3-field shape. */
+  scopeFor?(session: string): string;
+  /** How many workspaces are connected; streams are held only while someone is watching. */
   audience(): number;
   /** Whether what is being written reaches the owner (their conversation) or is bookkeeping that never will. */
-  forOwner(): Promise<{ threadId: string | null } | null>;
+  forOwner(session?: string): Promise<{ threadId: string | null } | null>;
   /** A run just finished: settle it now instead of waiting for the next poll, so its reply follows its last word at once. */
   onRunEnd(): void;
   send(frame: string): void;
   log(reason: string, detail: string): void;
 }
 
-/** Holds at most one subscription and turns its events into `stream` frames, a few per second. */
-export class WorkspaceStream {
+class SessionStreamChannel {
+  readonly #session: string;
   readonly #deps: WorkspaceStreamDeps;
+  readonly #onIdle?: (session: string) => void;
   readonly #reply = new LiveReply();
   #stream: AgentEventStream | null = null;
   #attaching = false;
@@ -112,20 +113,30 @@ export class WorkspaceStream {
   #owner: { value: { threadId: string | null } | null } | undefined;
   #lastSent = "";
 
-  constructor(deps: WorkspaceStreamDeps) {
+  constructor(session: string, deps: WorkspaceStreamDeps, onIdle?: (session: string) => void) {
+    this.#session = session;
     this.#deps = deps;
+    this.#onIdle = onIdle;
   }
 
-  /** Subscribes if someone is watching and nothing is subscribed yet. Cheap enough to call on every connection and every nudge. */
+  get active(): boolean {
+    return this.#stream !== null || this.#attaching;
+  }
+
+  get idle(): boolean {
+    return this.#lastSent === "" && this.#timer === undefined && this.#waiting.length === 0 && !this.#attaching;
+  }
+
   ensure(): void {
     if (this.#stream !== null || this.#attaching || this.#deps.audience() === 0) return;
     this.#attaching = true;
     void this.#attach()
       .catch((error) => this.#deps.log("workspace_stream_failed", error instanceof Error ? error.message : String(error)))
-      .finally(() => { this.#attaching = false; });
+      .finally(() => {
+        this.#attaching = false;
+      });
   }
 
-  /** Drops the subscription; the next `ensure()` opens a fresh one. */
   async stop(): Promise<void> {
     clearTimeout(this.#timer);
     this.#timer = undefined;
@@ -138,7 +149,7 @@ export class WorkspaceStream {
   }
 
   async #attach(): Promise<void> {
-    const stream = await this.#deps.open();
+    const stream = this.#deps.sessions ? await this.#deps.open(this.#session) : await this.#deps.open();
     if (this.#deps.audience() === 0) {
       await stream.stop().catch(() => undefined);
       return;
@@ -147,7 +158,7 @@ export class WorkspaceStream {
     this.#apply([stream.snapshot]);
     stream.start(async (events) => this.#apply(events));
     void stream.closed.then(() => {
-      if (this.#stream === stream) this.#stream = null; // the next ensure() starts over
+      if (this.#stream === stream) this.#stream = null;
     });
   }
 
@@ -163,26 +174,75 @@ export class WorkspaceStream {
     }, 90);
   }
 
-  /** Sends the newest words, and then the clear if the reply ended meanwhile — never the ones in between. */
   async #flush(): Promise<void> {
     const texts = this.#waiting.splice(0);
     const newest = [...texts].reverse().find((text) => text !== "");
     const cleared = texts.at(-1) === "";
+    const scopeField = this.#deps.scopeFor ? { scope: this.#deps.scopeFor(this.#session) } : {};
     if (newest !== undefined && newest !== this.#lastSent) {
-      // Decided once, when the run's first words appear: by the time its last ones arrive the run may be settled already.
-      this.#owner ??= { value: await this.#deps.forOwner().catch(() => null) };
-      // An event or routine run writes bookkeeping that is never sent to the owner: not shown either.
+      this.#owner ??= {
+        value: await (this.#deps.sessions ? this.#deps.forOwner(this.#session) : this.#deps.forOwner()).catch(() => null),
+      };
       if (this.#owner.value !== null) {
         this.#lastSent = newest;
-        this.#deps.send(JSON.stringify({ t: "stream", text: newest, threadId: this.#owner.value.threadId }));
+        this.#deps.send(JSON.stringify({ t: "stream", ...scopeField, text: newest, threadId: this.#owner.value.threadId }));
       }
     }
     if (cleared) {
       this.#owner = undefined;
       if (this.#lastSent !== "") {
         this.#lastSent = "";
-        this.#deps.send(JSON.stringify({ t: "stream", text: "", threadId: null }));
+        this.#deps.send(JSON.stringify({ t: "stream", ...scopeField, text: "", threadId: null }));
+      }
+      if (this.#session !== "1") this.#onIdle?.(this.#session);
+    }
+  }
+}
+
+/** Holds per-session subscriptions for active conversations and turns their events into `stream` frames. */
+export class WorkspaceStream {
+  readonly #deps: WorkspaceStreamDeps;
+  readonly #channels = new Map<string, SessionStreamChannel>();
+
+  constructor(deps: WorkspaceStreamDeps) {
+    this.#deps = deps;
+  }
+
+  #pruneIfInactive(session: string): void {
+    if (session === "1") return;
+    const channel = this.#channels.get(session);
+    if (!channel || !channel.idle) return;
+    const wanted = this.#deps.sessions ? this.#deps.sessions() : ["1"];
+    if (wanted.includes(session)) return;
+    this.#channels.delete(session);
+    void channel.stop();
+  }
+
+  /** Subscribes active sessions while someone is watching; cheap enough to call on every connection and nudge. */
+  ensure(): void {
+    if (this.#deps.audience() === 0) return;
+    const wanted = this.#deps.sessions ? this.#deps.sessions() : ["1"];
+    const wantedSet = new Set(wanted);
+    for (const [session, channel] of this.#channels) {
+      if (session !== "1" && !wantedSet.has(session) && channel.idle) {
+        this.#channels.delete(session);
+        void channel.stop();
       }
     }
+    for (const session of wanted) {
+      let channel = this.#channels.get(session);
+      if (!channel) {
+        channel = new SessionStreamChannel(session, this.#deps, (sid) => this.#pruneIfInactive(sid));
+        this.#channels.set(session, channel);
+      }
+      channel.ensure();
+    }
+  }
+
+  /** Drops all subscriptions; the next `ensure()` opens fresh ones. */
+  async stop(): Promise<void> {
+    const all = [...this.#channels.values()];
+    this.#channels.clear();
+    await Promise.allSettled(all.map((channel) => channel.stop()));
   }
 }

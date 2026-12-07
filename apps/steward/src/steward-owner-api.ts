@@ -19,7 +19,7 @@ import { MAX_OPEN_USER_RUNS, readJsonObject, type EnqueueOutboundInput } from ".
 import { escapeMarkers } from "./wake-text.ts";
 import type { WebApp } from "./web.ts";
 import { WorkspaceError } from "./workspace.ts";
-import { MAX_BODY_BYTES, parseApiMessage, readJson } from "./workspace-api.ts";
+import { MAX_BODY_BYTES, parseApiMessage, readJson, THREAD_ID } from "./workspace-api.ts";
 
 export interface StewardOwnerApiDeps {
   ctx: DurableObjectState;
@@ -38,7 +38,14 @@ export interface StewardOwnerApiDeps {
   drainPush: () => Promise<void>;
   drainWakes: () => Promise<void>;
   enqueueOutbound: (input: EnqueueOutboundInput) => Promise<{ id: string }>;
-  submitUserMessage: (input: { msgId: string; text: string; parentId?: string; prefilledNote?: string; routedThreadId?: string | null }) => Promise<void>;
+  submitUserMessage: (input: {
+    msgId: string;
+    text: string;
+    parentId?: string;
+    prefilledNote?: string;
+    routedThreadId?: string | null;
+    surfaceScope?: "both" | "thread";
+  }) => Promise<void>;
   handleInlineStopCommand: (reqId: string, threadId: string | null) => Promise<void>;
   dispatchCardAction: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
   configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => Promise<void> | void;
@@ -141,16 +148,24 @@ export class StewardOwnerApiService {
    *  outbound row id / merged group id), which routes deterministically before the model ever
    *  sees the text (§3.1 signal 1). Idempotent on the client-chosen `id`. */
   async handleApiMessage(request: Request): Promise<Response> {
-    let parsed: { id?: string; text: string; replyTo?: string };
+    let parsed: { id?: string; text: string; replyTo?: string; threadId?: string };
     try {
       parsed = parseApiMessage(await readJson(request, MAX_BODY_BYTES));
     } catch (error) {
       if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
+    const targetThread = parsed.threadId ? this.deps.ledger.threads.get(parsed.threadId) : null;
+    if (parsed.threadId && !targetThread) {
+      return Response.json({ error: "thread_not_found" }, { status: 404 });
+    }
     const id = parsed.id ?? ulid();
     const key = `api:${id}`;
-    const payload = JSON.stringify({ text: parsed.text, ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}) });
+    const payload = JSON.stringify({
+      text: parsed.text,
+      ...(parsed.replyTo ? { replyTo: parsed.replyTo } : {}),
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
+    });
     const previous = this.deps.ledger.webRequests.get(key);
     if (previous && previous.payload !== payload) return Response.json({ error: "id_conflict" }, { status: 409 });
     if (previous?.status === "done") return Response.json({ id, deduped: true });
@@ -170,23 +185,28 @@ export class StewardOwnerApiService {
     // must not be blocked by the user-turn queue limit.
     const command = parseOwnerCommand(parsed.text);
     if (command) {
+      const cmdScope: "both" | "thread" = command.kind === "stop" && targetThread ? "thread" : "both";
       this.deps.sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text)
-        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+        VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${cmdScope})
       `;
       this.deps.logChannel("owner_command", `${id} ${command.kind}`);
       if (command.kind === "stop") {
-        await this.deps.handleInlineStopCommand(id, null);
+        await this.deps.handleInlineStopCommand(id, targetThread?.threadId ?? null);
       } else {
         await this.deps.dispatcher.handleOwnerCommand(command);
       }
       return Response.json({ id });
     }
+    const quoted = parsed.replyTo ? this.deps.ledger.outbound.row(parsed.replyTo) : null;
+    const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
+    const surfaceScope: "both" | "thread" =
+      targetThread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
     try {
       const admitted = this.admitMessageRequest(key, payload, () => {
         this.deps.sql`
-          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text)
-          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text})
+          INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${surfaceScope})
         `;
       });
       if (admitted === "duplicate") return Response.json({ id, deduped: true });
@@ -194,8 +214,15 @@ export class StewardOwnerApiService {
       if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
       throw error;
     }
-    this.deps.logChannel("owner_message", `${id} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
-    const work = this.deps.submitUserMessage({ msgId: id, text: parsed.text, parentId: parsed.replyTo })
+    this.deps.logChannel("owner_message", `${id} thread=${targetThread?.threadId ?? "-"} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
+    const work = this.deps.submitUserMessage({
+      msgId: id,
+      text: parsed.text,
+      parentId: parsed.replyTo,
+      routedThreadId: targetThread?.threadId ?? null,
+      surfaceScope,
+      ...(targetThread ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(targetThread.title)}」（${targetThread.threadId}）。）\n` } : {}),
+    })
       .then(() => { this.deps.ledger.webRequests.complete(key); })
       .finally(() => { this.deps.webInputs.delete(key); });
     this.deps.webInputs.set(key, work);
@@ -225,11 +252,22 @@ export class StewardOwnerApiService {
   handleApiListMessages(url: URL): Response {
     const after = Number(url.searchParams.get("after") ?? 0) || 0;
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit") ?? 50) || 50));
+    const rawThreadId = url.searchParams.get("threadId");
+    if (rawThreadId !== null && rawThreadId !== "" && !THREAD_ID.test(rawThreadId)) {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    const filterThreadId = rawThreadId && rawThreadId !== "" ? rawThreadId : null;
     type SentRow = { id: string; providerMsgId: string | null; kind: string; payload: string; threadId: string | null; questionId: string | null; sentAt: number };
-    const rows = this.deps.sql<SentRow>`
-      SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
-      WHERE status = 'sent' AND sentAt > ${after} ORDER BY sentAt, id LIMIT ${limit + 1}
-    `;
+    const rows = filterThreadId
+      ? this.deps.sql<SentRow>`
+          SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
+          WHERE status = 'sent' AND threadId = ${filterThreadId} AND sentAt > ${after}
+          ORDER BY sentAt, id LIMIT ${limit + 1}
+        `
+      : this.deps.sql<SentRow>`
+          SELECT id, providerMsgId, kind, payload, threadId, questionId, sentAt FROM sh_outbound
+          WHERE status = 'sent' AND sentAt > ${after} ORDER BY sentAt, id LIMIT ${limit + 1}
+        `;
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
     // A merged quiet group shares one providerMsgId across text AND card members — the group

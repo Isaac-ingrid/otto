@@ -59,6 +59,8 @@ const COST = {
   "verify-sweep-grid.test.ts": 7,
   "ambient-loop.test.ts": 14,
   "autoloop-stage3.test.ts": 5,
+  "thread-subtopics-api.test.ts": 5,
+  "thread-conversations.test.ts": 12,
 };
 const DEFAULT_COST = 3;
 

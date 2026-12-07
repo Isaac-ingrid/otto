@@ -63,6 +63,12 @@ import {
   type WorkspaceInput,
   type WorkspaceMessagesAroundResult,
 } from "./workspace.ts";
+import {
+  handleCreateThreadRequest,
+  handlePatchThreadRequest,
+  handleSideAskRequest,
+  readWorkspaceMessagesPage,
+} from "./workspace-subtopics-api.ts";
 
 export interface MachineDirectoryInput {
   id: string;
@@ -187,9 +193,11 @@ export interface WorkspaceApiDeps {
   now(): number;
   submitMessage(input: WorkspaceInput): Promise<void>;
   submitAction(input: WorkspaceActionInput): Promise<void>;
-  /** ADR-0017: stop the turn the owner is watching (one conversation, so one abort). Absent in
-   *  deployments/test doubles that never open a model session. */
-  stopTurn?(input: { id: string }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
+  /** ADR-0017 / ADR-0023: stop the turn the owner is watching in the given scope (`null`/omitted = Home).
+   *  Absent in deployments/test doubles that never open a model session. */
+  stopTurn?(input: { id: string; threadId?: string | null; stopSharedHome?: boolean }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
+  /** ADR-0023 Stage 4: tool-less read-only `/btw` side-ask that never enters any pi session transcript. */
+  sideAsk?(input: { id: string; threadId?: string | null; question: string }, signal: AbortSignal): Promise<{ ok: true; id: string; answer: string; threadId: string | null }>;
   endSession(sid: string): void;
   listSessions?(currentSid: string): Promise<Array<{
     id: string;
@@ -312,19 +320,23 @@ export async function readJson(request: Request, maxBytes = MAX_BODY_BYTES): Pro
   }
 }
 
-export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string } {
-  const { id, text, replyTo } = body;
+export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string; threadId?: string } {
+  const { id, text, replyTo, threadId } = body;
   if (id !== undefined && (typeof id !== "string" || !REQUEST_ID.test(id))) throw new WorkspaceError("bad_request");
   if (typeof text !== "string" || text.trim() === "" || text.length > MAX_MESSAGE_CHARS) throw new WorkspaceError("bad_request");
   if (replyTo !== undefined && (typeof replyTo !== "string" || !CARD_ID.test(replyTo))) throw new WorkspaceError("bad_request");
-  return { ...(id !== undefined ? { id } : {}), text, ...(replyTo !== undefined ? { replyTo } : {}) };
+  if (threadId !== undefined && (typeof threadId !== "string" || !THREAD_ID.test(threadId))) throw new WorkspaceError("bad_request");
+  return {
+    ...(id !== undefined ? { id } : {}),
+    text,
+    ...(replyTo !== undefined ? { replyTo } : {}),
+    ...(threadId !== undefined ? { threadId } : {}),
+  };
 }
 
 function parseMessage(body: Record<string, unknown>): WorkspaceInput {
-  const { id, text, replyTo } = parseApiMessage(body);
-  const { threadId } = body;
+  const { id, text, replyTo, threadId } = parseApiMessage(body);
   if (id === undefined) throw new WorkspaceError("bad_request");
-  if (threadId !== undefined && (typeof threadId !== "string" || !THREAD_ID.test(threadId))) throw new WorkspaceError("bad_request");
   return { id, text, ...(threadId ? { threadId } : {}), ...(replyTo ? { replyTo } : {}) };
 }
 
@@ -509,6 +521,25 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       throw error;
     }
   }
+  if (url.pathname === "/app/api/messages/page") {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    try {
+      return json(readWorkspaceMessagesPage(deps.ledger, url.searchParams, null, parseBoundedIntParam));
+    } catch (error) {
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      throw error;
+    }
+  }
+  const threadMessagesMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/messages$/.exec(url.pathname);
+  if (threadMessagesMatch) {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    try {
+      return json(readWorkspaceMessagesPage(deps.ledger, url.searchParams, threadMessagesMatch[1]!, parseBoundedIntParam));
+    } catch (error) {
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      throw error;
+    }
+  }
   if (url.pathname === "/app/api/settings" && request.method === "GET" && deps.settings) return json(await deps.settings());
   if (url.pathname === "/app/api/sessions") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
@@ -590,7 +621,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       throw error;
     }
   }
-  if (request.method !== "POST") return json({ error: "not_found" }, 404);
+  if (request.method !== "POST" && request.method !== "PATCH") return json({ error: "not_found" }, 404);
 
   const origin = request.headers.get("origin");
   const requireOrigin =
@@ -599,13 +630,15 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname === "/app/api/profiles" ||
     url.pathname === "/app/api/ops" ||
     url.pathname === "/app/api/schedules" ||
+    url.pathname === "/app/api/threads" ||
+    url.pathname === "/app/api/side-ask" ||
     url.pathname === "/app/api/settings/agent-model/refresh" ||
     url.pathname.startsWith("/app/api/machines/directories") ||
     /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/cleanup$/.test(url.pathname) ||
     url.pathname.startsWith("/app/api/repos/skills/") ||
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
-    /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop)$/.test(url.pathname) ||
+    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop))?$/.test(url.pathname) ||
     url.pathname === "/app/api/sessions/revoke" ||
     url.pathname.startsWith("/app/api/push/");
   if (!sameSecret(request.headers.get("x-csrf-token") ?? "", session.csrf) || (requireOrigin ? origin !== url.origin : origin !== null && origin !== url.origin)) {
@@ -614,6 +647,18 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return json({ error: "json_required" }, 415);
 
   try {
+    const threadPatchMatch = /^\/app\/api\/threads\/([\w-]{1,128})$/.exec(url.pathname);
+    if (request.method === "PATCH" && !threadPatchMatch) {
+      return json({ error: "method_not_allowed" }, 405);
+    }
+    if (url.pathname === "/app/api/threads") {
+      const out = await handleCreateThreadRequest(request, deps);
+      return json(out.body, out.status);
+    }
+    if (threadPatchMatch) {
+      const out = await handlePatchThreadRequest(request, threadPatchMatch[1]!, deps);
+      return json(out.body, out.status);
+    }
     if ((url.pathname === "/app/api/settings/webauthn/register/options" ||
          url.pathname === "/app/api/settings/webauthn/register/verify" ||
          url.pathname === "/app/api/settings/webauthn/remove") && !session.recent) {
@@ -644,9 +689,22 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       return json({ ...pair, command: `npx @isaac2ingrid/otto connect ${url.origin} ${pair.code}` });
     }
     if (url.pathname === "/app/api/settings/model/selection" && deps.selectModel) {
-      const input = parseModelSwitch(await readJson(request));
+      const rawBody = await readJson(request);
+      const input = parseModelSwitch(rawBody);
       if (input.thinkingLevel === undefined) throw new WorkspaceError("bad_request");
-      return json({ model: await deps.selectModel({ provider: input.provider, modelId: input.modelId, thinkingLevel: input.thinkingLevel }) });
+      let threadId: string | null = null;
+      if (rawBody.threadId !== undefined && rawBody.threadId !== null && rawBody.threadId !== "") {
+        if (typeof rawBody.threadId !== "string" || !THREAD_ID.test(rawBody.threadId)) throw new WorkspaceError("bad_request");
+        threadId = rawBody.threadId;
+      }
+      return json({
+        model: await deps.selectModel({
+          provider: input.provider,
+          modelId: input.modelId,
+          thinkingLevel: input.thinkingLevel,
+          ...(threadId ? { threadId } : {}),
+        }),
+      });
     }
     if (url.pathname === "/app/api/settings/model/import" && deps.importModels) {
       return json(await deps.importModels(parseModelSwitch(await readJson(request))));
@@ -745,11 +803,21 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       return json({ id: input.id, accepted: true }, 202);
     }
     if (url.pathname === "/app/api/turn/stop" && deps.stopTurn) {
-      const { id } = await readJson(request);
+      const { id, threadId, stopSharedHome } = await readJson(request);
       if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request");
+      if (stopSharedHome !== undefined && typeof stopSharedHome !== "boolean") throw new WorkspaceError("bad_request");
+      let cleanThreadId: string | null = null;
+      if (threadId !== undefined && threadId !== null && threadId !== "") {
+        if (typeof threadId !== "string" || !THREAD_ID.test(threadId)) throw new WorkspaceError("bad_request");
+        cleanThreadId = threadId;
+      }
       // 200, not 202: the abort has already settled the run by the time this returns, and the
       // answer (what was stopped) is the point of the call.
-      return json(await deps.stopTurn({ id }), 200);
+      return json(await deps.stopTurn({ id, threadId: cleanThreadId, ...(stopSharedHome !== undefined ? { stopSharedHome } : {}) }), 200);
+    }
+    if (url.pathname === "/app/api/side-ask" && deps.sideAsk) {
+      const out = await handleSideAskRequest(request, deps);
+      return json(out.body, out.status);
     }
     if (url.pathname === "/app/api/logout") {
       deps.endSession(session.sid);

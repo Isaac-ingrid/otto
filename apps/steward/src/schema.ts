@@ -6,7 +6,8 @@ export interface SqlExecutor {
 
 export interface Migration {
   id: string;
-  up: (sql: SqlExecutor) => void;
+  /** Returning `false` signals missing out-of-order prerequisites so `_migrations` stays unrecorded until retry. */
+  up: (sql: SqlExecutor) => boolean | void;
 }
 
 /**
@@ -30,8 +31,10 @@ export function runMigrations(sql: SqlExecutor, migrations: readonly Migration[]
     // The ledger row commits atomically with the migration (review #48 finding 3): the
     // copy-drop-rename migrations are not re-run-safe, so a crash-then-re-run would lose data.
     const apply = (): void => {
-      migration.up(sql);
-      sql`INSERT INTO _migrations (id, appliedAt) VALUES (${migration.id}, ${Date.now()})`;
+      const outcome = migration.up(sql);
+      if (outcome !== false) {
+        sql`INSERT INTO _migrations (id, appliedAt) VALUES (${migration.id}, ${Date.now()})`;
+      }
     };
     if (tx === undefined) apply();
     else tx(apply);
@@ -864,6 +867,32 @@ export const MIGRATIONS: readonly Migration[] = [
       for (const run of sql<{ operationId: string; text: string }>`SELECT operationId, text FROM sh_run WHERE kind = 'user'`) {
         const text = run.text.replace(/^（系统注：[^\n]*）\n/, "");
         sql`UPDATE sh_inbound SET text = ${text} WHERE msgId = ${run.operationId.slice("user:".length)} AND text IS NULL`;
+      }
+      if (sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '066_thread_pages_and_surface'`.length > 0) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_inbound ADD COLUMN surfaceScope TEXT NOT NULL DEFAULT 'both'`;
+        });
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_thread_page ON sh_inbound (threadId, receivedAt DESC, msgId DESC)`;
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_surface_thread ON sh_inbound (threadId, receivedAt DESC) WHERE surfaceScope = 'thread'`;
+        if (hasTable(sql, "sh_run")) {
+          const runCols = new Set(
+            sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name),
+          );
+          if (runCols.has("routedThreadId")) {
+            sql`
+              UPDATE sh_inbound
+              SET threadId = (
+                SELECT r.routedThreadId FROM sh_run r WHERE r.operationId = 'user:' || sh_inbound.msgId
+              )
+              WHERE threadId IS NULL
+                AND EXISTS (
+                  SELECT 1 FROM sh_run r
+                  WHERE r.operationId = 'user:' || sh_inbound.msgId
+                    AND r.routedThreadId IS NOT NULL
+                )
+            `;
+          }
+        }
       }
       sql`CREATE TABLE IF NOT EXISTS sh_web_request (
         id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', createdAt INTEGER NOT NULL
@@ -2032,6 +2061,123 @@ export const MIGRATIONS: readonly Migration[] = [
           sql`ALTER TABLE sh_parallel_group ADD COLUMN premergeStartedAt INTEGER`;
         });
       }
+    },
+  },
+  {
+    id: "066_thread_pages_and_surface",
+    up(sql) {
+      let missingPrereq = false;
+      if (hasTable(sql, "sh_thread")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_thread ADD COLUMN kind TEXT NOT NULL DEFAULT 'matter'`;
+        });
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_thread ADD COLUMN pinnedRepoId TEXT`;
+        });
+      } else {
+        missingPrereq = true;
+      }
+      if (hasTable(sql, "sh_outbound")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_outbound ADD COLUMN surfaceScope TEXT NOT NULL DEFAULT 'both'`;
+        });
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_thread_page ON sh_outbound (threadId, createdAt DESC, id DESC)`;
+        sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_surface_thread ON sh_outbound (threadId, createdAt DESC) WHERE surfaceScope = 'thread'`;
+      } else {
+        missingPrereq = true;
+      }
+      if (hasTable(sql, "sh_inbound")) {
+        ignoringDuplicateColumn(() => {
+          sql`ALTER TABLE sh_inbound ADD COLUMN surfaceScope TEXT NOT NULL DEFAULT 'both'`;
+        });
+        const inboundCols = new Set(
+          sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_inbound')`.map((r) => r.name),
+        );
+        if (inboundCols.has("threadId") && inboundCols.has("ownerAuthorized") && inboundCols.has("text")) {
+          sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_thread_page ON sh_inbound (threadId, receivedAt DESC, msgId DESC)`;
+          sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_surface_thread ON sh_inbound (threadId, receivedAt DESC) WHERE surfaceScope = 'thread'`;
+          if (hasTable(sql, "sh_run")) {
+            const runCols = new Set(
+              sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name),
+            );
+            if (runCols.has("routedThreadId")) {
+              sql`
+                UPDATE sh_inbound
+                SET threadId = (
+                  SELECT r.routedThreadId FROM sh_run r WHERE r.operationId = 'user:' || sh_inbound.msgId
+                )
+                WHERE threadId IS NULL
+                  AND EXISTS (
+                    SELECT 1 FROM sh_run r
+                    WHERE r.operationId = 'user:' || sh_inbound.msgId
+                      AND r.routedThreadId IS NOT NULL
+                  )
+              `;
+            } else {
+              missingPrereq = true;
+            }
+          } else {
+            missingPrereq = true;
+          }
+        } else {
+          missingPrereq = true;
+        }
+      } else {
+        missingPrereq = true;
+      }
+      if (missingPrereq) return false;
+    },
+  },
+  {
+    id: "067_run_pi_session",
+    up(sql) {
+      if (!hasTable(sql, "sh_run")) return false;
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_run ADD COLUMN piSessionId TEXT NOT NULL DEFAULT '1'`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_run_status_session ON sh_run (status, piSessionId, createdAt, operationId)`;
+    },
+  },
+  {
+    id: "068_thread_sessions",
+    up(sql) {
+      if (!hasTable(sql, "sh_thread") || !hasTable(sql, "sh_wake")) return false;
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN piSessionId TEXT`;
+      });
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_thread_pi_session ON sh_thread (piSessionId) WHERE piSessionId IS NOT NULL`;
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN targetSession TEXT NOT NULL DEFAULT '1'`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_wake_pending_target ON sh_wake (status, targetSession, kind, dueAt)`;
+    },
+  },
+  {
+    id: "069_subtopic_hardening",
+    up(sql) {
+      if (!hasTable(sql, "sh_thread") || !hasTable(sql, "sh_run") || !hasTable(sql, "sh_inbound") || !hasTable(sql, "sh_outbound")) {
+        return false;
+      }
+      const inboundCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_inbound')`.map((r) => r.name));
+      const outboundCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_outbound')`.map((r) => r.name));
+      const runCols = new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_run')`.map((r) => r.name));
+      if (!inboundCols.has("threadId") || !inboundCols.has("ownerAuthorized") || !inboundCols.has("text") || !inboundCols.has("surfaceScope") || !outboundCols.has("surfaceScope") || !runCols.has("routedThreadId")) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN archiving INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_run ADD COLUMN relaySource TEXT`;
+      });
+      sql`UPDATE sh_inbound SET surfaceScope = 'both' WHERE surfaceScope IS NULL OR surfaceScope != 'thread'`;
+      sql`UPDATE sh_outbound SET surfaceScope = 'both' WHERE surfaceScope IS NULL OR surfaceScope != 'thread'`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_msg ON sh_inbound (msgId)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_home_all ON sh_inbound (receivedAt DESC, msgId DESC) WHERE ownerAuthorized = 1 AND text IS NOT NULL`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_inbound_home_focused ON sh_inbound (receivedAt DESC, msgId DESC) WHERE ownerAuthorized = 1 AND text IS NOT NULL AND surfaceScope = 'both'`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_home_all ON sh_outbound (createdAt DESC, id DESC)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_home_focused ON sh_outbound (createdAt DESC, id DESC) WHERE surfaceScope = 'both'`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_run_routed_thread ON sh_run (routedThreadId) WHERE routedThreadId IS NOT NULL`;
     },
   },
 ];

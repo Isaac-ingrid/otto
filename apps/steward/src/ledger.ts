@@ -105,6 +105,8 @@ import {
   type SkillOfferKind,
   type SkillOfferRow,
   type SkillOfferStatus,
+  type SurfaceScope,
+  type ThreadKind,
   type ThreadListEntry,
   type ThreadRow,
   type ThreadState,
@@ -175,6 +177,8 @@ export type {
   SkillOfferKind,
   SkillOfferRow,
   SkillOfferStatus,
+  SurfaceScope,
+  ThreadKind,
   ThreadListEntry,
   ThreadRow,
   ThreadState,
@@ -261,11 +265,15 @@ export function createLedger(deps: LedgerDeps) {
     create(input: NewThreadInput): ThreadRow {
       const threadId = input.threadId ?? `t_${ulid()}`;
       const ts = now();
+      const kind: ThreadKind = input.kind === "topic" ? "topic" : "matter";
+      const pinnedRepoId = input.pinnedRepoId ?? null;
       sql`
-        INSERT INTO sh_thread (threadId, title, goal, state, unread, lastActivityAt, createdFromMsg, createdAt)
-        VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
+        INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, unread, lastActivityAt, createdFromMsg, createdAt)
+        VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
       `;
-      for (const repoId of input.repoIds ?? []) {
+      const allRepos = new Set<string>(input.repoIds ?? []);
+      if (pinnedRepoId) allRepos.add(pinnedRepoId);
+      for (const repoId of allRepos) {
         sql`INSERT OR IGNORE INTO sh_thread_repo (threadId, repoId) VALUES (${threadId}, ${repoId})`;
       }
       return threads.get(threadId)!;
@@ -292,11 +300,26 @@ export function createLedger(deps: LedgerDeps) {
       sql`
         UPDATE sh_thread
         SET archived = ${flag},
+            archiving = 0,
             unread = CASE WHEN ${flag} = 1 THEN 0 ELSE unread END,
             lastActivityAt = ${now()}
         WHERE threadId = ${threadId}
       `;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+    setArchiving(threadId: string, archiving: boolean): boolean {
+      const flag = archiving ? 1 : 0;
+      sql`
+        UPDATE sh_thread
+        SET archiving = ${flag}
+        WHERE threadId = ${threadId} AND archived = 0
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
+    listArchiving(): ThreadRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_thread WHERE archiving = 1 AND archived = 0 ORDER BY lastActivityAt, threadId
+      `.map(threadFromRow);
     },
     repoIds(threadId: string): string[] {
       return sql<{ repoId: string }>`SELECT repoId FROM sh_thread_repo WHERE threadId = ${threadId}`.map((r) => r.repoId);
@@ -317,6 +340,28 @@ export function createLedger(deps: LedgerDeps) {
     },
     resetAutoHops(threadId: string): void {
       sql`UPDATE sh_thread SET autoHops = 0 WHERE threadId = ${threadId}`;
+    },
+    /** ADR-0023 Stage 2b: atomically bind a dedicated PiSessionId only if still active & not archiving/archived. */
+    setPiSessionId(threadId: string, piSessionId: string): string | null {
+      sql`
+        UPDATE sh_thread
+        SET piSessionId = ${piSessionId}
+        WHERE threadId = ${threadId}
+          AND piSessionId IS NULL
+          AND archived = 0
+          AND archiving = 0
+      `;
+      const row = threads.get(threadId);
+      if (!row || row.archived || row.archiving) return null;
+      return row.piSessionId ?? null;
+    },
+    hasRunsForSession(piSessionId: string): boolean {
+      return sql`SELECT 1 FROM sh_run WHERE piSessionId = ${piSessionId} LIMIT 1`.length > 0;
+    },
+    byPiSessionId(piSessionId: string): ThreadRow | null {
+      if (!piSessionId || piSessionId === "1") return null;
+      const row = sql<Record<string, unknown>>`SELECT * FROM sh_thread WHERE piSessionId = ${piSessionId} LIMIT 1`[0];
+      return row ? threadFromRow(row) : null;
     },
     listAutoHops(): Array<{
       threadId: string;
@@ -352,20 +397,28 @@ export function createLedger(deps: LedgerDeps) {
      *  landed summary is versioned (last 5 kept) and the Nth-bounded updates trigger the
      *  from-scratch rewrite prompt. A blank or unchanged summary does not count as an
      *  update — only real rewrites move the counter. */
-    update(threadId: string, patch: { title?: string; goal?: string; summary?: string }): boolean {
+    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind }): boolean {
       if (patch.summary !== undefined && patch.summary.length > MAX_THREAD_SUMMARY) return false;
       if (patch.summary !== undefined && patch.summary.trim().length === 0) return false;
       const before = sql<ThreadRow>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
       if (!before) return false;
       const changedSummary = patch.summary !== undefined && patch.summary !== before.summary;
+      const nextGoal = patch.goal !== undefined ? patch.goal : (before.goal ?? null);
+      const nextPinnedRepoId = patch.pinnedRepoId !== undefined ? patch.pinnedRepoId : (before.pinnedRepoId ?? null);
+      const nextKind: ThreadKind = patch.kind !== undefined ? patch.kind : (before.kind === "topic" ? "topic" : "matter");
       sql`
         UPDATE sh_thread SET
           title = COALESCE(${patch.title ?? null}, title),
-          goal = COALESCE(${patch.goal ?? null}, goal),
+          goal = ${nextGoal},
           summary = COALESCE(${patch.summary ?? null}, summary),
-          summaryAt = CASE WHEN ${patch.summary ?? null} IS NULL THEN summaryAt ELSE ${now()} END
+          summaryAt = CASE WHEN ${patch.summary ?? null} IS NULL THEN summaryAt ELSE ${now()} END,
+          pinnedRepoId = ${nextPinnedRepoId},
+          kind = ${nextKind}
         WHERE threadId = ${threadId}
       `;
+      if (nextPinnedRepoId) {
+        sql`INSERT OR IGNORE INTO sh_thread_repo (threadId, repoId) VALUES (${threadId}, ${nextPinnedRepoId})`;
+      }
       if (changedSummary) recordSummaryVersion(threadId, patch.summary!, before.summary);
       return true;
     },
@@ -564,6 +617,7 @@ export function createLedger(deps: LedgerDeps) {
       `;
       // A fresh run of this id: any deferred reap-reconcile verdict is void.
       sql`DELETE FROM sh_reap_pending WHERE workerId = ${input.workerId}`;
+      sql`UPDATE sh_thread SET kind = 'matter' WHERE threadId = ${input.threadId} AND kind = 'topic'`;
       return workers.get(input.workerId)!;
     },
     setGateState(
@@ -628,7 +682,7 @@ export function createLedger(deps: LedgerDeps) {
             notified: true,
             ...(threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
           }),
-          { priority: "normal", autoHops: (currentThreadRow?.autoHops ?? 0) + 1 },
+          { priority: "normal", autoHops: (currentThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
         );
       }
       recomputeThreadState(worker.threadId);
@@ -1280,8 +1334,13 @@ export function createLedger(deps: LedgerDeps) {
         };
 
         const thread = threads.get(current.threadId);
-        if (!thread || thread.archived) {
-          return rejectLive("thread_archived", "批准跨机只读探针失败（thread_archived）：所属 Thread 已归档或不存在");
+        if (!thread || thread.archived || thread.archiving) {
+          return rejectLive(
+            "thread_archived",
+            thread?.archiving
+              ? "批准跨机只读探针失败（thread_archiving）：所属 Thread 正在归档清理中"
+              : "批准跨机只读探针失败（thread_archived）：所属 Thread 已归档或不存在",
+          );
         }
         const machine = current.targetDeviceId ? machines.get(current.targetDeviceId) : null;
         if (!machine || !machine.online) {
@@ -1704,9 +1763,13 @@ export function createLedger(deps: LedgerDeps) {
       /** The text carries a credential or is channel setup chatter: delivered, but kept out of
        *  the workspace's conversation. */
       private?: boolean;
+      /** Side-ask (/btw) read-only answer: shown with a badge in UI, never enters pi transcripts. */
+      sideAsk?: boolean;
       /** Stable dedupe key (review #6): same id → same row (INSERT OR IGNORE), never a second
        *  message; the id doubles as the provider-side uuid. Omitted: a fresh one-of message. */
       id?: string;
+      /** ADR-0023 Stage 1: `'thread'` keeps ordinary Thread-view replies out of Home's focused feed. */
+      surfaceScope?: SurfaceScope;
     }): string {
       // Issue #11 (steward.md §6.4): `urgency: push` is due NOW; a quiet row holds for the
       // merge window, ANCHORED at the oldest still-open quiet row for this channel+receiver —
@@ -1721,20 +1784,27 @@ export function createLedger(deps: LedgerDeps) {
         `[0]?.at;
         dueAt = anchor !== null && anchor !== undefined ? anchor + windowMs : now() + windowMs;
       }
-      const payload = JSON.stringify({ text: input.text, card: input.card, part: input.part, ...(input.private ? { private: true } : {}) });
+      const surfaceScope: SurfaceScope = input.surfaceScope === "thread" ? "thread" : "both";
+      const payload = JSON.stringify({
+        text: input.text,
+        card: input.card,
+        part: input.part,
+        ...(input.private ? { private: true } : {}),
+        ...(input.sideAsk ? { sideAsk: true } : {}),
+      });
       if (input.id !== undefined) {
         sql`
-          INSERT OR IGNORE INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, status, attempts, nextAttemptAt, createdAt)
+          INSERT OR IGNORE INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, status, attempts, nextAttemptAt, createdAt)
           VALUES (${input.id}, 'local', ${input.kind}, ${input.to}, ${input.threadId ?? null}, ${input.questionId ?? null},
-                  ${payload}, ${input.urgency ?? "quiet"}, 'queued', 0, ${dueAt}, ${now()})
+                  ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, 'queued', 0, ${dueAt}, ${now()})
         `;
         return input.id;
       }
       const id = ulid(); // stable across retries; doubles as the provider-side uuid
       sql`
-        INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, status, attempts, nextAttemptAt, createdAt)
+        INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, questionId, payload, urgency, surfaceScope, status, attempts, nextAttemptAt, createdAt)
         VALUES (${id}, 'local', ${input.kind}, ${input.to}, ${input.threadId ?? null}, ${input.questionId ?? null},
-                ${payload}, ${input.urgency ?? "quiet"}, 'queued', 0, ${dueAt}, ${now()})
+                ${payload}, ${input.urgency ?? "quiet"}, ${surfaceScope}, 'queued', 0, ${dueAt}, ${now()})
       `;
       return id;
     },
@@ -1866,43 +1936,61 @@ export function createLedger(deps: LedgerDeps) {
    *  `opts.operationId` (routine/follow-up fires): a fixed id with NO merging — each fire is
    *  its own steward input, and the operationId itself is the dedup (§8.2/§11). */
   const wakes = {
-    queue(kind: WakeRow["kind"], dedupeKey: string, text: string, opts: { priority?: WakeRow["priority"]; mergeMs?: number; operationId?: string; dueAt?: number; autoHops?: number } = {}): void {
+    queue(
+      kind: WakeRow["kind"],
+      dedupeKey: string,
+      text: string,
+      opts: {
+        priority?: WakeRow["priority"];
+        mergeMs?: number;
+        operationId?: string;
+        dueAt?: number;
+        autoHops?: number;
+        threadId?: string | null;
+        targetSession?: string;
+      } = {},
+    ): void {
       const ts = now();
       const autoHops = Math.max(0, Math.trunc(opts.autoHops ?? 0));
+      let resolvedSession = opts.targetSession;
+      if (!resolvedSession && opts.threadId) {
+        const bound = threads.get(opts.threadId);
+        if (bound && !bound.archived && !bound.archiving && bound.piSessionId) {
+          resolvedSession = bound.piSessionId;
+        }
+      }
+      const targetSession = resolvedSession || "1";
       if (sql`SELECT 1 FROM sh_wake WHERE dedupeKey = ${dedupeKey}`.length > 0) return;
       if (opts.operationId !== undefined) {
         sql`
-          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, dueAt, createdAt)
-          VALUES (${opts.operationId}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${opts.dueAt ?? ts}, ${ts})
+          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, createdAt)
+          VALUES (${opts.operationId}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${opts.dueAt ?? ts}, ${ts})
         `;
         return;
       }
       const mergeMs = opts.mergeMs ?? WAKE_MERGE_MS;
-      // Merge only within the same window class: a 10-minute external_activity wake must not
-      // swallow a 3-second report wake (and vice versa) — their latencies answer different
-      // needs (steward.md §5.3/§5.4). dueAt - createdAt is the row's own merge window.
+      // Merge only within the same window class AND same targetSession (§5.4 / ADR-0023):
+      // wakes targeting a sub-topic session never swallow or merge into Home or another Thread.
       const open = sql<{ id: number; text: string }>`
         SELECT id, text FROM sh_wake
-        WHERE kind = ${kind} AND status = 'pending' AND dueAt > ${ts}
+        WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession} AND dueAt > ${ts}
           AND dueAt - createdAt >= ${Math.max(mergeMs - 1, 1)} AND dueAt - createdAt <= ${mergeMs + 1}
         ORDER BY id LIMIT 1
       `[0];
       if (open) {
-        // §5.4: events within the window become ONE wake-up — append this block to the
-        // pending row's text. The row keeps its operationId: one steward input, ever.
         sql`UPDATE sh_wake SET text = ${open.text + "\n" + text},
           priority = CASE WHEN ${opts.priority ?? 'normal'} = 'high' THEN 'high' ELSE priority END,
           autoHops = MAX(autoHops, ${autoHops}),
           dueAt = MIN(dueAt, ${ts + mergeMs}) WHERE id = ${open.id}`;
         sql`
-          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, dueAt, mergedInto, createdAt)
-          VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'merged', ${autoHops}, ${ts + mergeMs}, ${open.id}, ${ts})
+          INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, mergedInto, createdAt)
+          VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'merged', ${autoHops}, ${targetSession}, ${ts + mergeMs}, ${open.id}, ${ts})
         `;
         return;
       }
       sql`
-        INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, dueAt, createdAt)
-        VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${ts + mergeMs}, ${ts})
+        INSERT OR IGNORE INTO sh_wake (operationId, kind, dedupeKey, text, priority, status, autoHops, targetSession, dueAt, createdAt)
+        VALUES (${"evt:" + ulid()}, ${kind}, ${dedupeKey}, ${text}, ${opts.priority ?? "normal"}, 'pending', ${autoHops}, ${targetSession}, ${ts + mergeMs}, ${ts})
       `;
     },
     due(nowMs: number): WakeRow[] {
@@ -1926,13 +2014,38 @@ export function createLedger(deps: LedgerDeps) {
   };
 
   const ownerInputs = {
-    record(channel: "local" | "web" | "feishu", msgId: string, text: string | null, threadId: string | null = null): void {
+    record(
+      channel: "local" | "web" | "feishu",
+      msgId: string,
+      text: string | null,
+      threadId: string | null = null,
+      surfaceScope: SurfaceScope = "both",
+      eventType: "message" | "api" | "sideask" = "message",
+    ): void {
       sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId)
-        VALUES (${channel}, ${msgId}, ${msgId}, 'message', ${now()}, 1, ${text}, ${threadId})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope})
         ON CONFLICT(channel, msgId) DO UPDATE SET text = COALESCE(sh_inbound.text, excluded.text),
-          threadId = COALESCE(sh_inbound.threadId, excluded.threadId), ownerAuthorized = 1
+          threadId = COALESCE(sh_inbound.threadId, excluded.threadId),
+          surfaceScope = CASE WHEN sh_inbound.surfaceScope = 'thread' THEN 'thread' ELSE excluded.surfaceScope END,
+          eventType = CASE
+            WHEN sh_inbound.eventType IN ('message', 'api') THEN sh_inbound.eventType
+            ELSE excluded.eventType
+          END,
+          ownerAuthorized = 1
       `;
+    },
+    surfaceScopeOf(msgId: string): SurfaceScope {
+      const row = sql<{ surfaceScope: string | null }>`
+        SELECT surfaceScope FROM sh_inbound
+        WHERE msgId = ${msgId}
+        ORDER BY (channel = 'local') DESC, receivedAt DESC
+        LIMIT 1
+      `[0];
+      return row?.surfaceScope === "thread" ? "thread" : "both";
+    },
+    backfillThread(msgId: string, threadId: string): void {
+      sql`UPDATE sh_inbound SET threadId = ${threadId} WHERE msgId = ${msgId} AND threadId IS NULL`;
     },
   };
 
@@ -1942,6 +2055,15 @@ export function createLedger(deps: LedgerDeps) {
     },
     start(id: string, payload: string): void {
       sql`INSERT OR IGNORE INTO sh_web_request (id, payload, createdAt) VALUES (${id}, ${payload}, ${now()})`;
+    },
+    finish(id: string, payload: string): void {
+      sql`
+        INSERT INTO sh_web_request (id, payload, status, createdAt) VALUES (${id}, ${payload}, 'done', ${now()})
+        ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, status = 'done'
+      `;
+    },
+    abandon(id: string): void {
+      sql`DELETE FROM sh_web_request WHERE id = ${id} AND status = 'pending'`;
     },
     complete(id: string): void {
       sql`UPDATE sh_web_request SET status = 'done' WHERE id = ${id}`;
@@ -1957,19 +2079,23 @@ export function createLedger(deps: LedgerDeps) {
       operationId: string,
       kind: RunRow["kind"],
       text: string,
-      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number } = {},
+      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null } = {},
     ): boolean {
       const exists = sql`SELECT 1 AS one FROM sh_run WHERE operationId = ${operationId}`;
       if (exists.length > 0) return false;
       const autoHops = kind === "user" ? 0 : Math.max(0, Math.trunc(opts.autoHops ?? 0));
+      const piSessionId = opts.piSessionId ?? "1";
       sql`
-        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, text, status, autoHops, createdAt)
+        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, text, status, autoHops, createdAt)
         VALUES (${operationId}, ${kind}, ${opts.replyTo ?? null}, ${opts.channel ?? null}, ${opts.routedThreadId ?? null},
-                ${text}, 'open', ${autoHops}, ${now()})
+                ${piSessionId}, ${opts.relaySource ?? null}, ${text}, 'open', ${autoHops}, ${now()})
       `;
       return true;
     },
-    openRows(): RunRow[] {
+    openRows(piSessionId?: string): RunRow[] {
+      if (piSessionId !== undefined) {
+        return sql<RunRow>`SELECT * FROM sh_run WHERE status = 'open' AND piSessionId = ${piSessionId} ORDER BY createdAt, operationId`;
+      }
       return sql<RunRow>`SELECT * FROM sh_run WHERE status = 'open' ORDER BY createdAt, operationId`;
     },
     get(operationId: string): RunRow | null {
@@ -2303,7 +2429,7 @@ export function createLedger(deps: LedgerDeps) {
     wakes.queue('event', `question:${qid}`, eventWakeText({
       thread: threads.get(worker.threadId), worker, machine: machines.get(worker.deviceId),
       report: null, settled: { outcome: 'broken', errorClass: null, text }, notified: true, questionId: qid,
-    }), { priority: 'high' });
+    }), { priority: 'high', threadId: worker.threadId });
   }
 
   /**

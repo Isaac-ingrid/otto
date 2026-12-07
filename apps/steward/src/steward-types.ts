@@ -43,6 +43,8 @@ export interface EnqueueOutboundInput {
   urgency?: "push" | "quiet";
   part?: QuietSection;
   private?: boolean;
+  sideAsk?: boolean;
+  surfaceScope?: "both" | "thread";
   id?: string;
 }
 

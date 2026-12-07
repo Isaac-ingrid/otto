@@ -95,7 +95,7 @@ if (command === 'doctor') {
       receipt.steps.at(-1).artifacts = files;
       receipt.steps.at(-1).journeys = expectedJourneys;
     };
-    if (feature === 'conversation' || feature === 'all') browser('conversation', '1\\. signs in|2\\. stops|5\\. page reload', 3);
+    if (feature === 'conversation' || feature === 'all') browser('conversation', '1\\. signs in|2\\. stops|5\\. page reload|15\\.', 4);
     if (feature === 'pr-watch' || feature === 'all') {
       browser('pr-watch', '3 & 4\\.|7\\. stale PR', 2);
       run('pr-watch-contract', steward, [resolve(steward, 'node_modules/vitest/vitest.mjs'), 'run', '--config', 'vitest.node.config.ts', 'test/pr-watch-api.test.ts', 'test/pr-watch-approval.test.ts']);

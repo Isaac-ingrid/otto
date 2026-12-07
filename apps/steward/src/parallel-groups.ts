@@ -683,6 +683,9 @@ export async function executeDispatchPlan(
   if (!attach && !input.newTitle) {
     return { kind: "refused", reason: "需要提供 threadId（挂靠已有事项）或 newTitle（新建事项）。" };
   }
+  if (attach?.archiving) {
+    return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发派发（thread_archiving）。` };
+  }
   const normalizedKeepBranch = input.keepBranchName?.trim();
   if (input.keepBranchName !== undefined && (!normalizedKeepBranch || !isSafeOttoBranchName(normalizedKeepBranch))) {
     return {
@@ -950,7 +953,7 @@ export async function settleParallelGroupWorker(
           headline: `Pipeline 架构蓝图阶段 ${workerId} 未能正常完成，已中止下游并发施工。`,
           legSummaries: [],
         }),
-        { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+        { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
       );
       deps.drainWakesAndNotices?.();
       return;
@@ -1068,7 +1071,7 @@ export async function settleParallelGroupWorker(
         headline: `并行赛马 ${legSummaries.length} 路方案已全部完赛并发送对比卡片。`,
         legSummaries,
       }),
-      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1089,7 +1092,7 @@ export async function settleParallelGroupWorker(
         headline: "并行组存在未成功完成的分片，已跳过预合并试跑。",
         legSummaries,
       }),
-      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1115,7 +1118,7 @@ export async function settleParallelGroupWorker(
       "event",
       `pgroup:${group.groupId}:legs_blocked`,
       formatParallelGroupWake({ group: escGroup, threadTitle: thread.title, headline, legSummaries }),
-      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1145,7 +1148,11 @@ async function runClaimedPremerge(
   }>,
 ): Promise<void> {
   const { ledger } = deps;
-  const refreshedGroup = ledger.parallelGroups.get(group.groupId)!;
+  const refreshedGroup = ledger.parallelGroups.get(group.groupId);
+  const initialThread = ledger.threads.get(group.threadId);
+  if (!refreshedGroup || refreshedGroup.status !== "premerging" || !initialThread || initialThread.archived || initialThread.archiving) {
+    return;
+  }
 
   if (!deps.exportWorkerPatch || !deps.premergeVerify) {
     const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "completed" });
@@ -1160,7 +1167,7 @@ async function runClaimedPremerge(
         headline: "所有并行分片已完成（当前环境未启用 premergeVerify RPC）。",
         legSummaries,
       }),
-      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1171,6 +1178,11 @@ async function runClaimedPremerge(
   let baseSha: string | null = null;
   for (const leg of legSummaries) {
     const exported = await deps.exportWorkerPatch(leg.worker.deviceId, { workerId: leg.workerId });
+    const freshGroup = ledger.parallelGroups.get(group.groupId);
+    const freshThread = ledger.threads.get(group.threadId);
+    if (!freshGroup || freshGroup.status !== "premerging" || !freshThread || freshThread.archived || freshThread.archiving) {
+      return;
+    }
     if (!exported.ok) {
       const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
       if (!esc) return;
@@ -1182,7 +1194,7 @@ async function runClaimedPremerge(
         "event",
         `pgroup:${group.groupId}:export_failed`,
         formatParallelGroupWake({ group: esc, threadTitle: thread.title, headline: msg, legSummaries }),
-        { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+        { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
       );
       deps.drainWakesAndNotices?.();
       return;
@@ -1233,7 +1245,7 @@ async function runClaimedPremerge(
       "event",
       `pgroup:${group.groupId}:rpc_failed`,
       formatParallelGroupWake({ group: esc, threadTitle: thread.title, headline: msg, legSummaries }),
-      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1277,7 +1289,7 @@ async function runClaimedPremerge(
       "event",
       `pgroup:${group.groupId}:passed`,
       formatParallelGroupWake({ group: doneGroup, threadTitle: thread.title, headline, legSummaries }),
-      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1 },
+      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
     );
     deps.drainWakesAndNotices?.();
     return;
@@ -1335,7 +1347,7 @@ async function runClaimedPremerge(
     "event",
     `pgroup:${group.groupId}:escalated`,
     formatParallelGroupWake({ group: escGroup, threadTitle: thread.title, headline: escHeadline, legSummaries }),
-    { priority: "high", autoHops: (thread.autoHops ?? 0) + 1 },
+    { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
   );
   deps.drainWakesAndNotices?.();
 }

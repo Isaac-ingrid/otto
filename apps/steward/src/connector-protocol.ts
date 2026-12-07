@@ -626,7 +626,7 @@ export class ConnectorProtocol {
         code,
         detail: text,
       }),
-      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
+      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1, threadId: worker.threadId },
     );
     void this.deps.drainWakes();
   }
@@ -712,7 +712,7 @@ export class ConnectorProtocol {
       "event",
       `ambiguous:${cmdId}`,
       ambiguousWakeText({ thread: this.deps.ledger.threads.get(worker.threadId), worker, cmdId, kind: row.kind, instruction }),
-      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1 },
+      { priority: "high", autoHops: (this.deps.ledger.threads.get(worker.threadId)?.autoHops ?? 0) + 1, threadId: worker.threadId },
     );
     void this.deps.drainWakes();
   }

@@ -178,7 +178,7 @@ export function createCommitteesAndAdvisor(deps: {
     }>;
   };
   threads: {
-    get: (threadId: string) => { threadId: string; title: string; archived?: boolean } | null;
+    get: (threadId: string) => { threadId: string; title: string; archived?: boolean; archiving?: boolean } | null;
   };
   timelineAdd: (threadId: string, kind: string, text: string, refs?: Record<string, unknown>) => void;
 }) {
@@ -386,8 +386,13 @@ export function createCommitteesAndAdvisor(deps: {
       return;
     }
     const thread = deps.threads.get(worker.threadId);
-    if (!thread || thread.archived) {
-      recordRejected("thread_archived", `拒绝二诊顾问请求（thread_archived）：所属 Thread 已归档`);
+    if (!thread || thread.archived || thread.archiving) {
+      recordRejected(
+        "thread_archived",
+        thread?.archiving
+          ? "拒绝二诊顾问请求（thread_archiving）：所属 Thread 正在归档清理中"
+          : "拒绝二诊顾问请求（thread_archived）：所属 Thread 已归档",
+      );
       return;
     }
     if (!repoRef) {

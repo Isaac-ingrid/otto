@@ -25,7 +25,7 @@
 import { Agent, type Connection, type ConnectionContext, type WSMessage } from "agents";
 import { PiHarness } from "agents/harness/pi";
 import { Harness, createRegistry, type Extension, type Registry } from "@earendil-works/pi-durable";
-import type { AssistantMessage, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentProfileSchema,
   ARTIFACT_KINDS,
@@ -75,12 +75,13 @@ import {
 } from "./budget.ts";
 import { Dispatcher, parseOwnerCommand } from "./dispatch.ts";
 import { distillWorkerCheckpoint, triageRepoSkillCandidate, type DistillMode, type DistillResult } from "./distiller.ts";
-import { buildSituationBrief } from "./llm/brief.ts";
+import { buildFocusedThreadBrief, buildSituationBrief } from "./llm/brief.ts";
 import { buildStewardExtension, type StewardExtensionContext } from "./llm/extension.ts";
 import { configuredWebSearch } from "./llm/web-search.ts";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { importProviderModels } from "./llm/model-import.ts";
 import {
+  buildIsolatedModels,
   buildStewardModels,
   COMPATIBLE_THINKING_LEVELS,
   declaredThinkingLevels,
@@ -92,6 +93,7 @@ import {
   resolveModelThinking,
   resolveCatalogModel,
   type ComposerModelInput,
+  type StewardModelConfig,
   type StewardThinkingLevel,
   type FauxRequestRecord,
   type StewardModels,
@@ -179,7 +181,8 @@ import {
 export { readJsonObject };
 export type { OutboxRow };
 import { runSweepOrchestration } from "./steward-orchestration.ts";
-import { StewardLifecycleService } from "./steward-lifecycle.ts";
+import { StewardLifecycleService, type ArchiveSessionAbortOptions } from "./steward-lifecycle.ts";
+import { StewardSubtopicService, buildThreadSessionSeed } from "./steward-subtopics.ts";
 import { StewardNotificationService } from "./steward-notifications.ts";
 import { StewardCardActionsService } from "./steward-card-actions.ts";
 import { StewardOwnerApiService } from "./steward-owner-api.ts";
@@ -377,6 +380,70 @@ export class Steward extends Agent<Env> {
       enqueue: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
       notifyWorkspaces: () => this.notifyWorkspaces(),
       logChannel: (reason, detail) => this.logChannel(reason, detail),
+      abortThreadSession: async (_threadId, piSessionId, opts) => {
+        const preserveActive = opts?.preserveSession === piSessionId && opts.preserveOperationId ? opts.preserveOperationId : null;
+        if (preserveActive) {
+          let isPreservedRunning = false;
+          try {
+            // Drain queued sibling submissions; only preserve if `preserveActive` is verified running (B1).
+            for (let pass = 0; pass < 3; pass++) {
+              const pending = await this.piHarness.pending({ session: piSessionId });
+              let withdrew = false;
+              for (const entry of pending) {
+                if (entry.operationId === preserveActive) {
+                  if (entry.status === "running") isPreservedRunning = true;
+                  continue;
+                }
+                if (entry.status === "queued") {
+                  await this.piHarness.session(piSessionId).abort(entry.operationId);
+                  withdrew = true;
+                }
+              }
+              if (!withdrew) break;
+            }
+          } catch (err) {
+            this.logChannel("archive_session_abort_failed", errorText(err));
+          }
+          if (isPreservedRunning) {
+            for (const run of this.ledger.runs.openRows(piSessionId)) {
+              if (run.operationId !== preserveActive) {
+                this.ledger.runs.cancel(run.operationId, "thread_archived");
+              }
+            }
+            return;
+          }
+        }
+        try {
+          await this.piHarness.session(piSessionId).abort();
+        } catch (err) {
+          this.logChannel("archive_session_abort_failed", errorText(err));
+        }
+        for (const run of this.ledger.runs.openRows(piSessionId)) {
+          if (!preserveActive || run.operationId !== preserveActive) {
+            this.ledger.runs.cancel(run.operationId, "thread_archived");
+          }
+        }
+      },
+    }));
+  }
+
+  private subtopicsSvc_?: StewardSubtopicService;
+  private get subtopicsSvc(): StewardSubtopicService {
+    return (this.subtopicsSvc_ ??= new StewardSubtopicService({
+      ledger: this.ledger,
+      sql: this.sql.bind(this),
+      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      ownerOpenIdSync: () => this.ownerOpenIdSync(),
+      ensureSessionModel: (session) => this.ensureSessionModel(session),
+      canSubmitToSession: (session, operationId) => this.canSubmitToSession(session, operationId),
+      cancelRun: (run, reason) => this.cancelRun(run, reason),
+      createPiSession: () => this.piHarness.sessions.create(),
+      submitPiInput: (text, opts) => this.piHarness.submit(text, { ...opts, whenBusy: "followUp" }),
+      ensureWorkspaceStream: () => this.workspaceStream.ensure(),
+      pollRuns: () => { void this.pollRuns(); },
+      deliverOutbound: () => { void this.deliverOutbound(); },
+      completeBackgroundText: (input) => this.completeBackgroundText(input),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }
 
@@ -519,7 +586,7 @@ export class Steward extends Agent<Env> {
     // between INSERT and schedule() must not silently kill a routine (issue #20, §11).
     void this.reconcileRoutineSchedules();
     if (this.prWatches.hasWork()) void this.armPrWatches().catch(() => this.logChannel("pr_watch_schedule", "rearm_failed"));
-    void this.recoverWorkspaceInputs();
+    void this.lifecycleSvc.recoverPendingArchives().then(() => this.recoverWorkspaceInputs());
   }
 
   constructor(ctx: DurableObjectState, env: Env) {
@@ -644,38 +711,101 @@ export class Steward extends Agent<Env> {
    * not silently sent elsewhere.
    */
   private async ensureRootModel(): Promise<void> {
+    await this.ensureSessionModel("1");
+  }
+
+  /** Resolves the effective model config, API key, thinking level and signatures without mutating `this.llmModels.models`. */
+  private async resolveEffectiveModelConfig(): Promise<{
+    config: StewardModelConfig;
+    apiKey: string | undefined;
+    thinkingLevel: StewardThinkingLevel;
+    signature: string;
+    providerAuthSignature: string;
+  }> {
     const sealed = await this.modelConfig();
     const vars = this.modelVarsConfig;
     const config = mergeModelSelection(sealed, vars);
     config.headers = await this.modelConfigStore.headersFor(config.provider, config.modelId);
     if (config.provider === "openai-compatible" && config.baseUrl) {
-      // Only something actually known may override the stored level: a measured probe, or the
-      // owner's own declaration. With neither, the level they picked from the (unverified) list
-      // is what goes on the wire — a silent rewrite to "auto" would look like a failed switch.
       const known = await this.modelConfigStore.thinkingLevelsFor(config.provider, config.modelId, config.baseUrl);
       if (config.thinkingLevel !== "auto" && known && !known.includes(config.thinkingLevel ?? "off")) config.thinkingLevel = "auto";
     }
     const apiKey = sealed && sealed.provider === config.provider ? sealed.apiKey : undefined;
-    installModel(this.llmModels.models, config, apiKey);
-    // Review #10: a provider/model combination the catalog does not know (e.g. a sealed
-    // provider whose key was collected for another vendor while vars still carry the default
-    // model id) fails visibly as `no_model` — surface it in the channel log too, with the
-    // fix, instead of a silent never-answering bot.
-    if (this.llmModels.models.getModel(config.provider, config.modelId) === undefined) {
-      this.logChannel(
-        "model_config_error",
-        `provider ${config.provider} 没有模型 ${config.modelId}；用 vars.STEWARD_MODEL 指定该 provider 存在的 modelId（或为 ${config.modelId} 配置对应 provider 的 sealed key）`,
-      );
-    }
     const { thinkingLevel } = resolveModelThinking(config);
     const signature = JSON.stringify([config.provider, config.modelId, config.baseUrl, Boolean(apiKey), thinkingLevel]);
-    if (this.appliedRootModel === signature) return;
-    const root = await (await this.piHarness.pi()).root(BACKGROUND_CONTEXT);
-    await root.configure({ model: { provider: config.provider, modelId: config.modelId }, thinkingLevel: thinkingLevel === "auto" ? "off" : thinkingLevel }, BACKGROUND_CONTEXT);
-    this.appliedRootModel = signature;
+    const providerAuthSignature = JSON.stringify([
+      config.provider,
+      config.baseUrl ?? null,
+      apiKey ?? null,
+      config.headers ?? null,
+    ]);
+    return { config, apiKey, thinkingLevel, signature, providerAuthSignature };
   }
 
-  private appliedRootModel: string | undefined;
+  private async ensureSessionModel(session: string = "1"): Promise<boolean> {
+    const resolved = await this.resolveEffectiveModelConfig();
+    const applied = this.appliedSessionModels.get(session);
+    if (applied?.signature === resolved.signature) {
+      return true;
+    }
+    // ADR-0023 decision 6: never mutate AgentDoc or overwrite shared provider auth mid-turn while busy.
+    if (await this.piHarness.session(session).busy()) {
+      return false;
+    }
+    // Protect any OTHER busy session currently running on the same provider id (M4).
+    const preserveModels: Model<Api>[] = [];
+    if (resolved.config.provider !== "faux") {
+      for (const [otherSession, other] of this.appliedSessionModels.entries()) {
+        if (otherSession === session || other.config.provider !== resolved.config.provider) continue;
+        if (await this.piHarness.session(otherSession).busy()) {
+          if (other.providerAuthSignature !== resolved.providerAuthSignature) {
+            return false;
+          }
+          const activeModel = this.llmModels.models.getModel(other.config.provider, other.config.modelId);
+          if (activeModel) preserveModels.push(activeModel);
+        }
+      }
+    }
+    installModel(this.llmModels.models, resolved.config, resolved.apiKey, preserveModels);
+    if (this.llmModels.models.getModel(resolved.config.provider, resolved.config.modelId) === undefined) {
+      this.logChannel(
+        "model_config_error",
+        `provider ${resolved.config.provider} 没有模型 ${resolved.config.modelId}；用 vars.STEWARD_MODEL 指定该 provider 存在的 modelId（或为 ${resolved.config.modelId} 配置对应 provider 的 sealed key）`,
+      );
+    }
+    const pi = await this.piHarness.pi();
+    const conv = session === "1"
+      ? await pi.root(BACKGROUND_CONTEXT)
+      : await pi.conversation(Number(session) as import("@earendil-works/pi-durable").ConversationId, BACKGROUND_CONTEXT);
+    if (conv) {
+      await conv.configure(
+        {
+          model: { provider: resolved.config.provider, modelId: resolved.config.modelId },
+          thinkingLevel: resolved.thinkingLevel === "auto" ? "off" : resolved.thinkingLevel,
+        },
+        BACKGROUND_CONTEXT,
+      );
+      this.appliedSessionModels.set(session, resolved);
+    }
+    return true;
+  }
+
+  private readonly appliedSessionModels = new Map<string, {
+    config: StewardModelConfig;
+    apiKey: string | undefined;
+    thinkingLevel: StewardThinkingLevel;
+    signature: string;
+    providerAuthSignature: string;
+  }>();
+
+  /** Unified Thread session admission check: rejects submits/resubmissions into archived or archiving Threads (B1). */
+  private canSubmitToSession(session: string, operationId: string): boolean {
+    const run = this.ledger.runs.get(operationId);
+    if (!run || run.status !== "open") return false;
+    if (session === "1") return true;
+    const bound = this.ledger.threads.byPiSessionId(session);
+    return bound !== null && !bound.archived && !bound.archiving;
+  }
 
   /** Durable key authority. Fresh deployments generate this key; explicit-key deployments keep
    *  the operator's SERVER_KEY and SERVER_KEY_PREVIOUS rotation window. */
@@ -750,11 +880,24 @@ export class Steward extends Agent<Env> {
   private workspaceStream_?: WorkspaceStream;
   private get workspaceStream(): WorkspaceStream {
     return (this.workspaceStream_ ??= new WorkspaceStream({
-      open: () => this.piHarness.session().events(),
+      open: (session = "1") => this.piHarness.session(session).events(),
+      sessions: () => [
+        "1",
+        ...new Set(
+          this.ledger.runs
+            .openRows()
+            .map((run) => run.piSessionId ?? "1")
+            .filter((sid) => sid !== "1"),
+        ),
+      ],
+      scopeFor: (session) => {
+        if (session === "1") return "home";
+        return this.ledger.threads.byPiSessionId(session)?.threadId ?? "home";
+      },
       audience: () => [...this.getConnections(WORKSPACE_TAG)].length,
       // Only the owner's own conversation is shown live; event and routine runs write bookkeeping nobody is sent.
-      forOwner: async () => {
-        const run = await this.currentRunBinding();
+      forOwner: async (session = "1") => {
+        const run = await this.currentRunBinding(session);
         return run !== null && (run.kind === "user" || run.kind === "verify") ? { threadId: run.routedThreadId } : null;
       },
       onRunEnd: () => { void this.pollRuns(); },
@@ -927,6 +1070,7 @@ export class Steward extends Agent<Env> {
         submitMessage: (input) => this.submitWorkspaceMessage(input),
         submitAction: (input) => this.submitWorkspaceAction(input),
         stopTurn: (input) => this.stopTurn(input),
+        sideAsk: (input, signal) => this.handleSideAsk(input, signal),
         settings: async () => ({
           model: await this.llmSelection(),
           modelDrafts: this.modelConfigStore.drafts(),
@@ -1083,9 +1227,9 @@ export class Steward extends Agent<Env> {
   private stewardToolContext(): StewardExtensionContext {
     return {
       ledger: this.ledger,
-      buildBrief: () => buildSituationBrief(this.ledger),
+      buildBrief: (session) => this.buildSessionBrief(session),
       webSearch: configuredWebSearch(this.env),
-      currentRun: () => this.currentRunBinding(),
+      currentRun: (session) => this.currentRunBinding(session),
       checkProvenanceRef: async (ref) => {
         // §7.2 (review #4 + #47-5): a provenance reference is valid only if this deployment
         // actually holds — and has not revoked — what it points at. Routine/follow-up ids
@@ -1095,7 +1239,12 @@ export class Steward extends Agent<Env> {
         if (ref.startsWith("user:")) {
           const msgId = ref.slice("user:".length);
           if (msgId.length === 0) return false;
-          return this.sql`SELECT 1 AS one FROM sh_inbound WHERE channel = 'local' AND ownerAuthorized = 1 AND msgId = ${msgId}`.length > 0;
+          return this.sql`
+            SELECT 1 AS one FROM sh_inbound
+            WHERE channel = 'local' AND ownerAuthorized = 1
+              AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+              AND msgId = ${msgId}
+          `.length > 0;
         }
         if (ref.startsWith("routine:")) {
           const routineId = ref.slice("routine:".length);
@@ -1119,7 +1268,10 @@ export class Steward extends Agent<Env> {
         const msgId = ref.slice("user:".length);
         if (!msgId) return null;
         return this.sql<{ text: string | null }>`
-          SELECT text FROM sh_inbound WHERE channel = 'local' AND ownerAuthorized = 1 AND msgId = ${msgId}
+          SELECT text FROM sh_inbound
+          WHERE channel = 'local' AND ownerAuthorized = 1
+            AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+            AND msgId = ${msgId}
         `[0]?.text ?? null;
       },
       messageReceivedAt: async (ref) => {
@@ -1130,65 +1282,84 @@ export class Steward extends Agent<Env> {
         if (msgId.length === 0) return null;
         return (
           this.sql<{ receivedAt: number }>`
-            SELECT receivedAt FROM sh_inbound WHERE channel = 'local' AND ownerAuthorized = 1 AND msgId = ${msgId}
+            SELECT receivedAt FROM sh_inbound
+            WHERE channel = 'local' AND ownerAuthorized = 1
+              AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+              AND msgId = ${msgId}
           `[0]?.receivedAt ?? null
         );
       },
-      startWorker: async (input) => {
-        const run = await this.currentRunBinding();
+      startWorker: async (input, session) => {
+        const run = await this.currentRunBinding(session);
         const outcome = await this.dispatcher.startWorker(input);
         if (outcome.kind === "dispatched" || outcome.kind === "asked_offline") {
           this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
-      spawnCommittee: async (input) => {
-        const run = await this.currentRunBinding();
+      spawnCommittee: async (input, session) => {
+        const run = await this.currentRunBinding(session);
         const outcome = await this.dispatcher.spawnCommittee(input);
         if (outcome.kind === "spawned") {
           this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
-      dispatchPlan: async (input) => {
-        const run = await this.currentRunBinding();
+      dispatchPlan: async (input, session) => {
+        const run = await this.currentRunBinding(session);
         const outcome = await this.dispatcher.dispatchPlan(input);
         if (outcome.kind === "dispatched") {
           this.recordRunDispatch(run, outcome.threadId, true);
         }
         return outcome;
       },
-      sendToWorker: async (input) => {
-        const run = await this.currentRunBinding();
+      sendToWorker: async (input, session) => {
+        const run = await this.currentRunBinding(session);
         const outcome = await this.dispatcher.sendToWorker(input);
         if (outcome.kind === "sent") {
-          await this.backfillRunThread(outcome.threadId);
+          await this.backfillRunThread(outcome.threadId, session);
           this.recordRunDispatch(run, outcome.threadId, false);
         }
         return outcome;
       },
-      interruptWorker: async (input) => {
+      interruptWorker: async (input, session) => {
         const outcome = await this.dispatcher.interruptWorker(input);
-        if (outcome.kind === "interrupted") await this.backfillRunThread(outcome.threadId);
+        if (outcome.kind === "interrupted") await this.backfillRunThread(outcome.threadId, session);
         return outcome;
       },
-      archiveThread: async (input) => {
-        const outcome = await this.archiveThread(input);
-        await this.backfillRunThread(outcome.threadId);
+      archiveThread: async (input, session, callerOperationId) => {
+        const outcome = await this.archiveThread(
+          input,
+          session ? { preserveSession: session, ...(callerOperationId ? { preserveOperationId: callerOperationId } : {}) } : undefined,
+        );
+        await this.backfillRunThread(outcome.threadId, session);
         return outcome;
       },
       inspectWorkerCheckpoint: (workerId) => this.connectorProto.checkpointWorker(workerId, AbortSignal.timeout(8_000)),
       listRepoSkills: (deviceId, repoId) =>
         this.connectorProto.repoSkillOp(deviceId, { action: "list", scope: { kind: "repo", repoId } }, AbortSignal.timeout(8_000)),
-      notifyUser: async (input) => {
+      notifyUser: async (input, session) => {
         const owner = this.ownerOpenIdSync();
         if (!owner) return;
-        const thread = input.threadId ? this.ledger.threads.get(input.threadId) : null;
+        const boundThread = session && session !== "1" ? this.ledger.threads.byPiSessionId(session) : null;
         const question = input.questionId !== undefined ? this.ledger.questions.get(input.questionId) : null;
         if (input.questionId !== undefined && (question === null || question.status !== "open" || question.workerId === null)) {
           this.logChannel("notify_question_invalid", input.questionId);
           return;
         }
+        if (question !== null && input.threadId !== undefined && question.threadId !== null && question.threadId !== input.threadId) {
+          this.logChannel("notify_question_mismatch", `${input.questionId} thread=${input.threadId} actual=${question.threadId}`);
+          throw new Error("question_thread_mismatch");
+        }
+        if (boundThread !== null) {
+          const targetTid = question?.threadId ?? input.threadId ?? null;
+          if (targetTid !== null && targetTid !== boundThread.threadId) {
+            this.logChannel("notify_scope_mismatch", `${boundThread.threadId} vs ${targetTid}`);
+            throw new Error("question_scope_mismatch");
+          }
+        }
+        const effectiveThreadId = question?.threadId ?? input.threadId ?? null;
+        const thread = effectiveThreadId ? this.ledger.threads.get(effectiveThreadId) : null;
         // §6.4: the timeline link is appended by the system, never by the model — the same
         // fresh one-time link the core-template cards carry (issue #22).
         const detailsUrl = thread ? await this.web.linkUrl(linkTargetForThread(thread.threadId)) : null;
@@ -1208,7 +1379,7 @@ export class Steward extends Agent<Env> {
             ...(input.needsYou !== undefined ? { needsYou: input.needsYou } : {}),
             ...(thread ? { threadTitle: thread.title, detailsUrl: detailsUrl ?? undefined } : {}),
           }),
-          threadId: input.threadId ?? null,
+          threadId: effectiveThreadId,
           questionId: question !== null && question.status === "open" && question.workerId !== null ? question.qid : null,
           urgency,
           ...(urgency === "quiet"
@@ -1237,20 +1408,32 @@ export class Steward extends Agent<Env> {
           }
         }
         if (thread) this.sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${thread.threadId}`;
-        await this.markRunNotified();
+        await this.markRunNotified(session);
       },
-      askUser: async (input) => {
+      askUser: async (input, session) => {
         const owner = this.ownerOpenIdSync();
         if (!owner) return;
         // §5.3 (issue #10): forwarding a worker's question BINDS that question — no second
         // row is created; the card's buttons and the quote-route resolve to the worker's qid,
         // and the 90-second fallback for it is cancelled (it reached the user).
+        const boundThread = session && session !== "1" ? this.ledger.threads.byPiSessionId(session) : null;
         const forwarded = input.questionId !== undefined ? this.ledger.questions.get(input.questionId) : null;
         if (input.questionId !== undefined && (forwarded === null || forwarded.status !== "open" || forwarded.workerId === null)) {
           this.logChannel("ask_question_invalid", input.questionId);
           return;
         }
-        const thread = input.threadId ? this.ledger.threads.get(input.threadId) : forwarded?.threadId ? this.ledger.threads.get(forwarded.threadId) : null;
+        if (forwarded !== null && input.threadId !== undefined && forwarded.threadId !== null && forwarded.threadId !== input.threadId) {
+          this.logChannel("ask_question_mismatch", `${input.questionId} thread=${input.threadId} actual=${forwarded.threadId}`);
+          throw new Error("question_thread_mismatch");
+        }
+        if (boundThread !== null) {
+          const targetTid = forwarded?.threadId ?? input.threadId ?? null;
+          if (targetTid !== null && targetTid !== boundThread.threadId) {
+            this.logChannel("ask_scope_mismatch", `${boundThread.threadId} vs ${targetTid}`);
+            throw new Error("question_scope_mismatch");
+          }
+        }
+        const thread = forwarded?.threadId ? this.ledger.threads.get(forwarded.threadId) : input.threadId ? this.ledger.threads.get(input.threadId) : null;
         // §4.3 (issue #7): ask_user creates the sh_question — thread-scoped when it belongs
         // to one Thread (flipping it to waiting_you), threadless for routing asks, where the
         // candidates column carries the button mapping a click resolves against. One
@@ -1301,7 +1484,7 @@ export class Steward extends Agent<Env> {
           questionId: forwarded !== null ? forwarded.qid : null,
           urgency: "push",
         });
-        await this.markRunNotified();
+        await this.markRunNotified(session);
       },
       audit: (kind, detail) => {
         this.logChannel(kind, detail);
@@ -1311,7 +1494,7 @@ export class Steward extends Agent<Env> {
         list: () => this.prWatches.list(),
         targetsForThread: id => this.prWatches.targetsForThread(id),
         threadsForUrl: url => this.prWatches.threadsForUrl(url),
-        request: (input, taskId) => this.requestPrWatchApproval(input, taskId),
+        request: (input, taskId, session) => this.requestPrWatchApproval(input, taskId, session),
         failureBrief: (watch) => this.prWatches.summaryForWatch(watch),
       },
       /** §4.3/§7.2 (issue #10): whether a user-message evidence ref is one the bound owner
@@ -1329,34 +1512,35 @@ export class Steward extends Agent<Env> {
         const routine = /^routine:(r_.+):\d+$/.exec(operationId);
         if (routine) this.ledger.routines.recordOutcome(routine[1]!, outcome);
       },
+      relayToThread: async (input) => {
+        const run = await this.currentRunBinding(input.session ?? "1");
+        const out = await this.subtopicsSvc.relayInstructionToThread(input);
+        if (out.ok && run) this.recordRunDispatch(run, input.threadId, true);
+        return out;
+      },
     };
   }
 
-  /**
-   * The run that is *executing* right now (review #3): pi marks a submission `placed` while
-   * an active run owns it, and PiHarness.pending() surfaces those as `running` — that, not
-   * the oldest unsettled sh_run, is what tools are executing inside (a queued followUp starts
-   * the moment the previous run answers, while sh_run only settles at the next 2s poll).
-   * Falls back to the oldest open run between runs (passive entry writes, wake drains).
-   *
-   * The provenance (§7.1): a user run is its own message id; a verify run (#7) is authorized
-   * by the user message it corrects (replyTo), so its provenance is `user:<msgId>` too.
-   */
-  private async currentRunBinding(): Promise<{
+  private buildSessionBrief(session: string = "1"): string {
+    if (session !== "1") {
+      const bound = this.ledger.threads.byPiSessionId(session);
+      if (bound) return buildFocusedThreadBrief(this.ledger, bound.threadId);
+    }
+    return buildSituationBrief(this.ledger);
+  }
+
+  private async currentRunBinding(session: string = "1"): Promise<{
     operationId: string;
     kind: string;
     provenance: string;
     routedThreadId: string | null;
     autoHops: number;
   } | null> {
-    const running = (await this.piHarness.pending()).find((p) => p.status === "running");
-    if (running) {
-      const row = this.ledger.runs.get(running.operationId);
-      if (row) return this.runBindingOf(row);
-    }
-    const open = this.ledger.runs.openRows()[0];
-    if (!open) return null;
-    return this.runBindingOf(open);
+    const running = (await this.piHarness.pending({ session })).find((p) => p.status === "running");
+    if (!running) return null;
+    const row = this.ledger.runs.get(running.operationId);
+    if (!row) return null;
+    return this.runBindingOf(row);
   }
 
   /** Backfills routedThreadId, increments dispatchCount, and advances (never regresses) autoHops (F7). */
@@ -1368,6 +1552,9 @@ export class Steward extends Agent<Env> {
     if (!run) return;
     if (run.routedThreadId === null) {
       this.sql`UPDATE sh_run SET routedThreadId = ${threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
+      if (run.operationId.startsWith("user:")) {
+        this.ledger.ownerInputs.backfillThread(run.operationId.slice("user:".length), threadId);
+      }
     }
     if (countDispatch) this.ledger.runs.countDispatch(run.operationId);
     if (run.kind === "user") {
@@ -1385,23 +1572,45 @@ export class Steward extends Agent<Env> {
     routedThreadId: string | null;
     autoHops: number;
   } {
-    const provenance = row.kind === "verify" && row.replyTo !== null ? `user:${row.replyTo}` : row.operationId;
+    let provenance = row.operationId;
+    if (row.kind === "verify" && row.replyTo !== null) {
+      provenance = this.ownerMessageRef(row.replyTo) ?? "revoked:user";
+    } else if (row.operationId.startsWith("relay:")) {
+      if (row.kind === "user") {
+        provenance = row.replyTo !== null ? (this.ownerMessageRef(row.replyTo) ?? "revoked:user") : "revoked:user";
+      } else if (row.relaySource) {
+        if (row.relaySource.startsWith("routine:")) {
+          const r = this.ledger.routines.get(row.relaySource.slice("routine:".length));
+          const fresh = r && (r.status === "active" || (r.status === "done" && (r.lastRunAt ?? 0) > Date.now() - PROVENANCE_FIRE_FRESHNESS_MS));
+          provenance = fresh ? row.relaySource : `revoked:${row.relaySource}`;
+        } else if (row.relaySource.startsWith("followup:")) {
+          const f = this.ledger.followups.get(row.relaySource.slice("followup:".length));
+          const fresh = f?.status === "fired" && (f.firedAt ?? 0) > Date.now() - PROVENANCE_FIRE_FRESHNESS_MS;
+          provenance = fresh ? row.relaySource : `revoked:${row.relaySource}`;
+        } else {
+          provenance = row.relaySource;
+        }
+      }
+    }
     return { operationId: row.operationId, kind: row.kind, provenance, routedThreadId: row.routedThreadId, autoHops: row.autoHops ?? 0 };
   }
 
-  /** Records that the *executing* run already produced user-facing output (review #9). */
-  private async markRunNotified(): Promise<void> {
-    const run = await this.currentRunBinding();
+  /** Records that the *executing* run in `session` already produced user-facing output (review #9). */
+  private async markRunNotified(session: string = "1"): Promise<void> {
+    const run = await this.currentRunBinding(session);
     if (run) this.sql`UPDATE sh_run SET notified = 1 WHERE operationId = ${run.operationId}`;
   }
 
   /** Issue #9: an intervention resolves the Thread this run's reply belongs to (same
    *  rationale as a dispatch, review #8) — the tool resolved the worker; the routing
    *  backfill never passes through model judgment (§3.1). */
-  private async backfillRunThread(threadId: string): Promise<void> {
-    const run = await this.currentRunBinding();
+  private async backfillRunThread(threadId: string, session: string = "1"): Promise<void> {
+    const run = await this.currentRunBinding(session);
     if (run && run.routedThreadId === null) {
       this.sql`UPDATE sh_run SET routedThreadId = ${threadId} WHERE operationId = ${run.operationId} AND routedThreadId IS NULL`;
+      if (run.operationId.startsWith("user:")) {
+        this.ledger.ownerInputs.backfillThread(run.operationId.slice("user:".length), threadId);
+      }
     }
   }
 
@@ -1413,7 +1622,11 @@ export class Steward extends Agent<Env> {
   /** The owner's message that authorizes answering a worker (§4.3/§7.2): null when the
    *  message never existed here or did not come from the bound owner. */
   private ownerMessageRef(msgId: string): string | null {
-    return this.sql`SELECT 1 AS one FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1`.length > 0
+    return this.sql`
+      SELECT 1 AS one FROM sh_inbound
+      WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1
+        AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+    `.length > 0
       ? `user:${msgId}`
       : null;
   }
@@ -1554,7 +1767,7 @@ export class Steward extends Agent<Env> {
       const secure = url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1";
       return this.web.webauthnLoginVerify(url.hostname, url.origin, secure, body);
     }
-    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST")) {
+    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST" || request.method === "PATCH")) {
       await this.deploymentAuth.ready();
       return this.web.handle(request);
     }
@@ -2483,7 +2696,7 @@ export class Steward extends Agent<Env> {
         verdictMinutes: Math.max(0, Math.round((this.reapSilentMs - silentMs) / 60_000)),
         provenanceRef: origin === null || origin === undefined ? null : `user:${origin}`,
       }),
-      { mergeMs: 0, autoHops: (thread.autoHops ?? 0) + 1 },
+      { mergeMs: 0, autoHops: (thread.autoHops ?? 0) + 1, threadId: thread.threadId },
     );
     this.logChannel("watchdog_asked", `${worker.workerId} silent=${Math.round(silentMs / 60_000)}m thread=${thread.threadId}`);
     void this.drainWakes();
@@ -2644,7 +2857,6 @@ export class Steward extends Agent<Env> {
       stewardModelVars: () => this.env.STEWARD_MODEL,
       defaultProvider: Steward.DEFAULT_MODEL_PROVIDER,
       notifyModelChanged: () => {
-        this.appliedRootModel = undefined;
         const frame = JSON.stringify({ t: "model_changed" });
         for (const connection of this.getConnections(WORKSPACE_TAG)) if (this.webConnectionAlive(connection)) connection.send(frame);
       },
@@ -2697,12 +2909,26 @@ export class Steward extends Agent<Env> {
     const accepted = await store.thinkingLevelsFor(input.provider, input.modelId, baseUrl);
     if (input.provider === "openai-compatible" && input.thinkingLevel !== "auto" && accepted && !accepted.includes(input.thinkingLevel)) throw new WorkspaceError("thinking_not_supported");
     if (input.provider !== "openai-compatible" && !getSupportedThinkingLevels(model).includes(input.thinkingLevel as ModelThinkingLevel)) throw new WorkspaceError("thinking_not_supported");
-    if (await this.piHarness.session().busy()) throw new WorkspaceError("model_busy", 409);
+    if (input.threadId) {
+      const targetThread = this.ledger.threads.get(input.threadId);
+      if (!targetThread) throw new WorkspaceError("thread_not_found", 404);
+      const threadSession = targetThread.piSessionId;
+      if (threadSession && (await this.piHarness.session(threadSession).busy())) {
+        throw new WorkspaceError("model_busy", 409);
+      }
+      await store.selectIdleModel(
+        { ...input, baseUrl },
+        threadSession ? () => this.piHarness.session(threadSession).busy() : () => Promise.resolve(false),
+      );
+      if (threadSession) await this.ensureSessionModel(threadSession);
+      return store.llmSelection();
+    }
+    if (await this.piHarness.session("1").busy()) throw new WorkspaceError("model_busy", 409);
     // The endpoint rides along: setModelConfig writes what it is given, so passing undefined
     // here would drop a gateway deployment's baseUrl and re-point it at the vendor's own API
     // the moment the owner nudges a thinking level.
-    await store.selectIdleModel({ ...input, baseUrl }, () => this.piHarness.session().busy());
-    await this.ensureRootModel();
+    await store.selectIdleModel({ ...input, baseUrl }, () => this.piHarness.session("1").busy());
+    await this.ensureSessionModel("1");
     return store.llmSelection();
   }
 
@@ -2776,8 +3002,8 @@ export class Steward extends Agent<Env> {
       }),
     });
   }
-  private async requestPrWatchApproval(input: PrWatchRequest, taskId: string) {
-    const run = await this.currentRunBinding();
+  private async requestPrWatchApproval(input: PrWatchRequest, taskId: string, session: string = "1") {
+    const run = await this.currentRunBinding(session);
     if (!run || run.kind !== 'user' || !run.provenance.startsWith('user:') || this.ownerMessageRef(run.provenance.slice(5)) === null) throw new Error('owner_turn_required');
     const proposal = this.prWatchApprovals.propose(input, run.provenance, taskId);
     if (proposal.status !== 'pending') return proposal;
@@ -2790,7 +3016,7 @@ export class Steward extends Agent<Env> {
         { label: '不执行', action: `prwatch:${proposal.id}:decline` },
       ] }),
     });
-    await this.markRunNotified();
+    await this.markRunNotified(session);
     return proposal;
   }
 
@@ -2838,7 +3064,14 @@ export class Steward extends Agent<Env> {
    * `prefilledNote`/`routedThreadId` serve the ask-card clicks (#7): the click's choice is
    * submitted as a system-noted user action already routed to the picked Thread. */
   private async submitUserMessage(
-    input: { msgId: string; text: string; parentId?: string; prefilledNote?: string; routedThreadId?: string | null },
+    input: {
+      msgId: string;
+      text: string;
+      parentId?: string;
+      prefilledNote?: string;
+      routedThreadId?: string | null;
+      surfaceScope?: "both" | "thread";
+    },
   ): Promise<void> {
     const operationId = `user:${input.msgId}`;
     // Signal 1 (§3.1): a quote of one of our messages routes to that Thread directly.
@@ -2858,7 +3091,8 @@ export class Steward extends Agent<Env> {
     // What the owner said belongs to the conversation the workspace shows (ADR-0004): a
     // typed message, a card choice, or an answer to a worker, with the Thread it landed on.
     // Idempotent on (channel, msgId); the COALESCE keeps a row already inserted without text.
-    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null);
+    const surfaceScope = routedThread && input.surfaceScope === "thread" ? "thread" : "both";
+    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null, surfaceScope);
     if (routedRow?.questionId && this.prWatchApprovals.get(routedRow.questionId)) {
       await this.dispatcher.replyToCard(input.parentId!, '此 PR 操作尚未因文字回复执行；请使用该消息上的专用确认/不执行按钮。其他提问与 worker 不受影响。', routedThread?.threadId);
       return;
@@ -2925,14 +3159,40 @@ export class Steward extends Agent<Env> {
           : quotedThreadIds.length > 1
             ? `（系统注：这条消息是对一张合并汇报卡片的回复，覆盖 ${quotedThreadIds.length} 个 Thread；由你判断它属于哪件事。）\n`
             : "";
-    const text = `${note}${escaped}`;
     const routedId = input.routedThreadId ?? routedThread?.threadId ?? null;
-    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId })) {
+    if (routedThread && surfaceScope === "thread" && (routedThread.archived || routedThread.archiving)) {
+      throw new WorkspaceError("thread_archived", 409);
+    }
+    let session = "1";
+    let seedPrefix = "";
+    if (routedThread && !routedThread.archived && !routedThread.archiving && (surfaceScope === "thread" || routedThread.piSessionId)) {
+      const ensured = await this.subtopicsSvc.ensureThreadSession(routedThread.threadId);
+      const latestThread = this.ledger.threads.get(routedThread.threadId);
+      if (surfaceScope === "thread" && (!latestThread || latestThread.archived || latestThread.archiving || ensured.sessionId === "1")) {
+        throw new WorkspaceError("thread_archived", 409);
+      }
+      if (latestThread && !latestThread.archived && !latestThread.archiving && ensured.sessionId !== "1") {
+        session = ensured.sessionId;
+        if (ensured.needsSeed) {
+          seedPrefix = buildThreadSessionSeed(this.ledger, latestThread);
+        }
+      }
+    }
+    const text = `${seedPrefix}${note}${escaped}`;
+    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId, piSessionId: session })) {
       return; // already submitted (sh_inbound dedup normally catches this first)
     }
     try {
-      await this.ensureRootModel();
-      await this.piHarness.submit(text, { operationId, whenBusy: "followUp" });
+      const modelReady = await this.ensureSessionModel(session);
+      if (!this.canSubmitToSession(session, operationId)) {
+        const row = this.ledger.runs.get(operationId);
+        if (row && row.status === "open") this.cancelRun(row, "thread_archived");
+        return;
+      }
+      if (modelReady) {
+        await this.piHarness.submit(text, { session, operationId, whenBusy: "followUp" });
+        this.workspaceStream.ensure();
+      }
     } catch (err) {
       this.logChannel("submit_failed", `${operationId} ${errorText(err)}`);
       // The row stays open: the poll's not_found path resubmits until it sticks (§11).
@@ -2972,16 +3232,20 @@ export class Steward extends Agent<Env> {
     if (inlineCmd?.kind === "stop") {
       this.ctx.storage.transactionSync(() => {
         this.ledger.webRequests.start(input.id, payload);
-        this.ledger.ownerInputs.record("local", msgId, input.text, thread?.threadId ?? null);
+        this.ledger.ownerInputs.record("local", msgId, input.text, thread?.threadId ?? null, thread ? "thread" : "both");
       });
       await this.handleInlineStopCommand(input.id, thread?.threadId ?? null);
       this.ledger.webRequests.complete(input.id);
       return;
     }
     this.admitMessageRequest(input.id, payload);
+    const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
+    const surfaceScope: "both" | "thread" =
+      thread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
     const work = this.submitUserMessage({
       msgId, text: input.text, ...(parentId ? { parentId } : {}),
       routedThreadId: thread?.threadId ?? null,
+      surfaceScope,
       ...(thread ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(thread.title)}」（${thread.threadId}）。）\n` } : {}),
     }).then(() => { this.ledger.webRequests.complete(input.id); }).finally(() => { this.webInputs.delete(input.id); });
     this.webInputs.set(input.id, work);
@@ -3000,13 +3264,22 @@ export class Steward extends Agent<Env> {
    */
   /** Deterministic inline `/停止` / `/stop` handler (ADR-0017 / Feature F9): zero LLM tokens. */
   private async handleInlineStopCommand(reqId: string, threadId: string | null): Promise<void> {
-    const res = await this.stopTurn({ id: `cmd:${reqId}` });
-    const notice =
-      res.stopped === "running"
-        ? "已停止当前回复与排队任务。运行中的本地 Agent 不受影响，如需中断请在右侧面板操作。"
-        : res.stopped === "queued"
-          ? `已取消 ${res.cancelled.length} 条排队中的回复。运行中的本地 Agent 不受影响。`
-          : "当前没有正在进行的回复或排队任务。";
+    let notice: string;
+    try {
+      const res = await this.stopTurn({ id: `cmd:${reqId}`, threadId });
+      notice =
+        res.stopped === "running"
+          ? "已停止当前回复与排队任务。运行中的本地 Agent 不受影响，如需中断请在右侧面板操作。"
+          : res.stopped === "queued"
+            ? `已取消 ${res.cancelled.length} 条排队中的回复。运行中的本地 Agent 不受影响。`
+            : "当前没有正在进行的回复或排队任务。";
+    } catch (err) {
+      if (err instanceof WorkspaceError && err.code === "stop_scope_conflict") {
+        notice = "该回复正在共享主对话会话中运行，无法单独中止而不影响主对话排队；请到主对话点击「停止」或确认全局停止。";
+      } else {
+        throw err;
+      }
+    }
     const owner = this.ownerOpenIdSync();
     if (owner) {
       await this.enqueueOutbound({
@@ -3016,27 +3289,84 @@ export class Steward extends Agent<Env> {
         text: notice,
         threadId,
         urgency: "push",
+        surfaceScope: threadId ? "thread" : "both",
       });
     }
     this.notifyWorkspaces();
   }
 
-  async stopTurn(input: { id: string }): Promise<TurnStopResult> {
+  private readonly turnStops = new Map<string, { reqSig: string; promise: Promise<TurnStopResult> }>();
+
+  async stopTurn(input: { id: string; threadId?: string | null; stopSharedHome?: boolean }): Promise<TurnStopResult> {
     const key = `stop:${input.id}`;
+    const reqSig = JSON.stringify({
+      threadId: input.threadId ?? null,
+      stopSharedHome: Boolean(input.stopSharedHome),
+    });
+    const active = this.turnStops.get(key);
+    if (active) {
+      if (active.reqSig !== reqSig) throw new WorkspaceError("id_conflict", 409);
+      return active.promise;
+    }
     const previous = this.ledger.webRequests.get(key);
-    if (previous?.status === "done") return JSON.parse(previous.payload) as TurnStopResult;
+    if (previous) {
+      const parsed = JSON.parse(previous.payload) as {
+        req?: string;
+        res?: TurnStopResult;
+        conflict?: { threadId: string | null; queuedCancelled: string[] };
+      } & Partial<TurnStopResult>;
+      if ("req" in parsed && parsed.req !== undefined) {
+        if (parsed.req !== reqSig) throw new WorkspaceError("id_conflict", 409);
+        if (previous.status === "done") {
+          if (parsed.conflict) throw new WorkspaceError("stop_scope_conflict", 409, parsed.conflict);
+          if (parsed.res) return parsed.res;
+        }
+      } else if (previous.status === "done") {
+        return parsed as TurnStopResult;
+      }
+      // A restart can lose the original live targets. Never apply an interrupted stop to a later turn.
+      throw new WorkspaceError("stop_outcome_unknown", 409);
+    }
+    this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
+    const promise = this.performTurnStop(key, reqSig, input).finally(() => this.turnStops.delete(key));
+    this.turnStops.set(key, { reqSig, promise });
+    return promise;
+  }
+
+  private async performTurnStop(
+    key: string,
+    reqSig: string,
+    input: { threadId?: string | null; stopSharedHome?: boolean },
+  ): Promise<TurnStopResult> {
     // A submission still in flight has not reached pi yet. Let it land first, so the abort can see
     // it — otherwise the settler's crash repair (§11) would faithfully resubmit the very turn the
     // owner just stopped.
     await Promise.allSettled([...this.webInputs.values()]);
-    const open = this.ledger.runs.openRows();
-    if (open.length === 0) return this.recordTurnStop(key, { stopped: "none", cancelled: [] });
-    const known = new Map((await this.piHarness.pending()).map((entry) => [entry.operationId, entry.status]));
+    let session = "1";
+    let open: RunRow[];
+    let scopedOnRoot = false;
+    if (input.threadId) {
+      const thread = this.ledger.threads.get(input.threadId);
+      if (!thread) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+      if (thread.piSessionId) {
+        session = thread.piSessionId;
+        open = this.ledger.runs.openRows(session);
+      } else {
+        scopedOnRoot = true;
+        open = this.ledger.runs
+          .openRows("1")
+          .filter((r) => (r.kind === "user" || r.kind === "verify") && r.routedThreadId === thread.threadId);
+      }
+    } else {
+      open = this.ledger.runs.openRows("1");
+    }
+    if (open.length === 0) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+    const known = new Map((await this.piHarness.pending({ session })).map((entry) => [entry.operationId, entry.status]));
     // F8 (ADR-0017 stop race): a non-pending open row may have ALREADY finished before the
     // 2s poll settled it. Check wait() first — only cancel when pi truly never saw it.
     for (const run of open) {
       if (known.has(run.operationId)) continue;
-      const result = await this.piHarness.wait(run.operationId);
+      const result = await this.piHarness.wait(run.operationId, { session });
       if (result.status === "unanswered" && result.reason === "not_found") {
         this.cancelRun(run, "stopped");
       } else {
@@ -3045,10 +3375,47 @@ export class Steward extends Agent<Env> {
     }
     const remainingOpen = open.filter((run) => this.ledger.runs.get(run.operationId)?.status === "open");
     const wasRunning = remainingOpen.some((run) => known.get(run.operationId) === "running");
-    if (known.size > 0 && remainingOpen.length > 0) {
+
+    // M2: In shared root session `"1"`, withdraw queued target runs first, and refuse silent
+    // whole-root abort when a target run is actively `running` unless `stopSharedHome` is true.
+    if (scopedOnRoot) {
+      const queuedTargeted = remainingOpen.filter((run) => known.get(run.operationId) === "queued");
+      for (const run of queuedTargeted) {
+        try {
+          await this.piHarness.session("1").abort(run.operationId);
+        } catch (err) {
+          this.logChannel("turn_stop_failed", errorText(err));
+        }
+      }
+      if (queuedTargeted.length > 0) await this.pollRuns();
+      for (const run of queuedTargeted) {
+        this.cancelRun(run, "stopped");
+      }
+      if (wasRunning && !input.stopSharedHome) {
+        const queuedCancelled = queuedTargeted
+          .map((r) => r.operationId)
+          .filter((id) => this.ledger.runs.get(id)?.status === "cancelled");
+        const conflictDetails = {
+          threadId: input.threadId ?? null,
+          queuedCancelled,
+        };
+        this.ctx.storage.transactionSync(() => {
+          this.ledger.webRequests.finish(
+            key,
+            JSON.stringify({ req: reqSig, conflict: conflictDetails }),
+          );
+        });
+        throw new WorkspaceError("stop_scope_conflict", 409, conflictDetails);
+      }
+    }
+
+    const rootOpenSnapshot = scopedOnRoot && wasRunning && input.stopSharedHome
+      ? this.ledger.runs.openRows("1").map((r) => r.operationId)
+      : null;
+    if (known.size > 0 && remainingOpen.length > 0 && (!scopedOnRoot || (wasRunning && input.stopSharedHome))) {
       this.logChannel("turn_stop", `${wasRunning ? "running" : "queued"} ${remainingOpen.map((run) => run.operationId).join(",")}`);
       try {
-        await this.piHarness.session().abort();
+        await this.piHarness.session(session).abort();
       } catch (err) {
         this.logChannel("turn_stop_failed", errorText(err));
       }
@@ -3058,18 +3425,29 @@ export class Steward extends Agent<Env> {
     }
     // Anything the abort did not settle (a wait that timed out, an op pi dropped) is still a turn
     // the owner stopped: no reply arrives for it, so no row may stay open waiting for one.
-    for (const run of open) this.cancelRun(run, "stopped");
-    const cancelled = open.map((run) => run.operationId).filter((operationId) => this.ledger.runs.get(operationId)?.status === "cancelled");
+    for (const run of open) {
+      if (!scopedOnRoot || input.stopSharedHome || known.get(run.operationId) !== "running") {
+        this.cancelRun(run, "stopped");
+      }
+    }
+    const candidateIds = rootOpenSnapshot ?? open.map((run) => run.operationId);
+    const cancelled = candidateIds.filter((operationId) => this.ledger.runs.get(operationId)?.status === "cancelled");
     const stopped: TurnStopResult["stopped"] = cancelled.length === 0 ? "none" : wasRunning ? "running" : "queued";
-    return this.recordTurnStop(key, { stopped, cancelled });
+    return this.recordTurnStop(key, reqSig, { stopped, cancelled });
   }
 
-  private recordTurnStop(key: string, answer: TurnStopResult): TurnStopResult {
+  private recordTurnStop(key: string, reqSig: string, answer: TurnStopResult): TurnStopResult {
     this.ctx.storage.transactionSync(() => {
-      this.ledger.webRequests.start(key, JSON.stringify(answer));
-      this.ledger.webRequests.complete(key);
+      this.ledger.webRequests.finish(key, JSON.stringify({ req: reqSig, res: answer }));
     });
     return answer;
+  }
+
+  private handleSideAsk(
+    input: { id: string; threadId?: string | null; question: string },
+    signal: AbortSignal,
+  ): Promise<{ ok: true; id: string; answer: string; threadId: string | null }> {
+    return this.subtopicsSvc.handleSideAsk(input, signal);
   }
 
   /**
@@ -3084,6 +3462,9 @@ export class Steward extends Agent<Env> {
     this.ledger.runs.cancel(run.operationId, reason);
     const owner = run.kind === "user" ? this.ownerOpenIdSync() : null;
     if (!owner) return;
+    const inputScope = run.replyTo ? this.ledger.ownerInputs.surfaceScopeOf(run.replyTo) : "both";
+    const isThreadScopedRun = inputScope === "thread" || run.operationId.startsWith("relay:");
+    const surfaceScope: "both" | "thread" = run.routedThreadId && isThreadScopedRun ? "thread" : "both";
     void this.enqueueOutbound({
       id: `reply:${run.operationId}`,
       kind: "text",
@@ -3091,6 +3472,7 @@ export class Steward extends Agent<Env> {
       text: TURN_STOPPED_NOTICE,
       threadId: run.routedThreadId,
       urgency: "push",
+      surfaceScope,
     }).catch((err) => this.logChannel("reply_enqueue_failed", `${run.operationId} ${errorText(err)}`));
   }
 
@@ -3180,13 +3562,15 @@ export class Steward extends Agent<Env> {
     maxTokens?: number;
     telemetry?: SpendAttribution;
   }): Promise<string> {
-    await this.ensureRootModel();
-    const sealed = await this.modelConfig();
-    const config = mergeModelSelection(sealed, this.modelVarsConfig);
-    const model = this.llmModels.models.getModel(config.provider, config.modelId);
+    const { config, apiKey, thinkingLevel } = await this.resolveEffectiveModelConfig();
+    // Never mutate shared `this.llmModels.models` from `/btw` or background calls (M4).
+    const models =
+      this.llmModels.config.provider === "faux"
+        ? this.llmModels.models
+        : buildIsolatedModels(config, apiKey);
+    const model = models.getModel(config.provider, config.modelId);
     if (!model) throw new WorkspaceError("model_not_configured", 409);
-    const { thinkingLevel } = resolveModelThinking(config);
-    const reply = await this.llmModels.models.completeSimple(
+    const reply = await models.completeSimple(
       model,
       { systemPrompt: input.systemPrompt, messages: [{ role: "user", content: input.userPrompt, timestamp: Date.now() }] },
       {
@@ -3270,8 +3654,8 @@ export class Steward extends Agent<Env> {
     return this.prIntelSvc.cleanupWorktreesForWorkspace(input, signal);
   }
 
-  async archiveThread(input: ThreadArchiveInput): Promise<ThreadArchiveResult> {
-    return this.lifecycleSvc.archiveThread(input);
+  async archiveThread(input: ThreadArchiveInput, opts?: ArchiveSessionAbortOptions): Promise<ThreadArchiveResult> {
+    return this.lifecycleSvc.archiveThread(input, opts);
   }
 
   async stopWorkerByOwner(input: WorkerStopInput): Promise<WorkerStopResult> {
@@ -3294,15 +3678,32 @@ export class Steward extends Agent<Env> {
         row.id.startsWith("tstop:") ||
         row.id.startsWith("archive:") ||
         row.id.startsWith("prdiag:") ||
-        row.id.startsWith("worktree-cleanup:")
+        row.id.startsWith("worktree-cleanup:") ||
+        row.id.startsWith("thread-create:") ||
+        row.id.startsWith("thread-patch:") ||
+        row.id.startsWith("sideask:")
       ) {
         continue;
       }
       if (row.id.startsWith("api:")) {
         const msgId = row.id.slice("api:".length);
-        const parsed = JSON.parse(row.payload) as { text: string; replyTo?: string };
+        const parsed = JSON.parse(row.payload) as { text: string; replyTo?: string; threadId?: string };
+        const targetThread = parsed.threadId ? this.ledger.threads.get(parsed.threadId) : null;
+        const quoted = parsed.replyTo ? this.ledger.outbound.row(parsed.replyTo) : null;
+        const quotedSurface = quoted ? (String(quoted.surfaceScope ?? "both") === "thread" ? "thread" : "both") : null;
+        const surfaceScope: "both" | "thread" =
+          targetThread && (quotedSurface === null || quotedSurface === "thread") ? "thread" : "both";
         try {
-          await this.submitUserMessage({ msgId, text: parsed.text, parentId: parsed.replyTo });
+          await this.submitUserMessage({
+            msgId,
+            text: parsed.text,
+            parentId: parsed.replyTo,
+            routedThreadId: targetThread?.threadId ?? null,
+            surfaceScope,
+            ...(targetThread
+              ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(targetThread.title)}」（${targetThread.threadId}）。）\n` }
+              : {}),
+          });
           this.ledger.webRequests.complete(row.id);
         } catch (error) {
           this.logChannel("web_recovery_failed", `${row.id} ${errorText(error)}`);
@@ -3324,19 +3725,32 @@ export class Steward extends Agent<Env> {
     if (open.length === 0) return;
     let stillOpen = false;
     try {
-      const pending = new Set((await this.piHarness.pending()).map((p) => p.operationId));
+      const pending = new Set((await this.piHarness.pending()).map((p) => `${p.session}:${p.operationId}`));
       for (const run of open) {
-        if (pending.has(run.operationId)) {
+        const session = run.piSessionId ?? "1";
+        if (pending.has(`${session}:${run.operationId}`)) {
           stillOpen = true;
           continue;
         }
-        const result = await this.piHarness.wait(run.operationId);
+        const result = await this.piHarness.wait(run.operationId, { session });
         if (result.status === "unanswered" && result.reason === "not_found") {
-          // Crash between the sh_run write and submit (§11): resubmit — the operationId
-          // guarantees the harness treats it as one input, never two.
+          // Crash between the sh_run write and submit (§11), OR deferred pending model switch (M4):
+          // check archive/admission first so archived Threads never re-admit cancelled/lost runs (B1).
           try {
-            await this.ensureRootModel();
-            await this.piHarness.submit(run.text, { operationId: run.operationId, whenBusy: "followUp" });
+            if (!this.canSubmitToSession(session, run.operationId)) {
+              const latest = this.ledger.runs.get(run.operationId);
+              if (latest && latest.status === "open") this.cancelRun(latest, "thread_archived");
+              continue;
+            }
+            const modelReady = await this.ensureSessionModel(session);
+            if (!this.canSubmitToSession(session, run.operationId)) {
+              const latest = this.ledger.runs.get(run.operationId);
+              if (latest && latest.status === "open") this.cancelRun(latest, "thread_archived");
+              continue;
+            }
+            if (modelReady) {
+              await this.piHarness.submit(run.text, { session, operationId: run.operationId, whenBusy: "followUp" });
+            }
             stillOpen = true;
           } catch (err) {
             this.logChannel("submit_failed", `${run.operationId} ${errorText(err)}`);
@@ -3345,6 +3759,7 @@ export class Steward extends Agent<Env> {
           continue;
         }
         await this.finalizePolledRun(run, result);
+        if (this.ledger.runs.openRows(session).length > 0) stillOpen = true;
       }
     } catch (err) {
       this.logChannel("poll_runs_failed", errorText(err));
@@ -3377,8 +3792,8 @@ export class Steward extends Agent<Env> {
   /** The provider-facing error text of the most recent failed model call, from the
    *  transcript tail (pi drops it from the settle summary — `wait()` reports only
    *  `model_error`). Null when the tail has no errored assistant message. */
-  private async modelErrorDetail(): Promise<string | null> {
-    const records = (await this.piHarness.messages()) as unknown as Array<{
+  private async modelErrorDetail(session: string = "1"): Promise<string | null> {
+    const records = (await this.piHarness.messages({ session })) as unknown as Array<{
       model?: Array<{ role?: string; errorMessage?: string; stopReason?: string }>;
     }>;
     for (let i = records.length - 1; i >= 0; i--) {
@@ -3398,7 +3813,7 @@ export class Steward extends Agent<Env> {
       // The provider's own error text (401 invalid key, rate limit, …) is the one thing
       // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
       // recovered from the transcript tail and pinned in the channel log.
-      const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail()) ?? undefined) : undefined;
+      const modelErrorDetail = result.status === "unanswered" && result.reason === "model_error" ? ((await this.modelErrorDetail(run.piSessionId ?? "1")) ?? undefined) : undefined;
       if (modelErrorDetail) this.logChannel("model_call_error", modelErrorDetail.slice(0, 300));
       // Issue #28: bring the counter current before the over-budget note reads it — the
       // run that just settled is the spend that may tip today over the cap.
@@ -3409,6 +3824,16 @@ export class Steward extends Agent<Env> {
       await this.settleRun(freshRun, result, failedNotice);
     } finally {
       this.settlingRuns.delete(run.operationId);
+      const session = run.piSessionId ?? "1";
+      // M4: flush any deferred model switch / pending wakes now that this turn settled cleanly.
+      try {
+        await this.ensureSessionModel(session);
+        if (this.ledger.wakes.earliestDue(Date.now()) !== null) {
+          void this.drainWakes();
+        }
+      } catch (err) {
+        this.logChannel("post_settle_model_sync_failed", `${session} ${errorText(err)}`);
+      }
     }
   }
 
@@ -3450,7 +3875,8 @@ export class Steward extends Agent<Env> {
       // notify_user cards went out mid-run). Only a silent empty answer is treated as a
       // failure the user must hear about.
       const alreadyNotified = Boolean(run.notified);
-      const reply = async (text: string): Promise<void> => {
+      const inputScope = run.replyTo ? this.ledger.ownerInputs.surfaceScopeOf(run.replyTo) : "both";
+      const reply = async (text: string, surfaceScope: "both" | "thread" = "both"): Promise<void> => {
         // §6.2 source 3: the final text of a user-triggered run IS the reply. The outbound
         // id is keyed to the run (review #6): concurrent polls and interrupted settle windows
         // converge on one message. The enqueue's insert is synchronous inside the call, so
@@ -3463,6 +3889,7 @@ export class Steward extends Agent<Env> {
             text,
             threadId: run.routedThreadId,
             urgency: "push",
+            surfaceScope,
           });
           this.ledger.notes.markPendingReported(relay.upTo);
           if (budgetNote !== null) this.ledger.budget.markNoted(budgetNote.day);
@@ -3473,31 +3900,27 @@ export class Steward extends Agent<Env> {
           this.logChannel("reply_enqueue_failed", `${run.operationId} ${errorText(err)}`);
         }
       };
+      const isThreadScopedRun = inputScope === "thread" || run.operationId.startsWith("relay:");
+      const routedThread = run.routedThreadId ? this.ledger.threads.get(run.routedThreadId) : null;
+      const routedClosed = Boolean(routedThread?.archived || routedThread?.archiving);
+      const replyScope: "both" | "thread" =
+        run.routedThreadId && !routedClosed && isThreadScopedRun && relay.text === "" && budgetNote === null
+          ? "thread"
+          : "both";
       if (owner && result.status === "done" && hasText) {
-        // §6.2 source 3: the final text of a user-triggered run IS the reply; the notes
-        // module's pending ChangeReport rides on it (spec §10.3), and the outbound id is
-        // keyed to the run (review #6) so concurrent polls and interrupted settle windows
-        // converge on one message.
-        await reply(withRelay(result.text!));
-        // Settle-time dispatch verification (issue #7, spike-conclusions §2): the reply
-        // claims a dispatch but dispatchCount says none happened — a corrective follow-up
-        // makes the steward actually dispatch or visibly correct itself. The claim phrase
-        // set is the spike's (zero false positives observed there); it is tested on the
-        // raw final text, not the notes-relay rendering appended to the reply.
-        if (run.dispatchCount === 0 && claimsDispatch(result.text!)) {
+        await reply(withRelay(result.text!), replyScope);
+        if (!routedClosed && run.dispatchCount === 0 && claimsDispatch(result.text!)) {
           void this.queueVerifyRun(run, result.text!);
         }
         return;
       }
       if (owner && result.status !== "done") {
-        // No template exists for user replies; a one-line notice beats silence (the budget
-        // cap and its degradation behavior are #28's to refine).
-        await reply(withRelay(failedNotice));
+        // Spec & Minor 2: failure notifications always surface in both focused Home and Thread.
+        await reply(withRelay(failedNotice), "both");
         return;
       }
       if (owner && result.status === "done" && !hasText && !alreadyNotified) {
-        // Review #9: done, empty, and nothing reached the user — say so instead of silence.
-        await reply(withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"));
+        await reply(withRelay("⚠️ 模型没有给出回复。请重新发送这条消息；如果仍没有回复，请在「设置 → 模型服务」中测试连接或切换模型。"), "both");
         return;
       }
 
@@ -3575,13 +3998,24 @@ export class Steward extends Agent<Env> {
   private async queueVerifyRun(run: RunRow, claimed: string): Promise<void> {
     const operationId = `verify:${run.operationId}`;
     const text = verifyWakeText(claimed);
-    if (!this.ledger.runs.open(operationId, "verify", text, { replyTo: run.replyTo ?? undefined, channel: run.channel ?? undefined, routedThreadId: run.routedThreadId })) {
+    const session = run.piSessionId ?? "1";
+    const bound = session !== "1" ? this.ledger.threads.byPiSessionId(session) : null;
+    if (session !== "1" && (!bound || bound.archived || bound.archiving)) return;
+    if (!this.ledger.runs.open(operationId, "verify", text, { replyTo: run.replyTo ?? undefined, channel: run.channel ?? undefined, routedThreadId: run.routedThreadId, piSessionId: session })) {
       return; // already queued by a racing poll
     }
     this.logChannel("verify_dispatch_claim", `${run.operationId} "${claimed.slice(0, 80)}"`);
     try {
-      await this.ensureRootModel();
-      await this.piHarness.submit(text, { operationId, whenBusy: "followUp" });
+      const modelReady = await this.ensureSessionModel(session);
+      if (!this.canSubmitToSession(session, operationId)) {
+        const latest = this.ledger.runs.get(operationId);
+        if (latest && latest.status === "open") this.cancelRun(latest, "thread_archived");
+        return;
+      }
+      if (modelReady) {
+        await this.piHarness.submit(text, { session, operationId, whenBusy: "followUp" });
+        this.workspaceStream.ensure();
+      }
     } catch (err) {
       this.logChannel("submit_failed", `${operationId} ${errorText(err)}`);
       // Row stays open: the poll's not_found path resubmits (§11).
@@ -3602,7 +4036,7 @@ export class Steward extends Agent<Env> {
         const worker = this.ledger.workers.get(workerId);
         if (!worker || worker.state !== "idle" || worker.lastOutcome !== "error:rate_limited" || !worker.sessionId) continue;
         const thread = this.ledger.threads.get(worker.threadId);
-        if (!thread || thread.archived) continue;
+        if (!thread || thread.archived || thread.archiving) continue;
         const cmdId = `cooldown_resume:${entry.deviceId}:${entry.scopeKey}:${workerId}:${entry.provider ?? entry.agent}:${Date.now()}`;
         await this.enqueue(worker.deviceId, "send", {
           workerId,
@@ -3653,21 +4087,35 @@ export class Steward extends Agent<Env> {
           this.skipWake(wake, budget);
           continue;
         }
-        const opened = this.ledger.runs.open(wake.operationId, wake.kind, wake.text, { autoHops: Math.max(1, wake.autoHops ?? 1) });
-        if (!opened) {
-          const existing = this.ledger.runs.get(wake.operationId);
-          if (existing && existing.status !== "open") {
-            this.ledger.wakes.markSkipped(wake.id);
-            continue;
-          }
-        }
+        const initialBound = wake.targetSession && wake.targetSession !== "1" ? this.ledger.threads.byPiSessionId(wake.targetSession) : null;
+        const initialActive = initialBound !== null && !initialBound.archived && !initialBound.archiving;
+        const preSession = initialActive ? wake.targetSession! : "1";
         try {
-          await this.ensureRootModel();
-          if (this.ledger.runs.get(wake.operationId)?.status !== "open") {
+          const modelReady = await this.ensureSessionModel(preSession);
+          if (!modelReady) {
+            void this.pollRuns();
+            continue;
+          }
+          const boundThread = wake.targetSession && wake.targetSession !== "1" ? this.ledger.threads.byPiSessionId(wake.targetSession) : null;
+          const activeTarget = boundThread !== null && !boundThread.archived && !boundThread.archiving;
+          const targetSession = activeTarget ? wake.targetSession! : "1";
+          const opened = this.ledger.runs.open(wake.operationId, wake.kind, wake.text, {
+            autoHops: Math.max(1, wake.autoHops ?? 1),
+            routedThreadId: activeTarget ? boundThread!.threadId : null,
+            piSessionId: targetSession,
+          });
+          if (!opened) {
+            const existing = this.ledger.runs.get(wake.operationId);
+            if (existing && existing.status !== "open") {
+              this.ledger.wakes.markSkipped(wake.id);
+              continue;
+            }
+          }
+          if (!this.canSubmitToSession(targetSession, wake.operationId)) {
             this.ledger.wakes.markSkipped(wake.id);
             continue;
           }
-          await this.piHarness.submit(wake.text, { operationId: wake.operationId, whenBusy: "followUp" });
+          await this.piHarness.submit(wake.text, { session: targetSession, operationId: wake.operationId, whenBusy: "followUp" });
           this.ledger.wakes.markSubmitted(wake.id);
           submitted = true;
         } catch (err) {
@@ -3928,10 +4376,12 @@ export class Steward extends Agent<Env> {
     /** Credential or channel-setup text (a login link, a pairing command): delivered to the
      *  owner, but never shown in the workspace's conversation. */
     private?: boolean;
+    sideAsk?: boolean;
     /** Stable dedupe key (review #6): retries/replays of the same logical message converge on
      *  one row (INSERT OR IGNORE) — the id doubles as the provider-side uuid, so a repeated
      *  enqueue can never double-send. Omitted: a fresh one-of message. */
     id?: string;
+    surfaceScope?: "both" | "thread";
   }): Promise<{ id: string }> {
     const id = this.ledger.outbound.enqueue(input);
     void this.deliverOutbound();
@@ -4155,13 +4605,13 @@ export class Steward extends Agent<Env> {
   }
 
   /** The steward conversation as compact rows: every submitted input and its outcome. */
-  async llmState(): Promise<{
+  async llmState(session?: string): Promise<{
     runs: RunRow[];
     inputs: Array<{ operationId: string; kind: string; text: string }>;
     assistantTexts: string[];
     raw: unknown[];
   }> {
-    const records = await this.piHarness.messages();
+    const records = await this.piHarness.messages(session ? { session } : undefined);
     const inputs: Array<{ operationId: string; kind: string; text: string }> = [];
     const assistantTexts: string[] = [];
     for (const record of records) {
@@ -4183,6 +4633,8 @@ export class Steward extends Agent<Env> {
   async resetLlmStateForTests(): Promise<void> {
     await this.workspaceStream_?.stop();
     this.workspaceStream_ = undefined;
+    this.appliedSessionModels.clear();
+    this.subtopicsSvc_?.clearForTests();
     await this.piHarness.dispose();
     const tables = this.sql<{ name: string }>`
       SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'pi_%'

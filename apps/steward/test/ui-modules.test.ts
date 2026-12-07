@@ -7,12 +7,13 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { STRINGS, getLocale, setLocale, t, tOr } from "../ui/i18n.js";
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, parseInline, parseMarkup, plainText, safeUrl, trimOpenMarkup } from "../ui/format.js";
-import { ACTION_KEYS, ARTIFACT_KIND_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
+import { ACTION_KEYS, ARTIFACT_KIND_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, orderThreadWorkers, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
 import { createCheckpointModal, formatCheckpointPlainText } from "../ui/checkpoint.js";
 import { CONTROL_PLANE_I18N_KEYS, CONTROL_PLANE_TABS, controlPlaneCounts, createControlPlane, skillErrorKey, skillTargetI18nKey } from "../ui/control-plane.js";
 import { PR_DIAGNOSIS_I18N_KEYS, formatPrDiagnosisPlainText, prActionButtonKey, prDiagnosisCategoryKey, prDiagnosisSkipKey, prDiagnosisSourceKey, prReviewDecisionKey } from "../ui/pr-diagnosis.js";
 import { PROFILES_I18N_KEYS, isReadonlyLockedRole, normalizeProfileDraft } from "../ui/profiles.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
+import { SUBTOPICS_I18N_KEYS, availableReposForPicker, canSubmitComposerText, createScopePager, extractSideAskQuestion, isSideAskInput, pageKeyFor } from "../ui/subtopics.js";
 import { TELEMETRY_CATEGORIES, TELEMETRY_I18N_KEYS, classifyWorkerContext, computeStackedChartGeometry, formatCompactTokens } from "../ui/telemetry.js";
 import { WORKTREE_AUDIT_I18N_KEYS, WORKTREE_CATEGORIES, buildWorktreeCleanupRequest, formatDiskBytes, selectSafeWorktreeKeys, summarizeSelectedWorktrees, worktreeCategoryI18nKey, worktreeErrorKey } from "../ui/worktree-audit.js";
 import { applyThreadState, lastTimelineId, mergeTimeline, timelineEntry } from "../ui/thread-frames.js";
@@ -34,7 +35,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -146,7 +147,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -158,7 +159,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1102,5 +1103,140 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
 
     const cpSource = await asset("control-plane.js");
     expect(cpSource).toContain("'aria-pressed': String(cp.memory.layer === layer)");
+  });
+});
+
+describe("conversable sub-topics helpers (ADR-0023)", () => {
+  it("guards bare /btw from submitting as a normal chat message while allowing valid questions", () => {
+    expect(isSideAskInput("/btw")).toBe(true);
+    expect(isSideAskInput("  /BTW   ")).toBe(true);
+    expect(isSideAskInput("/btw what is the goal?")).toBe(true);
+    expect(isSideAskInput("/btwnope")).toBe(false);
+    expect(extractSideAskQuestion("/btw")).toBe("");
+    expect(extractSideAskQuestion(" /btw   ")).toBe("");
+    expect(extractSideAskQuestion("/btw check status")).toBe("check status");
+    expect(extractSideAskQuestion("hello")).toBeNull();
+    expect(canSubmitComposerText("")).toBe(false);
+    expect(canSubmitComposerText("/btw")).toBe(false);
+    expect(canSubmitComposerText("  /btw   ")).toBe(false);
+    expect(canSubmitComposerText("/btw remind me")).toBe(true);
+    expect(canSubmitComposerText("regular message")).toBe(true);
+  });
+
+  it("filters focused Home messages, deduplicates paged merges, and orders sidebar worker rows", () => {
+    expect(pageKeyFor(null, "focused")).toBe("home:focused");
+    expect(pageKeyFor("t_1", "focused")).toBe("thread:t_1");
+    const msgs = [
+      { id: "m1", at: 10, threadId: "t_1", surfaceScope: "thread", text: "subtopic" },
+      { id: "m2", at: 20, threadId: "t_1", surfaceScope: "both", text: "report" },
+      { id: "m3", at: 30, threadId: null, surfaceScope: "both", text: "home" },
+    ];
+    expect(messagesFor(msgs, null, "focused").map((m: { id: string }) => m.id)).toEqual(["m2", "m3"]);
+    expect(messagesFor(msgs, null, "all").map((m: { id: string }) => m.id)).toEqual(["m1", "m2", "m3"]);
+    expect(messagesFor(msgs, "t_1", "focused").map((m: { id: string }) => m.id)).toEqual(["m1", "m2"]);
+    expect(mergeMessages([{ id: "m1", at: 10, v: 1 }], [{ id: "m1", at: 10, v: 2 }, { id: "m2", at: 20, v: 1 }])).toEqual([
+      { id: "m1", at: 10, v: 2 },
+      { id: "m2", at: 20, v: 1 },
+    ]);
+    expect(
+      orderThreadWorkers([
+        { id: "w_idle", state: "idle", gateStatus: "none", createdAt: 30 },
+        { id: "w_gate", state: "idle", gateStatus: "escalated", createdAt: 10 },
+        { id: "w_run", state: "running", gateStatus: "none", createdAt: 20 },
+      ]).map((w) => w.id),
+    ).toEqual(["w_run", "w_gate", "w_idle"]);
+    expect(
+      availableReposForPicker([
+        { name: "m1", revoked: false, repoPolicies: [{ repoId: "r1", name: "otto" }] },
+        { name: "m2", revoked: true, repoPolicies: [{ repoId: "r2", name: "revoked" }] },
+      ]),
+    ).toEqual([{ repoId: "r1", name: "otto", machine: "m1" }]);
+  });
+
+  it("refreshes stale/reconnected scope pages, resets cursors on non-overlapping heads, and rejects delayed stale responses (M6)", async () => {
+    function deferred<T>() {
+      let resolve!: (value: T) => void;
+      const promise = new Promise<T>((r) => {
+        resolve = r;
+      });
+      return { promise, resolve };
+    }
+
+    const threadPages = new Map();
+    const state: {
+      snapshot: { messages: unknown[] };
+      selected: string | null;
+      homeMode: string;
+      historySlice: null;
+      threadPages: Map<string, unknown>;
+      pagesRev: number;
+    } = { snapshot: { messages: [] }, selected: "t_1", homeMode: "focused", historySlice: null, threadPages, pagesRev: 0 };
+    const feedNode = { scrollHeight: 400, scrollTop: 100 };
+    const queue: Array<Promise<{ status: number; data: unknown }>> = [];
+    const requestedPaths: string[] = [];
+    const pager = createScopePager({
+      state,
+      request: (path: string) => {
+        requestedPaths.push(path);
+        const next = queue.shift();
+        if (!next) throw new Error(`Unexpected request: ${path}`);
+        return next;
+      },
+      renderFeed: () => {},
+      clearFeedCache: () => {},
+      getFeedNode: () => feedNode,
+    });
+
+    // 1. Overlapping head refresh preserves cached older history & cursor.
+    queue.push(Promise.resolve({ status: 200, data: { messages: [{ id: "m2", at: 20 }, { id: "m3", at: 30 }], hasOlder: true, nextCursor: "20:m2" } }));
+    await pager.ensureScopePage(false);
+    expect(pager.getScopePage().messages.map((m: { id: string }) => m.id)).toEqual(["m2", "m3"]);
+
+    queue.push(Promise.resolve({ status: 200, data: { messages: [{ id: "m1", at: 10 }], hasOlder: true, nextCursor: "10:m1" } }));
+    await pager.loadOlderMessages();
+    expect(pager.getScopePage().messages.map((m: { id: string }) => m.id)).toEqual(["m1", "m2", "m3"]);
+    expect(pager.getScopePage().nextCursor).toBe("10:m1");
+
+    // Reconnect / cross-scope traffic marks stale; overlapping forced refresh merges [m4] without wiping [m1..m3].
+    pager.markAllScopesStale();
+    expect(pager.getScopePage().dirty).toBe(true);
+    queue.push(Promise.resolve({ status: 200, data: { messages: [{ id: "m3", at: 30 }, { id: "m4", at: 40 }], hasOlder: true, nextCursor: "30:m3" } }));
+    await pager.ensureScopePage(false);
+    expect(pager.getScopePage().messages.map((m: { id: string }) => m.id)).toEqual(["m1", "m2", "m3", "m4"]);
+    expect(pager.getScopePage().nextCursor).toBe("10:m1");
+    expect(pager.getScopePage().dirty).toBe(false);
+
+    // 2. Non-overlapping head refresh resets window & nextCursor AND discards an in-flight delayed loadOlderMessages response.
+    const delayedOlder = deferred<{ status: number; data: unknown }>();
+    queue.push(delayedOlder.promise);
+    const olderPromise = pager.loadOlderMessages();
+
+    // Before older chunk returns, head jumps ahead with zero overlap [m90, m91] -> cursor resets & epoch increments.
+    queue.push(Promise.resolve({ status: 200, data: { messages: [{ id: "m90", at: 900 }, { id: "m91", at: 910 }], hasOlder: true, nextCursor: "900:m90" } }));
+    await pager.ensureScopePage(true);
+    expect(pager.getScopePage().messages.map((m: { id: string }) => m.id)).toEqual(["m90", "m91"]);
+    expect(pager.getScopePage().nextCursor).toBe("900:m90");
+
+    // Now the delayed older response arrives for the old epoch — must be ignored cleanly.
+    delayedOlder.resolve({ status: 200, data: { messages: [{ id: "m0", at: 5 }], hasOlder: false, nextCursor: null } });
+    await olderPromise;
+    expect(pager.getScopePage().messages.map((m: { id: string }) => m.id)).toEqual(["m90", "m91"]);
+    expect(pager.getScopePage().nextCursor).toBe("900:m90");
+
+    // 3. Delayed head response returning AFTER a forced reconnect head refresh is discarded via headSeq.
+    state.selected = null;
+    state.homeMode = "all";
+    const delayedHead1 = deferred<{ status: number; data: unknown }>();
+    const delayedHead2 = deferred<{ status: number; data: unknown }>();
+    queue.push(delayedHead1.promise, delayedHead2.promise);
+    const p1 = pager.ensureScopePage(false);
+    const p2 = pager.ensureScopePage(true);
+    delayedHead2.resolve({ status: 200, data: { messages: [{ id: "fresh_1", at: 100 }], hasOlder: false, nextCursor: null } });
+    await p2;
+    delayedHead1.resolve({ status: 200, data: { messages: [{ id: "stale_1", at: 50 }], hasOlder: true, nextCursor: "50:stale_1" } });
+    await p1;
+    expect(pager.getScopePage("home:all").messages.map((m: { id: string }) => m.id)).toEqual(["fresh_1"]);
+    expect(pager.getScopePage("home:all").hasOlder).toBe(false);
+    expect(requestedPaths.length).toBe(7);
   });
 });

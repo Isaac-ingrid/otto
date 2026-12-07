@@ -1396,3 +1396,41 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .link-btn { display: inline-flex; align-items: center; gap: 4px; background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--green); cursor: pointer; text-align: left; text-decoration: none; }
 .link-btn:hover { text-decoration: underline; color: var(--ink-strong); }
 .link-btn:focus-visible { outline: 1px solid var(--green); outline-offset: 2px; border-radius: 2px; }
+
+/* ADR-0023: Conversable thread sub-topics, worker tree, Home focus bar, pagination, and side-ask */
+.thread-tree-node { margin-bottom: 4px; }
+.thread-row-shell { display: flex; align-items: stretch; gap: 2px; }
+.thread-row-shell .thread-item { flex: 1; min-width: 0; margin-bottom: 0; }
+.thread-row-shell .thread-item.with-toggle { padding-left: 6px; }
+.thread-tree-toggle { display: inline-flex; align-items: flex-start; justify-content: center; width: 22px; padding: 12px 2px 0; color: var(--muted-dim); border-radius: var(--radius); flex-shrink: 0; }
+.thread-tree-toggle:hover { color: var(--green); background: var(--hover); }
+.thread-tree-toggle svg { width: 13px; height: 13px; }
+.topic-pill { font: 9px/1.4 var(--mono); padding: 1px 5px; border-radius: 3px; border: 1px solid var(--line-strong); color: var(--muted); background: var(--inset); flex-shrink: 0; margin-top: 2px; }
+.state-badge.topic { color: var(--green); border-color: rgba(141, 255, 98, 0.35); background: rgba(141, 255, 98, 0.06); }
+.thread-worker-tree { margin: 2px 0 6px 21px; padding-left: 8px; border-left: 1px solid var(--line); display: flex; flex-direction: column; gap: 2px; }
+.thread-worker-row { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border-radius: var(--radius); font-size: 11px; color: var(--muted); border: 1px solid transparent; }
+.thread-worker-row:hover { background: var(--hover); color: var(--ink); }
+.thread-worker-row.active { background: var(--green-wash); color: var(--green); border-color: #26351f; }
+.thread-worker-agent { font-weight: 500; color: var(--ink); white-space: nowrap; }
+.thread-worker-row.active .thread-worker-agent { color: var(--green); }
+.thread-worker-sub { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10px var(--mono); color: var(--muted-dim); }
+.thread-worker-time { margin-left: auto; font-size: 10px; color: var(--muted-dim); white-space: nowrap; flex-shrink: 0; }
+.scope-banner-actions { display: inline-flex; align-items: center; gap: 12px; }
+.home-mode-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 3px; background: var(--page); }
+.home-mode-btn { padding: 2px 8px; border-radius: 2px; font: 10px/1.5 var(--mono); color: var(--muted-dim); }
+.home-mode-btn:hover { color: var(--ink); }
+.home-mode-btn.active { background: var(--green-wash); color: var(--green); }
+.home-thread-folds { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0 8px; }
+.home-fold-pill { display: inline-flex; align-items: center; gap: 6px; padding: 5px 9px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--surface); font-size: 11px; color: var(--muted); max-width: 100%; }
+.home-fold-pill:hover { border-color: var(--green-dark); color: var(--green); background: var(--hover); }
+.home-fold-pill svg { width: 12px; height: 12px; flex-shrink: 0; }
+.home-fold-pill strong { font-weight: 500; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+.home-fold-pill span { font: 10px var(--mono); color: var(--muted-dim); white-space: nowrap; }
+.load-older-row { display: flex; justify-content: center; padding: 4px 0 18px; }
+.subtopic-form { display: flex; flex-direction: column; gap: 12px; }
+.subtopic-field { display: flex; flex-direction: column; gap: 6px; font-size: 12px; color: var(--muted); }
+.subtopic-field input, .subtopic-field textarea, .subtopic-field select { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); color: var(--ink); font: inherit; }
+.subtopic-field textarea { resize: vertical; line-height: 1.6; }
+.composer.is-side-ask { border-color: var(--amber); }
+.side-ask-badge { font: 9px/1.4 var(--mono); padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(245, 180, 85, 0.4); color: var(--amber); background: var(--amber-soft); }
+.message.is-side-ask .message-body { border-left: 2px solid rgba(245, 180, 85, 0.45); padding-left: 14px; margin-left: 14px; }
