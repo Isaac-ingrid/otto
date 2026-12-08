@@ -190,6 +190,10 @@ export function matchesEventPattern(eventType: string, allowedPatterns: Readonly
     if (!clean) continue;
     if (clean === "*") return true;
     if (globMatch(cleanEvent, clean)) return true;
+    // Category pattern without subtype (e.g. `pull_request` matches `pull_request.opened`).
+    if (!clean.includes(".") && !clean.includes("*") && cleanEvent.startsWith(`${clean}.`)) {
+      return true;
+    }
   }
   return false;
 }

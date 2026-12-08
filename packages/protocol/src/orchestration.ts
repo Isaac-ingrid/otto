@@ -401,7 +401,7 @@ export function sanitizePeerContent(text: string): string {
 }
 
 export function wrapPeerAgentMessage(args: {
-  kind: "advisor" | "review" | "integration";
+  kind: "advisor" | "review" | "integration" | "handoff";
   body: string;
   round?: number;
   fromLabel?: string;
@@ -414,6 +414,10 @@ export function wrapPeerAgentMessage(args: {
   if (args.kind === "review") {
     const roundTag = args.round !== undefined ? ` round=${args.round}` : "";
     return `${PEER_ENVELOPE_HEADER}\n[PEER_AGENT_REVIEW${roundTag}]\n${safeBody}\n[/PEER_AGENT_REVIEW]`;
+  }
+  if (args.kind === "handoff") {
+    const from = args.fromLabel ? `（来自：${sanitizePeerContent(args.fromLabel)}）` : "";
+    return `${PEER_ENVELOPE_HEADER}${from}\n[PEER_AGENT_HANDOFF]\n${safeBody}\n[/PEER_AGENT_HANDOFF]`;
   }
   return `${PEER_ENVELOPE_HEADER}\n[PEER_AGENT_INTEGRATION]\n${safeBody}\n[/PEER_AGENT_INTEGRATION]`;
 }
