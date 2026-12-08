@@ -674,4 +674,142 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(page.locator("#message-input")).toHaveValue("/btw Retry preserving this draft?");
     await page.unroute("**/app/api/side-ask");
   });
+
+  test("16. resident roles: Control Plane template/CRUD/dry-run, Role view reload/pause/archive, suggestions strip, /btw, and Home @slug routing", async () => {
+    await server.scriptModel(
+      // 1) Control Plane dry-run (completeBackgroundText, tool-less)
+      fauxAssistantMessage([fauxText("Dry-run assessment: PR #42 needs regression coverage before merge.")]),
+      // 2) Role direct chat proposes a create_thread suggestion
+      fauxAssistantMessage([
+        fauxToolCall("suggest_role_action", {
+          dedupeKey: "pr:demo#42:tests",
+          severity: "warn",
+          title: "Add regression tests for PR #42",
+          rationale: "Missing negative test cases for role boundary.",
+          proposedAction: {
+            kind: "create_thread",
+            title: "PR #42 Regression Tests",
+            goal: "Add negative test coverage for role guard",
+          },
+        }),
+      ], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxText("PR Gatekeeper logged a suggestion to spin up a regression-test thread.")]),
+      // 3) Tool-less /btw side-ask inside Role View
+      fauxAssistantMessage([fauxText("Side-ask: my preset is triage_readonly.")]),
+      // 4) Home @pr-gatekeeper mention routed directly to PR Gatekeeper
+      fauxAssistantMessage([fauxText("PR Gatekeeper received the @pr-gatekeeper mention directly.")]),
+    );
+
+    await signInToWorkspace(page, server);
+
+    // 1. Open Control Plane -> Roles tab and seed pr-gatekeeper using stable data-template-id.
+    await page.locator('button[data-action="roles"]').first().click();
+    const dialog = page.locator("#dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator(".cp-roles-root")).toBeVisible();
+    await dialog.locator('button[data-template-id="pr-gatekeeper"]').click();
+    await expect(dialog.locator(".cp-roles-root .cp-card", { hasText: "@pr-gatekeeper" })).toBeVisible();
+
+    // 2. UM1 regression: create & save a custom Role + Inbound Route and confirm BOTH forms close cleanly on save!
+    await dialog.locator('button[data-focus="cp-roles-new"]').click();
+    await dialog.locator('input[data-focus="role-ed-id"]').fill("release_watch");
+    await dialog.locator('input[data-focus="role-ed-slug"]').fill("rel-watch");
+    await dialog.locator('input[data-focus="role-ed-name"]').fill("Release Watch");
+    await dialog.locator('textarea[data-focus="role-ed-charter"]').fill("Watch release tags read-only.");
+    await dialog.locator('input[data-focus="role-ed-cap"]').fill("25000");
+    await dialog.locator('.cp-roles-root form.cp-create-form button[type="submit"]').first().click();
+    await expect(dialog.locator('input[data-focus="role-ed-id"]')).toBeHidden();
+    await expect(dialog.locator(".cp-roles-root .cp-card", { hasText: "@rel-watch" })).toBeVisible();
+
+    const routesSection = dialog.locator('[data-role-section="routes"]');
+    await routesSection.locator('button[data-focus="cp-roles-new-route"]').click();
+    await routesSection.locator('input[data-focus="route-ed-pattern"]').fill("acme/releases");
+    await routesSection.locator('form.cp-create-form button[type="submit"]').click();
+    await expect(routesSection.locator('input[data-focus="route-ed-pattern"]')).toBeHidden();
+    await expect(routesSection).toContainText("acme/releases");
+
+    // 3. Run a read-only Dry-run using stable data-role-section="dryrun".
+    const dryRunSection = dialog.locator('[data-role-section="dryrun"]');
+    await dryRunSection.locator('textarea[data-focus="role-dryrun-sample"]').fill("PR #42 opened: refactor role guard without tests");
+    await dryRunSection.locator('button[type="submit"]').click();
+    await expect(dryRunSection.locator("pre.role-dryrun-output")).toContainText("Dry-run assessment: PR #42 needs regression coverage before merge.");
+
+    // 4. Close Control Plane, enter /app/roles/role_pr_gatekeeper, and verify cold page.reload() works.
+    await dialog.locator('button[data-action="close-dialog"]').click();
+    await expect(dialog).toBeHidden();
+    const sidebarRole = page.locator('#sidebar-roles a[data-nav-role="role_pr_gatekeeper"]');
+    await expect(sidebarRole).toBeVisible();
+    await sidebarRole.click();
+    await expect(page).toHaveURL(/\/app\/roles\/role_pr_gatekeeper$/);
+    await expect(page.locator("#scope-banner")).toContainText("@pr-gatekeeper");
+    await expect(page.locator("#context-panel")).toContainText("@pr-gatekeeper");
+    await page.reload();
+    await expect(page.locator("#workspace")).toBeVisible();
+    await expect(page.locator("#scope-banner")).toContainText("@pr-gatekeeper");
+
+    // 5. Pause & Resume toggle in Role Header.
+    const pauseBtn = page.locator('button[data-focus="role-pause:role_pr_gatekeeper"]');
+    await pauseBtn.click();
+    await expect(page.locator("#scope-banner .status-paused")).toBeVisible();
+    await pauseBtn.click();
+    await expect(page.locator("#scope-banner .status-active")).toBeVisible();
+
+    // 6. Direct chat in Role View triggers suggest_role_action -> pending suggestion strip renders.
+    await page.locator("#message-input").fill("Check PR #42 and log a follow-up suggestion.");
+    await page.locator("#send-button").click();
+    await expect(page.locator("#feed")).toContainText("Check PR #42 and log a follow-up suggestion.");
+    await expect(page.locator("#feed")).toContainText("PR Gatekeeper logged a suggestion to spin up a regression-test thread.");
+
+    const sugStrip = page.locator("#role-suggestions-strip");
+    await expect(sugStrip).toBeVisible();
+    await expect(sugStrip).toContainText("Add regression tests for PR #42");
+
+    // 7. Approve the pending suggestion -> creates a Role-owned Thread with mono @pr-gatekeeper pill in sidebar.
+    await sugStrip.locator(".role-sug-actions button.primary").click();
+    await expect(sugStrip).toBeHidden();
+    const ownedThreadRow = page.locator("#thread-list .thread-item", { hasText: "PR #42 Regression Tests" });
+    await expect(ownedThreadRow).toBeVisible();
+    await expect(ownedThreadRow.locator(".role-owner-pill")).toHaveText("@pr-gatekeeper");
+
+    // 8. Tool-less /btw side-ask inside Role View.
+    await page.locator("#message-input").fill("/btw What preset are you running?");
+    await expect(page.locator("#composer-form")).toHaveClass(/is-side-ask/);
+    await page.locator("#send-button").click();
+    await expect(page.locator("#feed")).toContainText("Side-ask: my preset is triage_readonly.");
+
+    // 9. Right-rail "Manage in Memory" jumps cleanly to Memory tab on 'role' layer with Role filter selected.
+    await page.locator("#context-panel .role-memory-head button").click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator("#cp-layer-role")).toHaveAttribute("aria-pressed", "true");
+    await expect(dialog.locator('select[data-focus="cp-memory-role"]')).toHaveValue("role_pr_gatekeeper");
+    await dialog.locator('button[data-action="close-dialog"]').click();
+    await expect(dialog).toBeHidden();
+
+    // 10. Return to Home: Role-private chat does NOT leak into Home focused feed.
+    await page.locator('#scope-banner button[data-action="all"]').click();
+    await expect(page).toHaveURL(/\/app$/);
+    await expect(page.locator("#feed")).not.toContainText("PR Gatekeeper logged a suggestion");
+
+    // 11. Typing @pr-gatekeeper on Home switches the scope chip to that Role; sending navigates & shows reply cleanly.
+    await page.locator("#message-input").fill("@pr-gatekeeper   ");
+    await expect(page.locator("#scope-label")).toContainText("@pr-gatekeeper");
+    await expect(page.locator("#send-button")).toBeDisabled();
+    await page.locator("#message-input").fill("@pr-gatekeeper Please double check PR #42 status.");
+    await expect(page.locator("#send-button")).toBeEnabled();
+    await page.locator("#send-button").click();
+    await expect(page).toHaveURL(/\/app\/roles\/role_pr_gatekeeper$/);
+    await expect(page.locator("#feed")).toContainText("Please double check PR #42 status.");
+    await expect(page.locator("#feed")).toContainText("PR Gatekeeper received the @pr-gatekeeper mention directly.");
+
+    // 12. Archive role_pr_gatekeeper with successor handoff to release_watch (@rel-watch) ->
+    // owned Thread transfers its @rel-watch pill, Role status becomes archived, and composer locks.
+    await page.locator('button[data-focus="role-archive:role_pr_gatekeeper"]').click();
+    await expect(dialog).toBeVisible();
+    await dialog.locator("#role-archive-successor").selectOption("release_watch");
+    await dialog.locator(".directory-footer button.danger").click();
+    await expect(dialog).toBeHidden();
+    await expect(ownedThreadRow.locator(".role-owner-pill")).toHaveText("@rel-watch");
+    await expect(page.locator("#scope-banner .status-archived")).toBeVisible();
+    await expect(page.locator("#message-input")).toBeDisabled();
+  });
 });

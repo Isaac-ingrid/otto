@@ -363,10 +363,8 @@ dialog::backdrop { background: rgba(0,0,0,0.33); backdrop-filter: blur(2px); ove
   .passkey-form input,
   .provider-form input,
   .provider-form select,
-  .provider-form textarea,
-  .cp-search input,
-  .cp-select,
-  .cp-textarea { font-size: 16px; }
+  .provider-form textarea { font-size: 16px; }
+  .sidebar-role-item { min-height: 44px; }
   .search-box { margin: 16px 10px 22px; }
   .toast { inset: auto; bottom: calc(70px + env(safe-area-inset-bottom)); left: 50%; width: max-content; }
   .icon-button { min-width: 44px; min-height: 44px; }
@@ -1415,7 +1413,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .thread-worker-row.active .thread-worker-agent { color: var(--green); }
 .thread-worker-sub { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 10px var(--mono); color: var(--muted-dim); }
 .thread-worker-time { margin-left: auto; font-size: 10px; color: var(--muted-dim); white-space: nowrap; flex-shrink: 0; }
-.scope-banner-actions { display: inline-flex; align-items: center; gap: 12px; }
+.scope-banner-actions { display: inline-flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .home-mode-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px; border: 1px solid var(--line); border-radius: 3px; background: var(--page); }
 .home-mode-btn { padding: 2px 8px; border-radius: 2px; font: 10px/1.5 var(--mono); color: var(--muted-dim); }
 .home-mode-btn:hover { color: var(--ink); }
@@ -1434,3 +1432,49 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .composer.is-side-ask { border-color: var(--amber); }
 .side-ask-badge { font: 9px/1.4 var(--mono); padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(245, 180, 85, 0.4); color: var(--amber); background: var(--amber-soft); }
 .message.is-side-ask .message-body { border-left: 2px solid rgba(245, 180, 85, 0.45); padding-left: 14px; margin-left: 14px; }
+
+/* ADR-0024: Resident Roles sidebar, role header, suggestions strip, right rail & control plane */
+.sidebar-roles { padding: 6px 10px 8px; border-bottom: 1px solid var(--line); }
+.sidebar-roles-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+.role-manage-link { background: none; border: 0; padding: 2px 4px; font: 10px var(--mono); color: var(--muted-dim); cursor: pointer; }
+.role-manage-link:hover { color: var(--green); }
+.sidebar-roles-empty { margin: 2px 0 0; font-size: 11px; color: var(--muted-dim); }
+.sidebar-roles-list { display: flex; flex-direction: column; gap: 2px; }
+.sidebar-role-item { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-radius: var(--radius); font-size: 12px; color: var(--muted); border: 1px solid transparent; text-decoration: none; }
+.sidebar-role-item:hover { background: var(--hover); color: var(--ink); }
+.sidebar-role-item.active { background: var(--green-wash); color: var(--green); border-color: #26351f; }
+.sidebar-role-item.is-paused { opacity: 0.72; }
+.sidebar-role-name { font-weight: 500; color: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-role-slug { font: 10px var(--mono); color: var(--muted-dim); flex-shrink: 0; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sidebar-role-badge { margin-left: auto; font: 10px/1.3 var(--mono); padding: 1px 6px; border-radius: 999px; background: rgba(244, 191, 79, 0.14); color: var(--amber); border: 1px solid rgba(244, 191, 79, 0.35); }
+.role-owner-pill { font: 9px/1.4 var(--mono); padding: 1px 5px; border-radius: 3px; border: 1px solid rgba(141, 255, 98, 0.3); color: var(--green); background: rgba(141, 255, 98, 0.06); flex-shrink: 0; margin-top: 2px; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.role-banner-inner { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; flex-wrap: wrap; }
+.role-banner-meta { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.role-slug-chip { font: 11px var(--mono); color: var(--green); }
+.role-suggestions-strip { padding: 10px 18px; border-bottom: 1px solid var(--line); background: var(--surface); max-height: 32vh; overflow-y: auto; flex-shrink: 0; }
+.role-suggestions-box { display: flex; flex-direction: column; gap: 8px; }
+.role-suggestions-head { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--ink-strong); }
+.role-suggestions-head svg { width: 14px; height: 14px; color: var(--amber); }
+.role-suggestions-grid { display: flex; flex-direction: column; gap: 8px; }
+.role-sug-card { padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--inset); display: flex; flex-direction: column; gap: 6px; }
+.role-sug-card.severity-urgent { border-color: rgba(244, 191, 79, 0.5); }
+.role-sug-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--ink-strong); }
+.role-sug-rationale { margin: 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.role-sug-action-summary { margin: 0; font: 11px/1.5 var(--mono); color: var(--ink); padding: 6px 8px; border-radius: 3px; background: var(--page); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+.role-sug-action-empty { margin: 0; font-size: 11px; color: var(--muted-dim); }
+.role-sug-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.role-charter-copy { margin: 0; font-size: 12px; line-height: 1.55; color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.role-archive-expand-box { display: flex; flex-direction: column; gap: 8px; }
+.role-usage-line { margin: 0; font: 11px var(--mono); }
+.role-memory-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.role-repo-checks { display: flex; flex-wrap: wrap; gap: 10px; }
+.role-dryrun-output { margin: 8px 0 0; padding: 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--page); font: 11px/1.5 var(--mono); color: var(--ink); white-space: pre-wrap; max-height: 220px; overflow: auto; }
+
+@media (max-width: 650px) {
+  .cp-search input,
+  .cp-select,
+  .cp-textarea,
+  .subtopic-field input,
+  .subtopic-field select,
+  .subtopic-field textarea { font-size: 16px; }
+}

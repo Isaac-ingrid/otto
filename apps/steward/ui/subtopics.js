@@ -46,7 +46,13 @@ export const SUBTOPICS_I18N_KEYS = [
   'sideAskNeedsQuestion',
 ];
 
-export function pageKeyFor(threadId, homeMode) {
+/**
+ * @param {string | null} threadId
+ * @param {'all' | 'focused'} homeMode
+ * @param {string | null} [roleId]
+ */
+export function pageKeyFor(threadId, homeMode, roleId = null) {
+  if (roleId) return `role:${roleId}`;
   return threadId ? `thread:${threadId}` : `home:${homeMode}`;
 }
 
@@ -111,6 +117,9 @@ export function renderThreadTreeNode({
       },
       h('div', { class: 'thread-title' },
         h('span', null, thread.title),
+        thread.ownerRoleSlug || thread.ownerRoleId
+          ? h('span', { class: 'role-owner-pill' }, `@${thread.ownerRoleSlug ?? thread.ownerRoleId}`)
+          : null,
         isPureTopic ? h('span', { class: 'topic-pill' }, t('topicBadge')) : null,
         thread.unread ? h('span', { class: 'unread', 'aria-label': t('unread') }) : null),
       h('div', { class: 'thread-preview' }, previewText),
@@ -218,7 +227,7 @@ export function renderSubtopicSection(draft, machines, onSave) {
 }
 
 export function createScopePager({ state, request, renderFeed, clearFeedCache, getFeedNode }) {
-  function getScopePage(key = pageKeyFor(state.selected, state.homeMode)) {
+  function getScopePage(key = pageKeyFor(state.selected, state.homeMode, state.selectedRole)) {
     let page = state.threadPages.get(key);
     if (!page) {
       page = {
@@ -253,8 +262,9 @@ export function createScopePager({ state, request, renderFeed, clearFeedCache, g
   async function ensureScopePage(force = false) {
     if (!state.snapshot) return;
     const threadId = state.selected;
+    const roleId = state.selectedRole ?? null;
     const mode = state.homeMode;
-    const key = pageKeyFor(threadId, mode);
+    const key = pageKeyFor(threadId, mode, roleId);
     const page = getScopePage(key);
     const shouldRefresh = force || page.dirty;
     if (!shouldRefresh && (page.loading || page.refreshing || page.initialized)) return;
@@ -268,12 +278,19 @@ export function createScopePager({ state, request, renderFeed, clearFeedCache, g
       page.refreshing = true;
     }
     try {
-      const path = threadId
-        ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?limit=50`
-        : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&limit=60`;
+      const path = roleId
+        ? `/app/api/roles/${encodeURIComponent(roleId)}/messages?limit=50`
+        : threadId
+          ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?limit=50`
+          : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&limit=60`;
       const { status, data } = await request(path);
       if (mySeq !== page.headSeq) return;
       if (status === 200 && data && Array.isArray(data.messages)) {
+        for (const msg of data.messages) {
+          if (typeof msg?.id === 'string' && msg.id.startsWith('user:web:')) {
+            state.pending?.delete(msg.id.slice('user:web:'.length));
+          }
+        }
         const cached = page.messages;
         const freshIds = new Set(data.messages.map((msg) => msg?.id).filter(Boolean));
         const overlaps = cached.some((msg) => freshIds.has(msg.id));
@@ -316,8 +333,9 @@ export function createScopePager({ state, request, renderFeed, clearFeedCache, g
   async function loadOlderMessages() {
     if (!state.snapshot || state.historySlice) return;
     const threadId = state.selected;
+    const roleId = state.selectedRole ?? null;
     const mode = state.homeMode;
-    const key = pageKeyFor(threadId, mode);
+    const key = pageKeyFor(threadId, mode, roleId);
     const page = getScopePage(key);
     if (!page.initialized) return ensureScopePage();
     if (page.loading || !page.hasOlder || !page.nextCursor) return;
@@ -329,9 +347,11 @@ export function createScopePager({ state, request, renderFeed, clearFeedCache, g
     renderFeed(false);
     try {
       const cursor = encodeURIComponent(page.nextCursor);
-      const path = threadId
-        ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?before=${cursor}&limit=50`
-        : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&before=${cursor}&limit=60`;
+      const path = roleId
+        ? `/app/api/roles/${encodeURIComponent(roleId)}/messages?before=${cursor}&limit=50`
+        : threadId
+          ? `/app/api/threads/${encodeURIComponent(threadId)}/messages?before=${cursor}&limit=50`
+          : `/app/api/messages/page?mode=${encodeURIComponent(mode)}&before=${cursor}&limit=60`;
       const { status, data } = await request(path);
       if ((page.epoch ?? 0) !== startEpoch) return;
       if (status === 200 && data && Array.isArray(data.messages)) {
@@ -347,7 +367,7 @@ export function createScopePager({ state, request, renderFeed, clearFeedCache, g
       if (state.snapshot) {
         clearFeedCache();
         renderFeed(false);
-        if (key === pageKeyFor(state.selected, state.homeMode)) {
+        if (key === pageKeyFor(state.selected, state.homeMode, state.selectedRole)) {
           feed.scrollTop = Math.max(0, prevTop + (feed.scrollHeight - prevHeight));
         }
       }

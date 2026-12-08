@@ -5,11 +5,13 @@ import { formatClock, formatDay, formatUsd, safeUrl } from './format.js';
 import { localeTag, t, tOr } from './i18n.js';
 import { nextRovingItem } from './model.js';
 import { PROFILES_I18N_KEYS, createProfilesPane } from './profiles.js';
+import { ROLES_PANE_I18N_KEYS, createRolesPane } from './roles-pane.js';
+import { ROLE_VIEW_I18N_KEYS } from './roles-view.js';
 import { TELEMETRY_I18N_KEYS, createTelemetryPane, renderSchedulesBudgetCard } from './telemetry.js';
 import { WORKTREE_AUDIT_I18N_KEYS, createWorktreeAuditPane } from './worktree-audit.js';
 import { OPS_I18N_KEYS, createOpsPane } from './ops.js';
 
-export const CONTROL_PLANE_TABS = ['memory', 'profiles', 'schedules', 'telemetry', 'skills', 'worktrees', 'ops'];
+export const CONTROL_PLANE_TABS = ['memory', 'roles', 'profiles', 'schedules', 'telemetry', 'skills', 'worktrees', 'ops'];
 
 export const SKILL_ERROR_KEYS = {
   invalid_slug: 'skErr_invalid_slug',
@@ -36,7 +38,8 @@ export function skillTargetI18nKey(target) {
 }
 
 export const CONTROL_PLANE_I18N_KEYS = [
-  'cpLayer_active', 'cpLayer_resident', 'cpLayer_project', 'cpLayer_archive', 'cpLayer_all',
+  'cpLayer_active', 'cpLayer_resident', 'cpLayer_project', 'cpLayer_role', 'cpLayer_archive', 'cpLayer_all',
+  'cpAllRoles',
   'cpNoteKind_preference', 'cpNoteKind_convention', 'cpNoteKind_environment', 'cpNoteKind_fact',
   'cpSource_user_said', 'cpSource_connector', 'cpSource_worker_reported', 'cpSource_inferred',
   'cpCreatedBy_user', 'cpCreatedBy_steward',
@@ -48,12 +51,14 @@ export const CONTROL_PLANE_I18N_KEYS = [
   ...Object.values(SKILL_ERROR_KEYS),
   'skErr_failed',
   ...PROFILES_I18N_KEYS,
+  ...ROLES_PANE_I18N_KEYS,
+  ...ROLE_VIEW_I18N_KEYS,
   ...TELEMETRY_I18N_KEYS,
   ...WORKTREE_AUDIT_I18N_KEYS,
   ...OPS_I18N_KEYS,
 ];
 
-const LAYERS = ['active', 'resident', 'project', 'archive'];
+const LAYERS = ['active', 'resident', 'project', 'role', 'archive'];
 const NOTE_KINDS = ['preference', 'convention', 'environment', 'fact'];
 const SKILL_TARGETS = ['agents-skill', 'claude-skill', 'claude-command'];
 
@@ -72,7 +77,7 @@ export function controlPlaneCounts(summary) {
 const repoCompositeKey = (r) => `${r.deviceId ?? ''}::${r.id}`;
 
 export function createControlPlane(deps) {
-  const { request, uuid, toast, bump, refreshWorkspace, getMachines, openThread, openPrDiagnosis, prefillPrFix, serverNow } = deps;
+  const { request, uuid, toast, bump, refreshWorkspace, getMachines, openThread, openRole, openPrDiagnosis, prefillPrFix, serverNow } = deps;
   let searchTimer = null;
 
   const cp = {
@@ -83,8 +88,10 @@ export function createControlPlane(deps) {
       notes: [],
       usage: null,
       repos: [],
+      roles: [],
       layer: 'active',
       repoId: '',
+      roleId: '',
       q: '',
       formOpen: false,
       draftLayer: 'resident',
@@ -129,6 +136,7 @@ export function createControlPlane(deps) {
     bump();
   };
   const profilesPane = createProfilesPane({ request, uuid, toast, touch, refreshWorkspace });
+  const rolesPane = createRolesPane({ request, uuid, toast, touch, refreshWorkspace, openRole });
   const telemetryPane = createTelemetryPane({ request, touch, openThread });
   const worktreePane = createWorktreeAuditPane({ request, uuid, toast, touch, refreshWorkspace, getMachines, openThread });
   const opsPane = createOpsPane({ request, uuid, toast, touch, openThread, refreshWorkspace });
@@ -169,15 +177,25 @@ export function createControlPlane(deps) {
     }
   }
 
+  let memoryLoadSeq = 0;
+  function setMemoryLayer(nextLayer) {
+    cp.memory.layer = nextLayer;
+    if (nextLayer === 'role' || nextLayer === 'resident') cp.memory.repoId = '';
+    if (nextLayer === 'project' || nextLayer === 'resident' || nextLayer === 'archive') cp.memory.roleId = '';
+  }
+
   async function loadMemory() {
+    const seq = ++memoryLoadSeq;
     cp.memory.status = 'loading';
     touch();
     try {
       const params = new URLSearchParams();
       params.set('layer', cp.memory.layer);
       if (cp.memory.repoId) params.set('repoId', cp.memory.repoId);
+      if (cp.memory.roleId) params.set('roleId', cp.memory.roleId);
       if (cp.memory.q.trim()) params.set('q', cp.memory.q.trim());
       let { status, data } = await request(`/app/api/memory?${params.toString()}`);
+      if (seq !== memoryLoadSeq) return;
       if (
         status === 200 &&
         data &&
@@ -190,15 +208,18 @@ export function createControlPlane(deps) {
         const fallback = new URLSearchParams();
         fallback.set('layer', cp.memory.layer);
         const retry = await request(`/app/api/memory?${fallback.toString()}`);
+        if (seq !== memoryLoadSeq) return;
         if (retry.status === 200 && retry.data && Array.isArray(retry.data.notes)) {
           status = retry.status;
           data = retry.data;
         }
       }
+      if (seq !== memoryLoadSeq) return;
       if (status === 200 && data && Array.isArray(data.notes)) {
         cp.memory.notes = data.notes;
         cp.memory.usage = data.usage ?? null;
         cp.memory.repos = Array.isArray(data.repos) ? data.repos : [];
+        cp.memory.roles = Array.isArray(data.roles) ? data.roles : [];
         if (!cp.memory.draftRepoId && cp.memory.repos.length > 0) {
           cp.memory.draftRepoId = cp.memory.repos[0].id;
         }
@@ -212,8 +233,10 @@ export function createControlPlane(deps) {
         cp.memory.status = 'error';
       }
     } catch {
+      if (seq !== memoryLoadSeq) return;
       cp.memory.status = 'error';
     }
+    if (seq !== memoryLoadSeq) return;
     touch();
     if (cp.tab === 'memory' && cp.memory.focusNoteId && cp.memory.status === 'ready') {
       const targetNoteId = cp.memory.focusNoteId;
@@ -700,7 +723,11 @@ export function createControlPlane(deps) {
       h('div', { class: 'cp-card-head' },
         h('div', { class: 'cp-badges' },
           h('span', { class: `cp-badge layer-${note.layer}` },
-            note.layer === 'project' && note.scopeRepoId ? `${t('cpLayer_project')} · ${repoLabel(note.scopeRepoId)}` : tOr(`cpLayer_${note.layer}`, note.layer)),
+            note.layer === 'project' && note.scopeRepoId
+              ? `${t('cpLayer_project')} · ${repoLabel(note.scopeRepoId)}`
+              : note.layer === 'role' && note.scopeRoleId
+                ? `${t('cpLayer_role')} · ${cp.memory.roles.find((r) => r.roleId === note.scopeRoleId)?.name ?? note.scopeRoleId}`
+                : tOr(`cpLayer_${note.layer}`, note.layer)),
           h('span', { class: 'cp-badge' }, tOr(`cpNoteKind_${note.kind}`, note.kind)),
           h('span', { class: `cp-badge source-${note.source}` }, tOr(`cpSource_${note.source}`, note.source)),
           !note.confirmed && lowTrust ? h('span', { class: 'cp-badge warn' }, t('cpUnconfirmed')) : null,
@@ -737,7 +764,7 @@ export function createControlPlane(deps) {
                 const next = nextRovingItem(LAYERS, cp.memory.layer, e.key);
                 if (next) {
                   e.preventDefault();
-                  cp.memory.layer = next;
+                  setMemoryLayer(next);
                   touch();
                   void loadMemory();
                 }
@@ -757,7 +784,7 @@ export function createControlPlane(deps) {
             const next = nextRovingItem(LAYERS, cp.memory.layer, e.key);
             if (!next) return;
             e.preventDefault();
-            cp.memory.layer = next;
+            setMemoryLayer(next);
             touch();
             document.getElementById(`cp-layer-${next}`)?.focus({ preventScroll: true });
             void loadMemory();
@@ -771,7 +798,7 @@ export function createControlPlane(deps) {
             'aria-pressed': String(cp.memory.layer === layer),
             class: `cp-pill${cp.memory.layer === layer ? ' active' : ''}`,
             onclick: () => {
-              cp.memory.layer = layer;
+              setMemoryLayer(layer);
               touch();
               document.getElementById(`cp-layer-${layer}`)?.focus({ preventScroll: true });
               void loadMemory();
@@ -781,10 +808,21 @@ export function createControlPlane(deps) {
           ? h('select', {
             class: 'cp-select',
             'aria-label': t('cpAllRepos'),
-            onchange: (e) => { cp.memory.repoId = e.target.value; void loadMemory(); },
+            dataset: { focus: 'cp-memory-repo' },
+            onchange: (e) => { cp.memory.repoId = e.target.value; if (cp.memory.repoId && cp.memory.layer === 'role') setMemoryLayer('project'); void loadMemory(); },
           },
           h('option', { value: '', selected: cp.memory.repoId === '' }, t('cpAllRepos')),
           cp.memory.repos.map((r) => h('option', { value: r.id, selected: cp.memory.repoId === r.id }, repoLabel(r.id))))
+          : null,
+        cp.memory.roles.length > 0
+          ? h('select', {
+            class: 'cp-select',
+            'aria-label': t('cpAllRoles'),
+            dataset: { focus: 'cp-memory-role' },
+            onchange: (e) => { cp.memory.roleId = e.target.value; if (cp.memory.roleId && cp.memory.layer !== 'role' && cp.memory.layer !== 'all') { cp.memory.layer = 'role'; cp.memory.repoId = ''; } void loadMemory(); },
+          },
+          h('option', { value: '', selected: cp.memory.roleId === '' }, t('cpAllRoles')),
+          cp.memory.roles.map((r) => h('option', { value: r.roleId, selected: cp.memory.roleId === r.roleId }, `${r.name} (@${r.slug})`)))
           : null,
         h('button', {
           type: 'button',
@@ -1195,19 +1233,21 @@ export function createControlPlane(deps) {
 
   return {
     open(initialTab = 'memory', initialTarget = null) {
-      cp.tab = initialTab === 'profiles'
-        ? 'profiles'
-        : initialTab === 'schedules'
-          ? 'schedules'
-          : initialTab === 'skills'
-            ? 'skills'
-            : initialTab === 'telemetry'
-              ? 'telemetry'
-              : initialTab === 'worktrees'
-                ? 'worktrees'
-                : initialTab === 'ops'
-                  ? 'ops'
-                  : 'memory';
+      cp.tab = initialTab === 'roles'
+        ? 'roles'
+        : initialTab === 'profiles'
+          ? 'profiles'
+          : initialTab === 'schedules'
+            ? 'schedules'
+            : initialTab === 'skills'
+              ? 'skills'
+              : initialTab === 'telemetry'
+                ? 'telemetry'
+                : initialTab === 'worktrees'
+                  ? 'worktrees'
+                  : initialTab === 'ops'
+                    ? 'ops'
+                    : 'memory';
       cp.memory.formOpen = false;
       cp.memory.draftText = '';
       cp.memory.draftPinned = false;
@@ -1223,8 +1263,21 @@ export function createControlPlane(deps) {
       if (cp.tab === 'memory' && initialTarget?.noteId) {
         cp.memory.layer = initialTarget.layer === 'archive' ? 'archive' : 'active';
         cp.memory.repoId = '';
+        cp.memory.roleId = '';
         cp.memory.q = typeof initialTarget.q === 'string' ? initialTarget.q : '';
         cp.memory.focusNoteId = initialTarget.noteId;
+      } else if (cp.tab === 'memory' && initialTarget?.roleId) {
+        cp.memory.layer = initialTarget.layer === 'role' ? 'role' : 'active';
+        cp.memory.repoId = '';
+        cp.memory.roleId = initialTarget.roleId;
+        cp.memory.q = '';
+      } else if (cp.tab === 'memory' && !initialTarget) {
+        cp.memory.layer = 'active';
+        cp.memory.repoId = '';
+        cp.memory.roleId = '';
+        cp.memory.q = '';
+      } else if (cp.tab === 'roles') {
+        rolesPane.open(initialTarget ?? {});
       } else if (cp.tab === 'worktrees') {
         worktreePane.open(initialTarget);
       } else if (initialTarget) {
@@ -1248,7 +1301,7 @@ export function createControlPlane(deps) {
       return cp.tab === 'worktrees' ? worktreePane.dismissRiskModal() : false;
     },
     isBusy() {
-      return Boolean(cp.memory.busyKey || cp.schedules.busyKey || cp.skills.busyKey || profilesPane.isBusy() || opsPane.isBusy());
+      return Boolean(cp.memory.busyKey || cp.schedules.busyKey || cp.skills.busyKey || profilesPane.isBusy() || rolesPane.isBusy() || opsPane.isBusy());
     },
     hasUnsavedChanges() {
       const newSkillDirty = cp.skills.createOpen && (
@@ -1257,7 +1310,7 @@ export function createControlPlane(deps) {
       );
       const editSkillDirty = Boolean(cp.skills.editor && cp.skills.editor.markdown !== cp.skills.editor.initialMarkdown);
       const memoryDirty = (cp.memory.formOpen && Boolean(cp.memory.draftText.trim())) || Boolean(cp.memory.eviction);
-      return Boolean(newSkillDirty || editSkillDirty || memoryDirty || profilesPane.hasUnsavedChanges());
+      return Boolean(newSkillDirty || editSkillDirty || memoryDirty || profilesPane.hasUnsavedChanges() || rolesPane.hasUnsavedChanges());
     },
     discardUnsavedChanges() {
       cp.memory.formOpen = false;
@@ -1272,6 +1325,7 @@ export function createControlPlane(deps) {
       cp.skills.editor = null;
       cp.skills.confirmDeleteKey = null;
       profilesPane.discardUnsavedChanges();
+      rolesPane.discardUnsavedChanges();
     },
     signature() {
       return [cp.tab, cp.rev];
@@ -1280,6 +1334,7 @@ export function createControlPlane(deps) {
       const counts = controlPlaneCounts(summary);
       const activateTab = (next, focusBtn = true) => {
         cp.tab = next;
+        if (next === 'roles') rolesPane.ensureLoaded();
         if (next === 'profiles') profilesPane.ensureLoaded();
         if (next === 'telemetry') telemetryPane.ensureLoaded();
         if (next === 'skills' && cp.skills.status === 'idle') void loadRepoSkills();
@@ -1307,17 +1362,19 @@ export function createControlPlane(deps) {
       });
       const activePane = cp.tab === 'memory'
         ? renderMemoryTab()
-        : cp.tab === 'profiles'
-          ? profilesPane.render()
-          : cp.tab === 'schedules'
-            ? renderSchedulesTab()
-            : cp.tab === 'telemetry'
-              ? telemetryPane.render()
-              : cp.tab === 'worktrees'
-                ? worktreePane.render()
-                : cp.tab === 'ops'
-                  ? opsPane.render()
-                  : renderSkillsTab();
+        : cp.tab === 'roles'
+          ? rolesPane.render()
+          : cp.tab === 'profiles'
+            ? profilesPane.render()
+            : cp.tab === 'schedules'
+              ? renderSchedulesTab()
+              : cp.tab === 'telemetry'
+                ? telemetryPane.render()
+                : cp.tab === 'worktrees'
+                  ? worktreePane.render()
+                  : cp.tab === 'ops'
+                    ? opsPane.render()
+                    : renderSkillsTab();
       return h('div', { class: 'cp-root' },
         h('div', { class: 'cp-tabs-bar' },
           h('div', {
@@ -1332,6 +1389,7 @@ export function createControlPlane(deps) {
             },
           },
             h('button', tabProps('memory'), icon('memory'), t('cpTabMemory'), counts.attentionCount > 0 ? h('span', { class: 'cp-tab-badge warn' }, String(counts.attentionCount)) : null),
+            h('button', tabProps('roles'), icon('user'), t('cpTabRoles')),
             h('button', tabProps('profiles'), icon('route'), t('cpTabProfiles')),
             h('button', tabProps('schedules'), icon('repeat'), t('cpTabSchedules'), counts.activeAuto > 0 ? h('span', { class: 'cp-tab-badge' }, String(counts.activeAuto)) : null),
             h('button', tabProps('telemetry'), icon('signal'), t('cpTabTelemetry')),
@@ -1344,6 +1402,7 @@ export function createControlPlane(deps) {
             onclick: () => {
               void loadMemory();
               void loadSchedules();
+              if (cp.tab === 'roles') rolesPane.reload();
               if (cp.tab === 'profiles') profilesPane.reload();
               if (cp.tab === 'telemetry') telemetryPane.reload();
               if (cp.tab === 'skills') void loadRepoSkills();

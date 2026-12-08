@@ -27,6 +27,14 @@ import {
   renderSubtopicSection,
   renderThreadTreeNode,
 } from './subtopics.js';
+import {
+  parseAtMentionRole,
+  renderRoleArchiveDialog,
+  renderRoleContextPanel,
+  renderRoleHeaderBar,
+  renderRoleSuggestionsStrip,
+  renderSidebarRoles,
+} from './roles-view.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
 import {
@@ -43,6 +51,12 @@ const state = {
   snapshot: null,
   csrf: '',
   selected: null,
+  selectedRole: null,
+  rolesDetail: null,
+  rolesDetailRev: 0,
+  roleBusyAction: null,
+  roleSugBusy: null,
+  roleArchiveDraft: null,
   filter: '',
   pending: new Map(), // request id -> { id, text, threadId, replyTo, at, status: 'sending' | 'failed' }
   busyCards: new Set(),
@@ -99,6 +113,7 @@ const state = {
 // ---- small pieces ---------------------------------------------------------------------------------
 
 const threadById = (id) => state.snapshot?.threads.find((thread) => thread.id === id) ?? null;
+const roleById = (id) => (state.snapshot?.roles ?? []).find((role) => role.roleId === id) ?? null;
 const serverNow = () => Date.now() + state.skew;
 const dayLabel = (ts) => formatDay(ts, serverNow(), localeTag(), { today: t('today'), yesterday: t('yesterday') });
 const ago = (ts) => formatRelative(ts, serverNow(), localeTag(), t('justNow'));
@@ -266,8 +281,21 @@ function renderSidebar() {
   const snapshot = state.snapshot;
   const list = $('#thread-list');
   const archivedCount = snapshot.archivedCount ?? 0;
+  const rolesEl = $('#sidebar-roles');
+  if (rolesEl) {
+    const roleRows = (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status, r.pendingSuggestions, r.hasOpenAttention, Boolean(r.runningAuto)]);
+    redraw('roles', [getLocale(), state.selectedRole, roleRows, snapshot.busyScopes, snapshot.attention.map((a) => [a.id, a.roleId])], () => preservingFocus(rolesEl, () => {
+      rolesEl.replaceChildren(renderSidebarRoles({
+        roles: snapshot.roles ?? [],
+        selectedRoleId: state.selectedRole,
+        busyScopes: snapshot.busyScopes,
+        attention: snapshot.attention,
+        onManage: () => openControlPlaneTab('roles'),
+      }));
+    }));
+  }
   const rows = snapshot.threads.map((thread) => [
-    thread.id, thread.title, thread.state, thread.kind ?? 'matter', Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
+    thread.id, thread.title, thread.state, thread.kind ?? 'matter', thread.ownerRoleSlug ?? '', Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
     thread.workers.map((worker) => [worker.id, worker.agent, worker.state, worker.gateStatus, worker.workerRelation, worker.branch, worker.machine, worker.createdAt]),
     previewOf(thread, snapshot.messages),
   ]);
@@ -307,8 +335,9 @@ function renderSidebar() {
         });
       }))), ...(archivedToggle ? [archivedToggle] : []));
   }));
-  $('.all-conversation').classList.toggle('active', !state.selected);
-  if (state.selected) $('.all-conversation').removeAttribute('aria-current');
+  const isHomeActive = !state.selected && !state.selectedRole;
+  $('.all-conversation').classList.toggle('active', isHomeActive);
+  if (!isHomeActive) $('.all-conversation').removeAttribute('aria-current');
   else $('.all-conversation').setAttribute('aria-current', 'page');
 
   const summary = summarize(snapshot);
@@ -363,7 +392,7 @@ function liveMessage(live) {
 function workingNode() {
   const scopeId = activeScopeId();
   const stopping = state.stoppingScopes.has(scopeId);
-  const queued = [...state.pending.values()].filter((entry) => entry.status === 'sending' && (entry.threadId ?? 'home') === scopeId).length;
+  const queued = [...state.pending.values()].filter((entry) => entry.status === 'sending' && (entry.roleId ?? entry.threadId ?? 'home') === scopeId).length;
   const scoped = state.selected
     ? [threadById(state.selected)].filter(Boolean)
     : (state.snapshot?.threads ?? []).filter((entry) => !entry.archived);
@@ -397,13 +426,14 @@ const { getScopePage, ensureScopePage, loadOlderMessages, markScopeStale, markAl
 });
 
 function activeScopeId() {
-  return state.selected ?? 'home';
+  return state.selectedRole ?? state.selected ?? 'home';
 }
 
 function isScopeBusy(scopeId = activeScopeId()) {
   const scopes = state.snapshot?.busyScopes;
   if (Array.isArray(scopes)) {
-    return scopes.includes(scopeId) || [...state.pending.values()].some((entry) => entry.status === 'sending' && (entry.threadId ?? 'home') === scopeId);
+    return scopes.includes(scopeId)
+      || [...state.pending.values()].some((entry) => entry.status === 'sending' && (entry.roleId ?? entry.threadId ?? 'home') === scopeId);
   }
   return working();
 }
@@ -412,15 +442,147 @@ function liveForCurrentScope() {
   const scopeId = activeScopeId();
   const scoped = state.liveByScope.get(scopeId);
   if (scoped) return scoped;
-  if (!state.selected && state.homeMode === 'focused') return null;
-  if (state.live && (!state.selected || state.live.threadId === state.selected)) return state.live;
+  if (!state.selected && !state.selectedRole && state.homeMode === 'focused') return null;
+  if (state.live && !state.selectedRole && (!state.selected || state.live.threadId === state.selected)) return state.live;
   return null;
+}
+
+function openControlPlaneTab(tab, target = null) {
+  state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
+  drawn.delete('dialog');
+  controlPlane.open(tab, target);
+  renderDialog();
+}
+
+let rolesDetailLoading = false;
+let rolesDetailQueued = false;
+async function loadRolesDetail() {
+  if (rolesDetailLoading) {
+    rolesDetailQueued = true;
+    return;
+  }
+  rolesDetailLoading = true;
+  try {
+    do {
+      rolesDetailQueued = false;
+      const { status, data } = await request('/app/api/roles');
+      if (status === 200 && data) {
+        state.rolesDetail = data;
+        state.rolesDetailRev += 1;
+        if (state.snapshot) {
+          renderFeed(false);
+          renderContext();
+        }
+      }
+    } while (rolesDetailQueued);
+  } catch { /* non-fatal; retried on next refresh */ } finally {
+    rolesDetailLoading = false;
+  }
+}
+
+async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreatedAt) {
+  if (state.roleSugBusy) return;
+  state.roleSugBusy = suggestionId;
+  renderFeed(false);
+  try {
+    const { status, data } = await request(`/app/api/roles/${encodeURIComponent(roleId)}/suggestions`, {
+      id: uuid(),
+      suggestionId,
+      action,
+      ...(typeof expectedCreatedAt === 'number' ? { expectedCreatedAt } : {}),
+    });
+    if (status === 200) {
+      const toastKey = action === 'accept'
+        ? 'roleSugApprovedToast'
+        : action === 'snooze'
+          ? 'roleSugSnoozedToast'
+          : 'roleSugDismissedToast';
+      toast(t(toastKey));
+      await Promise.all([refresh(), loadRolesDetail()]);
+    } else if (status !== 401) {
+      toast(typeof data?.error === 'string' ? data.error : t('roleActionFailed'));
+    }
+  } catch {
+    toast(t('roleActionFailed'));
+  } finally {
+    state.roleSugBusy = null;
+    if (state.snapshot) renderFeed(false);
+  }
+}
+
+async function setRoleStatusAction(roleId, nextStatus, opts = {}) {
+  if (state.roleBusyAction) return false;
+  state.roleBusyAction = `${roleId}:${nextStatus}`;
+  renderFeed(false);
+  try {
+    const { status, data } = await request('/app/api/roles', {
+      id: uuid(),
+      action: 'set_status',
+      roleId,
+      status: nextStatus,
+      ...(opts.successorRoleId ? { successorRoleId: opts.successorRoleId } : {}),
+      ...(opts.expandScope ? { expandScope: true } : {}),
+    });
+    if (status === 200) {
+      const toastKey = nextStatus === 'paused' ? 'rolePausedToast' : nextStatus === 'archived' ? 'roleArchivedToast' : (opts.wasArchived ? 'roleRestoredToast' : 'roleResumedToast');
+      toast(t(toastKey));
+      await Promise.all([refresh(), loadRolesDetail()]);
+      return { ok: true };
+    }
+    if (status === 409 && data?.error === 'successor_scope_mismatch') {
+      const missingRepoIds = Array.isArray(data?.missingRepoIds) ? data.missingRepoIds : [];
+      return { ok: false, scopeMismatch: true, missingRepoIds };
+    }
+    if (status !== 401) toast(typeof data?.error === 'string' ? data.error : t('roleActionFailed'));
+    return { ok: false };
+  } catch {
+    toast(t('roleActionFailed'));
+    return { ok: false };
+  } finally {
+    state.roleBusyAction = null;
+    if (state.snapshot) renderFeed(false);
+  }
+}
+
+function openRoleArchiveDialog(role) {
+  state.roleArchiveDraft = { roleId: role.roleId, successorRoleId: '', needsExpand: false, expandScope: false, missingRepoNames: [], saving: false, error: null };
+  state.dialog = { type: 'role-archive', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
+  drawn.delete('dialog');
+  renderDialog();
+}
+
+async function confirmRoleArchive() {
+  const draft = state.roleArchiveDraft;
+  if (!draft || draft.saving) return;
+  draft.saving = true;
+  draft.error = null;
+  bumpDialog();
+  const res = await setRoleStatusAction(draft.roleId, 'archived', {
+    ...(draft.successorRoleId ? { successorRoleId: draft.successorRoleId } : {}),
+    ...(draft.expandScope ? { expandScope: true } : {}),
+  });
+  draft.saving = false;
+  if (res?.ok) {
+    state.roleArchiveDraft = null;
+    if (state.dialog?.type === 'role-archive') closeDialog();
+    return;
+  }
+  if (res?.scopeMismatch) {
+    const repoNames = new Map((state.rolesDetail?.repos ?? availableReposForPicker(state.snapshot?.machines)).map((r) => [r.repoId ?? r.id, r.name]));
+    draft.needsExpand = true;
+    draft.missingRepoNames = (res.missingRepoIds ?? []).map((id) => repoNames.get(id) ?? id);
+    draft.error = t('roleArchiveScopeMismatch');
+  } else {
+    draft.error = t('roleActionFailed');
+  }
+  if (state.dialog?.type === 'role-archive') bumpDialog();
 }
 
 function renderFeed(stick) {
   const snapshot = state.snapshot;
   const feed = $('#feed');
   const thread = state.selected ? threadById(state.selected) : null;
+  const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
   const titles = snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.kind ?? 'matter', Boolean(entry.archived)]);
   const threadCtxSig = thread ? thread.workers.map((w) => [w.id, w.state, w.contextPercent, w.contextTokens, w.compactionCount]) : null;
   const slice = state.historySlice;
@@ -430,14 +592,21 @@ function renderFeed(stick) {
   const scopeBusy = isScopeBusy(scopeId);
   const sideAsking = state.sideAskingScopes.has(scopeId);
   const stopping = state.stoppingScopes.has(scopeId);
-  redraw('feed', [getLocale(), state.selected, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  const roleSuggestions = activeRole ? (state.rolesDetail?.suggestionsByRole?.[activeRole.roleId] ?? []) : [];
+  redraw('feed', [getLocale(), state.selected, state.selectedRole, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
-    $('#conversation-title').textContent = thread ? thread.title : (state.homeMode === 'focused' ? t('homeConversation') : t('allMessages'));
-    $('#conversation-subtitle').textContent = thread
-      ? [thread.repos.join(', '), [...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ')
-      : (state.homeMode === 'focused' ? t('homeFocusedHint') : t('homeFullHint'));
+    $('#conversation-title').textContent = activeRole
+      ? activeRole.name
+      : thread
+        ? thread.title
+        : (state.homeMode === 'focused' ? t('homeConversation') : t('allMessages'));
+    $('#conversation-subtitle').textContent = activeRole
+      ? t('roleDirectHint')
+      : thread
+        ? [thread.repos.join(', '), [...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ')
+        : (state.homeMode === 'focused' ? t('homeFocusedHint') : t('homeFullHint'));
     $('#conversation-subtitle').hidden = !$('#conversation-subtitle').textContent;
     for (const badge of document.querySelectorAll('.heading-line .state-badge')) badge.remove();
     if (thread) {
@@ -451,34 +620,60 @@ function renderFeed(stick) {
     }
     const banner = $('#scope-banner');
     banner.hidden = false;
-    if (thread) {
-      banner.replaceChildren(
-        h('span', null, t('scopeNotice')),
-        h('div', { class: 'scope-banner-actions' },
-          h('button', { type: 'button', dataset: { action: 'edit-thread', thread: thread.id } }, t('editSubtopicBtn')),
-          h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)),
-      );
+    const sugStrip = $('#role-suggestions-strip');
+    if (activeRole) {
+      banner.replaceChildren(renderRoleHeaderBar({
+        role: activeRole,
+        busyAction: state.roleBusyAction,
+        onTogglePause: (r) => void setRoleStatusAction(r.roleId, r.status === 'paused' ? 'active' : 'paused'),
+        onOpenArchive: (r) => openRoleArchiveDialog(r),
+        onRestore: (r) => void setRoleStatusAction(r.roleId, 'active', { wasArchived: true }),
+        onEdit: (r) => openControlPlaneTab('roles', { editRoleId: r.roleId }),
+      }));
+      if (sugStrip) {
+        const stripNode = renderRoleSuggestionsStrip({
+          role: activeRole,
+          suggestions: roleSuggestions,
+          busyKey: state.roleSugBusy,
+          onDecide: (rid, sid, action, createdAt) => void decideRoleSuggestion(rid, sid, action, createdAt),
+        });
+        sugStrip.hidden = !stripNode;
+        sugStrip.replaceChildren(...(stripNode ? [stripNode] : []));
+      }
     } else {
-      banner.replaceChildren(
-        h('div', { class: 'home-mode-switch', role: 'group' },
-          h('button', {
-            type: 'button',
-            class: `home-mode-btn${state.homeMode === 'focused' ? ' active' : ''}`,
-            'aria-pressed': String(state.homeMode === 'focused'),
-            dataset: { action: 'set-home-mode', mode: 'focused' },
-          }, t('homeModeFocused')),
-          h('button', {
-            type: 'button',
-            class: `home-mode-btn${state.homeMode === 'all' ? ' active' : ''}`,
-            'aria-pressed': String(state.homeMode === 'all'),
-            dataset: { action: 'set-home-mode', mode: 'all' },
-          }, t('homeModeAll'))),
-        h('button', { type: 'button', dataset: { action: 'new' } }, `+ ${t('newSubtopicTitle')}`),
-      );
+      if (sugStrip) {
+        sugStrip.hidden = true;
+        sugStrip.replaceChildren();
+      }
+      if (thread) {
+        banner.replaceChildren(
+          h('span', null, t('scopeNotice')),
+          h('div', { class: 'scope-banner-actions' },
+            h('button', { type: 'button', dataset: { action: 'edit-thread', thread: thread.id } }, t('editSubtopicBtn')),
+            h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)),
+        );
+      } else {
+        banner.replaceChildren(
+          h('div', { class: 'home-mode-switch', role: 'group' },
+            h('button', {
+              type: 'button',
+              class: `home-mode-btn${state.homeMode === 'focused' ? ' active' : ''}`,
+              'aria-pressed': String(state.homeMode === 'focused'),
+              dataset: { action: 'set-home-mode', mode: 'focused' },
+            }, t('homeModeFocused')),
+            h('button', {
+              type: 'button',
+              class: `home-mode-btn${state.homeMode === 'all' ? ' active' : ''}`,
+              'aria-pressed': String(state.homeMode === 'all'),
+              dataset: { action: 'set-home-mode', mode: 'all' },
+            }, t('homeModeAll'))),
+          h('button', { type: 'button', dataset: { action: 'new' } }, `+ ${t('newSubtopicTitle')}`),
+        );
+      }
     }
 
-    const baseMessages = messagesFor(withPending(snapshot.messages, state.pending), state.selected, state.homeMode);
-    const messages = slice ? slice.messages : mergeMessages(messagesFor(page.messages, state.selected, state.homeMode), baseMessages);
+    const baseMessages = messagesFor(withPending(snapshot.messages, state.pending), state.selected, state.homeMode, state.selectedRole);
+    const messages = slice ? slice.messages : mergeMessages(messagesFor(page.messages, state.selected, state.homeMode, state.selectedRole), baseMessages);
     const body = [];
     if (slice) {
       body.push(h('div', { class: 'history-slice-banner', role: 'status' },
@@ -494,13 +689,15 @@ function renderFeed(stick) {
         }, page.loading ? t('loadingOlderMessages') : t('loadOlderMessages'))));
     }
     if (messages.length === 0) {
-      body.push(h('div', { class: 'empty-state' }, icon('chat'), h('strong', null, t(thread ? 'emptyThreadMessages' : 'emptyMessages')), h('p', null, t(thread ? 'emptyThreadHelp' : 'emptyMessagesHelp'))));
+      const emptyTitle = activeRole ? 'roleEmptyMessages' : thread ? 'emptyThreadMessages' : 'emptyMessages';
+      const emptyHelp = activeRole ? 'roleEmptyMessagesHelp' : thread ? 'emptyThreadHelp' : 'emptyMessagesHelp';
+      body.push(h('div', { class: 'empty-state' }, icon('chat'), h('strong', null, t(emptyTitle)), h('p', null, t(emptyHelp))));
     }
     for (const group of groupByDay(messages, dayKey)) {
       body.push(h('div', { class: 'date-divider' }, dayLabel(group.at)));
       for (const message of group.messages) body.push(message.role === 'user' ? userMessage(message) : assistantMessage(message));
     }
-    if (!slice && !thread && state.homeMode === 'focused') {
+    if (!slice && !thread && !activeRole && state.homeMode === 'focused') {
       const foldBar = renderHomeFoldBar(snapshot.threadFolds, threadById);
       if (foldBar) body.push(foldBar);
     }
@@ -523,7 +720,8 @@ function renderFeed(stick) {
 
 const agentName = (agent) => ({ pi: 'pi', 'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agentica: 'Agentica' }[agent] ?? agent);
 
-function urlFor(threadId, workerId) {
+function urlFor(threadId, workerId, roleId = null) {
+  if (roleId) return `/app/roles/${roleId}`;
   return threadId ? `/app/threads/${threadId}${workerId ? `/workers/${workerId}` : ''}` : '/app';
 }
 
@@ -645,19 +843,43 @@ function resizeInput() {
 function renderComposer() {
   renderComposerModels();
   const thread = state.selected ? threadById(state.selected) : null;
+  const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
   const target = state.replyTo ? state.snapshot.attention.find((item) => item.id === state.replyTo) : null;
   if (state.replyTo && !target) state.replyTo = null; // the card was handled in the meantime
   const inputVal = $('#message-input')?.value ?? '';
+  const mention = !thread && !activeRole ? parseAtMentionRole(inputVal, state.snapshot?.roles) : null;
   const sideMode = isSideAskInput(inputVal);
   const sideLocked = sideMode && state.sideAskingScopes.has(activeScopeId());
+  const roleArchived = activeRole?.status === 'archived';
+  const inputEl = $('#message-input');
+  if (inputEl) inputEl.disabled = roleArchived;
   const sendBtn = $('#send-button');
-  if (sendBtn) sendBtn.disabled = state.changingModel || sideLocked || !canSubmitComposerText(inputVal);
-  $('#scope-label').textContent = thread ? t('scopedRoute', { title: thread.title }) : t('autoRoute');
-  $('#scope-chip').title = thread ? thread.title : t('routeHelp');
-  $('#scope-chip').classList.toggle('scoped', Boolean(thread));
+  const mentionEmptyBody = mention !== null && mention.strippedText.length === 0;
+  if (sendBtn) sendBtn.disabled = state.changingModel || roleArchived || sideLocked || mentionEmptyBody || !canSubmitComposerText(inputVal);
+  $('#scope-label').textContent = activeRole
+    ? t('roleScopedRoute', { slug: activeRole.slug })
+    : thread
+      ? t('scopedRoute', { title: thread.title })
+      : mention
+        ? t('roleMentionRoute', { slug: mention.role.slug })
+        : t('autoRoute');
+  $('#scope-chip').title = activeRole ? activeRole.name : thread ? thread.title : mention ? mention.role.name : t('routeHelp');
+  $('#scope-chip').classList.toggle('scoped', Boolean(thread || activeRole || mention));
   $('#composer-form')?.classList.toggle('is-side-ask', sideMode);
-  $('#message-input').placeholder = state.replyTo ? t('replyPlaceholder') : t(thread ? 'scopedPlaceholder' : 'inputPlaceholder');
-  $('#composer-status').textContent = sideMode ? t('sideAskHint') : (isScopeBusy() ? t('queueHelp') : t(thread ? 'scopeHelp' : 'routeHelp'));
+  $('#message-input').placeholder = state.replyTo
+    ? t('replyPlaceholder')
+    : activeRole
+      ? t('rolePlaceholder', { slug: activeRole.slug })
+      : t(thread ? 'scopedPlaceholder' : 'inputPlaceholder');
+  $('#composer-status').textContent = sideMode
+    ? t('sideAskHint')
+    : mention
+      ? t('roleMentionHint', { slug: mention.role.slug })
+      : isScopeBusy()
+        ? t('queueHelp')
+        : activeRole
+          ? t('roleDirectHint')
+          : t(thread ? 'scopeHelp' : 'routeHelp');
   const chip = $('#reply-chip');
   chip.hidden = !state.replyTo;
   chip.replaceChildren(...(target
@@ -731,7 +953,6 @@ async function changeComposerModel(input) {
   finally {
     state.changingModel = false;
     renderComposer();
-    $('#send-button').disabled = state.changingModel || !$('#message-input').value.trim();
   }
 }
 
@@ -1396,14 +1617,24 @@ function renderContext() {
   const snapshot = state.snapshot;
   const panel = $('#context-panel');
   const thread = state.selected ? threadById(state.selected) : null;
-  const signature = [getLocale(), state.selected, state.diffRev, [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
-    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
+  const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
+  const signature = [getLocale(), state.selected, state.selectedRole, activeRole, state.rolesDetailRev, state.diffRev, [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
+    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
     const top = panel.scrollTop;
     const close = h('button', { type: 'button', class: 'icon-button close-context', dataset: { action: 'close-details', focus: 'close-details' }, 'aria-label': t('closeDetails') }, icon('close'));
     const sections = [];
-    if (!thread) {
+    if (activeRole) {
+      sections.push(...renderRoleContextPanel({
+        role: activeRole,
+        detail: state.rolesDetail,
+        threads: snapshot.threads,
+        repos: state.rolesDetail?.repos ?? availableReposForPicker(snapshot.machines),
+        closeButton: close,
+        onOpenMemory: (roleId) => openControlPlaneTab('memory', { layer: 'role', roleId }),
+      }));
+    } else if (!thread) {
       const running = snapshot.threads.filter((entry) => !entry.archived && entry.state === 'running');
       sections.push(
         h('header', { class: 'context-header' }, h('h2', null, t('workspace')), h('span', { class: 'overline' }, dayLabel(serverNow())), close),
@@ -2284,13 +2515,38 @@ function dialogContent() {
     };
   }
   if (state.dialog.type === 'scope') {
+    const scopeRoles = (snapshot.roles ?? []).filter((r) => r.status !== 'archived');
     return {
       title: t('scopeNotice'),
       body: [
-        h('button', { type: 'button', class: `scope-option${state.selected ? '' : ' selected'}`, dataset: { select: 'all' } }, icon('route'), h('span', null, t('autoRoute'), h('small', null, t('routeHelp'))), state.selected ? null : icon('check')),
+        h('button', { type: 'button', class: `scope-option${!state.selected && !state.selectedRole ? ' selected' : ''}`, dataset: { select: 'all' } }, icon('route'), h('span', null, t('autoRoute'), h('small', null, t('routeHelp'))), !state.selected && !state.selectedRole ? icon('check') : null),
+        scopeRoles.map((role) => h('button', { type: 'button', class: `scope-option${state.selectedRole === role.roleId ? ' selected' : ''}`, dataset: { selectRole: role.roleId } },
+          icon('sparkle'), h('span', null, role.name, h('small', null, `@${role.slug}`)), state.selectedRole === role.roleId ? icon('check') : null)),
         snapshot.threads.map((entry) => h('button', { type: 'button', class: `scope-option${state.selected === entry.id ? ' selected' : ''}`, dataset: { select: entry.id } },
           icon('layers'), h('span', null, entry.title, h('small', null, `${entry.repos.join(', ')}${entry.repos.length ? ' · ' : ''}${stateLabel(entry.state)}`)), state.selected === entry.id ? icon('check') : null)),
       ],
+    };
+  }
+  if (state.dialog.type === 'role-archive') {
+    const role = roleById(state.roleArchiveDraft?.roleId);
+    return {
+      title: t('roleArchiveDialogTitle'),
+      body: role && state.roleArchiveDraft
+        ? renderRoleArchiveDialog({
+          role,
+          roles: snapshot?.roles ?? [],
+          draft: state.roleArchiveDraft,
+          onChange: (patch) => {
+            Object.assign(state.roleArchiveDraft, patch);
+            bumpDialog();
+          },
+          onConfirm: () => void confirmRoleArchive(),
+          onCancel: () => {
+            state.roleArchiveDraft = null;
+            closeDialog();
+          },
+        })
+        : null,
     };
   }
   if (state.dialog.type === 'archive-confirm') return { title: t('archiveConfirmTitle'), body: archiveConfirmSection() };
@@ -2345,7 +2601,7 @@ const prDiagnosisModal = createPrDiagnosisModal({
 });
 
 const controlPlane = createControlPlane({
-  request: (path, body) => request(path, body),
+  request: (path, body, method, signal) => request(path, body, method, signal),
   uuid,
   toast,
   bump: () => bumpDialog(),
@@ -2359,6 +2615,10 @@ const controlPlane = createControlPlane({
     }
     closeDialog();
     select(threadId);
+  },
+  openRole: (roleId) => {
+    closeDialog();
+    go({ role: roleId });
   },
   openPrDiagnosis: (watchId, opts) => openPrDiagnosisDialog(watchId, opts),
   prefillPrFix: (watchId, opts) => prDiagnosisModal.prefillQuickFix(watchId, opts),
@@ -2511,13 +2771,14 @@ function renderDialog() {
   const signature = [type, rev, getLocale(), pairing, confirm,
     type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
     type === 'directory' ? snapshot.machines : null,
-    type === 'scope' ? [state.selected, snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
+    type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
     type === 'control-plane' ? [controlPlane.signature(), snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.slots, m.repoPolicies]), minuteBucket()] : null,
     type === 'checkpoint' ? [checkpointModal.signature()] : null,
     type === 'pr-diagnosis' ? [prDiagnosisModal.signature()] : null,
     type === 'search' ? [searchPalette.signature(), snapshot?.threads?.length ?? 0] : null,
     type === 'archive-confirm' ? [state.dialog.threadId, state.dialog.unmergedWorkers, [...state.archivingThreads]] : null,
+    type === 'role-archive' ? [state.roleArchiveDraft?.roleId, state.roleArchiveDraft?.successorRoleId, state.roleArchiveDraft?.needsExpand, state.roleArchiveDraft?.expandScope, state.roleArchiveDraft?.saving, state.roleArchiveDraft?.error] : null,
     type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
     type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
   redraw('dialog', signature, () => {
@@ -2581,6 +2842,7 @@ function isDialogBusy() {
     || state.savingAgentModel
     || state.refreshingAgentModels
     || (state.dialog.type === 'archive-confirm' && state.archivingThreads.has(state.dialog.threadId))
+    || (state.dialog.type === 'role-archive' && Boolean(state.roleArchiveDraft?.saving))
     || (state.dialog.type === 'control-plane' && controlPlane.isBusy())
     || (state.dialog.type === 'checkpoint' && checkpointModal.isBusy())
     || [...state.directoryForms.values()].some((form) => form.state === 'pending'),
@@ -2628,6 +2890,7 @@ function isDialogLightDismissBlocked() {
     isDialogBusy()
     || hasUnsavedDialogDraft()
     || state.dialog.type === 'archive-confirm'
+    || state.dialog.type === 'role-archive'
     || state.dialog.returnTo
     || (state.dialog.type === 'control-plane' && controlPlane.isSubmodalOpen()),
   );
@@ -2711,7 +2974,7 @@ function renderAll({ stick = false } = {}) {
 
 // ---- data ------------------------------------------------------------------------------------------------
 
-async function request(path, body, method) {
+async function request(path, body, method, signal) {
   const response = await fetch(path, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     credentials: 'same-origin',
@@ -2721,6 +2984,7 @@ async function request(path, body, method) {
     redirect: 'manual',
     headers: body === undefined ? {} : { 'content-type': 'application/json', 'x-csrf-token': state.csrf },
     body: body === undefined ? undefined : JSON.stringify(body),
+    ...(signal ? { signal } : {}),
   });
   if (response.type === 'opaqueredirect') {
     if (state.fatal !== 'logged_out' && !reloadForSignIn()) {
@@ -2835,6 +3099,22 @@ function accept(data) {
   for (const message of data.messages) {
     if (message.id.startsWith('user:web:')) state.pending.delete(message.id.slice('user:web:'.length));
   }
+  if (state.selectedRole && !roleById(state.selectedRole)) {
+    state.selectedRole = null;
+    history.replaceState(null, '', '/app');
+  } else if (state.selectedRole) {
+    const snapRole = roleById(state.selectedRole);
+    const cachedRole = state.rolesDetail?.roles?.find((r) => r.roleId === state.selectedRole) ?? null;
+    const roleChanged = !state.rolesDetail
+      || !cachedRole
+      || cachedRole.pendingSuggestions !== snapRole?.pendingSuggestions
+      || cachedRole.routeCount !== snapRole?.routeCount
+      || cachedRole.routineCount !== snapRole?.routineCount
+      || cachedRole.todayTokens !== snapRole?.todayTokens
+      || cachedRole.status !== snapRole?.status
+      || cachedRole.updatedAt !== snapRole?.updatedAt;
+    if (roleChanged) void loadRolesDetail();
+  }
   if (state.selected && !threadById(state.selected)) {
     state.selected = null; // archived or gone: fall back to the whole conversation
     state.session = null;
@@ -2849,22 +3129,31 @@ function accept(data) {
   state.knownAttention = ids;
   // The words being written give way to the finished message the moment the snapshot has it.
   if (state.live && (state.live.ending || !data.busy)) state.live = null;
+  const activePageBeforeRender = getScopePage();
+  const deferRoleLiveClear = Boolean(state.selectedRole && activePageBeforeRender.dirty);
   if (Array.isArray(data.busyScopes)) {
     const busySet = new Set(data.busyScopes);
     for (const [scope, entry] of state.liveByScope) {
+      if (deferRoleLiveClear && scope === state.selectedRole) continue;
       if (entry.ending || !busySet.has(scope)) state.liveByScope.delete(scope);
     }
   } else if (!data.busy) {
-    state.liveByScope.clear();
+    if (!deferRoleLiveClear) state.liveByScope.clear();
   }
   renderAll({ stick: first });
   const activePage = getScopePage();
   if (!activePage.initialized) {
     void ensureScopePage(false);
   } else if (activePage.dirty) {
-    void ensureScopePage(true);
+    const roleToClear = deferRoleLiveClear ? state.selectedRole : null;
+    void ensureScopePage(true).finally(() => {
+      if (roleToClear && !(state.snapshot?.busyScopes ?? []).includes(roleToClear)) {
+        state.liveByScope.delete(roleToClear);
+        if (state.snapshot) renderFeed(false);
+      }
+    });
   } else if (activePage.messages.length > 0) {
-    const serverBase = messagesFor(data.messages, state.selected, state.homeMode);
+    const serverBase = messagesFor(data.messages, state.selected, state.homeMode, state.selectedRole);
     if (serverBase.length > 0) {
       const pageIds = new Set(activePage.messages.map((msg) => msg.id));
       const overlaps = serverBase.some((msg) => pageIds.has(msg.id));
@@ -2931,7 +3220,8 @@ function connect() {
       return; // not a frame of ours
     }
     if (frame.t === 'workspace_changed') {
-      markAllScopesStale(pageKeyFor(state.selected, state.homeMode));
+      // Role feeds are omitted from snapshot.messages, so mark active Role scope dirty on workspace_changed.
+      markAllScopesStale(state.selectedRole ? null : pageKeyFor(state.selected, state.homeMode));
       scheduleRefresh();
     } else if (frame.t === 'thread_events') showThreadRows(frame);
     else if (frame.t === 'thread_state') showThreadState(frame);
@@ -3031,7 +3321,7 @@ const liveTimers = new Map();
 /** A `stream` frame: the reply so far. An empty one means the run ended; the snapshot that carries the final message removes the words. */
 function showLive(frame) {
   const hasExplicitScope = typeof frame.scope === 'string' && frame.scope.length > 0;
-  const scope = hasExplicitScope ? frame.scope : (frame.threadId ?? 'home');
+  const scope = frame.threadId ? frame.threadId : (hasExplicitScope ? frame.scope : 'home');
   clearTimeout(liveTimers.get(scope));
   liveTimers.delete(scope);
   if (frame.text) {
@@ -3065,9 +3355,16 @@ async function postMessage(entry) {
   renderFeed(true);
   renderComposer();
   try {
-    const { status, data } = await request('/app/api/messages', { id: entry.id, text: entry.text, threadId: entry.threadId ?? undefined, replyTo: entry.replyTo ?? undefined });
+    const { status, data } = await request('/app/api/messages', {
+      id: entry.id,
+      text: entry.text,
+      threadId: entry.threadId ?? undefined,
+      roleId: entry.roleId ?? undefined,
+      replyTo: entry.replyTo ?? undefined,
+    });
     if (status === 202) {
       await refresh();
+      if (entry.roleId && state.selectedRole === entry.roleId) await ensureScopePage(true);
       return;
     }
     if (status === 429) toast(t('queueFull'));
@@ -3094,10 +3391,10 @@ function restoreSideAskDraft(rawText, draftScopeKey) {
   }
 }
 
-async function postSideAsk(rawText, threadId, { draftScopeKey = null } = {}) {
+async function postSideAsk(rawText, threadId, { draftScopeKey = null, roleId = null } = {}) {
   const question = rawText.replace(/^\/btw\s*/i, '').trim();
   if (!question) return;
-  const scope = threadId ?? 'home';
+  const scope = roleId ?? threadId ?? 'home';
   if (state.sideAskingScopes.has(scope)) return;
   const cachedRetry = state.sideAskRetryIds.get(scope);
   const reqId = cachedRetry && cachedRetry.text === rawText ? cachedRetry.id : uuid();
@@ -3108,7 +3405,7 @@ async function postSideAsk(rawText, threadId, { draftScopeKey = null } = {}) {
   try {
     const { status } = await request('/app/api/side-ask', {
       id: reqId,
-      ...(threadId ? { threadId } : {}),
+      ...(roleId ? { roleId } : threadId ? { threadId } : {}),
       question,
     });
     if (status === 200 || status === 202) {
@@ -3135,10 +3432,12 @@ function send() {
   const input = $('#message-input');
   const text = input.value;
   if (!canSubmitComposerText(text) || state.changingModel) return;
+  if (state.selectedRole && roleById(state.selectedRole)?.status === 'archived') return;
   if (isSideAskInput(text)) {
     const sideQuestion = extractSideAskQuestion(text);
     const targetThread = state.selected;
-    const scope = targetThread ?? 'home';
+    const targetRole = !targetThread ? state.selectedRole : null;
+    const scope = targetRole ?? targetThread ?? 'home';
     if (!sideQuestion || state.sideAskingScopes.has(scope)) return;
     state.historySlice = null;
     const originScopeKey = scopeKey();
@@ -3147,33 +3446,53 @@ function send() {
     $('#send-button').disabled = true;
     resizeInput();
     renderComposer();
-    void postSideAsk(text, targetThread, { draftScopeKey: originScopeKey });
+    void postSideAsk(text, targetThread, { draftScopeKey: originScopeKey, roleId: targetRole });
     return;
   }
+  const mention = !state.selected && !state.selectedRole ? parseAtMentionRole(text, state.snapshot?.roles) : null;
+  if (mention && !mention.strippedText) return;
+  const targetRoleId = state.selectedRole ?? mention?.role.roleId ?? null;
+  const outgoingText = mention ? mention.strippedText : text;
+  const replyCard = state.replyTo ? state.snapshot?.attention?.find((item) => item.id === state.replyTo) : null;
+  const safeReplyTo = targetRoleId
+    ? (replyCard && replyCard.roleId === targetRoleId && !replyCard.threadId ? state.replyTo : null)
+    : state.replyTo;
   state.historySlice = null;
-  const entry = { id: uuid(), text, threadId: state.selected, replyTo: state.replyTo, at: Date.now(), status: 'sending' };
+  const entry = {
+    id: uuid(),
+    text: outgoingText,
+    threadId: targetRoleId ? null : state.selected,
+    roleId: targetRoleId,
+    replyTo: safeReplyTo,
+    at: Date.now(),
+    status: 'sending',
+  };
   state.pending.set(entry.id, entry);
   input.value = '';
   state.drafts.delete(scopeKey());
   state.replyTo = null;
   $('#send-button').disabled = true;
   resizeInput();
+  if (mention && targetRoleId) {
+    go({ role: targetRoleId });
+  }
   void postMessage(entry);
 }
 
 /**
- * ADR-0017 / ADR-0023: stop the turn that is running in the current scope (Home or open Thread).
+ * ADR-0017 / ADR-0023 / ADR-0024: stop the turn running in the current scope (Home, Thread, or Role).
  */
 async function stopTurn() {
   const targetThread = state.selected ?? null;
-  const scope = targetThread ?? 'home';
+  const targetRole = !targetThread ? (state.selectedRole ?? null) : null;
+  const scope = targetRole ?? targetThread ?? 'home';
   if (state.stoppingScopes.has(scope)) return;
   state.stoppingScopes.add(scope);
   renderFeed(false);
   try {
     let { status, data } = await request('/app/api/turn/stop', {
       id: uuid(),
-      threadId: targetThread,
+      ...(targetRole ? { roleId: targetRole } : { threadId: targetThread }),
     });
     if (status === 409 && data?.error === 'stop_scope_conflict') {
       if (typeof window.confirm === 'function' && window.confirm(t('stopScopeConflictConfirm'))) {
@@ -3771,31 +4090,37 @@ async function revokeOtherSessions() {
 
 // ---- navigation ------------------------------------------------------------------------------------------
 
-const scopeKey = () => state.selected ?? 'all';
+const scopeKey = () => (state.selectedRole ? `role:${state.selectedRole}` : (state.selected ?? 'all'));
 
-/** Where the address says we are: a thread, and within it one worker's recorded session. */
+/** Where the address says we are: a role, a thread, and within it one worker's recorded session. */
 const routeFromLocation = () => {
+  const roleMatch = /^\/app\/roles\/([\w-]+)\/?$/.exec(location.pathname);
+  if (roleMatch) return { thread: null, worker: null, role: roleMatch[1] };
   const match = /^\/app\/threads\/([\w-]+)(?:\/workers\/([\w.-]+))?\/?$/.exec(location.pathname);
-  return { thread: match?.[1] ?? null, worker: match?.[2] ?? null };
+  return { thread: match?.[1] ?? null, worker: match?.[2] ?? null, role: null };
 };
 
-function go({ thread = null, worker = null } = {}, { push = true } = {}) {
-  const next = thread && threadById(thread) ? thread : null;
+function go({ thread = null, worker = null, role = null } = {}, { push = true } = {}) {
+  const nextRole = !thread && role && roleById(role) ? role : null;
+  const next = !nextRole && thread && threadById(thread) ? thread : null;
   const nextWorker = next && worker && threadById(next).workers.some((entry) => entry.id === worker) ? worker : null;
   const input = $('#message-input');
   state.drafts.set(scopeKey(), input.value);
-  const changed = next !== state.selected || nextWorker !== state.session;
+  const changed = next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
+  if (changed) state.replyTo = null;
   state.historySlice = null;
+  state.selectedRole = nextRole;
   state.selected = next;
   state.session = nextWorker;
   input.value = state.drafts.get(scopeKey()) ?? '';
   const sideLocked = isSideAskInput(input.value) && state.sideAskingScopes.has(activeScopeId());
   $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(input.value);
-  if (push && changed) history.pushState(null, '', urlFor(next, nextWorker));
+  if (push && changed) history.pushState(null, '', urlFor(next, nextWorker, nextRole));
   setMobile('chat');
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
   renderAll({ stick: true });
+  if (nextRole) void loadRolesDetail();
   void ensureScopePage(changed);
   markSelectedRead();
   subscribeThread();
@@ -3928,7 +4253,7 @@ $('#message-input').addEventListener('input', () => {
 $('#feed').addEventListener('scroll', () => {
   const feed = $('#feed');
   if (feed.scrollTop < 36 && !state.historySlice) {
-    const page = state.threadPages.get(pageKeyFor(state.selected, state.homeMode));
+    const page = state.threadPages.get(pageKeyFor(state.selected, state.homeMode, state.selectedRole));
     if (page?.initialized && page.hasOlder && !page.loading) void loadOlderMessages();
   }
 }, { passive: true });
@@ -4042,6 +4367,13 @@ document.addEventListener('focusin', (event) => {
 });
 
 document.addEventListener('click', (event) => {
+  const roleLink = event.target.closest('a[data-nav-role]');
+  if (roleLink && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+    event.preventDefault();
+    closeDialog();
+    go({ role: roleLink.dataset.navRole });
+    return;
+  }
   const link = event.target.closest('a[data-nav]');
   if (link && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
@@ -4054,7 +4386,17 @@ document.addEventListener('click', (event) => {
   const { dataset } = button;
   if (dataset.locale) return changeLanguage(dataset.locale);
   if (dataset.mobileView) return setMobile(dataset.mobileView);
-  if (dataset.card && dataset.action) return void act(dataset.card, dataset.action);
+  if (dataset.card && dataset.action) {
+    if (dataset.action.startsWith('open_role:')) {
+      const targetRoleId = dataset.action.slice('open_role:'.length);
+      if (targetRoleId) {
+        closeDialog();
+        go({ role: targetRoleId });
+      }
+      return;
+    }
+    return void act(dataset.card, dataset.action);
+  }
   if (dataset.view) {
     const thread = state.selected ? threadById(state.selected) : null;
     if (!thread) return;
@@ -4074,6 +4416,10 @@ document.addEventListener('click', (event) => {
     const entry = state.pending.get(dataset.retry);
     if (entry) void postMessage(entry);
     return;
+  }
+  if (dataset.selectRole) {
+    closeDialog();
+    return go({ role: dataset.selectRole });
   }
   if (dataset.select) {
     closeDialog();
@@ -4124,6 +4470,7 @@ document.addEventListener('click', (event) => {
     }
     case 'load-older': return void loadOlderMessages();
     case 'control-plane': return openDialog('control-plane');
+    case 'roles': return openControlPlaneTab('roles');
     case 'profiles':
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
@@ -4392,6 +4739,7 @@ try {
   const route = routeFromLocation();
   state.selected = route.thread;
   state.session = route.worker;
+  state.selectedRole = route.role;
 }
 resizeInput();
 renderConnection();

@@ -12,6 +12,9 @@ import { createCheckpointModal, formatCheckpointPlainText } from "../ui/checkpoi
 import { CONTROL_PLANE_I18N_KEYS, CONTROL_PLANE_TABS, controlPlaneCounts, createControlPlane, skillErrorKey, skillTargetI18nKey } from "../ui/control-plane.js";
 import { PR_DIAGNOSIS_I18N_KEYS, formatPrDiagnosisPlainText, prActionButtonKey, prDiagnosisCategoryKey, prDiagnosisSkipKey, prDiagnosisSourceKey, prReviewDecisionKey } from "../ui/pr-diagnosis.js";
 import { PROFILES_I18N_KEYS, isReadonlyLockedRole, normalizeProfileDraft } from "../ui/profiles.js";
+import { ROLES_PANE_I18N_KEYS } from "../ui/roles-pane.js";
+import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
+import { ROLE_VIEW_I18N_KEYS, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
 import { SUBTOPICS_I18N_KEYS, availableReposForPicker, canSubmitComposerText, createScopePager, extractSideAskQuestion, isSideAskInput, pageKeyFor } from "../ui/subtopics.js";
 import { TELEMETRY_CATEGORIES, TELEMETRY_I18N_KEYS, classifyWorkerContext, computeStackedChartGeometry, formatCompactTokens } from "../ui/telemetry.js";
@@ -35,7 +38,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -147,7 +150,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -159,7 +162,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1013,8 +1016,9 @@ describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Ente
 
 describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px targets, webauthn autofill, forced-colors)", () => {
   it("cycles WAI-ARIA roving tabindex items across ArrowRight, ArrowLeft, Home, and End", () => {
-    expect(CONTROL_PLANE_TABS).toEqual(["memory", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("profiles");
+    expect(CONTROL_PLANE_TABS).toEqual(["memory", "roles", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("roles");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "roles", "ArrowRight")).toBe("profiles");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("schedules");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("ops");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "ops", "ArrowRight")).toBe("memory");
@@ -1025,6 +1029,48 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
     // Profile draft normalization locks architect/verifier/advisor to readonly and deduplicates fallbacks
     expect(isReadonlyLockedRole("architect")).toBe(true);
     expect(isReadonlyLockedRole("builder")).toBe(false);
+    // Resident Roles UI pure helpers: @slug mention parsing, sidebar status dots, and Role feed filtering
+    const sampleRoles = [
+      { roleId: "pr_gatekeeper", slug: "pr-gate", name: "PR Gatekeeper", status: "active", pendingSuggestions: 0 },
+      { roleId: "ci_sentinel", slug: "ci-watch", name: "CI Sentinel", status: "paused", pendingSuggestions: 2 },
+      { roleId: "old_role", slug: "legacy", name: "Legacy", status: "archived", pendingSuggestions: 1 },
+    ];
+    expect(parseAtMentionRole("@pr-gate Check PR #42", sampleRoles)).toEqual({
+      role: sampleRoles[0],
+      strippedText: "Check PR #42",
+    });
+    expect(parseAtMentionRole("@pr-gate   ", sampleRoles)).toEqual({
+      role: sampleRoles[0],
+      strippedText: "",
+    });
+    expect(parseAtMentionRole("@legacy hi", sampleRoles)).toBeNull();
+    expect(parseAtMentionRole("hello @pr-gate", sampleRoles)).toBeNull();
+    expect(roleDotColor(sampleRoles[0], ["pr_gatekeeper"], [])).toBe("green pulse");
+    expect(roleDotColor(sampleRoles[1], [], [])).toBe("amber");
+    expect(roleDotColor(sampleRoles[0], [], [{ id: "card:1", roleId: "pr_gatekeeper" }])).toBe("amber");
+    expect(roleDotColor(sampleRoles[0], [], [])).toBe("gray");
+    expect(roleDotColor({ ...sampleRoles[0], runningAuto: true }, [], [])).toBe("green pulse");
+    // Roles Control Plane draft validation matches ResidentRoleUpsertSchema (positive dailyTokenCap <= 100M)
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "0" }).ok).toBe(false);
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "100000001" }).ok).toBe(false);
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "50000" })).toMatchObject({
+      ok: true,
+      payload: { roleId: "qa_bot", slug: "qa-bot", dailyTokenCap: 50000 },
+    });
+    expect(validateRouteDraft({ targetRoleId: "qa_bot", eventTypesText: "pull_request.opened, pull_request.synchronize" })).toMatchObject({
+      ok: true,
+      payload: { targetRoleId: "qa_bot", eventTypes: ["pull_request.opened", "pull_request.synchronize"] },
+    });
+    const mixedMessages = [
+      { id: "m1", role: "user", threadId: null, surfaceScope: "both", text: "home" },
+      { id: "m2", role: "user", threadId: null, roleId: "pr_gatekeeper", surfaceScope: "role", text: "role-only" },
+      { id: "m3", role: "assistant", threadId: null, roleId: "ci_sentinel", surfaceScope: "role", text: "other-role" },
+    ];
+    expect(messagesFor(mixedMessages, null, "focused", null).map((m) => m.id)).toEqual(["m1"]);
+    expect(messagesFor(mixedMessages, null, "all", null).map((m) => m.id)).toEqual(["m1"]);
+    expect(messagesFor(mixedMessages, null, "focused", "pr_gatekeeper").map((m) => m.id)).toEqual(["m2"]);
+    expect(pageKeyFor(null, "focused", "pr_gatekeeper")).toBe("role:pr_gatekeeper");
+
     expect(
       normalizeProfileDraft({
         profileId: "Architect-Main",

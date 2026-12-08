@@ -39,11 +39,22 @@ export function groupThreads(threads, query) {
   return groups;
 }
 
-/** Messages belonging to a thread, or Home messages (filtered when `homeMode === 'focused'`). */
-export const messagesFor = (messages, threadId, homeMode = 'all') => {
+/** Messages belonging to a Role, a Thread, or Home (filtered when `homeMode === 'focused'`). */
+/**
+ * @template {{ id: string; threadId?: string | null; roleId?: string | null; surfaceScope?: string }} T
+ * @param {T[]} messages
+ * @param {string | null} threadId
+ * @param {'all' | 'focused'} [homeMode]
+ * @param {string | null} [roleId]
+ * @returns {T[]}
+ */
+export const messagesFor = (messages, threadId, homeMode = 'all', roleId = null) => {
+  if (roleId) return messages.filter((message) => message.roleId === roleId && message.surfaceScope !== 'thread');
   if (threadId) return messages.filter((message) => message.threadId === threadId);
-  if (homeMode === 'focused') return messages.filter((message) => message.surfaceScope !== 'thread');
-  return messages;
+  if (homeMode === 'focused') {
+    return messages.filter((message) => message.surfaceScope !== 'thread' && message.surfaceScope !== 'role');
+  }
+  return messages.filter((message) => message.surfaceScope !== 'role');
 };
 
 /** Merges paginated historical messages with live snapshot messages without duplicates, ordered chronologically. */
@@ -78,7 +89,17 @@ export function workerRelationKey(relation) {
 export function withPending(messages, pending) {
   const known = new Set(messages.map((message) => message.id));
   const extra = [...pending.values()]
-    .map((entry) => ({ id: `user:web:${entry.id}`, role: 'user', channel: 'web', at: entry.at, threadId: entry.threadId ?? null, text: entry.text, pending: entry.status }))
+    .map((entry) => ({
+      id: `user:web:${entry.id}`,
+      role: 'user',
+      channel: 'web',
+      at: entry.at,
+      threadId: entry.threadId ?? null,
+      roleId: entry.roleId ?? null,
+      surfaceScope: entry.roleId ? 'role' : entry.threadId ? 'thread' : 'both',
+      text: entry.text,
+      pending: entry.status,
+    }))
     .filter((message) => !known.has(message.id));
   return [...messages, ...extra];
 }
