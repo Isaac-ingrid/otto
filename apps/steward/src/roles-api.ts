@@ -31,7 +31,31 @@ export function readRolesControlPlane(ledger: Ledger) {
   const pendingCounts = ledger.roleSuggestions.pendingCountsByRole();
   const routes = ledger.inboundRoutes.list();
   const routines = ledger.routines.list();
+  const allRoleNotes = ledger.notes.list({ layer: "role", includeAllRoles: true });
+  const usageByRole = ledger.telemetry.roleUsageToday();
+  const routesByRole = new Map<string, InboundRouteRow[]>();
+  for (const rt of routes) {
+    const list = routesByRole.get(rt.targetRoleId) ?? [];
+    list.push(rt);
+    routesByRole.set(rt.targetRoleId, list);
+  }
+  const routinesMap = new Map<string, ReturnType<Ledger["routines"]["list"]>>();
+  for (const rtn of routines) {
+    if (!rtn.roleId || rtn.status === "cancelled") continue;
+    const list = routinesMap.get(rtn.roleId) ?? [];
+    list.push(rtn);
+    routinesMap.set(rtn.roleId, list);
+  }
+  const notesMap = new Map<string, ReturnType<Ledger["notes"]["list"]>>();
+  for (const note of allRoleNotes) {
+    if (!note.scopeRoleId) continue;
+    const list = notesMap.get(note.scopeRoleId) ?? [];
+    list.push(note);
+    notesMap.set(note.scopeRoleId, list);
+  }
   const suggestionsByRole: Record<string, Array<RoleSuggestionRow & { actionSummary: ReturnType<typeof formatRoleSuggestionSummary> | null }>> = {};
+  const notesByRole: Record<string, ReturnType<Ledger["notes"]["list"]>> = {};
+  const routinesByRole: Record<string, ReturnType<Ledger["routines"]["list"]>> = {};
 
   const roles = roleRows.map((role) => {
     const roleSuggestions = ledger.roleSuggestions.list(role.roleId).map((s) => ({
@@ -39,19 +63,26 @@ export function readRolesControlPlane(ledger: Ledger) {
       actionSummary: s.proposedAction ? formatRoleSuggestionSummary(ledger, role, s.proposedAction) : null,
     }));
     suggestionsByRole[role.roleId] = roleSuggestions;
-    const roleRoutes = routes.filter((rt) => rt.targetRoleId === role.roleId);
-    const roleRoutines = routines.filter((rt) => rt.roleId === role.roleId && rt.status !== "cancelled");
+    const roleRoutes = routesByRole.get(role.roleId) ?? [];
+    const roleRoutines = routinesMap.get(role.roleId) ?? [];
+    routinesByRole[role.roleId] = roleRoutines;
+    notesByRole[role.roleId] = notesMap.get(role.roleId) ?? [];
+    const today = usageByRole.get(role.roleId) ?? { costUsd: 0, tokens: 0 };
     return {
       ...role,
       pendingSuggestions: pendingCounts.get(role.roleId) ?? 0,
       routeCount: roleRoutes.length,
       routineCount: roleRoutines.length,
+      todayTokens: today.tokens,
+      todayCostUsd: today.costUsd,
     };
   });
 
   return {
     roles,
     suggestionsByRole,
+    notesByRole,
+    routinesByRole,
     routes,
     templates: ROLE_BUILTIN_TEMPLATES,
     repos: ledger.repos.list(),
@@ -134,6 +165,7 @@ export async function mutateRolesControlPlane(deps: RolesApiDeps, body: Record<s
   if (replayed !== null) return replayed;
 
   let postCommitAbortSessionId: string | null = null;
+  let postCommitCancelledSubRuns: Array<{ piSessionId: string; operationId: string }> = [];
   let result: unknown;
 
   try {
@@ -195,6 +227,7 @@ export async function mutateRolesControlPlane(deps: RolesApiDeps, body: Record<s
             ...(expandScope === true ? { expandScope: true } : {}),
           });
           postCommitAbortSessionId = transition.abortedSessionId;
+          postCommitCancelledSubRuns = transition.cancelledSubSessionRuns;
           const out = {
             ok: true,
             id,
@@ -214,6 +247,11 @@ export async function mutateRolesControlPlane(deps: RolesApiDeps, body: Record<s
 
   if (postCommitAbortSessionId && deps.abortPiSession) {
     await deps.abortPiSession(postCommitAbortSessionId);
+  }
+  if (postCommitCancelledSubRuns.length > 0 && deps.abortPiOperation) {
+    for (const sub of postCommitCancelledSubRuns) {
+      await deps.abortPiOperation(sub.piSessionId, sub.operationId);
+    }
   }
   deps.onChanged?.();
   deps.audit("web_roles_mutated", action);

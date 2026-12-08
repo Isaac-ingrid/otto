@@ -98,7 +98,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
   tx: <T>(fn: () => T) => T;
   now: () => number;
   getRoleStatus: (roleId: string) => RoleStatus | null;
-  onStoreError: (code: "route_not_found" | "suggestion_not_found" | "suggestion_not_open" | "role_not_found", details?: Record<string, unknown>) => never;
+  onStoreError: (code: "route_not_found" | "suggestion_not_found" | "suggestion_not_open" | "suggestion_stale" | "role_not_found", details?: Record<string, unknown>) => never;
 }) {
   const { sql, tx, now, getRoleStatus, onStoreError } = deps;
 
@@ -191,19 +191,16 @@ export function createRoleSuggestionAndRouteStores(deps: {
             return { outcome: "suppressed_cooldown", suggestion: existing };
           }
           if (existing.status === "pending" || existing.status === "snoozed") {
+            // Plan §4.2 / ADR-0024 Decision 7: while pending/snoozed, ONLY refresh rationale so a
+            // pre-rendered approval card can never be silently swapped to a different action.
             sql`
               UPDATE sh_role_suggestion SET
-                severity = ${severity},
-                title = ${input.title},
-                rationale = ${input.rationale},
-                repoId = ${input.repoId ?? null},
-                threadId = ${input.threadId ?? null},
-                proposedActionJson = ${actionJson},
-                provenance = ${input.provenance}
+                rationale = ${input.rationale}
               WHERE suggestionId = ${existing.suggestionId}
             `;
             return { outcome: "refreshed", suggestion: roleSuggestions.get(existing.suggestionId)! };
           }
+          const nextCreatedAt = Math.max(ts, existing.createdAt + 1);
           sql`
             UPDATE sh_role_suggestion SET
               severity = ${severity},
@@ -218,7 +215,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
               quietUntil = NULL,
               resolvedThreadId = NULL,
               decidedAt = NULL,
-              createdAt = ${ts}
+              createdAt = ${nextCreatedAt}
             WHERE suggestionId = ${existing.suggestionId}
           `;
           return { outcome: "created", suggestion: roleSuggestions.get(existing.suggestionId)! };
@@ -237,40 +234,54 @@ export function createRoleSuggestionAndRouteStores(deps: {
         return { outcome: "created", suggestion: roleSuggestions.get(suggestionId)! };
       });
     },
-    snooze(roleId: string, suggestionId: string, durationMs = ROLE_SUGGESTION_SNOOZE_MS): RoleSuggestionRow {
+    snooze(roleId: string, suggestionId: string, durationMs = ROLE_SUGGESTION_SNOOZE_MS, expectedCreatedAt?: number): RoleSuggestionRow {
       return tx(() => {
         const current = roleSuggestions.get(suggestionId);
         if (!current || current.roleId !== roleId) throw onStoreError("suggestion_not_found");
         if (current.status !== "pending" && current.status !== "snoozed") throw onStoreError("suggestion_not_open");
+        if (expectedCreatedAt !== undefined && current.createdAt !== expectedCreatedAt) {
+          throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
+        }
         const ts = now();
         sql`
           UPDATE sh_role_suggestion SET status = 'snoozed', snoozedUntil = ${ts + Math.max(60_000, durationMs)}, decidedAt = ${ts}
-          WHERE suggestionId = ${suggestionId}
+          WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;
       });
     },
-    dismiss(roleId: string, suggestionId: string, quietMs = ROLE_SUGGESTION_QUIET_MS): RoleSuggestionRow {
+    dismiss(roleId: string, suggestionId: string, quietMs = ROLE_SUGGESTION_QUIET_MS, expectedCreatedAt?: number): RoleSuggestionRow {
       return tx(() => {
         const current = roleSuggestions.get(suggestionId);
         if (!current || current.roleId !== roleId) throw onStoreError("suggestion_not_found");
         if (current.status !== "pending" && current.status !== "snoozed") throw onStoreError("suggestion_not_open");
+        if (expectedCreatedAt !== undefined && current.createdAt !== expectedCreatedAt) {
+          throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
+        }
         const ts = now();
         sql`
           UPDATE sh_role_suggestion SET status = 'dismissed', quietUntil = ${ts + Math.max(0, quietMs)}, decidedAt = ${ts}
-          WHERE suggestionId = ${suggestionId}
+          WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;
       });
     },
-    markAccepted(roleId: string, suggestionId: string, resolvedThreadId?: string | null): RoleSuggestionRow {
+    markAccepted(
+      roleId: string,
+      suggestionId: string,
+      resolvedThreadId?: string | null,
+      expectedCreatedAt?: number,
+    ): RoleSuggestionRow {
       return tx(() => {
         const current = roleSuggestions.get(suggestionId);
         if (!current || current.roleId !== roleId) throw onStoreError("suggestion_not_found");
         if (current.status !== "pending" && current.status !== "snoozed") throw onStoreError("suggestion_not_open");
+        if (expectedCreatedAt !== undefined && current.createdAt !== expectedCreatedAt) {
+          throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
+        }
         sql`
           UPDATE sh_role_suggestion SET status = 'accepted', resolvedThreadId = ${resolvedThreadId ?? current.threadId ?? null}, decidedAt = ${now()}
-          WHERE suggestionId = ${suggestionId}
+          WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;
       });

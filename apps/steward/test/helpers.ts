@@ -370,6 +370,7 @@ export interface FakeRepo {
   name: string;
   path?: string;
   defaultBranch?: string;
+  remote?: string;
   capabilityKind?: "git" | "plain";
   writePolicy?: { isolation: "worktree" | "in-place"; concurrency: "parallel" | "serial" };
   hasSetupHook?: boolean;
@@ -545,7 +546,7 @@ export class FakeConnector {
         name: r.name,
         path: r.path ?? `/srv/${r.name}`,
         defaultBranch: r.defaultBranch ?? "main",
-        remote: `git@github.com:example/${r.name}.git`,
+        remote: r.remote ?? `git@github.com:example/${r.name}.git`,
         ...(r.capabilityKind ? { capabilityKind: r.capabilityKind } : {}),
         ...(r.writePolicy ? { writePolicy: r.writePolicy } : {}),
         ...(r.hasSetupHook !== undefined ? { hasSetupHook: r.hasSetupHook } : {}),

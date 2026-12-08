@@ -10,6 +10,8 @@
 // questions have no length cap of their own), and the last-resort fallback keeps a one-line
 // questions count even when the block itself had to go.
 import type { Ledger } from "../ledger.ts";
+import { roleCoversRepo } from "../role-templates.ts";
+import { roleThreadContextLine } from "./role-brief.ts";
 
 /** §12 "use fewer tokens": the brief stays inside this budget. */
 export const SITUATION_BUDGET = 1_200;
@@ -166,11 +168,18 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
           })
           .join("，")}`;
 
-  const repoRows = ledger.repos.list();
+  const ownerRole = thread.ownerRoleId ? ledger.roles.get(thread.ownerRoleId) : null;
+  const activeOwnerRole = ownerRole && ownerRole.status !== "archived" ? ownerRole : null;
+  const allRepos = ledger.repos.list();
+  const repoRows = activeOwnerRole
+    ? allRepos.filter((r) => roleCoversRepo(activeOwnerRole, r.repoId))
+    : allRepos;
   const repoLine =
     repoRows.length === 0
-      ? "仓库：机器上还没有登记任何仓库。"
-      : `仓库：${repoRows
+      ? activeOwnerRole?.scopeMode === "selected_repos"
+        ? "授权仓库：所属岗位作用域内暂无已登记仓库。"
+        : "仓库：机器上还没有登记任何仓库。"
+      : `${activeOwnerRole?.scopeMode === "selected_repos" ? "授权仓库" : "仓库"}：${repoRows
           .slice(0, 8)
           .map((r) => {
             const machineLabel = `${machines.find((m) => m.deviceId === r.deviceId)?.name ?? r.deviceId}${r.online ? "" : "，离线"}`;
@@ -187,6 +196,8 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
   const scopeLines: string[] = [
     `当前子话题（本会话专属作用域，写操作仅限本子话题）：${thread.threadId}「${thread.title}」[${STATE_LABEL[thread.state] ?? thread.state}${thread.kind === "topic" ? "，纯话题" : ""}]`,
   ];
+  const roleContext = roleThreadContextLine(ledger, thread);
+  if (roleContext) scopeLines.push(roleContext);
   if (thread.pinnedRepoId) {
     const repoName = repoRows.find((r) => r.repoId === thread.pinnedRepoId)?.name ?? thread.pinnedRepoId;
     scopeLines.push(`默认关联仓库：${repoName}（${thread.pinnedRepoId}）`);

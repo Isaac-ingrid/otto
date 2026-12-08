@@ -337,6 +337,13 @@ export interface FauxRequestRecord {
   brief: string | null;
   /** The `otto-notes` section (resident-layer memory, issue #18), when present. */
   notes: string | null;
+  /** First identity line of `otto-role` (kept compact so static wake-marker docs don't pollute serialized test requests). */
+  rolePromptHead?: string | null;
+  roleCharter?: string | null;
+  roleNotes?: string | null;
+  tools?: string[];
+  toolSchemaChars?: number;
+  totalPromptChars?: number;
   lastToolResult: string;
 }
 
@@ -407,7 +414,7 @@ export function buildStewardModels(config: StewardModelConfig, apiKey: string | 
       fauxProvider({ models: [{ id: config.modelId, name: "Faux" }], ...(tokensPerSecond === undefined ? {} : { tokensPerSecond }) });
     const steps: AssistantMessage[] = [];
     const requests: FauxRequestRecord[] = [];
-    const factory = async (context: TranscriptContext): Promise<AssistantMessage> => {
+    const factory = async (context: TranscriptContext, options?: unknown): Promise<AssistantMessage> => {
       const messages = [...context.messages];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       const lastToolResult = [...messages].reverse().find((m) => m.role === "toolResult");
@@ -415,18 +422,38 @@ export function buildStewardModels(config: StewardModelConfig, apiKey: string | 
       // patches by name, null removes. A delta-appended section (otto-notes) must be
       // visible here exactly as the model receives it after the collapse into one prompt.
       const sections = new Map<string, string>();
+      const activeToolSizes = new Map<string, number>();
       for (const message of messages) {
         if (message.role !== "system") continue;
         for (const [name, value] of Object.entries((message as { sections?: Record<string, string | null> }).sections ?? {})) {
           if (value === null) sections.delete(name);
           else sections.set(name, value);
         }
+        const sysMsg = message as { toolsAdded?: Array<{ name?: string }>; toolsRemoved?: Array<{ name?: string }> };
+        for (const t of sysMsg.toolsAdded ?? []) {
+          if (t.name) activeToolSizes.set(t.name, JSON.stringify(t).length);
+        }
+        for (const t of sysMsg.toolsRemoved ?? []) {
+          if (t.name) activeToolSizes.delete(t.name);
+        }
       }
+      const optTools = [...activeToolSizes.keys()];
+      const toolSchemaChars = [...activeToolSizes.values()].reduce((sum, n) => sum + n, 0);
+      const sectionChars = [...sections.values()].reduce((sum, v) => sum + v.length, 0);
+      const dialogueChars = messages
+        .filter((m) => m.role !== "system")
+        .reduce((sum, m) => sum + JSON.stringify(m).length, 0);
       requests.push({
         at: Date.now(),
         userText: textOf((lastUser as { content?: unknown } | undefined)?.content),
         brief: sections.get("otto-situation") ?? null,
         notes: sections.get("otto-notes") ?? null,
+        rolePromptHead: sections.get("otto-role")?.split("\n")[0] ?? null,
+        roleCharter: sections.get("otto-role-charter") ?? null,
+        roleNotes: sections.get("otto-role-notes") ?? null,
+        tools: optTools,
+        toolSchemaChars,
+        totalPromptChars: sectionChars + dialogueChars + toolSchemaChars,
         lastToolResult: textOf((lastToolResult as { content?: unknown } | undefined)?.content),
       });
       if (requests.length > 50) requests.shift();

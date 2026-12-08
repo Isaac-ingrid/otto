@@ -207,7 +207,7 @@ export interface WorkspaceApiDeps {
    *  Absent in deployments/test doubles that never open a model session. */
   stopTurn?(input: { id: string; threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
   /** ADR-0023 Stage 4: tool-less read-only `/btw` side-ask that never enters any pi session transcript. */
-  sideAsk?(input: { id: string; threadId?: string | null; question: string }, signal: AbortSignal): Promise<{ ok: true; id: string; answer: string; threadId: string | null }>;
+  sideAsk?(input: { id: string; threadId?: string | null; roleId?: string | null; question: string }, signal: AbortSignal): Promise<{ ok: true; id: string; answer: string; threadId: string | null; roleId?: string | null }>;
   endSession(sid: string): void;
   listSessions?(currentSid: string): Promise<Array<{
     id: string;

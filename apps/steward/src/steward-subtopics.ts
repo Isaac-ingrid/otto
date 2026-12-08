@@ -1,6 +1,7 @@
 // ADR-0023: Isolated per-Thread PiSession lifecycle, Home -> Thread instruction relay,
 // and zero-tool read-only `/btw` side-ask service.
 import { buildFocusedThreadBrief, buildSituationBrief } from "./llm/brief.ts";
+import { buildRoleSituationBrief } from "./llm/role-brief.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow, type ThreadRow } from "./ledger.ts";
 import type { SpendAttribution } from "./telemetry.ts";
 import type { SqlExecutor } from "./schema.ts";
@@ -13,6 +14,7 @@ export interface SideAskResponse {
   id: string;
   answer: string;
   threadId: string | null;
+  roleId?: string | null;
 }
 
 export interface StewardSubtopicDeps {
@@ -135,6 +137,7 @@ export class StewardSubtopicService {
     text: string;
     originKind: "user" | "event" | "routine" | "followup";
     provenance: string;
+    routeRepoId?: string | null;
     taskId: string;
     session?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
@@ -168,12 +171,16 @@ export class StewardSubtopicService {
         `${seedPrefix}` +
         `（系统注：主对话根据授权来源 ${escapeMarkers(input.provenance)} 将以下指令转交给当前子话题「${escapeMarkers(thread.title)}」（${thread.threadId}）执行。请直接在本子话题内处理并简要回复进展。）\n` +
         escapeMarkers(input.text);
+      const ownerRole = thread.ownerRoleId ? this.#deps.ledger.roles.get(thread.ownerRoleId) : null;
+      const activeRoleId = ownerRole && ownerRole.status !== "archived" ? ownerRole.roleId : null;
       const opened = this.#deps.ledger.runs.open(operationId, kind, runText, {
         ...(replyTo ? { replyTo } : {}),
         ...(relaySource ? { relaySource } : {}),
+        ...(input.routeRepoId ? { routeRepoId: input.routeRepoId } : {}),
         channel: "local",
         routedThreadId: thread.threadId,
         piSessionId: thread.piSessionId,
+        ...(activeRoleId ? { roleId: activeRoleId } : {}),
         ...(isUserOrigin ? {} : { autoHops: nextHops }),
       });
       if (!opened) {
@@ -232,16 +239,21 @@ export class StewardSubtopicService {
    * SQLite transaction, and isolates duplicate caller AbortSignals via ref-counted cancellation.
    */
   async handleSideAsk(
-    input: { id: string; threadId?: string | null; question: string },
+    input: { id: string; threadId?: string | null; roleId?: string | null; question: string },
     signal: AbortSignal,
   ): Promise<SideAskResponse> {
     if (signal.aborted) throw makeAbortError();
     const threadId = input.threadId ?? null;
+    const roleId = input.roleId ?? null;
+    if (threadId && roleId) throw new WorkspaceError("bad_request", 400);
     const thread = threadId ? this.#deps.ledger.threads.get(threadId) : null;
     if (threadId && !thread) throw new WorkspaceError("thread_not_found", 404);
+    const role = roleId ? this.#deps.ledger.roles.get(roleId) : null;
+    if (roleId && !role) throw new WorkspaceError("role_not_found", 404);
+    if (role && role.status === "archived") throw new WorkspaceError("role_archived", 409);
     const question = input.question.trim();
     const key = `sideask:${input.id}`;
-    const reqSig = JSON.stringify({ threadId, question });
+    const reqSig = JSON.stringify({ threadId, ...(roleId ? { roleId } : {}), question });
     const previous = this.#deps.ledger.webRequests.get(key);
     if (previous) {
       const parsed = JSON.parse(previous.payload) as {
@@ -262,14 +274,18 @@ export class StewardSubtopicService {
 
       const promise = (async (): Promise<SideAskResponse> => {
         try {
+          const effectiveRoleId = role?.roleId ?? (thread?.ownerRoleId && this.#deps.ledger.roles.get(thread.ownerRoleId)?.status !== "archived" ? thread.ownerRoleId : null);
+          const effectiveRole = effectiveRoleId ? this.#deps.ledger.roles.get(effectiveRoleId) : null;
           const brief = thread
             ? buildFocusedThreadBrief(this.#deps.ledger, thread.threadId)
-            : buildSituationBrief(this.#deps.ledger);
+            : role
+              ? buildRoleSituationBrief(this.#deps.ledger, role.roleId)
+              : buildSituationBrief(this.#deps.ledger);
           const residentNotes = this.#deps.ledger.notes.renderResidentSection();
+          const roleNotes = effectiveRole ? this.#deps.ledger.notes.renderRoleNotesSection(effectiveRole.roleId) : "";
           const recentPage = workspaceMessagesPage({
             ledger: this.#deps.ledger,
-            threadId,
-            mode: thread ? "all" : "focused",
+            ...(role ? { roleId: role.roleId, mode: "all" as const } : { threadId, mode: thread ? ("all" as const) : ("focused" as const) }),
             limit: 8,
           });
           const recentLines = recentPage.messages
@@ -287,7 +303,9 @@ export class StewardSubtopicService {
             "本模式没有任何工具权限，不会派发任务、不会修改记忆或状态；若用户要求执行写操作，请简要说明后提示去掉 /btw 前缀直接发送。";
           const userPrompt = [
             brief,
+            ...(effectiveRole ? [`岗位职责（${escapeMarkers(effectiveRole.name)} @${escapeMarkers(effectiveRole.slug)}）：\n${escapeMarkers(effectiveRole.soulText)}`] : []),
             ...(residentNotes ? [`常驻记忆：\n${residentNotes}`] : []),
+            ...(roleNotes ? [`岗位工作记忆：\n${roleNotes}`] : []),
             ...(recentLines.length > 0 ? [`最近对话片段：\n${recentLines.join("\n")}`] : []),
             `用户旁白追问：${escapeMarkers(question)}`,
           ].join("\n\n");
@@ -306,12 +324,12 @@ export class StewardSubtopicService {
             },
           });
 
-          const surfaceScope: "both" | "thread" = threadId ? "thread" : "both";
+          const surfaceScope: "both" | "thread" | "role" = roleId ? "role" : threadId ? "thread" : "both";
           const msgId = `sideask:${input.id}`;
           const owner = this.#deps.ownerOpenIdSync();
-          const res: SideAskResponse = { ok: true, id: input.id, answer, threadId };
+          const res: SideAskResponse = { ok: true, id: input.id, answer, threadId, ...(roleId ? { roleId } : {}) };
           this.#deps.tx(() => {
-            this.#deps.ledger.ownerInputs.record("local", msgId, `/btw ${question}`, threadId, surfaceScope, "sideask");
+            this.#deps.ledger.ownerInputs.record("local", msgId, `/btw ${question}`, threadId, surfaceScope, "sideask", roleId);
             if (owner) {
               this.#deps.ledger.outbound.enqueue({
                 id: `reply:${msgId}`,
@@ -321,6 +339,7 @@ export class StewardSubtopicService {
                 threadId,
                 urgency: "push",
                 surfaceScope,
+                ...(roleId ? { roleId } : {}),
                 sideAsk: true,
               });
             }

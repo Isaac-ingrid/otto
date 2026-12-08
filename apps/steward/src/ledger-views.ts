@@ -297,24 +297,43 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         activity: sql<TimelineRow>`SELECT id, threadId, ts, kind, text FROM sh_timeline ORDER BY id DESC LIMIT 20`.reverse(),
         /** The steward is working on something the owner asked for (globally and per scope). */
         ...(() => {
-          const openUserRuns = runs.openRows().filter((run) => run.kind === "user" || run.kind === "verify");
+          const allOpenRuns = runs.openRows();
+          const openUserRuns = allOpenRuns.filter((run) => run.kind === "user" || run.kind === "verify");
           const sessionToThread = new Map<string, string>();
           for (const t of threads.list({ includeArchived: true })) {
             if (t.piSessionId) sessionToThread.set(t.piSessionId, t.threadId);
           }
+          const sessionToRole = new Map<string, string>();
+          for (const roleRow of sql<{ roleId: string; piSessionId: string }>`
+            SELECT roleId, piSessionId FROM sh_resident_role WHERE piSessionId IS NOT NULL AND status != 'archived'
+          `) {
+            sessionToRole.set(roleRow.piSessionId, roleRow.roleId);
+          }
           const scopes = new Set<string>();
           for (const run of openUserRuns) {
             const sid = run.piSessionId ?? "1";
-            if (sid === "1") scopes.add("home");
-            else {
+            if (sid === "1") {
+              scopes.add("home");
+            } else {
               const tid = run.routedThreadId ?? sessionToThread.get(sid);
+              const rid = run.roleId ?? sessionToRole.get(sid);
               if (tid) scopes.add(tid);
-              else scopes.add("home");
+              if (rid && !tid) scopes.add(rid);
+              else if (rid && sessionToRole.get(sid) === rid) scopes.add(rid);
+              if (!tid && !rid) scopes.add("home");
             }
+          }
+          // Independent active-role indicator for automatic patrol/route/routine runs (does NOT pollute `/stop` busyScopes).
+          const runningAutoRoles = new Set<string>();
+          for (const run of allOpenRuns) {
+            if (run.kind === "user" || run.kind === "verify") continue;
+            const rid = run.roleId ?? (run.piSessionId ? sessionToRole.get(run.piSessionId) : undefined);
+            if (rid) runningAutoRoles.add(rid);
           }
           return {
             busy: openUserRuns.length > 0,
             busyScopes: [...scopes],
+            runningAutoRoleIds: [...runningAutoRoles],
           };
         })(),
       };
@@ -530,7 +549,15 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
       beforeId?: string;
       limit?: number;
     }) {
-      type InputPageRow = { id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope: SurfaceScope };
+      type InputPageRow = {
+        id: string;
+        text: string;
+        threadId: string | null;
+        roleId?: string | null;
+        at: number;
+        channel: string;
+        surfaceScope: SurfaceScope;
+      };
       type MergedItem =
         | { sortId: string; at: number; kind: "in"; inRow: InputPageRow }
         | { sortId: string; at: number; kind: "out"; outRow: Record<string, unknown> };
@@ -564,8 +591,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
       if (scopeRoleId !== null) {
         inRows = hasCursor
           ? sql<InputPageRow>`
-              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
-                     'role' AS surfaceScope
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.roleId AS roleId,
+                     i.receivedAt AS at, i.channel, 'role' AS surfaceScope
               FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
               WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
                 AND i.roleId = ${scopeRoleId} AND i.surfaceScope = 'role'
@@ -573,8 +600,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
               ORDER BY i.receivedAt DESC, i.msgId DESC LIMIT ${fetchCap}
             `
           : sql<InputPageRow>`
-              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,
-                     'role' AS surfaceScope
+              SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.roleId AS roleId,
+                     i.receivedAt AS at, i.channel, 'role' AS surfaceScope
               FROM sh_inbound i LEFT JOIN sh_run r ON r.operationId = 'user:' || i.msgId
               WHERE i.ownerAuthorized = 1 AND i.text IS NOT NULL
                 AND i.roleId = ${scopeRoleId} AND i.surfaceScope = 'role'

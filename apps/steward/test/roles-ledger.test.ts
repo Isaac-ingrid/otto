@@ -50,7 +50,10 @@ describe("Stage 1 ledger: Role lifecycle, suggestions cooldown/snooze, and notes
       expect(refreshed.outcome).toBe("refreshed");
       expect(refreshed.suggestion.suggestionId).toBe(first.suggestion.suggestionId);
       expect(refreshed.suggestion.rationale).toBe("补充理由");
-      expect(refreshed.suggestion.severity).toBe("urgent");
+      // Plan §4.2 / ADR-0024 Decision 7 (M1): pending/snoozed refresh updates ONLY rationale, keeping action & severity immutable.
+      expect(refreshed.suggestion.severity).toBe("warn");
+      expect(refreshed.suggestion.title).toBe("检查 PR #1");
+      expect(refreshed.suggestion.createdAt).toBe(first.suggestion.createdAt);
 
       // Snooze hides pending count, then automatically reopens once snoozedUntil expires
       const snoozed = ledger.roleSuggestions.snooze("role_pr", first.suggestion.suggestionId);
@@ -88,6 +91,7 @@ describe("Stage 1 ledger: Role lifecycle, suggestions cooldown/snooze, and notes
       expect(reopened.outcome).toBe("created");
       expect(reopened.suggestion.suggestionId).toBe(first.suggestion.suggestionId);
       expect(reopened.suggestion.status).toBe("pending");
+      expect(reopened.suggestion.createdAt).toBeGreaterThan(first.suggestion.createdAt);
     });
   });
 

@@ -48,6 +48,7 @@ export interface DispatchPlanInput {
   verifyCommands?: string[];
   integrationMachineHint?: string;
   keepBranchName?: string;
+  ownerRoleId?: string;
   provenance: string;
   cmdId: string;
   createdFromMsg?: string | null;
@@ -779,6 +780,24 @@ export async function executeDispatchPlan(
     architectTarget = archRes.resolved;
   }
 
+  if (input.ownerRoleId) {
+    const ownerRole = ledger.roles.get(input.ownerRoleId);
+    if (ownerRole && ownerRole.scopeMode === "selected_repos") {
+      const allTargetRepos = [
+        integrationRepoId,
+        ...resolvedLegs.map((l) => l.repoId),
+        ...(architectTarget ? [architectTarget.repoId] : []),
+      ];
+      const uncovered = allTargetRepos.find((rid) => !ownerRole.scopedRepoIds.includes(rid));
+      if (uncovered) {
+        return {
+          kind: "refused",
+          reason: `目标仓库 ${uncovered} 超出岗位「${ownerRole.name}」的授权作用域，禁止发起并行任务。`,
+        };
+      }
+    }
+  }
+
   let thread = attach;
   let created = false;
   if (!thread) {
@@ -786,6 +805,7 @@ export async function executeDispatchPlan(
       title: input.newTitle!,
       goal: input.goal ?? input.architectPrompt ?? input.legs[0]!.prompt,
       createdFromMsg: input.createdFromMsg ?? undefined,
+      ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
       repoIds: [integrationRepoId],
     });
     ledger.timeline.add(

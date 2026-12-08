@@ -4,6 +4,7 @@ import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { ThreadRow } from "../ledger.ts";
 import type { StewardExtensionContext } from "./extension.ts";
+import { resolveSessionRoleBinding } from "./role-brief.ts";
 
 export interface SessionGuardState {
   guardOperationId?: string;
@@ -57,23 +58,26 @@ export function defineRelayToThreadTool(
   return defineTool({
     name: "relay_to_thread",
     description:
-      "在「主对话」中把用户的明确指令转交给已开启独立会话的子话题（Thread）执行。当子话题已有独立会话时，主对话不直接改写它，而是调用本工具将指令排入该子话题自己的会话队列。",
+      "把明确指令转交给已开启独立会话的子话题（Thread）执行（Home 可转交未归属于岗位的子话题，常驻岗位可转交其名下已开独立会话的子话题）。",
     parameters: Type.Object({
       threadId: Type.String({ description: "目标子话题 ID（如 t_01J…）" }),
       text: Type.String({ minLength: 1, description: "转交给该子话题会话执行的自包含指令" }),
-      provenanceRef: Type.Optional(Type.String({ description: "例行/事件运行必填：user:<msgId> 或 routine:<id>" })),
+      provenanceRef: Type.Optional(Type.String({ description: "例行/事件运行必填：routine:<id> 或 followup:<id>" })),
       basis: Type.Union([
         Type.Literal("user_explicit"),
         Type.Literal("user_reply_to"),
         Type.Literal("routine"),
+        Type.Literal("followup"),
+        Type.Literal("route"),
       ]),
     }),
     replay: "unsafe",
     execute: async (args, api) => {
       if (!ctx.relayToThread) return err("当前环境未启用 relay_to_thread。");
       const session = sessionOf(api);
-      if (session !== "1") {
-        return err("refused: relay_to_thread 只能在主对话中调用，子话题会话内不可跨话题转发。");
+      const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
+      if (session !== "1" && (boundThread !== null || !boundRole || boundRole.status === "archived")) {
+        return err("refused: relay_to_thread 只能在 Home 主对话或所属常驻岗位主会话中调用，子话题会话内不可跨话题转发。");
       }
       const run = await ctx.currentRun(session);
       if (!run) return err("refused: 无法确定当前运行上下文（fail-closed），禁止转发。");
@@ -81,13 +85,13 @@ export function defineRelayToThreadTool(
       let originKind: "user" | "event" | "routine" | "followup";
       let provenance = run.provenance;
       if (isDirectUserTurn) {
-        if (!run.provenance.startsWith("user:") || !(await ctx.checkProvenanceRef(run.provenance))) {
+        if (!run.provenance.startsWith("user:") || !(await ctx.checkProvenanceRef(run.provenance, session))) {
           return err("refused: 当前用户回合来源未通过校验（fail-closed），禁止转发。");
         }
         originKind = "user";
       } else {
-        if (args.provenanceRef?.startsWith("user:")) {
-          return err("refused: 事件/例行任务触发的转交不能把历史用户消息提升为用户授权回合；如需代用户执行写操作，请改用 ask_user 请用户确认。");
+        if (args.provenanceRef?.startsWith("user:") || args.provenanceRef?.startsWith("route:")) {
+          return err("refused: 事件/例行任务触发的转交不能把历史用户消息提升为用户授权回合或篡改 route 授权；如需代用户执行写操作，请改用 ask_user 请用户确认。");
         }
         if (run.kind === "routine" || run.kind === "followup") {
           const expectedRef = run.kind === "routine"
@@ -99,11 +103,17 @@ export function defineRelayToThreadTool(
           if (!matchesExpected) {
             return err(`refused: provenanceRef ${args.provenanceRef} 与当前触发来源 ${expectedRef} 不一致，禁止改用其他日程或任务授权。`);
           }
-          if (!(await ctx.checkProvenanceRef(expectedRef))) {
+          if (!(await ctx.checkProvenanceRef(expectedRef, session))) {
             return err(`refused: provenanceRef ${expectedRef} 不存在或已暂停/撤销，禁止转发。`);
           }
           originKind = run.kind;
           provenance = expectedRef;
+        } else if (run.provenance.startsWith("route:")) {
+          if (!(await ctx.checkProvenanceRef(run.provenance, session))) {
+            return err(`refused: 当前 route 授权 ${run.provenance} 已失效，禁止转发。`);
+          }
+          originKind = "event";
+          provenance = run.provenance;
         } else {
           originKind = "event";
           provenance = run.operationId;
@@ -112,14 +122,23 @@ export function defineRelayToThreadTool(
       const target = ctx.ledger.threads.get(args.threadId);
       if (!target) return err(`Thread ${args.threadId} 不存在。`);
       if (target.archived || target.archiving) return err(`Thread ${args.threadId} 正在归档或已归档，请先取消归档。`);
+      const ownerRole = target.ownerRoleId ? ctx.ledger.roles.get(target.ownerRoleId) : null;
+      const activeOwnerRoleId = ownerRole && ownerRole.status !== "archived" ? ownerRole.roleId : null;
+      if (boundRole && activeOwnerRoleId !== boundRole.roleId) {
+        return err(`refused: Thread ${args.threadId} 不属于当前常驻岗位 ${boundRole.roleId}，无权向其转交。`);
+      }
       if (!target.piSessionId) {
-        return err(`Thread ${args.threadId} 尚未开启独立子话题会话，无需 relay_to_thread，请在主对话直接调用派发/干预工具。`);
+        if (session === "1" && activeOwnerRoleId !== null) {
+          return err(`refused: Thread ${args.threadId} 归属常驻岗位 ${activeOwnerRoleId} 且无独立子话题会话，请改用 delegate_to_role(roleId="${activeOwnerRoleId}", threadId="${target.threadId}", text="...")。`);
+        }
+        return err(`Thread ${args.threadId} 尚未开启独立子话题会话，无需 relay_to_thread，请在当前会话直接调用派发/干预工具。`);
       }
       const out = await ctx.relayToThread({
         threadId: target.threadId,
         text: args.text.trim(),
         originKind,
         provenance,
+        ...(provenance.startsWith("route:") && run.routeRepoId ? { routeRepoId: run.routeRepoId } : {}),
         taskId: String(api.taskId),
         session,
       });
@@ -204,7 +223,7 @@ export async function enforceThreadSessionScope(
 }> {
   let args: Record<string, unknown> = rawArgs;
   let mutatedArgs = false;
-  const boundThread = session !== "1" ? ctx.ledger.threads.byPiSessionId(session) : null;
+  const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
 
   if (boundThread !== null && (boundThread.archived || boundThread.archiving) && (THREAD_SCOPED_WRITE_TOOLS.has(callName) || callName === "relay_to_thread")) {
     return {
@@ -305,19 +324,65 @@ export async function enforceThreadSessionScope(
           boundThread,
         };
       }
-      if (targetThread && targetThread.piSessionId && !targetThread.archived && !targetThread.archiving) {
-        const isNotificationTool = callName === "notify_user" || callName === "ask_user";
-        const run = isNotificationTool ? await ctx.currentRun("1") : null;
-        // Multi-thread event wakes fall back to session "1" (§5.4) and may deliver summary/question
-        // cards; user/routine turns on Home must use relay_to_thread instead of intervening directly.
-        if (!isNotificationTool || run?.kind !== "event") {
+      const ownerRole = targetThread?.ownerRoleId ? ctx.ledger.roles.get(targetThread.ownerRoleId) : null;
+      const activeOwnerRoleId = ownerRole && ownerRole.status !== "archived" ? ownerRole.roleId : null;
+      if (boundRole !== null) {
+        // Inside a Role main session: single-writer ownership enforces Role === Thread.ownerRoleId
+        if (targetThread && activeOwnerRoleId !== boundRole.roleId) {
           return {
-            block: `作用域保护：子话题「${targetThread.title}」（${targetThread.threadId}）已拥有独立对话会话，主对话不能直接对它调用 ${callName}。若用户明确指示推进或干预该子话题，请改用 relay_to_thread(threadId="${targetThread.threadId}", text="...") 把指令转交给该子话题会话执行。`,
+            block: `作用域限制：Thread「${targetThread.title}」（${targetThread.threadId}）不属于当前岗位 ${boundRole.roleId}，禁止直接写入（${callName}）。`,
             args,
             mutatedArgs,
             boundThread,
           };
         }
+        if (targetThread && targetThread.piSessionId && !targetThread.archived && !targetThread.archiving) {
+          const isNotificationTool = callName === "notify_user" || callName === "ask_user";
+          const run = isNotificationTool ? await ctx.currentRun(session) : null;
+          if (!isNotificationTool || run?.kind !== "event") {
+            return {
+              block: `作用域保护：岗位名下的子话题「${targetThread.title}」（${targetThread.threadId}）已开启独立对话会话，请改用 relay_to_thread(threadId="${targetThread.threadId}", text="...") 转交给它执行。`,
+              args,
+              mutatedArgs,
+              boundThread,
+            };
+          }
+        }
+      } else {
+        // Home session ("1"): block writes to active sub-sessions OR non-archived Role-owned Threads.
+        if (targetThread && !targetThread.archived && !targetThread.archiving) {
+          const isNotificationTool = callName === "notify_user" || callName === "ask_user";
+          const run = isNotificationTool ? await ctx.currentRun("1") : null;
+          if (activeOwnerRoleId && (!isNotificationTool || run?.kind !== "event")) {
+            return {
+              block: targetThread.piSessionId
+                ? `作用域保护：Thread「${targetThread.title}」（${targetThread.threadId}）归属常驻岗位「${ownerRole!.name}」（${activeOwnerRoleId}）并已开独立子话题会话，主对话不能直接调用 ${callName} 越级改写。请改用 relay_to_thread(threadId="${targetThread.threadId}", text="...") 转交给该子话题会话执行。`
+                : `作用域保护：Thread「${targetThread.title}」（${targetThread.threadId}）归属常驻岗位「${ownerRole!.name}」（${activeOwnerRoleId}），主对话不能直接调用 ${callName} 越级改写。请改用 delegate_to_role(roleId="${activeOwnerRoleId}", threadId="${targetThread.threadId}", text="...") 委派该岗位处理。`,
+              args,
+              mutatedArgs,
+              boundThread,
+            };
+          }
+          if (targetThread.piSessionId && (!isNotificationTool || run?.kind !== "event")) {
+            return {
+              block: `作用域保护：子话题「${targetThread.title}」（${targetThread.threadId}）已拥有独立对话会话，主对话不能直接对它调用 ${callName}。若用户明确指示推进或干预该子话题，请改用 relay_to_thread(threadId="${targetThread.threadId}", text="...") 把指令转交给该子话题会话执行。`,
+              args,
+              mutatedArgs,
+              boundThread,
+            };
+          }
+        }
+      }
+    } else if (boundRole !== null && (callName === "cancel_schedule" || callName === "pause_schedule")) {
+      const sid = typeof args.scheduleId === "string" ? args.scheduleId : "";
+      const routine = sid ? ctx.ledger.routines.get(sid) : null;
+      if (routine && routine.roleId !== boundRole.roleId) {
+        return {
+          block: `作用域限制：日程 ${sid} 不属于当前常驻岗位 ${boundRole.roleId}，禁止暂停或取消。`,
+          args,
+          mutatedArgs,
+          boundThread,
+        };
       }
     }
   }

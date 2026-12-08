@@ -17,7 +17,10 @@ export interface NormalizedWebhookEvent {
   repoFullName: string;
   summary: string;
   url: string | null;
+  externalRef: string | null;
   actionable: boolean;
+  /** When true, only wake if matched by an enabled Resident Role inbound route (never wakes Home unrouted). */
+  routeOnly?: boolean;
   payloadSummary: Record<string, unknown>;
 }
 
@@ -96,6 +99,7 @@ export function normalizeGitHubWebhook(
       repoFullName,
       summary: `[GitHub] Webhook ping verified for ${repoFullName}`,
       url: cleanField(repoObj.html_url, 300) || null,
+      externalRef: null,
       actionable: false,
       payloadSummary: { repoFullName, eventType: "ping" },
     };
@@ -118,6 +122,7 @@ export function normalizeGitHubWebhook(
       repoFullName,
       summary: `[GitHub] ${repoFullName} PR #${prNum} (${action || "updated"}): ${title}`,
       url,
+      externalRef: prNum > 0 ? `github:${repoFullName}#pr:${prNum}` : null,
       actionable,
       payloadSummary: { repoFullName, prNumber: prNum, action, headSha, title, url },
     };
@@ -141,8 +146,38 @@ export function normalizeGitHubWebhook(
       repoFullName,
       summary: `[GitHub] ${repoFullName} workflow '${name}' ${action}${conclusion ? ` (${conclusion})` : ""}`,
       url,
+      externalRef:
+        Array.isArray(run.pull_requests) &&
+        typeof (run.pull_requests[0] as Record<string, unknown> | undefined)?.number === "number"
+          ? `github:${repoFullName}#pr:${(run.pull_requests[0] as Record<string, unknown>).number}`
+          : `github:${repoFullName}#workflow:${runId}`,
       actionable,
       payloadSummary: { repoFullName, runId, name, action, conclusion, headSha, url },
+    };
+  }
+
+  if (eventType === "pull_request_review" || eventType === "pull_request_review_comment") {
+    const pr =
+      typeof payload.pull_request === "object" && payload.pull_request !== null
+        ? (payload.pull_request as Record<string, unknown>)
+        : {};
+    const prNum = typeof pr.number === "number" ? pr.number : Number(payload.number ?? 0);
+    const title = cleanField(pr.title, 140);
+    const commentObj = (payload.comment ?? payload.review) as Record<string, unknown> | undefined;
+    const cid = typeof commentObj?.id === "number" ? String(commentObj.id) : "";
+    const url = cleanField(commentObj?.html_url ?? pr.html_url, 300) || null;
+    const actionable = ["submitted", "created"].includes(action);
+    return {
+      source: "github",
+      eventKey: `github:${eventType}:${repoFullName}#${prNum}:${cid || action || deliveryHeader || "0"}`,
+      eventType: `${eventType}.${action || "unknown"}`,
+      repoFullName,
+      summary: `[GitHub] ${repoFullName} PR #${prNum} (${eventType}.${action}): ${title}`,
+      url,
+      externalRef: prNum > 0 ? `github:${repoFullName}#pr:${prNum}` : null,
+      actionable,
+      routeOnly: true,
+      payloadSummary: { repoFullName, prNumber: prNum, action, commentId: cid, title, url },
     };
   }
 
@@ -152,6 +187,7 @@ export function normalizeGitHubWebhook(
         ? (payload.issue as Record<string, unknown>)
         : {};
     const num = typeof issue.number === "number" ? issue.number : 0;
+    const isPrComment = typeof issue.pull_request === "object" && issue.pull_request !== null;
     const title = cleanField(issue.title, 140);
     const commentId =
       typeof (payload.comment as Record<string, unknown> | undefined)?.id === "number"
@@ -167,8 +203,9 @@ export function normalizeGitHubWebhook(
       repoFullName,
       summary: `[GitHub] ${repoFullName} #${num} (${eventType}.${action}): ${title}`,
       url,
+      externalRef: num > 0 ? `github:${repoFullName}#${isPrComment ? "pr" : "issue"}:${num}` : null,
       actionable,
-      payloadSummary: { repoFullName, issueNumber: num, action, title, url },
+      payloadSummary: { repoFullName, issueNumber: num, isPrComment, action, title, url },
     };
   }
 
@@ -181,6 +218,7 @@ export function normalizeGitHubWebhook(
     repoFullName,
     summary: `[GitHub] ${repoFullName} ${eventType}${ref ? ` (${ref})` : ""}`,
     url: cleanField(payload.compare ?? repoObj.html_url, 300) || null,
+    externalRef: null,
     actionable: eventType === "push",
     payloadSummary: { repoFullName, eventType, ref, afterSha },
   };
@@ -215,6 +253,7 @@ export function normalizeGitLabWebhook(
       repoFullName,
       summary: `[GitLab] ${repoFullName} !${iid} (${action}): ${title}`,
       url,
+      externalRef: iid > 0 ? `gitlab:${repoFullName}!${iid}` : null,
       actionable,
       payloadSummary: { repoFullName, mrIid: iid, action, lastCommit, title, url },
     };
@@ -232,12 +271,14 @@ export function normalizeGitLabWebhook(
       repoFullName,
       summary: `[GitLab] ${repoFullName} pipeline #${pipeId}: ${status}`,
       url,
+      externalRef: null,
       actionable: status === "failed",
       payloadSummary: { repoFullName, pipelineId: pipeId, status, sha, url },
     };
   }
 
   const checkoutSha = cleanField(payload.checkout_sha ?? attrs.id, 40);
+  const issueIid = typeof attrs.iid === "number" ? attrs.iid : 0;
   return {
     source: "gitlab",
     eventKey: `gitlab:${rawKind}:${repoFullName}:${checkoutSha.slice(0, 12) || Date.now()}`,
@@ -245,7 +286,8 @@ export function normalizeGitLabWebhook(
     repoFullName,
     summary: `[GitLab] ${repoFullName} ${rawKind}`,
     url: cleanField(attrs.url ?? project.web_url, 300) || null,
+    externalRef: rawKind === "issue" && issueIid > 0 ? `gitlab:${repoFullName}#issue:${issueIid}` : null,
     actionable: rawKind === "push" || rawKind === "issue" || rawKind === "note",
-    payloadSummary: { repoFullName, eventType: rawKind, checkoutSha },
+    payloadSummary: { repoFullName, eventType: rawKind, issueIid, checkoutSha },
   };
 }

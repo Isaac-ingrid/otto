@@ -1,5 +1,6 @@
 // ADR-0023: Workspace HTTP handlers for cursor-paginated message feeds, explicit sub-topic
 // Thread creation & metadata editing, and tool-less `/btw` side-ask requests.
+import { ROLE_ID_RE } from "@isaac2ingrid/protocol";
 import type { Ledger } from "./ledger.ts";
 import { WorkspaceError, workspaceMessagesPage, type WorkspaceMessagesPageResult } from "./workspace.ts";
 import { CARD_ID, REQUEST_ID, THREAD_ID, readJson, type WorkspaceApiDeps } from "./workspace-api.ts";
@@ -176,7 +177,7 @@ export async function handleSideAskRequest(
   request: Request,
   deps: WorkspaceApiDeps,
 ): Promise<{ status: number; body: unknown }> {
-  const { id, threadId, question } = await readJson(request);
+  const { id, threadId, roleId, question } = await readJson(request);
   if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request");
   if (typeof question !== "string" || !question.trim() || [...question.trim()].length > 4_000) {
     throw new WorkspaceError("bad_request");
@@ -187,8 +188,20 @@ export async function handleSideAskRequest(
     if (!deps.ledger.threads.get(threadId)) throw new WorkspaceError("thread_not_found", 404);
     cleanThreadId = threadId;
   }
+  let cleanRoleId: string | null = null;
+  if (roleId !== undefined && roleId !== null && roleId !== "") {
+    if (typeof roleId !== "string" || !ROLE_ID_RE.test(roleId)) throw new WorkspaceError("bad_request");
+    const role = deps.ledger.roles.get(roleId);
+    if (!role) throw new WorkspaceError("role_not_found", 404);
+    if (role.status === "archived") throw new WorkspaceError("role_archived", 409);
+    cleanRoleId = roleId;
+  }
+  if (cleanThreadId && cleanRoleId) throw new WorkspaceError("bad_request");
   return {
     status: 200,
-    body: await deps.sideAsk!({ id, threadId: cleanThreadId, question: question.trim() }, request.signal),
+    body: await deps.sideAsk!(
+      { id, threadId: cleanThreadId, ...(cleanRoleId ? { roleId: cleanRoleId } : {}), question: question.trim() },
+      request.signal,
+    ),
   };
 }

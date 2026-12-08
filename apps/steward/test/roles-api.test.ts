@@ -242,28 +242,37 @@ describe("Stage 1 HTTP control plane, suggestion execution safety, and Role isol
       return {
         liveThreadId: liveThread.threadId,
         badThreadSugId: badThreadSug.suggestion.suggestionId,
+        badThreadSugAt: badThreadSug.suggestion.createdAt,
         outOfScopeSugId: outOfScopeSug.suggestion.suggestionId,
+        outOfScopeSugAt: outOfScopeSug.suggestion.createdAt,
         goodSugId: ambiguousNameSug.suggestion.suggestionId,
+        goodSugAt: ambiguousNameSug.suggestion.createdAt,
         offlineSlugSugId: offlineSlugSug.suggestion.suggestionId,
+        offlineSlugSugAt: offlineSlugSug.suggestion.createdAt,
         prWatchSugId: prWatchSug.suggestion.suggestionId,
+        prWatchSugAt: prWatchSug.suggestion.createdAt,
       };
     });
 
     const rolesGet = await getJson<{ suggestionsByRole: Record<string, Array<{ suggestionId: string; actionSummary: { summary: string } | null }>> }>("roles");
     expect(rolesGet.data.suggestionsByRole["role_scoped"]!.find((s) => s.suggestionId === ids.goodSugId)?.actionSummary?.summary).toContain("只读检查 repo-a");
 
-    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-arch", action: "accept", suggestionId: ids.badThreadSugId })).status).toBe(409);
-    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-scope", action: "accept", suggestionId: ids.outOfScopeSugId })).status).toBe(403);
+    // M1: accepting without expectedCreatedAt is rejected 400; stale version is rejected 409
+    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-nover", action: "accept", suggestionId: ids.goodSugId })).status).toBe(400);
+    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-stale", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt - 1 })).status).toBe(409);
+
+    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-arch", action: "accept", suggestionId: ids.badThreadSugId, expectedCreatedAt: ids.badThreadSugAt })).status).toBe(409);
+    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-scope", action: "accept", suggestionId: ids.outOfScopeSugId, expectedCreatedAt: ids.outOfScopeSugAt })).status).toBe(403);
 
     expect((await post("roles", { id: "req-pause-1", action: "set_status", roleId: "role_scoped", status: "paused" })).status).toBe(200);
-    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-paused", action: "accept", suggestionId: ids.goodSugId })).status).toBe(409);
+    expect((await post("roles/role_scoped/suggestions", { id: "req-accept-paused", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt })).status).toBe(409);
     expect((await post("roles", { id: "req-resume-1", action: "set_status", roleId: "role_scoped", status: "active" })).status).toBe(200);
 
     // Concurrent same-id accept converges both callers to 200 without duplicate dispatch; different-id loses cleanly with 409
     const [a1, a2, diffId] = await Promise.all([
-      post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId }),
-      post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId }),
-      post("roles/role_scoped/suggestions", { id: "req-accept-race", action: "accept", suggestionId: ids.goodSugId }),
+      post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
+      post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
+      post("roles/role_scoped/suggestions", { id: "req-accept-race", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
     ]);
     expect(a1.status).toBe(200);
     expect(a2.status).toBe(200);
@@ -273,13 +282,13 @@ describe("Stage 1 HTTP control plane, suggestion execution safety, and Role isol
     expect(acceptedJson.outcome.repoId).toBe(setup.repoAllowed);
 
     // Offline machine via canonical slug creates Thread with ownerRoleId bound
-    const offlineRes = await post("roles/role_scoped/suggestions", { id: "req-accept-offline", action: "accept", suggestionId: ids.offlineSlugSugId });
+    const offlineRes = await post("roles/role_scoped/suggestions", { id: "req-accept-offline", action: "accept", suggestionId: ids.offlineSlugSugId, expectedCreatedAt: ids.offlineSlugSugAt });
     expect(offlineRes.status).toBe(200);
     const offlineJson = (await offlineRes.json()) as { outcome: { kind: string; threadId: string } };
     expect(offlineJson.outcome.kind).toBe("asked_offline");
 
     // create_pr_watch uses PrWatchService-valid id without colon
-    const watchRes = await post("roles/role_scoped/suggestions", { id: "req-accept-watch", action: "accept", suggestionId: ids.prWatchSugId });
+    const watchRes = await post("roles/role_scoped/suggestions", { id: "req-accept-watch", action: "accept", suggestionId: ids.prWatchSugId, expectedCreatedAt: ids.prWatchSugAt });
     expect(watchRes.status).toBe(200);
 
     // Pending role-sug:* entries must be skipped cleanly by recoverWorkspaceInputs

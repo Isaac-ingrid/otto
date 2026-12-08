@@ -49,14 +49,17 @@ export type RoleStoreErrorCode =
   | "template_not_found"
   | "route_not_found"
   | "suggestion_not_found"
-  | "suggestion_not_open";
+  | "suggestion_not_open"
+  | "suggestion_stale";
 
 export class RoleStoreError extends Error {
-  constructor(
-    public readonly code: RoleStoreErrorCode,
-    public readonly details?: Record<string, unknown>,
-  ) {
+  readonly code: RoleStoreErrorCode;
+  readonly details?: Record<string, unknown>;
+
+  constructor(code: RoleStoreErrorCode, details?: Record<string, unknown>) {
     super(code);
+    this.code = code;
+    this.details = details;
   }
 }
 
@@ -227,6 +230,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
     }): {
       role: ResidentRoleRow;
       abortedSessionId: string | null;
+      cancelledSubSessionRuns: Array<{ piSessionId: string; operationId: string }>;
       transferredThreadIds: string[];
     } {
       return tx(() => {
@@ -234,6 +238,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
         if (!role) throw new RoleStoreError("role_not_found", { roleId: input.roleId });
         const ts = now();
         let abortedSessionId: string | null = null;
+        let cancelledSubSessionRuns: Array<{ piSessionId: string; operationId: string }> = [];
         const transferredThreadIds: string[] = [];
 
         if (input.status === "active") {
@@ -244,7 +249,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
             if (collision) throw new RoleStoreError("slug_conflict", { slug: role.slug, conflictRoleId: collision.roleId });
           }
           sql`UPDATE sh_resident_role SET status = 'active', updatedAt = ${ts} WHERE roleId = ${role.roleId}`;
-          return { role: roles.get(role.roleId)!, abortedSessionId: null, transferredThreadIds };
+          return { role: roles.get(role.roleId)!, abortedSessionId: null, cancelledSubSessionRuns, transferredThreadIds };
         }
 
         if (input.status === "paused") {
@@ -257,7 +262,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
             WHERE targetRoleId = ${role.roleId} AND status = 'pending'
               AND (operationId LIKE 'routine:%' OR operationId LIKE 'webhook:%' OR relaySource LIKE 'route:%')
           `;
-          return { role: roles.get(role.roleId)!, abortedSessionId: null, transferredThreadIds };
+          return { role: roles.get(role.roleId)!, abortedSessionId: null, cancelledSubSessionRuns, transferredThreadIds };
         }
 
         // status === "archived"
@@ -291,6 +296,27 @@ export function createRoleStores(deps: RoleStoresDeps) {
             WHERE piSessionId = ${abortedSessionId} AND status = 'open'
           `;
         }
+        // Cancel open automatic runs (webhook/route/routine) still queued on owned Thread sessions
+        // so archiving a Role never leaves an unguarded route: relay run alive, and return those
+        // sub-session `(piSessionId, operationId)` pairs so caller aborts them in piHarness post-commit.
+        cancelledSubSessionRuns = sql<{ piSessionId: string; operationId: string }>`
+          SELECT piSessionId, operationId FROM sh_run
+          WHERE status = 'open'
+            AND (operationId LIKE 'webhook:%' OR operationId LIKE 'routine:%' OR relaySource LIKE 'route:%' OR relaySource LIKE 'routine:%')
+            AND (
+              roleId = ${role.roleId}
+              OR piSessionId IN (SELECT piSessionId FROM sh_thread WHERE ownerRoleId = ${role.roleId} AND piSessionId IS NOT NULL)
+            )
+        `.filter((r) => Boolean(r.piSessionId) && r.piSessionId !== abortedSessionId);
+        sql`
+          UPDATE sh_run SET status = 'cancelled', resultStatus = 'cancelled', resultReason = 'role_archived', settledAt = ${ts}
+          WHERE status = 'open'
+            AND (operationId LIKE 'webhook:%' OR operationId LIKE 'routine:%' OR relaySource LIKE 'route:%' OR relaySource LIKE 'routine:%')
+            AND (
+              roleId = ${role.roleId}
+              OR piSessionId IN (SELECT piSessionId FROM sh_thread WHERE ownerRoleId = ${role.roleId} AND piSessionId IS NOT NULL)
+            )
+        `;
         sql`UPDATE sh_resident_role SET status = 'archived', piSessionId = NULL, updatedAt = ${ts} WHERE roleId = ${role.roleId}`;
 
         sql`
@@ -330,16 +356,25 @@ export function createRoleStores(deps: RoleStoresDeps) {
           WHERE roleId = ${role.roleId} AND status IN ('pending', 'snoozed')
         `;
 
-        return { role: roles.get(role.roleId)!, abortedSessionId, transferredThreadIds };
+        return { role: roles.get(role.roleId)!, abortedSessionId, cancelledSubSessionRuns, transferredThreadIds };
       });
     },
     setPiSession(roleId: string, piSessionId: string): string | null {
+      const ts = now();
       sql`
-        UPDATE sh_resident_role SET piSessionId = ${piSessionId}, updatedAt = ${now()}
+        UPDATE sh_resident_role SET piSessionId = ${piSessionId}, updatedAt = ${ts}
         WHERE roleId = ${roleId} AND piSessionId IS NULL AND status != 'archived'
       `;
       const row = roles.get(roleId);
       if (!row || row.status === "archived") return null;
+      if (row.piSessionId === piSessionId) {
+        // M4: pre-seed brand-new Role sessions at (0, 0) so even if a concurrent syncUsage reads
+        // global pi.usage() before this session enters sessionIds, its first turn is never clamped to 0.
+        sql`
+          INSERT OR IGNORE INTO sh_session_usage_cursor (piSessionId, costUsd, tokens, updatedAt)
+          VALUES (${piSessionId}, 0, 0, ${ts})
+        `;
+      }
       return row.piSessionId;
     },
     touchActive(roleId: string): void {

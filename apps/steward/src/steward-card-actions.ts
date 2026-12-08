@@ -23,11 +23,26 @@ export interface StewardCardActionsDeps {
   armPrWatches: () => Promise<void>;
   ownerMessageRef: (msgId: string) => string | null;
   answerWorkerQuestion: (input: { question: QuestionRow; answer: string; ref: string }) => Promise<{ workerId: string; delivery: string } | null>;
-  submitUserMessage: (input: { msgId: string; text: string; parentId?: string; prefilledNote?: string; routedThreadId?: string | null }) => Promise<void>;
+  submitUserMessage: (input: {
+    msgId: string;
+    text: string;
+    parentId?: string;
+    prefilledNote?: string;
+    routedThreadId?: string | null;
+    roleId?: string | null;
+    surfaceScope?: "both" | "thread" | "role";
+  }) => Promise<void>;
   runBlindPrReviewForWatch: (
     watchId: string,
     opts?: { dispatchReadonlyWorker?: boolean; provenanceMsgId?: string },
   ) => Promise<PrepareBlindReviewOutcome & { dispatchedWorkerId?: string }>;
+  handleRoleSuggestionCard?: (input: {
+    msgId: string;
+    suggestionId: string;
+    action: "accept" | "snooze" | "dismiss";
+    cardMsgId: string;
+    expectedCreatedAt?: number;
+  }) => Promise<void>;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -167,6 +182,33 @@ export class StewardCardActionsService {
     }
     if (action.startsWith('prstuck:')) {
       await this.handlePrWatchStuckAction(input.msgId, action, input.cardMsgId);
+      return;
+    }
+    if (action.startsWith("open_role:")) {
+      await this.deps.dispatcher.replyToCard(input.cardMsgId, "请打开岗位详情页查看完整指令后再批准。");
+      return;
+    }
+    if (action.startsWith("rolesug:")) {
+      const match = /^rolesug:(sug_[A-Za-z0-9_-]+):(accept|snooze|dismiss)$/.exec(action);
+      const inbound = this.deps.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${input.msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
+      if (match && inbound.length === 1 && this.deps.handleRoleSuggestionCard) {
+        const row = this.deps.ledger.outbound.rowForProviderMsg(input.cardMsgId);
+        const cardMatch = row ? /^roleurgent:(sug_[A-Za-z0-9_-]+):(\d+)$/.exec(row.id) : null;
+        if (cardMatch && cardMatch[1] === match[1]) {
+          const sug = this.deps.ledger.roleSuggestions.get(match[1]!);
+          if (sug && sug.status === "pending" && String(sug.createdAt) === cardMatch[2]) {
+            await this.deps.handleRoleSuggestionCard({
+              msgId: input.msgId,
+              suggestionId: match[1]!,
+              action: match[2]! as "accept" | "snooze" | "dismiss",
+              cardMsgId: input.cardMsgId,
+              expectedCreatedAt: Number(cardMatch[2]),
+            });
+          } else {
+            await this.deps.dispatcher.replyToCard(input.cardMsgId, "这张岗位建议卡片已过期或已被处理。", sug?.threadId ?? undefined);
+          }
+        }
+      }
       return;
     }
     if (action.startsWith("proposal:")) {
@@ -593,11 +635,16 @@ export class StewardCardActionsService {
         : question.threadId
           ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答，已确定归属该 Thread（${question.threadId}）。）\n`
           : `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答。）\n`;
+    const cardRow = this.deps.ledger.outbound.rowForProviderMsg(cardMsgId);
+    const rawCardRoleId = cardRow?.roleId ?? null;
+    const cardRoleRow = rawCardRoleId ? this.deps.ledger.roles.get(rawCardRoleId) : null;
+    const activeCardRoleId = cardRoleRow && cardRoleRow.status !== "archived" ? cardRoleRow.roleId : null;
     await this.deps.submitUserMessage({
       msgId: msgId,
       text: label,
       prefilledNote: note,
       routedThreadId,
+      ...(!routedThreadId && activeCardRoleId ? { roleId: activeCardRoleId, surfaceScope: "role" as const } : {}),
     });
   }
 }

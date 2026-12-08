@@ -34,7 +34,7 @@ import {
   parseNotifyPayload,
   type EnqueueOutboundInput,
 } from "./steward-types.ts";
-import { linkTargetForThread, type WebApp } from "./web.ts";
+import { linkTargetForRole, linkTargetForThread, type WebApp } from "./web.ts";
 
 export interface StewardNotificationDeps {
   sql: LedgerSql;
@@ -93,6 +93,10 @@ export class StewardNotificationService {
             !questionTied &&
             thread?.state !== "waiting_you" &&
             rendered.holdsConsentAsk !== true);
+        const activeRoleId =
+          thread?.ownerRoleId && this.deps.ledger.roles.get(thread.ownerRoleId)?.status !== "archived"
+            ? thread.ownerRoleId
+            : null;
         await this.deps.enqueueOutbound({
           kind: "card",
           to: OWNER_ID,
@@ -101,6 +105,7 @@ export class StewardNotificationService {
           // resolve through their bound outbound row id on callback.
           id: isProposalConfirm ? `proposalapproval:${intent.questionId}` : `notify:${intent.dedupeKey}`,
           threadId: intent.threadId,
+          ...(activeRoleId ? { roleId: activeRoleId } : {}),
           questionId: isProposalConfirm
             ? intent.questionId
             : questionTied && question!.threadId !== null
@@ -491,7 +496,11 @@ export class StewardNotificationService {
               : row.kind === "card"
                 ? "card"
                 : "message";
-    const hooks = this.deps.outboundWebhooks.listEnabledForEvent(eventType);
+    const threadRow = row.threadId ? this.deps.ledger.threads.get(row.threadId) : null;
+    const threadOwnerRole = threadRow?.ownerRoleId ? this.deps.ledger.roles.get(threadRow.ownerRoleId) : null;
+    const activeThreadRoleId = threadOwnerRole && threadOwnerRole.status !== "archived" ? threadOwnerRole.roleId : null;
+    const effectiveRoleId = row.roleId ?? activeThreadRoleId ?? null;
+    const hooks = this.deps.outboundWebhooks.listEnabledForEvent(eventType, effectiveRoleId);
     if (hooks.length === 0) return;
     const localCard: LocalMessage =
       row.kind === "card" && parsed.card && typeof parsed.card.text === "string"
@@ -499,12 +508,16 @@ export class StewardNotificationService {
         : { text: typeof parsed.text === "string" ? parsed.text : "" };
     if (!localCard.text.trim()) return;
 
-    const target = row.threadId ? linkTargetForThread(row.threadId) : "home";
+    const target = row.threadId
+      ? linkTargetForThread(row.threadId)
+      : effectiveRoleId
+        ? linkTargetForRole(effectiveRoleId)
+        : "home";
     // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token)
     // in BOTH top-level workspaceUrl AND the rendered card body/buttons.
     const workspaceUrl = this.deps.web.appUrl(target);
     const externalCard = sanitizeCardForExternalWebhook(localCard, workspaceUrl);
-    const threadTitle = row.threadId ? (this.deps.ledger.threads.get(row.threadId)?.title ?? undefined) : undefined;
+    const threadTitle = threadRow?.title ?? undefined;
     const testCapture = this.recordedWebhookDeliveriesForTest;
     const captureFetch: typeof fetch | undefined = testCapture
       ? ((async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -529,6 +542,7 @@ export class StewardNotificationService {
         id: row.id,
         eventType,
         threadId: row.threadId,
+        ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
         ...(threadTitle ? { threadTitle } : {}),
         card: externalCard,
         workspaceUrl,

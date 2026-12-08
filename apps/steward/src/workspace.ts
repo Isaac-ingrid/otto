@@ -255,7 +255,7 @@ export function cardKind(row: Pick<CardRow, "id" | "questionId">, view: CardView
   if (id.startsWith("offer:") || id.startsWith("skilloffer:")) return "offer";
   if (id.startsWith("offline:") || id.startsWith("switch:")) return "offline";
   if (id.startsWith("noteask:") || id.startsWith("noteconfirm:")) return "memory";
-  if (id.startsWith("proposalapproval:")) return "consent";
+  if (id.startsWith("proposalapproval:") || id.startsWith("roleurgent:")) return "consent";
   if (id.startsWith("gate:") || id.startsWith("race:")) return "question";
   if (id.startsWith("notify:report:")) return view.buttons.some((button) => button.action === "pr_approve") ? "consent" : "report";
   if (row.questionId !== null || view.buttons.some((button) => /^ask(?:new)?:/.test(button.action ?? ""))) return "question";
@@ -273,6 +273,7 @@ interface CardRow {
   id: string;
   threadId: string | null;
   questionId: string | null;
+  roleId?: string | null;
   payload: string;
   createdAt: number;
 }
@@ -286,6 +287,11 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
     const qid = id.slice('prwatchapproval:'.length), q = ledger.questions.get(qid);
     return q?.status === 'open' && q.askedAt + 600000 > Date.now()
       && view.buttons.some(b => b.action === `prwatch:${qid}:confirm`);
+  }
+  if (id.startsWith("roleurgent:")) {
+    const match = /^roleurgent:(sug_[^:]+):(\d+)$/.exec(id);
+    const sug = match ? ledger.roleSuggestions.get(match[1]!) : null;
+    return match !== null && sug !== null && sug.status === "pending" && String(sug.createdAt) === match[2];
   }
   if (id.startsWith("proposalapproval:")) {
     const proposalId = id.slice("proposalapproval:".length);
@@ -390,6 +396,7 @@ export interface WorkspaceMessage {
   channel: OwnerChannel;
   at: number;
   threadId: string | null;
+  roleId?: string | null;
   surfaceScope?: "both" | "thread" | "role";
   sideAsk?: boolean;
   text?: string;
@@ -450,7 +457,15 @@ function createSkillOfferMetaResolver(
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
-  inputs: ReadonlyArray<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope?: "both" | "thread" | "role" }>,
+  inputs: ReadonlyArray<{
+    id: string;
+    text: string;
+    threadId: string | null;
+    roleId?: string | null;
+    at: number;
+    channel: string;
+    surfaceScope?: "both" | "thread" | "role";
+  }>,
   outbound: ReadonlyArray<Record<string, unknown>>,
 ): WorkspaceMessage[] {
   return [
@@ -460,6 +475,7 @@ function formatWorkspaceMessages(
       channel: (row.channel as OwnerChannel) ?? "local",
       at: row.at,
       threadId: row.threadId,
+      ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
       surfaceScope: (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role",
       text: row.text,
     })),
@@ -475,6 +491,7 @@ function formatWorkspaceMessages(
           channel: (row.channel as OwnerChannel) ?? "local",
           at: Number(row.createdAt),
           threadId: (row.threadId as string | null) ?? null,
+          ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
           surfaceScope,
           ...(payload.sideAsk ? { sideAsk: true } : {}),
           status: String(row.status),
@@ -619,6 +636,9 @@ export function workspaceSnapshot(input: {
   const skillOfferMetaFor = createSkillOfferMetaResolver(ledger, repoName);
   const messages = formatWorkspaceMessages(ledger, skillOfferMetaFor, view.inputs, view.outbound);
 
+  const roleRows = ledger.roles.list({ includeArchived: true });
+  const roleById = new Map(roleRows.map((r) => [r.roleId, r]));
+
   const attention = (view.decisionCards as unknown as CardRow[])
     .map((row) => {
       const card = cardView(parsePayload(row).card);
@@ -627,24 +647,62 @@ export function workspaceSnapshot(input: {
     .filter(({ row, card }) => cardOpen(ledger, row, card))
     .map(({ row, card }) => {
       const skillOffer = skillOfferMetaFor(row.id);
+      const roleId = typeof row.roleId === "string" && row.roleId.trim() ? row.roleId.trim() : null;
+      const roleRow = roleId ? roleById.get(roleId) ?? null : null;
       return {
         id: row.id,
         kind: cardKind(row, card),
         threadId: row.threadId,
         questionId: row.questionId,
+        ...(roleId ? { roleId } : {}),
+        ...(roleRow ? { roleSlug: roleRow.slug, roleName: roleRow.name } : {}),
         at: Number(row.createdAt),
         ...(skillOffer ? { skillOffer } : {}),
         ...card,
       };
     });
 
+  const rolePendingSuggestions = ledger.roleSuggestions.pendingCountsByRole();
+  const allRoutes = ledger.inboundRoutes.list();
+  const allRoutines = ledger.routines.list();
+  const roleUsageToday = ledger.telemetry.roleUsageToday(now);
+  const attentionRoleIds = new Set(attention.map((a) => a.roleId).filter((id): id is string => Boolean(id)));
+  const runningAutoRoleSet = new Set(view.runningAutoRoleIds ?? []);
+
   return {
     now,
     busy: view.busy,
     busyScopes: view.busyScopes,
+    runningAutoRoleIds: view.runningAutoRoleIds ?? [],
     archivedCount: view.archivedCount,
     controlPlaneSummary: buildControlPlaneSummary(ledger, view.activePrWatches),
-    threads: view.threads.map((thread) => ({
+    roles: roleRows.map((r) => {
+      const usageToday = roleUsageToday.get(r.roleId) ?? { costUsd: 0, tokens: 0 };
+      return {
+        roleId: r.roleId,
+        slug: r.slug,
+        name: r.name,
+        status: r.status,
+        soulText: r.soulText,
+        scopeMode: r.scopeMode,
+        scopedRepoIds: r.scopedRepoIds,
+        allowedToolPreset: r.allowedToolPreset,
+        workerProfileId: r.workerProfileId,
+        dailyTokenCap: r.dailyTokenCap,
+        lastActiveAt: r.lastActiveAt,
+        updatedAt: r.updatedAt,
+        pendingSuggestions: rolePendingSuggestions.get(r.roleId) ?? 0,
+        hasOpenAttention: attentionRoleIds.has(r.roleId),
+        runningAuto: runningAutoRoleSet.has(r.roleId),
+        routeCount: allRoutes.filter((rt) => rt.targetRoleId === r.roleId).length,
+        routineCount: allRoutines.filter((rt) => rt.roleId === r.roleId && rt.status !== "cancelled").length,
+        todayTokens: usageToday.tokens,
+        todayCostUsd: usageToday.costUsd,
+      };
+    }),
+    threads: view.threads.map((thread) => {
+      const ownerRole = thread.ownerRoleId ? roleById.get(thread.ownerRoleId) ?? null : null;
+      return {
       id: thread.threadId,
       title: thread.title,
       goal: thread.goal,
@@ -652,6 +710,10 @@ export function workspaceSnapshot(input: {
       state: thread.state,
       kind: thread.kind ?? "matter",
       pinnedRepoId: thread.pinnedRepoId ?? null,
+      ownerRoleId: thread.ownerRoleId ?? null,
+      ownerRoleSlug: ownerRole?.slug ?? null,
+      ownerRoleName: ownerRole?.name ?? null,
+      externalRef: thread.externalRef ?? null,
       piSessionId: thread.piSessionId ?? null,
       unread: thread.unread,
       archived: thread.archived,
@@ -717,7 +779,8 @@ export function workspaceSnapshot(input: {
         createdAt: a.createdAt,
       })),
       timeline: thread.timeline.map((entry) => ({ id: entry.id, at: entry.ts, kind: entry.kind, text: entry.text })),
-    })),
+    };
+    }),
     machines: devices.map((device) => {
       const machine = ledgerMachines.get(device.deviceId);
       return {

@@ -566,9 +566,15 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, m70, tx)).not.toThrow();
       expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
 
+      // 071_resident_roles_hardening must also return false (defer) when prerequisites are absent
+      const m71 = MIGRATIONS.filter((m) => m.id === "071_resident_roles_hardening");
+      expect(() => runMigrations(sql, m71, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
       runMigrations(sql, MIGRATIONS, tx);
-      expect(sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '070_resident_roles'`).toEqual([
+      expect(sql<{ id: string }>`SELECT id FROM _migrations WHERE id IN ('070_resident_roles', '071_resident_roles_hardening') ORDER BY id`).toEqual([
         { id: "070_resident_roles" },
+        { id: "071_resident_roles_hardening" },
       ]);
 
       const tables = new Set(sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`.map((r) => r.name));
@@ -588,6 +594,11 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(colsOf("sh_note").has("scope_roleId")).toBe(true);
       expect(colsOf("sh_outbound_webhook").has("roleFilterJson")).toBe(true);
       expect(colsOf("sh_inbound_route").has("repoId")).toBe(true);
+      // 071_resident_roles_hardening
+      expect(tables.has("sh_session_usage_cursor")).toBe(true);
+      expect(colsOf("sh_wake").has("threadId")).toBe(true);
+      expect(colsOf("sh_wake").has("routeRepoId")).toBe(true);
+      expect(colsOf("sh_run").has("routeRepoId")).toBe(true);
 
       sql`INSERT INTO sh_resident_role (roleId, slug, name, status, soulText, createdAt, updatedAt) VALUES ('r1', 'pr-guard', 'PR Guard 1', 'archived', 'old', 1, 1)`;
       sql`INSERT INTO sh_resident_role (roleId, slug, name, status, soulText, createdAt, updatedAt) VALUES ('r2', 'pr-guard', 'PR Guard 2', 'active', 'new', 2, 2)`;

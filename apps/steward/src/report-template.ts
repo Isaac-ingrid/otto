@@ -569,6 +569,67 @@ export function noteConfirmCard(input: {
   };
 }
 
+/** Maximum character length of a Role suggestion action summary shown verbatim on an urgent notification card. */
+export const URGENT_CARD_ACTION_INLINE_LIMIT = 400;
+
+/**
+ * Resident Role urgent suggestion card surfaced in unified `Needs you` (ADR-0024 §5.2):
+ * carries explicit Role tag and deterministic pre-rendered action summary before owner tap.
+ * If the deterministic summary (including full prompt) exceeds the inline card limit, direct
+ * one-tap approval is withheld so the owner never approves a truncated write instruction blindly.
+ */
+export function roleUrgentSuggestionCard(input: {
+  suggestionId: string;
+  roleId?: string | null;
+  roleName: string;
+  roleSlug: string;
+  title: string;
+  rationale: string;
+  actionSummary?: string | null;
+  hasProposedAction: boolean;
+  threadTitle?: string | null;
+}): LocalMessage {
+  const threadHead = input.threadTitle ? `｜${clip(input.threadTitle, 60)}` : "";
+  const actionTruncated = Boolean(
+    input.hasProposedAction &&
+      input.actionSummary &&
+      input.actionSummary.length > URGENT_CARD_ACTION_INLINE_LIMIT,
+  );
+  const buttons: MessageButton[] = input.hasProposedAction
+    ? actionTruncated
+      ? [
+          ...(input.roleId
+            ? [{ label: "查看完整指令并审批", action: `open_role:${input.roleId}`, primary: true }]
+            : []),
+          { label: "暂缓 24h", action: `rolesug:${input.suggestionId}:snooze` },
+          { label: "忽略 30 天", action: `rolesug:${input.suggestionId}:dismiss` },
+        ]
+      : [
+          { label: "批准执行", action: `rolesug:${input.suggestionId}:accept`, primary: true },
+          { label: "暂缓 24h", action: `rolesug:${input.suggestionId}:snooze` },
+          { label: "忽略 30 天", action: `rolesug:${input.suggestionId}:dismiss` },
+        ]
+    : [
+        { label: "已知悉 / 忽略 30 天", action: `rolesug:${input.suggestionId}:dismiss`, primary: true },
+        { label: "暂缓 24h", action: `rolesug:${input.suggestionId}:snooze` },
+      ];
+  const actionLine = input.actionSummary
+    ? actionTruncated
+      ? `拟议操作（指令较长已截断，请打开岗位详情查看完整指令后再批准）：${clip(input.actionSummary, URGENT_CARD_ACTION_INLINE_LIMIT)}`
+      : `拟议操作：${input.actionSummary}`
+    : null;
+  return {
+    text: [
+      `🚨 岗位紧急建议【${clip(input.roleName, 40)} @${clip(input.roleSlug, 24)}${threadHead}】`,
+      "",
+      clip(input.title, 120),
+      clip(input.rationale, 500),
+      ...(actionLine ? ["", actionLine] : []),
+    ].join("\n"),
+    buttons,
+  };
+}
+
 /**
  * High-friction skill offer card (Direction: ambient-memory-and-skill-loop Stage 3):
  * proposes saving a distilled SKILL.md to `.agents/skills/<slug>/SKILL.md` in the main repo

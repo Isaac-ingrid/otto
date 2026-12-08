@@ -2300,4 +2300,31 @@ export const MIGRATIONS: readonly Migration[] = [
       });
     },
   },
+  {
+    // ADR-0024 hardening: persist triggering threadId & event source repoId on sh_wake/sh_run
+    // (binding wildcard route: provenance strictly to the triggering repository and preserving
+    // routedThreadId for sessionless externalRef Threads), plus per-session usage cursors so
+    // unattributed/concurrent syncUsage never drops or cross-attributes Role dailyTokenCap spend.
+    id: "071_resident_roles_hardening",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_wake") || !hasTable(sql, "sh_run") || !hasTable(sql, "sh_usage_cursor")) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN threadId TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN routeRepoId TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_run ADD COLUMN routeRepoId TEXT`;
+      });
+      sql`CREATE TABLE IF NOT EXISTS sh_session_usage_cursor (
+        piSessionId TEXT PRIMARY KEY,
+        costUsd REAL NOT NULL DEFAULT 0,
+        tokens INTEGER NOT NULL DEFAULT 0,
+        updatedAt INTEGER NOT NULL
+      )`;
+    },
+  },
 ];

@@ -219,6 +219,10 @@ export interface CommitIntent {
   reported?: boolean;
   /** Direct Web UI checks surface 409 capacity_exceeded interactively without parking pressure. */
   noParkPressure?: boolean;
+  /** Optional caller Role scope for cross-role / cross-repo / resident supersession guards. */
+  actorRoleId?: string | null;
+  /** Optional allowed repository ids when caller is a `selected_repos` Role. */
+  allowedRepoIds?: readonly string[];
 }
 
 export interface NotePressureView {
@@ -509,8 +513,8 @@ export function createNotes(deps: NotesDeps) {
     return row === null ? null : withStaleMarks([row])[0]!;
   };
 
-  const loadedNotes = (scope?: { roleId?: string | null }): NoteRow[] =>
-    scope?.roleId
+  const loadedNotes = (scope?: { roleId?: string | null; allowedRepoIds?: readonly string[] }): NoteRow[] => {
+    const rows = scope?.roleId
       ? sql<Record<string, unknown>>`
           SELECT * FROM sh_note
           WHERE status = 'active'
@@ -521,6 +525,11 @@ export function createNotes(deps: NotesDeps) {
           SELECT * FROM sh_note WHERE status = 'active' AND layer IN ('resident', 'project')
           ORDER BY createdAt, noteId
         `.map(viewNote);
+    if (scope?.allowedRepoIds !== undefined) {
+      return rows.filter((n) => n.layer !== "project" || scope.allowedRepoIds!.includes(n.scopeRepoId ?? ""));
+    }
+    return rows;
+  };
 
   const usageOf = (layer: ActiveNoteLayer, scopeId: string | null): number =>
     layer === "resident"
@@ -610,7 +619,7 @@ export function createNotes(deps: NotesDeps) {
     return picked;
   };
 
-  const similarTo = (text: string, scope?: { roleId?: string | null }): NoteRow[] =>
+  const similarTo = (text: string, scope?: { roleId?: string | null; allowedRepoIds?: readonly string[] }): NoteRow[] =>
     loadedNotes(scope)
       .map((note) => ({ note, score: noteSimilarity(text, note.text) }))
       .filter((e) => e.score >= SIMILAR_MIN)
@@ -815,7 +824,10 @@ export function createNotes(deps: NotesDeps) {
       (layer === "resident" ||
         (layer === "role" ? (note.scopeRoleId ?? null) === scopeId : note.scopeRepoId === scopeId));
 
-  const propose = (draft: NoteDraft): ProposeResult => {
+  const propose = (
+    draft: NoteDraft,
+    opts?: { roleId?: string | null; allowedRepoIds?: readonly string[] },
+  ): ProposeResult => {
     const check = checkDraft(draft);
     if (!check.ok) return { rejected: { code: check.code, message: check.message }, duplicate: null, similar: [], needsEviction: [] };
     // A single note over the cap can never fit, whatever gets evicted (review finding 5):
@@ -839,9 +851,13 @@ export function createNotes(deps: NotesDeps) {
       return { duplicate: noteById(dup.noteId)!, similar: [], needsEviction: [] };
     }
     const overBy = usageOf(draft.layer, scopeId) + check.text.length - capFor(draft.layer);
+    const simScope = {
+      roleId: opts?.roleId ?? (draft.layer === "role" ? scopeId : null),
+      ...(opts?.allowedRepoIds !== undefined ? { allowedRepoIds: opts.allowedRepoIds } : {}),
+    };
     return {
       duplicate: null,
-      similar: similarTo(check.text, draft.layer === "role" ? { roleId: scopeId } : undefined),
+      similar: similarTo(check.text, simScope),
       needsEviction: overBy > 0 ? evictionCandidates(overBy, draft.layer, scopeId, at) : [],
     };
   };
@@ -879,6 +895,39 @@ export function createNotes(deps: NotesDeps) {
       const supersedeIds = new Set(supersedeTargets.map((t) => t.noteId));
       const evictTargets = resolveActive(intent.evicts).filter((t) => !supersedeIds.has(t.noteId));
       const targets = [...supersedeTargets, ...evictTargets];
+      // Strict Role & selected_repos isolation on supersedes/evicts (ADR-0024 §5.6):
+      const effectiveRoleId = intent.actorRoleId !== undefined ? intent.actorRoleId : draft.layer === "role" ? scopeId : null;
+      for (const target of targets) {
+        const targetRoleId = target.scopeRoleId ?? null;
+        if (target.layer === "role" || targetRoleId !== null) {
+          if (effectiveRoleId === null || targetRoleId !== effectiveRoleId) {
+            return {
+              ok: false,
+              code: "invalid",
+              message: "禁止跨岗位取代或腾挪其他岗位的私有记忆。",
+              needsEviction: [],
+            };
+          }
+        }
+        if (intent.actorRoleId) {
+          if (target.layer === "resident") {
+            return {
+              ok: false,
+              code: "trust",
+              message: "常驻岗位会话禁止取代或腾挪全局常驻层记忆。",
+              needsEviction: [],
+            };
+          }
+          if (intent.allowedRepoIds !== undefined && target.scopeRepoId !== null && !intent.allowedRepoIds.includes(target.scopeRepoId)) {
+            return {
+              ok: false,
+              code: "invalid",
+              message: `禁止跨仓库作用域取代或腾挪记忆（${target.scopeRepoId}）。`,
+              needsEviction: [],
+            };
+          }
+        }
+      }
       // Pinned entries are never spendable as room — not as capacity, not as supersession
       // (PR #53 review finding 1: with the layer under cap, or with unpinned targets alone
       // covering the deficit, a pinned target used to sail through and get archived). The
@@ -1117,7 +1166,14 @@ export function createNotes(deps: NotesDeps) {
   };
 
   const list = (
-    filter: { layer?: NoteLayer | "all"; scopeRepoId?: string; scopeRoleId?: string; includeRemoved?: boolean } = {},
+    filter: {
+      layer?: NoteLayer | "all";
+      scopeRepoId?: string;
+      scopeRoleId?: string;
+      allowedRepoIds?: string[];
+      includeAllRoles?: boolean;
+      includeRemoved?: boolean;
+    } = {},
   ): NoteRow[] => {
     const scopeRole = filter.scopeRoleId?.trim() || null;
     const scopeRepo = filter.scopeRepoId?.trim() || null;
@@ -1146,18 +1202,41 @@ export function createNotes(deps: NotesDeps) {
         .filter((n) => {
           if (filter.layer === "all") {
             if (scopeRepo && n.layer !== "resident" && n.scopeRepoId !== scopeRepo) return false;
-            if (n.layer === "role" && scopeRole !== null && (n.scopeRoleId ?? null) !== scopeRole) return false;
+            if (filter.allowedRepoIds !== undefined && n.layer === "project" && !filter.allowedRepoIds.includes(n.scopeRepoId ?? "")) {
+              return false;
+            }
+            if (filter.allowedRepoIds !== undefined && n.layer === "archive" && n.scopeRepoId !== null && !filter.allowedRepoIds.includes(n.scopeRepoId)) {
+              return false;
+            }
+            if (n.layer === "role" || (n.scopeRoleId ?? null) !== null) {
+              if (scopeRole !== null) return (n.scopeRoleId ?? null) === scopeRole;
+              return filter.includeAllRoles === true;
+            }
             return true;
           }
           if (filter.layer === "role") {
-            return scopeRole === null || (n.scopeRoleId ?? null) === scopeRole;
+            return scopeRole === null ? filter.includeAllRoles === true : (n.scopeRoleId ?? null) === scopeRole;
           }
           if (filter.layer === "archive") {
-            if (scopeRole !== null && (n.scopeRoleId ?? null) !== scopeRole) return false;
+            if ((n.scopeRoleId ?? null) !== null) {
+              if (scopeRole !== null) {
+                if (n.scopeRoleId !== scopeRole) return false;
+              } else if (filter.includeAllRoles !== true) {
+                return false;
+              }
+            } else if (scopeRole !== null) {
+              return false;
+            }
             if (scopeRepo !== null && n.scopeRepoId !== scopeRepo) return false;
+            if (filter.allowedRepoIds !== undefined && n.scopeRepoId !== null && !filter.allowedRepoIds.includes(n.scopeRepoId)) {
+              return false;
+            }
             return true;
           }
           if (scopeRepo !== null && n.layer === "project" && n.scopeRepoId !== scopeRepo) return false;
+          if (filter.allowedRepoIds !== undefined && n.layer === "project" && !filter.allowedRepoIds.includes(n.scopeRepoId ?? "")) {
+            return false;
+          }
           if (n.layer === "role" && (scopeRole === null || (n.scopeRoleId ?? null) !== scopeRole)) return false;
           return true;
         }),
@@ -1203,15 +1282,18 @@ export function createNotes(deps: NotesDeps) {
       .filter((n) => (opts.layers && opts.layers.length > 0 ? opts.layers.includes(n.layer) : true))
       .filter((n) => {
         if (n.layer === "role" || (n.scopeRoleId ?? null) !== null) {
-          if (opts.repoIds && opts.repoIds.length > 0) return false;
           if (opts.roleIds && opts.roleIds.length > 0) return opts.roleIds.includes(n.scopeRoleId ?? "");
+          if (opts.repoIds !== undefined) return false;
           return opts.includeAllRoles === true;
         }
         if (opts.roleIds && opts.roleIds.length > 0 && opts.layers?.length === 1 && (opts.layers[0] === "role" || opts.layers[0] === "archive")) {
           return false;
         }
-        if (opts.repoIds && opts.repoIds.length > 0 && n.layer !== "resident") {
+        if (opts.repoIds !== undefined && n.layer === "project") {
           return opts.repoIds.includes(n.scopeRepoId ?? "");
+        }
+        if (opts.repoIds !== undefined && n.layer !== "resident" && n.scopeRepoId !== null) {
+          return opts.repoIds.includes(n.scopeRepoId);
         }
         return true;
       })

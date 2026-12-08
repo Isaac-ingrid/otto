@@ -214,6 +214,12 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       const matched = repos.resolveBySlug(slug);
       return matched.length === 1 ? matched[0]! : null;
     },
+    /** All non-null remote URLs registered for a repoId across machines (ADR-0024 route verification). */
+    remotesFor(repoId: string): string[] {
+      return sql<{ remote: string }>`
+        SELECT DISTINCT remote FROM sh_repo WHERE repoId = ${repoId} AND remote IS NOT NULL
+      `.map((r) => r.remote);
+    },
     /** Cached pi project approval + whitelisted skill briefs for dispatch injection. */
     contextFor(repoId: string, deviceId?: string): RepoContextRow {
       const row = deviceId

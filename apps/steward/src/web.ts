@@ -108,9 +108,13 @@ export interface MintedLink {
   expiresAt: number;
 }
 
-/** Target grammar: `home` or `t/<threadId>` — no dots or colons, so the flat format parses. */
+/** Target grammar: `home`, `t/<threadId>`, or `r/<roleId>` — no dots or colons, so the flat format parses. */
 export function linkTargetForThread(threadId: string): string {
   return `t/${threadId}`;
+}
+
+export function linkTargetForRole(roleId: string): string {
+  return `r/${roleId}`;
 }
 
 export async function mintLinkToken(secret: string, target: string, now = Date.now(), ttlMs = LINK_TTL_MS): Promise<MintedLink> {
@@ -383,12 +387,18 @@ export class WebApp {
   /** Absolute login URL for a message card's 查看详情 button, or null before any origin is known.
    *  Optional `ttlMsOverride` lets external Feishu/webhook cards mint 7-day (`7 * 86_400_000` ms)
    *  single-use links while keeping default local links at policy TTL. */
+  /** Maps an internal link target (`home`, `r/<roleId>`, `t/<threadId>`) to its `/app/...` path. */
+  private targetToAppPath(target: string): string {
+    if (target === "home") return "/app";
+    if (target.startsWith("r/")) return `/app/roles/${target.slice(2)}`;
+    return `/app/threads/${target.replace(/^t\//, "")}`;
+  }
+
   /** Non-authenticated workspace deep link for external IM/webhook cards (never embeds a login token). */
   appUrl(target: string): string | null {
     const origin = this.origin();
     if (!origin) return null;
-    const path = target === "home" ? "/app" : `/app/threads/${target.replace(/^t\//, "")}`;
-    return `${origin}${path}`;
+    return `${origin}${this.targetToAppPath(target)}`;
   }
 
   async linkUrl(target: string, ttlMsOverride?: number): Promise<string | null> {
@@ -446,7 +456,7 @@ export class WebApp {
         return loginPromptPage("This sign-in link has already been used. / 链接已使用过，只能打开一次。", 410);
       }
     }
-    const location = row.target === "home" ? "/app" : `/app/threads/${row.target.replace(/^t\//, "")}`;
+    const location = this.targetToAppPath(row.target);
     const { cookie } = await this.openSession(secure, "link");
     return new Response(null, { status: 303, headers: { location, "set-cookie": cookie } });
   }
@@ -714,6 +724,7 @@ export class WebApp {
   async handle(request: Request): Promise<Response> {
     const url = new URL(request.url);
     const thread = /^\/app\/threads\/([\w-]+)$/.exec(url.pathname);
+    const role = /^\/app\/roles\/([\w-]+)$/.exec(url.pathname);
     const rawProcess = /^\/app\/threads\/([\w-]+)\/workers\/([A-Za-z0-9._-]+)$/.exec(url.pathname);
     const api = url.pathname.startsWith("/app/api/");
     const asset = url.pathname.startsWith("/app/assets/") || url.pathname === "/app/push-sw.js" || url.pathname === "/app/manifest.webmanifest";
@@ -724,7 +735,7 @@ export class WebApp {
     }
     const page = request.method === "GET" && (
       url.pathname === "/app" || url.pathname === "/app/" || url.pathname === "/app/settings" ||
-      url.pathname === "/app/machines" || thread !== null || rawProcess !== null
+      url.pathname === "/app/machines" || thread !== null || role !== null || rawProcess !== null
     );
     // Unknown app routes stay 404 even without a session; the login gate is not a route index.
     if (!api && !asset && !page) return new Response("not found", { status: 404 });
@@ -764,6 +775,9 @@ export class WebApp {
     }
     if (thread) {
       return this.#ledger.threads.get(thread[1]!) ? this.workspaceShell() : new Response("not found", { status: 404 });
+    }
+    if (role) {
+      return this.#ledger.roles.get(role[1]!) ? this.workspaceShell() : new Response("not found", { status: 404 });
     }
     // The old raw-process URL (ADR-0001 decision 12) opens the workspace's session viewer.
     if (rawProcess) return this.workspaceShell();

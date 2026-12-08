@@ -851,6 +851,38 @@ export function createTelemetry({
         topRepos,
       };
     },
+
+    /** Today's (UTC) Steward token and USD usage grouped by Resident Role via `sh_usage_event ⋈ sh_run.roleId` (ADR-0024 Stage 3/4). */
+    roleUsageToday(at = now()): Map<string, { costUsd: number; tokens: number }> {
+      const day = budgetDay(at);
+      const rows = sql<{ roleId: string; costUsd: number; tokens: number }>`
+        SELECT r.roleId AS roleId, COALESCE(SUM(u.costUsd), 0) AS costUsd, COALESCE(SUM(u.tokens), 0) AS tokens
+        FROM sh_usage_event u
+        INNER JOIN sh_run r ON r.operationId = u.operationId
+        WHERE u.day = ${day} AND r.roleId IS NOT NULL
+        GROUP BY r.roleId
+      `;
+      const out = new Map<string, { costUsd: number; tokens: number }>();
+      for (const row of rows) {
+        out.set(row.roleId, {
+          costUsd: cleanUsd(row.costUsd),
+          tokens: Math.max(0, Math.round(row.tokens)),
+        });
+      }
+      return out;
+    },
+
+    /** Today's (UTC) Steward tokens consumed by one Resident Role (used for per-Role `dailyTokenCap` enforcement). */
+    roleTokensToday(roleId: string, at = now()): number {
+      const day = budgetDay(at);
+      const row = sql<{ tokens: number }>`
+        SELECT COALESCE(SUM(u.tokens), 0) AS tokens
+        FROM sh_usage_event u
+        INNER JOIN sh_run r ON r.operationId = u.operationId
+        WHERE u.day = ${day} AND r.roleId = ${roleId}
+      `[0];
+      return Math.max(0, Math.round(row?.tokens ?? 0));
+    },
   };
 }
 

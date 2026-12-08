@@ -63,6 +63,7 @@ export interface RoutineSpecInput {
   onceAt?: number;
   threadId?: string;
   repoId?: string;
+  roleId?: string;
 }
 
 /** Exactly-one-of cron/once, a sane instruction, and a 5-field cron — refuse before storing. */
@@ -148,6 +149,7 @@ export class RoutineService {
       deviceId: input.deviceId ?? null,
       threadId: input.threadId ?? null,
       repoId: input.repoId ?? null,
+      roleId: input.roleId ?? null,
     });
     try {
       await this.#arm(routine);
@@ -180,6 +182,7 @@ export class RoutineService {
       ...(input.onceAt !== undefined ? { onceAt: input.onceAt } : {}),
       ...(input.threadId !== undefined ? { threadId: input.threadId } : {}),
       ...(input.repoId !== undefined ? { repoId: input.repoId } : {}),
+      ...(input.roleId !== undefined ? { roleId: input.roleId } : {}),
     };
     const outboundId = `offer:${input.offerId}`;
     this.ledger.offers.create({ offerId: input.offerId, spec, sourceMsg: input.sourceMsg, outboundId });
@@ -326,6 +329,23 @@ export class RoutineService {
       await this.#cancelScheduleOf(schedule?.id ?? routine.scheduleId);
       return;
     }
+    if (routine.roleId) {
+      const role = this.ledger.roles.get(routine.roleId);
+      if (!role || role.status !== "active") {
+        const skipReason = !role || role.status === "archived" ? "skipped:role_archived" : "skipped:role_paused";
+        this.ledger.routines.recordOutcome(routineId, skipReason);
+        this.ledger.timeline.add(
+          routine.threadId,
+          "routine",
+          `例行任务 ${routineId} 所属常驻岗位不可用（${skipReason}），跳过本次触发`,
+          { routineId, roleId: routine.roleId, skipReason },
+        );
+        if (!role || role.status === "archived") {
+          await this.#cancelScheduleOf(schedule?.id ?? routine.scheduleId);
+        }
+        return;
+      }
+    }
     const nowMs = this.now();
     if (routine.pausedUntil !== null) {
       if (routine.pausedUntil > nowMs) {
@@ -363,7 +383,12 @@ export class RoutineService {
         createdFromMsg: routine.createdFromMsg,
         thread: thread ? { threadId: thread.threadId, title: thread.title } : null,
       }),
-      { operationId, autoHops: nextHops },
+      {
+        operationId,
+        autoHops: nextHops,
+        ...(routine.roleId ? { targetRoleId: routine.roleId } : {}),
+        ...(thread && !thread.archived && !thread.archiving ? { threadId: thread.threadId } : {}),
+      },
     );
     this.ledger.timeline.add(
       routine.threadId,
@@ -428,7 +453,12 @@ export class RoutineService {
         createdFromMsg: routine.createdFromMsg,
         thread: thread ? { threadId: thread.threadId, title: thread.title } : null,
       }),
-      { operationId, autoHops: nextHops },
+      {
+        operationId,
+        autoHops: nextHops,
+        ...(routine.roleId ? { targetRoleId: routine.roleId } : {}),
+        ...(thread && !thread.archived && !thread.archiving ? { threadId: thread.threadId } : {}),
+      },
     );
     this.ledger.timeline.add(
       routine.threadId,

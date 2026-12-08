@@ -13,7 +13,7 @@
 //   loopback, link-local metadata (`169.254.169.254`), RFC1918 private IPv4, IPv6 loopback/ULA,
 //   and `.local` / `.internal` hostnames.
 // - Never blocks local workspace delivery: bounded 5s timeout per endpoint, errors logged to audit.
-import type { ServerKey } from "@isaac2ingrid/protocol";
+import { ROLE_ID_RE, type ServerKey } from "@isaac2ingrid/protocol";
 import type { SqlExecutor } from "../schema.ts";
 import type { LocalMessage, Tone } from "../report-template.ts";
 import { openSecret, sealSecret } from "../secretbox.ts";
@@ -29,6 +29,7 @@ export interface OutboundWebhookRow {
   url: string;
   secretEnc: string | null;
   eventsJson: string;
+  roleFilterJson?: string | null;
   enabled: number;
   createdAt: number;
   updatedAt: number;
@@ -40,6 +41,7 @@ export interface OutboundWebhookView {
   urlMasked: string;
   hasSecret: boolean;
   events: string[];
+  roleFilter: string[] | null;
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
@@ -50,6 +52,7 @@ export interface OutboundWebhookEventPayload {
   eventType: string;
   threadId: string | null;
   threadTitle?: string;
+  roleId?: string | null;
   tone?: Tone;
   card: LocalMessage;
   workspaceUrl?: string | null;
@@ -412,6 +415,7 @@ export async function buildOutboundWebhookRequest(
     timestamp: tsSec,
     threadId: event.threadId,
     threadTitle: event.threadTitle ?? null,
+    roleId: event.roleId ?? null,
     tone: event.tone ?? null,
     text: safeCard.text,
     buttons: safeCard.buttons ?? [],
@@ -434,6 +438,7 @@ export class OutboundWebhookStore {
     url: string;
     secret?: string | null;
     events?: string[];
+    roleFilter?: string[] | null;
     enabled?: boolean;
     allowHttpLoopbackForTest?: boolean;
     now?: number;
@@ -444,19 +449,26 @@ export class OutboundWebhookStore {
       allowHttpLoopbackForTest: input.allowHttpLoopbackForTest,
     });
     if (!validated.ok) return { ok: false, reason: validated.reason };
+    let roleFilterJson: string | null = null;
+    if (Array.isArray(input.roleFilter)) {
+      const cleaned = [...new Set(input.roleFilter.map((r) => r.trim()).filter(Boolean))];
+      if (cleaned.some((r) => !ROLE_ID_RE.test(r))) return { ok: false, reason: "invalid_role_filter" };
+      roleFilterJson = cleaned.length > 0 ? JSON.stringify(cleaned) : null;
+    }
     const ts = input.now ?? Date.now();
     const events = Array.isArray(input.events) && input.events.length > 0 ? input.events : ["*"];
     const enabledInt = input.enabled === false ? 0 : 1;
     const secretVal = input.secret !== undefined ? (input.secret?.trim() || null) : null;
 
     this.sql`
-      INSERT INTO sh_outbound_webhook (id, kind, url, secretEnc, eventsJson, enabled, createdAt, updatedAt)
-      VALUES (${input.id}, ${input.kind}, ${validated.normalizedUrl}, ${secretVal}, ${JSON.stringify(events)}, ${enabledInt}, ${ts}, ${ts})
+      INSERT INTO sh_outbound_webhook (id, kind, url, secretEnc, eventsJson, roleFilterJson, enabled, createdAt, updatedAt)
+      VALUES (${input.id}, ${input.kind}, ${validated.normalizedUrl}, ${secretVal}, ${JSON.stringify(events)}, ${roleFilterJson}, ${enabledInt}, ${ts}, ${ts})
       ON CONFLICT (id) DO UPDATE SET
         kind = excluded.kind,
         url = excluded.url,
         secretEnc = CASE WHEN ${input.secret === undefined ? 1 : 0} = 1 THEN sh_outbound_webhook.secretEnc ELSE excluded.secretEnc END,
         eventsJson = excluded.eventsJson,
+        roleFilterJson = CASE WHEN ${input.roleFilter === undefined ? 1 : 0} = 1 THEN sh_outbound_webhook.roleFilterJson ELSE excluded.roleFilterJson END,
         enabled = excluded.enabled,
         updatedAt = excluded.updatedAt
     `;
@@ -472,6 +484,7 @@ export class OutboundWebhookStore {
       url: string;
       secret?: string | null;
       events?: string[];
+      roleFilter?: string[] | null;
       enabled?: boolean;
       allowHttpLoopbackForTest?: boolean;
       now?: number;
@@ -501,16 +514,29 @@ export class OutboundWebhookStore {
     );
   }
 
-  listEnabledForEvent(eventType: string): OutboundWebhookRow[] {
+  listEnabledForEvent(eventType: string, roleId?: string | null): OutboundWebhookRow[] {
     const rows = this.sql<OutboundWebhookRow>`SELECT * FROM sh_outbound_webhook WHERE enabled = 1 ORDER BY createdAt ASC`;
     return rows.filter((row) => {
       try {
         const parsed = JSON.parse(row.eventsJson) as unknown;
-        if (!Array.isArray(parsed)) return true;
-        return parsed.includes("*") || parsed.includes(eventType);
+        if (Array.isArray(parsed) && !parsed.includes("*") && !parsed.includes(eventType)) return false;
       } catch {
-        return true;
+        // tolerate legacy malformed eventsJson
       }
+      if (row.roleFilterJson) {
+        try {
+          const rf = JSON.parse(row.roleFilterJson) as unknown;
+          if (!Array.isArray(rf)) return false;
+          if (rf.length > 0) {
+            const allowed = rf.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+            if (allowed.length === 0 || !roleId || !allowed.includes(roleId)) return false;
+          }
+        } catch {
+          // Fail-closed: a corrupted roleFilterJson must never leak all-Role/Home events to a scoped endpoint.
+          return false;
+        }
+      }
+      return true;
     });
   }
 
@@ -522,12 +548,25 @@ export class OutboundWebhookStore {
     } catch {
       events = ["*"];
     }
+    let roleFilter: string[] | null = null;
+    if (row.roleFilterJson) {
+      try {
+        const parsed = JSON.parse(row.roleFilterJson) as unknown;
+        if (Array.isArray(parsed)) {
+          const cleaned = parsed.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+          roleFilter = cleaned.length > 0 ? cleaned : null;
+        }
+      } catch {
+        roleFilter = null;
+      }
+    }
     return {
       id: row.id,
       kind: row.kind,
       urlMasked: maskUrl(row.url),
       hasSecret: Boolean(row.secretEnc),
       events,
+      roleFilter,
       enabled: row.enabled === 1,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,

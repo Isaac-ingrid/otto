@@ -16,6 +16,7 @@ import type { PushService } from "./push.ts";
 import { mergeQuietOutbound, sectionFromPayload, type LocalMessage, type QuietSection } from "./report-template.ts";
 import { openSecret, sealSecret } from "./secretbox.ts";
 import { MAX_OPEN_USER_RUNS, readJsonObject, type EnqueueOutboundInput } from "./steward-types.ts";
+import { routeInboundWebhookEvent } from "./roles-routing.ts";
 import { escapeMarkers } from "./wake-text.ts";
 import type { WebApp } from "./web.ts";
 import { resolveMessageTarget, WorkspaceError } from "./workspace.ts";
@@ -200,9 +201,6 @@ export class StewardOwnerApiService {
     // must not be blocked by the user-turn queue limit.
     const command = parseOwnerCommand(parsed.text);
     if (command) {
-      if (targetRole && command.kind !== "stop") {
-        return Response.json({ error: "role_runtime_not_enabled" }, { status: 501 });
-      }
       const cmdScope: SurfaceScope =
         command.kind === "stop" && targetThread ? "thread" : targetRole ? "role" : "both";
       this.deps.sql`
@@ -217,14 +215,11 @@ export class StewardOwnerApiService {
       }
       return Response.json({ id });
     }
-    if (targetRole) {
-      return Response.json({ error: "role_runtime_not_enabled" }, { status: 501 });
-    }
     try {
       const admitted = this.admitMessageRequest(key, payload, () => {
         this.deps.sql`
           INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, roleId, surfaceScope)
-          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, NULL, ${surfaceScope})
+          VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${effectiveRoleId ?? null}, ${surfaceScope})
         `;
       });
       if (admitted === "duplicate") return Response.json({ id, deduped: true });
@@ -232,13 +227,13 @@ export class StewardOwnerApiService {
       if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
       throw error;
     }
-    this.deps.logChannel("owner_message", `${id} thread=${targetThread?.threadId ?? "-"} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
+    this.deps.logChannel("owner_message", `${id} thread=${targetThread?.threadId ?? "-"} role=${effectiveRoleId ?? "-"} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
     const work = this.deps.submitUserMessage({
       msgId: id,
       text: parsed.text,
       parentId: parsed.replyTo,
       routedThreadId: targetThread?.threadId ?? null,
-      roleId: null,
+      roleId: effectiveRoleId ?? null,
       surfaceScope,
       ...(targetThread ? { prefilledNote: `（系统注：用户指定这条消息归属 Thread「${escapeMarkers(targetThread.title)}」（${targetThread.threadId}）。）\n` } : {}),
     })
@@ -480,7 +475,13 @@ export class StewardOwnerApiService {
           source,
           eventKey: normalized.eventKey,
           summary: normalized.summary,
-          payloadJson: JSON.stringify(normalized.payloadSummary),
+          payloadJson: JSON.stringify({
+            ...normalized.payloadSummary,
+            eventType: normalized.eventType,
+            externalRef: normalized.externalRef,
+            url: normalized.url,
+            ...(normalized.routeOnly ? { routeOnly: true } : {}),
+          }),
         });
         return Response.json(
           { ok: true, status: "paused_recorded", id: saved.id, duplicate: saved.duplicate, eventKey: normalized.eventKey },
@@ -488,6 +489,44 @@ export class StewardOwnerApiService {
         );
       }
       this.deps.ledger.inboundSources.setPausedUntil(source, null);
+    }
+
+    const routed = routeInboundWebhookEvent(this.deps.ledger, {
+      source,
+      eventKey: normalized.eventKey,
+      eventType: normalized.eventType,
+      repoFullName: normalized.repoFullName,
+      summary: normalized.summary,
+      url: normalized.url,
+      externalRef: normalized.externalRef,
+      payloadSummary: normalized.payloadSummary,
+    });
+    if (routed.matched) {
+      if (!routed.queued) {
+        return Response.json(
+          { ok: true, status: routed.reason, eventKey: normalized.eventKey, routeId: routed.routeId, roleId: routed.roleId },
+          { status: 202 },
+        );
+      }
+      void this.deps.drainWakes();
+      return Response.json(
+        {
+          ok: true,
+          status: "routed",
+          eventKey: normalized.eventKey,
+          routeId: routed.routeId,
+          roleId: routed.roleId,
+          threadId: routed.threadId,
+        },
+        { status: 202 },
+      );
+    }
+
+    if (normalized.routeOnly) {
+      return Response.json(
+        { ok: true, status: "ignored", reason: "unrouted_review_event", eventType: normalized.eventType },
+        { status: 202 },
+      );
     }
 
     const wakeText = `⟦event webhook⟧\n来源：${escapeMarkers(source)}\n仓库：${escapeMarkers(normalized.repoFullName)}\n事件：${escapeMarkers(normalized.eventType)}\n摘要：${escapeMarkers(normalized.summary)}${normalized.url ? `\n链接：${escapeMarkers(normalized.url)}` : ""}`;
@@ -572,6 +611,16 @@ export class StewardOwnerApiService {
     const url = typeof body.url === "string" ? body.url : "";
     const secret = body.secret === null ? null : typeof body.secret === "string" ? body.secret : undefined;
     const events = Array.isArray(body.events) ? body.events.filter((e): e is string => typeof e === "string") : undefined;
+    let roleFilter: string[] | null | undefined;
+    if (body.roleFilter === undefined) {
+      roleFilter = undefined;
+    } else if (body.roleFilter === null) {
+      roleFilter = null;
+    } else if (Array.isArray(body.roleFilter) && body.roleFilter.every((r): r is string => typeof r === "string" && r.trim().length > 0)) {
+      roleFilter = body.roleFilter;
+    } else {
+      return Response.json({ error: "invalid_role_filter" }, { status: 400 });
+    }
     const enabled = typeof body.enabled === "boolean" ? body.enabled : undefined;
     const [primaryKey] = await this.deps.serverKeys();
     const upserted = await this.deps.outboundWebhooks.upsertSealed(
@@ -581,6 +630,7 @@ export class StewardOwnerApiService {
         url,
         ...(secret !== undefined ? { secret } : {}),
         ...(events !== undefined ? { events } : {}),
+        ...(roleFilter !== undefined ? { roleFilter } : {}),
         ...(enabled !== undefined ? { enabled } : {}),
       },
       primaryKey!,

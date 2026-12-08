@@ -72,6 +72,12 @@ export interface MemoryViewResult {
     online: boolean;
     capabilityKind: "git" | "plain";
   }>;
+  roles: Array<{
+    roleId: string;
+    slug: string;
+    name: string;
+    status: string;
+  }>;
 }
 
 export function readMemoryControlPlane(ledger: Ledger, searchParams: URLSearchParams): MemoryViewResult {
@@ -104,7 +110,11 @@ export function readMemoryControlPlane(ledger: Ledger, searchParams: URLSearchPa
   } else if (rawLayer === "active") {
     notes = ledger.notes.list({ ...(repoId ? { scopeRepoId: repoId } : {}), ...(roleId ? { scopeRoleId: roleId } : {}) });
   } else {
-    const listed = ledger.notes.list({ layer: rawLayer, ...(repoId ? { scopeRepoId: repoId } : {}), ...(roleId ? { scopeRoleId: roleId } : {}) });
+    const listed = ledger.notes.list({
+      layer: rawLayer,
+      ...(repoId ? { scopeRepoId: repoId } : {}),
+      ...(roleId ? { scopeRoleId: roleId } : rawLayer === "role" || rawLayer === "all" ? { includeAllRoles: true } : {}),
+    });
     notes =
       rawLayer === "archive"
         ? [...listed].sort((a, b) => (b.lastUsedAt ?? b.createdAt) - (a.lastUsedAt ?? a.createdAt)).slice(0, ARCHIVE_LIST_LIMIT)
@@ -120,7 +130,13 @@ export function readMemoryControlPlane(ledger: Ledger, searchParams: URLSearchPa
     online: r.online,
     capabilityKind: r.capabilityKind,
   }));
-  return { notes, usage: ledger.notes.usage(), repos };
+  const roles = ledger.roles.list({ includeArchived: true }).map((r) => ({
+    roleId: r.roleId,
+    slug: r.slug,
+    name: r.name,
+    status: r.status,
+  }));
+  return { notes, usage: ledger.notes.usage(), repos, roles };
 }
 
 const parseIdList = (raw: unknown): string[] | undefined => {

@@ -105,6 +105,78 @@ export function createBudget({ sql, tx, now = Date.now }: LedgerDeps) {
       });
     },
 
+    /**
+     * Per-session spend attribution (ADR-0024 Stage 4 hardening): updates global `sh_usage_cursor`
+     * & `sh_usage_day` identically to `observe()`, while computing each pi conversation's isolated
+     * monotonic delta via `sh_session_usage_cursor` so unattributed or concurrent syncs never drop
+     * or cross-attribute Role `sh_usage_event` rows.
+     */
+    observeSessions(
+      globalTotal: UsageTotals,
+      sessions: ReadonlyArray<{ piSessionId: string; total: UsageTotals; attribution?: SpendAttribution }>,
+      at = now(),
+    ): void {
+      tx(() => {
+        const prevGlobal = sql<UsageTotals>`SELECT costUsd, tokens FROM sh_usage_cursor WHERE id = 1`[0];
+        const globalCostUsd = Math.max(prevGlobal?.costUsd ?? 0, globalTotal.costUsd);
+        const globalTokens = Math.max(prevGlobal?.tokens ?? 0, globalTotal.tokens);
+        const globalCostDelta = globalCostUsd - (prevGlobal?.costUsd ?? globalCostUsd);
+        const globalTokenDelta = Math.max(0, globalTokens - (prevGlobal?.tokens ?? globalTokens));
+        sql`
+          INSERT INTO sh_usage_cursor (id, costUsd, tokens, updatedAt) VALUES (1, ${globalCostUsd}, ${globalTokens}, ${at})
+          ON CONFLICT (id) DO UPDATE SET costUsd = excluded.costUsd, tokens = excluded.tokens, updatedAt = excluded.updatedAt
+        `;
+        if (globalCostDelta > 0 || globalTokenDelta > 0) {
+          maybePrune(at);
+          sql`
+            INSERT INTO sh_usage_day (day, costUsd, tokens, updatedAt) VALUES (${budgetDay(at)}, ${globalCostDelta}, ${globalTokenDelta}, ${at})
+            ON CONFLICT (day) DO UPDATE SET costUsd = costUsd + excluded.costUsd, tokens = tokens + excluded.tokens, updatedAt = excluded.updatedAt
+          `;
+        }
+        let unseededBudgetCost = globalCostDelta;
+        let unseededBudgetTokens = globalTokenDelta;
+        const inspected = sessions.map((entry) => {
+          const prev = sql<UsageTotals>`SELECT costUsd, tokens FROM sh_session_usage_cursor WHERE piSessionId = ${entry.piSessionId}`[0];
+          const nextCost = Math.max(prev?.costUsd ?? 0, entry.total.costUsd);
+          const nextTokens = Math.max(prev?.tokens ?? 0, entry.total.tokens);
+          sql`
+            INSERT INTO sh_session_usage_cursor (piSessionId, costUsd, tokens, updatedAt)
+            VALUES (${entry.piSessionId}, ${nextCost}, ${nextTokens}, ${at})
+            ON CONFLICT (piSessionId) DO UPDATE SET costUsd = excluded.costUsd, tokens = excluded.tokens, updatedAt = excluded.updatedAt
+          `;
+          return { entry, prev, nextCost, nextTokens };
+        });
+        // Pass 1: seeded sessions (including brand-new Role/Thread sessions pre-seeded at (0, 0) on creation) —
+        // compute exact monotonic deltas and deduct them from the remaining global delta budget.
+        // Runs even when !prevGlobal or globalTokenDelta === 0 so concurrent syncUsage never drops first-turn spend.
+        for (const { entry, prev, nextCost, nextTokens } of inspected) {
+          if (!prev) continue;
+          const costDelta = Math.max(0, nextCost - prev.costUsd);
+          const tokenDelta = Math.max(0, nextTokens - prev.tokens);
+          unseededBudgetCost = Math.max(0, unseededBudgetCost - costDelta);
+          unseededBudgetTokens = Math.max(0, unseededBudgetTokens - tokenDelta);
+          if ((costDelta > 0 || tokenDelta > 0) && entry.attribution) {
+            maybePrune(at);
+            insertUsageEvent(sql, { costUsd: costDelta, tokens: tokenDelta }, at, entry.attribution);
+          }
+        }
+        if (!prevGlobal) return; // very first seed ever: baseline unseeded legacy sessions without charging history
+        // Pass 2: unseeded sessions (pre-071 upgrade or initial root "1" baseline) — cap by
+        // remaining global delta so pre-071 cumulative history is never double-charged.
+        for (const { entry, prev, nextCost, nextTokens } of inspected) {
+          if (prev) continue;
+          const costDelta = Math.max(0, Math.min(nextCost, unseededBudgetCost));
+          const tokenDelta = Math.max(0, Math.min(nextTokens, unseededBudgetTokens));
+          unseededBudgetCost = Math.max(0, unseededBudgetCost - costDelta);
+          unseededBudgetTokens = Math.max(0, unseededBudgetTokens - tokenDelta);
+          if ((costDelta > 0 || tokenDelta > 0) && entry.attribution) {
+            maybePrune(at);
+            insertUsageEvent(sql, { costUsd: costDelta, tokens: tokenDelta }, at, entry.attribution);
+          }
+        }
+      });
+    },
+
     state(config: BudgetConfig, at = now()): BudgetState {
       const day = budgetDay(at);
       const row = sql<UsageTotals & { skippedWakes: number; overNotedAt: number | null }>`

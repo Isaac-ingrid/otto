@@ -421,6 +421,8 @@ export interface WakeRow {
   targetSession?: string;
   targetRoleId?: string | null;
   relaySource?: string | null;
+  threadId?: string | null;
+  routeRepoId?: string | null;
   dueAt: number;
   mergedInto: number | null;
   createdAt: number;
@@ -437,6 +439,7 @@ export interface RunRow {
   piSessionId?: string;
   relaySource?: string | null;
   roleId?: string | null;
+  routeRepoId?: string | null;
   text: string;
   /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */
@@ -607,6 +610,7 @@ export interface RoutineSpecStored {
   onceAt?: number;
   threadId?: string;
   repoId?: string;
+  roleId?: string;
 }
 
 // ---- web read model (steward.md §10: pages are served from the memory module's views) -------------
@@ -682,6 +686,7 @@ export interface OutboundDeliveryRow {
   payload: string;
   threadId: string | null;
   questionId: string | null;
+  roleId?: string | null;
   claim: string;
 }
 

@@ -64,6 +64,11 @@ const COST = {
   "roles-ledger.test.ts": 3,
   "roles-api.test.ts": 4,
   "roles-messages.test.ts": 3,
+  "roles-runtime.test.ts": 12,
+  "roles-routing.test.ts": 12,
+  "roles-security-regressions.test.ts": 10,
+  "roles-stage3-4.test.ts": 10,
+  "roles-benchmark.test.ts": 8,
 };
 const DEFAULT_COST = 3;
 
