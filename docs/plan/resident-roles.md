@@ -1,6 +1,6 @@
 # Otto 常驻 AI 员工 / 角色（Resident Roles）实施计划
 
-状态：拟议（2026-12-07，第 2 次评审后第 3 版）。决策记录：[ADR-0024](../adr/0024-resident-roles.md)（proposed）。
+状态：已实施（2026-12-07，Stage 1–4 全部落地并验收；第 2 次评审后第 3 版）。决策记录：[ADR-0024](../adr/0024-resident-roles.md)（accepted）。
 前置：[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）、
 [记忆与主动控制面](./memory-and-proactive-control-plane.md)。
@@ -181,7 +181,7 @@ ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT;   -- Stage 4 生
 `accept` 的处理：
 1. 重新校验：Role 为 `active`；动作涉及的仓库在作用域内；目标 Thread 存在且未归档、未在归档中；`proposedActionJson` 能通过 schema。
 2. 前端卡片展示的确定性摘要（仓库、`mode`、`profileId`、完整 prompt）必须与服务端执行内容一致；摘要由服务端从 `proposedActionJson` 渲染，前端不自行拼接。
-3. 执行时以 `user:web:<reqId>` 作为授权来源，因此也可以批准 `mode: "write"`（这是 Owner 本人的点击）。幂等键为 `role-sug:<suggestionId>`。
+3. 执行时以 `user:web:<reqId>` 作为授权来源，因此也可以批准 `mode: "write"`（这是 Owner 本人的点击）；请求必须绑定 `expectedCreatedAt` 版本并原子校验防过期批准，派工幂等键为 `role-sug:<suggestionId>:<createdAt>`。
 
 ## 5. Stage 2：运行时
 
@@ -300,6 +300,18 @@ ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT;   -- Stage 4 生
 | Stage 4 | 上述 + Playwright 冒烟 | 单 Role 日预算只跳过该 Role 的自动唤醒；`roleFilterJson` 分群；Role View 端到端 |
 
 TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行；如果实施中改到这三处，需要重新评估。
+
+### 7.1 Stage 2 出口成本实测记录（2026-12-07）
+
+通过 [`apps/steward/test/roles-benchmark.test.ts`](../../apps/steward/test/roles-benchmark.test.ts) 在同一真实多仓账本（3 仓库 `core-api`/`web-app`/`infra-ops`、12 条活跃 Thread、5 条 resident 记忆、3 条 `role_pr` 工作记忆、Home 累计 4 轮无关历史对话）上，对比执行同一 PR 初筛请求时发给模型的实际 system sections + 工具 JSON Schema + 对话上下文总字符数与近似输入 token（按 `ceil(chars / 3.2)` 估算）：
+
+| 会话模式 | 态势简报 (`otto-situation`) | Charter / Role Notes | 暴露工具数 | 工具 Schema 字符 | 总输入字符 | 估算输入 Token | 相对 Home 变化 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Home 单会话 (`session "1"`) | 901 chars | 0 / 0 | 35 | 23,761 | 33,020 | ~10,319 | 基线 |
+| Role `triage_readonly` (`selected_repos: ["repo-core"]`) | 571 chars (-36.6%) | 297 / 208 | 36 | 25,057 | 32,278 | ~10,087 | **-2.2%**（4 轮后即持平略省，且 Home 历史继续增长时不拖累 Role） |
+| Role `observer` (`selected_repos: ["repo-core"]`) | 197 chars (-78.1%) | 249 / 0 | 18 | 9,911 (-58.3%) | 16,494 | ~5,155 | **-50.0%** |
+
+结论：`otto-role-charter` 与 `otto-role-notes` 保持缓存友好段落且增量极小（合计 ~505 chars）；作用域裁剪明显压缩简报体积，`observer` 通过 `conv.configure({ tools: { remove } })` 移除 18 个工具定义节省 58.3% 工具 Schema 占用，Role 会话隔离避免了随 Home 对话增长的上下文膨胀，达到 Stage 2 出口要求，可进入 Stage 3。
 
 ## 8. 落地后同步
 

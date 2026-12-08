@@ -1,6 +1,6 @@
 # ADR-0024: Resident roles over isolated pi sessions and owner-configured triggers
 
-Status: proposed (2026-12-07, revision 3 after second review). Amends the design §7.2 dispatch rule
+Status: accepted (2026-12-07; Stages 1–4 implemented and verified). Amends the design §7.2 dispatch rule
 (event runs may not dispatch), the `extension.ts` blanket `webhook:` tool block, ADR-0023 decision 3
 (single writer per Thread) and the `relay_to_thread` caller restriction, and the **Steward** / **Note**
 entries in `CONTEXT.md`. Builds on [ADR-0023](0023-conversable-thread-subtopics.md),

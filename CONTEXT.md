@@ -9,8 +9,12 @@ The product name, and the lowercase wordmark that stands for it. It is a name, n
 _Avoid_: Sig, Shepherd or Pip as the current product name.
 
 **Steward**:
-Otto’s coordinating role: the agent that owns the conversation, memory and Threads, and directs worker sessions. The interface calls it Otto.
+Otto’s coordinating role: the agent that owns the conversation, memory and Threads, and directs worker sessions. Every Resident Role also runs as Otto under its role charter — never as a separate bot identity or independent authorization root. The interface calls it Otto.
 _Avoid_: 总管 in interface copy.
+
+**Resident Role (常驻岗位)**:
+A Steward-layer standing responsibility (`sh_resident_role`, [ADR-0024](docs/adr/0024-resident-roles.md)) with its own lazily created `pi` session, charter (`soulText`), repository scope (`all_repos` or `selected_repos`), tool preset (`observer` or `triage_readonly`), `role`-layer working memory, and owner-reviewed suggestion queue (`sh_role_suggestion`). Owner-configured inbound routes (`sh_inbound_route`) grant narrow read-only standing `route:<routeId>` provenance inside an active Role's repository scope without exposing write dispatch. Pausing skips new automatic triggers while preserving direct owner chat and in-flight worker reports; archiving aborts the Role session and optionally hands off active Threads, routes, and routines to a successor Role.
+_Avoid_: Worker profile (`sh_agent_profile`), multi-bot group chat.
 
 **Owner**:
 The single user of a deployment. Browser access uses the deployment login password or a registered passkey. Existing deployments can also use their explicit SERVER_KEY for the owner API. See ADR-0010 for initialization, recovery, and key ownership.
@@ -29,7 +33,7 @@ One owner message together with the steward’s answer to it, from the moment it
 _Avoid_: request, job; a *task* is the work a worker does.
 
 **Thread (事项)**:
-An ongoing matter or conversable sub-topic with a goal and history, which may carry its own working `pi` conversation with Otto (`piSessionId`, [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)) as well as several worker sessions over the shared ledger and channel. A Thread created purely for discussion (`kind='topic'`) promotes to `'matter'` once a worker is dispatched, and remains available for follow-up when idle.
+An ongoing matter or conversable sub-topic with a goal and history, which may carry its own working `pi` conversation with Otto (`piSessionId`, [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)), an optional owning Resident Role (`ownerRoleId`, [ADR-0024](docs/adr/0024-resident-roles.md)), an optional external aggregation key (`externalRef`, e.g. `github:<repo>#pr:<n>`), and several worker sessions over the shared ledger and channel. A Thread created purely for discussion (`kind='topic'`) promotes to `'matter'` once a worker is dispatched, and remains available for follow-up when idle.
 _Avoid_: Completed task, a second deployment channel.
 
 **Worker session**:
@@ -57,7 +61,7 @@ A folder on a machine that the owner added from the workspace so Otto may assign
 A read-only inventory of Otto-managed git worktrees on an online machine, cross-referenced with Steward's ledger (active/orphaned/dirty/locked state and disk usage). Cleanup is owner-initiated and requires explicit path confirmation whenever dirty or unmerged changes exist.
 
 **Note (备注)**:
-A durable piece of knowledge Otto keeps outside the conversation — a preference, project convention or fact — in a resident, project or archive layer. Each note carries its source (owner-stated, connector-observed, worker-reported, or inferred) and whether the owner confirmed it. Replacing an outdated fact (`supersedes`) and making room for a new one (`evicts`) are different changes, and neither is silent. The workspace shows the decision card about one as **Memory** (记忆).
+A durable piece of knowledge Otto keeps outside the conversation — a preference, project convention or fact — in a `resident`, `project`, `role` (scoped per Resident Role, [ADR-0024](docs/adr/0024-resident-roles.md)), or `archive` layer. Each note carries its source (owner-stated, connector-observed, worker-reported, or inferred) and whether the owner confirmed it. Replacing an outdated fact (`supersedes`) and making room for a new one (`evicts`) are different changes, and neither is silent. The workspace shows the decision card about one as **Memory** (记忆).
 _Avoid_: using "memory" for raw conversation history or the ledger; a blanket "fact" where provenance decides what may be trusted.
 
 **Checkpoint & Repo skill (检查点与仓库技能)**:
@@ -76,7 +80,7 @@ A read-only commission to follow one GitHub pull request for a Thread: the serve
 _Avoid_: "monitor" or "subscription" as the noun; cancelling a watch is a separate operation from stopping a worker or a turn, and neither implies the other.
 
 **Inbound & Outbound Webhooks (入站事件源与签名出站通知)**:
-**Inbound sources** (`/owner/in/github`, `/owner/in/gitlab`) seal secrets at rest (`secretbox`), enforce a dedicated `WEBHOOK_RATE_LIMITER` (120 req/60s per IP) plus per-IP bad-signature throttling, verify HMAC-SHA256 or token headers synchronously, sanitize untrusted text against Steward wake markers, record events in `sh_skipped_event` while paused, and support deduplicated replay. **Outbound webhooks** (`sh_outbound_webhook`, secrets sealed at rest) fan out non-blocking notifications with SSRF protection to Feishu Schema 2.0 interactive cards, Generic HMAC-SHA256 endpoints, DingTalk, WeCom, and Slack, stripping any one-time `/link/wl1.*` sign-in tokens and emitting non-authenticated `/app/...` deep links only.
+**Inbound sources** (`/owner/in/github`, `/owner/in/gitlab`) seal secrets at rest (`secretbox`), enforce a dedicated `WEBHOOK_RATE_LIMITER` (120 req/60s per IP) plus per-IP bad-signature throttling, verify HMAC-SHA256 or token headers synchronously, sanitize untrusted text against Steward wake markers, record events in `sh_skipped_event` while paused, and support deduplicated replay. **Outbound webhooks** (`sh_outbound_webhook`, secrets sealed at rest, with optional per-Role `roleFilterJson` partitioning) fan out non-blocking notifications with SSRF protection to Feishu Schema 2.0 interactive cards, Generic HMAC-SHA256 endpoints, DingTalk, WeCom, and Slack, stripping any one-time `/link/wl1.*` sign-in tokens and emitting non-authenticated `/app/...` deep links only.
 
 **Three-way stop (三路独立停止)**:
 Stopping an in-progress Steward **turn** (scoped independently to Home or to one Thread's session, [ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)), stopping or inline-interrupting a running **worker** (with 5-state stop diagnostics), and cancelling a **PR watch** are strictly separate actions; none implicitly triggers the others.
@@ -85,11 +89,11 @@ Stopping an in-progress Steward **turn** (scoped independently to Home or to one
 Dual-ledger accounting that keeps Steward's own LLM spend separate from local coding-agent worker token/cost usage, surfaced alongside live worker context watermarks and compaction counts.
 
 **Needs you (待处理)**:
-A decision awaiting the owner, such as a question, PR-watch confirmation, PR stuck action, cross-machine probe approval, offline arrangement, routine offer, or memory/skill suggestion. Several decisions may belong to one Thread; some belong to no Thread.
+A decision awaiting the owner, such as a question, PR-watch confirmation, PR stuck action, cross-machine probe approval, offline arrangement, routine offer, memory/skill suggestion, or urgent Resident Role suggestion (`roleurgent:*`). Several decisions may belong to one Thread; some belong to no Thread.
 _Avoid_: A separate inbox.
 
 **Workspace (工作台)**:
-The web view of Otto’s conversation, Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 7-tab Control Plane (Memory, Profiles, Schedules, Budget & Telemetry, Repo Skills, Worktree Audit, and Ops — storage health, FTS integrity/rebuild, retention dry-run/prune preserving conversation history by default, and `autoHops` circuit-breaker resets), and machines — the owner’s everyday entry. High-risk management actions (passkey enrollment/removal, revoking other browser sessions, and mutating Ops actions) require strong+recent password/passkey authentication (`403 reauth_required`). It is a view of the same conversation the owner API serves, not a second one.
+The web view of Otto’s conversation, Resident Role views (`/app/roles/:roleId` with pending suggestions queue, direct Role feed, `/btw`, and Home `@slug` routing), Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 8-tab Control Plane (Memory, Roles, Profiles, Schedules, Budget & Telemetry, Repo Skills, Worktree Audit, and Ops — storage health, FTS integrity/rebuild, retention dry-run/prune preserving conversation history by default, and `autoHops` circuit-breaker resets), and machines — the owner’s everyday entry. High-risk management actions (passkey enrollment/removal, revoking other browser sessions, and mutating Ops actions) require strong+recent password/passkey authentication (`403 reauth_required`). It is a view of the same conversation the owner API serves, not a second one.
 
 **Channel**:
 Where the owner and Otto talk. Everything centers on the single local channel: the workspace and the owner API are two faces of it, while optional Web Push, local desktop notifications (`otto notify`), and signed outbound webhooks surface alerts and non-authenticated workspace deep links back into that same channel.
