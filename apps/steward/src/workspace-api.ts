@@ -79,6 +79,14 @@ import {
   readRolesControlPlane,
   type RolesApiDeps,
 } from "./roles-api.ts";
+import {
+  mutateProjectsControlPlane,
+  mutateProjectThreadsControlPlane,
+  mutateThreadDepsControlPlane,
+  readProjectsControlPlane,
+  readThreadDepsControlPlane,
+  type ProjectsApiDeps,
+} from "./projects-api.ts";
 
 export interface MachineDirectoryInput {
   id: string;
@@ -599,6 +607,31 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
+  if (url.pathname === "/app/api/projects") {
+    if (request.method === "GET") {
+      try {
+        return json(readProjectsControlPlane(deps.ledger, url.searchParams, deps.now()));
+      } catch (error) {
+        if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        throw error;
+      }
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (/^\/app\/api\/projects\/[\w-]{1,128}\/threads$/.test(url.pathname)) {
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/thread-deps") {
+    if (request.method === "GET") {
+      try {
+        return json(readThreadDepsControlPlane(deps.ledger, url.searchParams));
+      } catch (error) {
+        if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        throw error;
+      }
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
   if (url.pathname === "/app/api/ops") {
     if (request.method === "GET") {
       const limit = parseBoundedIntParam(url.searchParams.get("limit"), 1, 100, 30);
@@ -667,6 +700,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname === "/app/api/roles" ||
     /^\/app\/api\/roles\/[\w-]{1,128}\/suggestions$/.test(url.pathname) ||
     url.pathname === "/app/api/inbound-routes" ||
+    url.pathname === "/app/api/projects" ||
+    /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/.test(url.pathname) ||
+    url.pathname === "/app/api/thread-deps" ||
     url.pathname === "/app/api/ops" ||
     url.pathname === "/app/api/schedules" ||
     url.pathname === "/app/api/threads" ||
@@ -1168,6 +1204,26 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (url.pathname === "/app/api/inbound-routes") {
       const body = await readJson(request);
       return json(mutateInboundRoutesControlPlane(buildRolesDeps(), body));
+    }
+    const buildProjectsDeps = (): ProjectsApiDeps => ({
+      ledger: deps.ledger,
+      tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+      now: () => deps.now(),
+      ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+      audit: deps.audit,
+    });
+    if (url.pathname === "/app/api/projects") {
+      const body = await readJson(request);
+      return json(mutateProjectsControlPlane(buildProjectsDeps(), body));
+    }
+    const projectThreadsMatch = /^\/app\/api\/projects\/([\w-]{1,128})\/threads$/.exec(url.pathname);
+    if (projectThreadsMatch) {
+      const body = await readJson(request);
+      return json(mutateProjectThreadsControlPlane(buildProjectsDeps(), projectThreadsMatch[1]!, body));
+    }
+    if (url.pathname === "/app/api/thread-deps") {
+      const body = await readJson(request);
+      return json(mutateThreadDepsControlPlane(buildProjectsDeps(), body));
     }
     if (url.pathname === "/app/api/ops") {
       const body = await readJson(request);

@@ -58,6 +58,7 @@ export async function resetLedgerState(): Promise<void> {
       "sh_inbound_source", "sh_skipped_event", "sh_pr_blind_review", "sh_outbound_webhook", "sh_agent_profile", "sh_artifact",
       "sh_committee_run", "sh_gate_review", "sh_parallel_group",
       "sh_resident_role", "sh_role_suggestion", "sh_inbound_route", "sh_note_pressure",
+      "sh_project", "sh_thread_dep",
       // sh_usage_day / sh_usage_cursor / sh_usage_event are NOT here: resetLlmStateForTests (called just
       // above) owns them, because pi's tables and the cursor must reset TOGETHER — dropping
       // both here would leave the cursor absent and swallow the next run's spend as a

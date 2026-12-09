@@ -97,6 +97,7 @@ export interface ThreadRow {
   pinnedRepoId?: string | null;
   piSessionId?: string | null;
   ownerRoleId?: string | null;
+  projectId?: string | null;
   externalRef?: string | null;
   unread: boolean;
   lastMachine: string | null;
@@ -640,6 +641,7 @@ export interface NewThreadInput {
   kind?: ThreadKind;
   pinnedRepoId?: string | null;
   ownerRoleId?: string | null;
+  projectId?: string | null;
   externalRef?: string | null;
 }
 
@@ -905,6 +907,7 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   pinnedRepoId: (r.pinnedRepoId as string | null) ?? null,
   piSessionId: (r.piSessionId as string | null) ?? null,
   ownerRoleId: (r.ownerRoleId as string | null) ?? null,
+  projectId: (r.projectId as string | null) ?? null,
   externalRef: (r.externalRef as string | null) ?? null,
   unread: !!r.unread,
   lastMachine: (r.lastMachine as string | null) ?? null,

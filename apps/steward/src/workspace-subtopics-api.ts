@@ -1,7 +1,9 @@
-// ADR-0023: Workspace HTTP handlers for cursor-paginated message feeds, explicit sub-topic
-// Thread creation & metadata editing, and tool-less `/btw` side-ask requests.
-import { ROLE_ID_RE } from "@isaac2ingrid/protocol";
+// ADR-0023 & ADR-0025 Stage 1: Workspace HTTP handlers for cursor-paginated message feeds,
+// explicit sub-topic Thread creation & metadata editing (including Project attachment),
+// and tool-less `/btw` side-ask requests.
+import { PROJECT_ID_RE, ROLE_ID_RE } from "@isaac2ingrid/protocol";
 import type { Ledger } from "./ledger.ts";
+import { mapProjectStoreError } from "./projects-api.ts";
 import { WorkspaceError, workspaceMessagesPage, type WorkspaceMessagesPageResult } from "./workspace.ts";
 import { CARD_ID, REQUEST_ID, THREAD_ID, readJson, type WorkspaceApiDeps } from "./workspace-api.ts";
 
@@ -49,7 +51,7 @@ export async function handleCreateThreadRequest(
   deps: WorkspaceApiDeps,
 ): Promise<{ status: number; body: unknown }> {
   const body = await readJson(request);
-  const { id, title, goal, pinnedRepoId } = body;
+  const { id, title, goal, pinnedRepoId, projectId } = body;
   if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request", 400);
   if (typeof title !== "string" || !title.trim() || [...title.trim()].length > 160) {
     throw new WorkspaceError("bad_request", 400);
@@ -67,10 +69,22 @@ export async function handleCreateThreadRequest(
     }
     resolvedRepoId = pinnedRepoId;
   }
+  let resolvedProjectId: string | null = null;
+  if (projectId !== undefined && projectId !== null && projectId !== "") {
+    if (typeof projectId !== "string" || !PROJECT_ID_RE.test(projectId)) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    resolvedProjectId = projectId;
+  }
   const cleanTitle = title.trim();
   const cleanGoal = typeof goal === "string" ? goal.trim() : "";
   const key = `thread-create:${id}`;
-  const reqSig = JSON.stringify({ title: cleanTitle, goal: cleanGoal, pinnedRepoId: resolvedRepoId });
+  const reqSig = JSON.stringify({
+    title: cleanTitle,
+    goal: cleanGoal,
+    pinnedRepoId: resolvedRepoId,
+    projectId: resolvedProjectId,
+  });
   const previous = deps.ledger.webRequests.get(key);
   if (previous) {
     const parsedPrev = JSON.parse(previous.payload) as { req?: string; res?: unknown };
@@ -79,11 +93,17 @@ export async function handleCreateThreadRequest(
   }
   const tx = deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn());
   const res = tx(() => {
+    if (resolvedProjectId !== null) {
+      const proj = deps.ledger.projects.get(resolvedProjectId);
+      if (!proj) throw new WorkspaceError("project_not_found", 404);
+      if (proj.status === "archived") throw new WorkspaceError("project_archived", 409);
+    }
     const created = deps.ledger.threads.create({
       title: cleanTitle,
       goal: cleanGoal,
       kind: "topic",
       pinnedRepoId: resolvedRepoId,
+      projectId: resolvedProjectId,
     });
     const payload = {
       ok: true,
@@ -94,6 +114,9 @@ export async function handleCreateThreadRequest(
         goal: created.goal,
         kind: created.kind ?? "topic",
         pinnedRepoId: created.pinnedRepoId ?? null,
+        ...(projectId !== undefined || created.projectId
+          ? { projectId: created.projectId ?? null }
+          : {}),
       },
     };
     deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res: payload }));
@@ -113,9 +136,14 @@ export async function handlePatchThreadRequest(
   if (request.method !== "PATCH") return { status: 405, body: { error: "method_not_allowed" } };
   if (!deps.ledger.threads.get(targetId)) return { status: 404, body: { error: "thread_not_found" } };
   const body = await readJson(request);
-  const { id, title, goal, pinnedRepoId } = body;
+  const { id, title, goal, pinnedRepoId, projectId } = body;
   if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request", 400);
-  const patch: { title?: string; goal?: string | null; pinnedRepoId?: string | null } = {};
+  const patch: {
+    title?: string;
+    goal?: string | null;
+    pinnedRepoId?: string | null;
+    projectId?: string | null;
+  } = {};
   if (title !== undefined) {
     if (typeof title !== "string" || !title.trim() || [...title.trim()].length > 160) {
       throw new WorkspaceError("bad_request", 400);
@@ -140,6 +168,15 @@ export async function handlePatchThreadRequest(
       throw new WorkspaceError("bad_request", 400);
     }
   }
+  if (projectId !== undefined) {
+    if (projectId === null || projectId === "") {
+      patch.projectId = null;
+    } else if (typeof projectId === "string" && PROJECT_ID_RE.test(projectId)) {
+      patch.projectId = projectId;
+    } else {
+      throw new WorkspaceError("bad_request", 400);
+    }
+  }
   if (Object.keys(patch).length === 0) throw new WorkspaceError("bad_request", 400);
   const key = `thread-patch:${id}`;
   const reqSig = JSON.stringify({ threadId: targetId, patch });
@@ -150,24 +187,49 @@ export async function handlePatchThreadRequest(
     if (previous.status === "done" && parsedPrev.res !== undefined) return { status: 200, body: parsedPrev.res };
   }
   const tx = deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn());
-  const res = tx(() => {
-    deps.ledger.threads.update(targetId, patch);
-    const updated = deps.ledger.threads.get(targetId)!;
-    const payload = {
-      ok: true,
-      id,
-      thread: {
-        id: updated.threadId,
-        title: updated.title,
-        goal: updated.goal,
-        kind: updated.kind ?? "matter",
-        pinnedRepoId: updated.pinnedRepoId ?? null,
-      },
-    };
-    deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res: payload }));
-    deps.ledger.webRequests.complete(key);
-    return payload;
-  });
+  let res: unknown;
+  try {
+    res = tx(() => {
+      const before = deps.ledger.threads.get(targetId);
+      if (!before) throw new WorkspaceError("thread_not_found", 404);
+      const { projectId: nextProjectId, ...metaPatch } = patch;
+      if (Object.keys(metaPatch).length > 0) {
+        deps.ledger.threads.update(targetId, metaPatch);
+      }
+      if (nextProjectId !== undefined) {
+        const actor = `user:web:${id}`;
+        if (nextProjectId !== null) {
+          deps.ledger.projects.attachThread(nextProjectId, targetId, actor);
+        } else if (before.projectId) {
+          if (deps.ledger.projects.get(before.projectId)) {
+            deps.ledger.projects.detachThread(before.projectId, targetId, actor);
+          } else {
+            deps.ledger.threads.update(targetId, { projectId: null });
+          }
+        }
+      }
+      const updated = deps.ledger.threads.get(targetId)!;
+      const payload = {
+        ok: true,
+        id,
+        thread: {
+          id: updated.threadId,
+          title: updated.title,
+          goal: updated.goal,
+          kind: updated.kind ?? "matter",
+          pinnedRepoId: updated.pinnedRepoId ?? null,
+          ...(projectId !== undefined || updated.projectId
+            ? { projectId: updated.projectId ?? null }
+            : {}),
+        },
+      };
+      deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res: payload }));
+      deps.ledger.webRequests.complete(key);
+      return payload;
+    });
+  } catch (err) {
+    mapProjectStoreError(err);
+  }
   deps.controlPlane?.onChanged?.();
   deps.audit("web_thread_updated", targetId);
   return { status: 200, body: res };

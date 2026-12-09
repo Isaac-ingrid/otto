@@ -615,5 +615,65 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
     });
   });
+
+  it("072_projects_and_thread_deps: defers without sh_thread, installs project/dep schema idempotently, and enforces partial slug & edge uniqueness", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      const m72 = MIGRATIONS.filter((m) => m.id === "072_projects_and_thread_deps");
+      expect(() => runMigrations(sql, m72, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
+      runMigrations(sql, MIGRATIONS, tx);
+      expect(
+        sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '072_projects_and_thread_deps'`,
+      ).toEqual([{ id: "072_projects_and_thread_deps" }]);
+
+      const tables = new Set(
+        sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`.map((r) => r.name),
+      );
+      expect(tables.has("sh_project")).toBe(true);
+      expect(tables.has("sh_thread_dep")).toBe(true);
+
+      const colsOf = (t: string) =>
+        new Set(sql<{ name: string }>`SELECT name FROM pragma_table_info(${t})`.map((r) => r.name));
+      expect(colsOf("sh_thread").has("projectId")).toBe(true);
+      expect(colsOf("sh_project").has("specUpdatedAt")).toBe(true);
+      expect(colsOf("sh_project").has("roleIdsJson")).toBe(false);
+      expect(colsOf("sh_thread_dep").has("readySignalAt")).toBe(true);
+
+      const indexes = new Set(
+        sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'index'`.map((r) => r.name),
+      );
+      for (const idx of [
+        "idx_sh_project_slug_active",
+        "idx_sh_thread_project",
+        "idx_sh_thread_dep_down",
+        "idx_sh_thread_dep_up",
+        "idx_sh_thread_dep_pr",
+      ]) {
+        expect(indexes.has(idx)).toBe(true);
+      }
+
+      // Archived slug does not block reuse, while active and completed share idx_sh_project_slug_active
+      sql`INSERT INTO sh_project (projectId, slug, name, status, createdAt, updatedAt) VALUES ('prj_old001', 'otto-v12', 'Old', 'archived', 1, 1)`;
+      sql`INSERT INTO sh_project (projectId, slug, name, status, createdAt, updatedAt) VALUES ('prj_act001', 'otto-v12', 'Active', 'active', 2, 2)`;
+      expect(() => {
+        sql`INSERT INTO sh_project (projectId, slug, name, status, createdAt, updatedAt) VALUES ('prj_cmp001', 'otto-v12', 'Completed Dup', 'completed', 3, 3)`;
+      }).toThrow(/UNIQUE/i);
+
+      // Unique (threadId, dependsOnThreadId) on sh_thread_dep
+      sql`INSERT INTO sh_thread_dep (edgeId, threadId, dependsOnThreadId, satisfyOn, status, createdAt, createdBy) VALUES ('dep_000001', 't_b', 't_a', 'report_done', 'blocking', 10, 'user:m1')`;
+      expect(() => {
+        sql`INSERT INTO sh_thread_dep (edgeId, threadId, dependsOnThreadId, satisfyOn, status, createdAt, createdBy) VALUES ('dep_000002', 't_b', 't_a', 'manual', 'blocking', 11, 'user:m2')`;
+      }).toThrow(/UNIQUE/i);
+
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
 });
 

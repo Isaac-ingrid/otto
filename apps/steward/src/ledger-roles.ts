@@ -342,6 +342,33 @@ export function createRoleStores(deps: RoleStoresDeps) {
           sql`UPDATE sh_inbound_route SET targetRoleId = ${successor.roleId}, updatedAt = ${ts} WHERE targetRoleId = ${role.roleId}`;
           sql`UPDATE sh_routine SET roleId = ${successor.roleId} WHERE roleId = ${role.roleId}`;
           sql`UPDATE sh_wake SET targetRoleId = ${successor.roleId} WHERE targetRoleId = ${role.roleId} AND status = 'pending'`;
+          const hasProjectTable =
+            sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sh_project'`.length > 0;
+          if (hasProjectTable) {
+            const ledProjects = sql<{ projectId: string; name: string; slug: string }>`
+              SELECT projectId, name, slug FROM sh_project
+              WHERE leadRoleId = ${role.roleId} AND status != 'archived'
+            `;
+            if (ledProjects.length > 0) {
+              sql`
+                UPDATE sh_project
+                SET leadRoleId = ${successor.roleId}, updatedAt = ${ts}
+                WHERE leadRoleId = ${role.roleId} AND status != 'archived'
+              `;
+              for (const proj of ledProjects) {
+                timelineAdd(
+                  null,
+                  "note",
+                  `角色「${role.name}」归档，项目「${proj.name}」（#${proj.slug}）主理岗位交接给「${successor.name}」`,
+                  {
+                    projectId: proj.projectId,
+                    fromRoleId: role.roleId,
+                    toRoleId: successor.roleId,
+                  },
+                );
+              }
+            }
+          }
         } else {
           sql`UPDATE sh_inbound_route SET enabled = 0, updatedAt = ${ts} WHERE targetRoleId = ${role.roleId}`;
           sql`

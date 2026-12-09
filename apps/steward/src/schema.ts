@@ -2327,4 +2327,56 @@ export const MIGRATIONS: readonly Migration[] = [
       )`;
     },
   },
+  {
+    // ADR-0025 Stage 1: sessionless multi-repo Projects (`sh_project`), Thread project membership
+    // (`sh_thread.projectId`), and deterministic Thread dependency DAG edges (`sh_thread_dep`).
+    id: "072_projects_and_thread_deps",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_thread")) return false;
+      const threadCols = new Set(
+        sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_thread')`.map((r) => r.name),
+      );
+      if (!threadCols.has("lastActivityAt")) return false;
+
+      sql`CREATE TABLE IF NOT EXISTS sh_project (
+        projectId TEXT PRIMARY KEY,
+        slug TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'active',
+        goal TEXT,
+        specText TEXT NOT NULL DEFAULT '',
+        specUpdatedAt INTEGER,
+        blueprintArtifactId TEXT,
+        repoIdsJson TEXT NOT NULL DEFAULT '[]',
+        leadRoleId TEXT,
+        defaultProfileId TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS idx_sh_project_slug_active ON sh_project (slug) WHERE status != 'archived'`;
+
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN projectId TEXT`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_project ON sh_thread (projectId, lastActivityAt DESC) WHERE projectId IS NOT NULL`;
+
+      sql`CREATE TABLE IF NOT EXISTS sh_thread_dep (
+        edgeId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        dependsOnThreadId TEXT NOT NULL,
+        satisfyOn TEXT NOT NULL DEFAULT 'report_done',
+        satisfyRef TEXT,
+        status TEXT NOT NULL DEFAULT 'blocking',
+        createdAt INTEGER NOT NULL,
+        createdBy TEXT NOT NULL,
+        satisfiedAt INTEGER,
+        satisfiedReason TEXT,
+        readySignalAt INTEGER,
+        UNIQUE (threadId, dependsOnThreadId)
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_down ON sh_thread_dep (threadId, status)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_up ON sh_thread_dep (dependsOnThreadId, status)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef) WHERE satisfyRef IS NOT NULL AND status = 'blocking'`;
+    },
+  },
 ];

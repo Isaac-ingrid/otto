@@ -49,6 +49,14 @@ import {
   type RoleSuggestionRow,
 } from "./ledger-roles.ts";
 import {
+  ProjectStoreError,
+  createProjectStores,
+  type ProjectRow,
+  type ProjectSpendSummary,
+  type ThreadDepRef,
+  type ThreadDepRow,
+} from "./ledger-projects.ts";
+import {
   ACTIVE_WORKER_STATES,
   CANDIDATE_CAP,
   EXTERNAL_ACTIVITY_MERGE_MS,
@@ -152,6 +160,7 @@ export {
   wakeQuestionId,
   ROLE_BUILTIN_TEMPLATES,
   RoleStoreError,
+  ProjectStoreError,
   resolveRepoForSlugOrId,
   roleCoversRepo,
 };
@@ -207,6 +216,10 @@ export type {
   ResidentRoleRow,
   RoleBuiltinTemplate,
   RoleSuggestionRow,
+  ProjectRow,
+  ProjectSpendSummary,
+  ThreadDepRef,
+  ThreadDepRow,
 };
 
 export function createLedger(deps: LedgerDeps) {
@@ -295,6 +308,7 @@ export function createLedger(deps: LedgerDeps) {
       const kind: ThreadKind = input.kind === "topic" ? "topic" : "matter";
       const pinnedRepoId = input.pinnedRepoId ?? null;
       const ownerRoleId = input.ownerRoleId ?? null;
+      const projectId = input.projectId ?? null;
       const externalRef = input.externalRef ?? null;
       return tx(() => {
         let supersededArchivedIds: string[] = [];
@@ -308,8 +322,8 @@ export function createLedger(deps: LedgerDeps) {
           }
         }
         sql`
-          INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, ownerRoleId, externalRef, unread, lastActivityAt, createdFromMsg, createdAt)
-          VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, ${ownerRoleId}, ${externalRef}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
+          INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, ownerRoleId, projectId, externalRef, unread, lastActivityAt, createdFromMsg, createdAt)
+          VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, ${ownerRoleId}, ${projectId}, ${externalRef}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
         `;
         const allRepos = new Set<string>(input.repoIds ?? []);
         if (pinnedRepoId) allRepos.add(pinnedRepoId);
@@ -477,7 +491,7 @@ export function createLedger(deps: LedgerDeps) {
      *  landed summary is versioned (last 5 kept) and the Nth-bounded updates trigger the
      *  from-scratch rewrite prompt. A blank or unchanged summary does not count as an
      *  update — only real rewrites move the counter. */
-    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind; ownerRoleId?: string | null; externalRef?: string | null }): boolean {
+    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind; ownerRoleId?: string | null; projectId?: string | null; externalRef?: string | null }): boolean {
       if (patch.summary !== undefined && patch.summary.length > MAX_THREAD_SUMMARY) return false;
       if (patch.summary !== undefined && patch.summary.trim().length === 0) return false;
       const before = sql<ThreadRow>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
@@ -486,6 +500,7 @@ export function createLedger(deps: LedgerDeps) {
       const nextGoal = patch.goal !== undefined ? patch.goal : (before.goal ?? null);
       const nextPinnedRepoId = patch.pinnedRepoId !== undefined ? patch.pinnedRepoId : (before.pinnedRepoId ?? null);
       const nextOwnerRoleId = patch.ownerRoleId !== undefined ? patch.ownerRoleId : (before.ownerRoleId ?? null);
+      const nextProjectId = patch.projectId !== undefined ? patch.projectId : (before.projectId ?? null);
       const nextExternalRef = patch.externalRef !== undefined ? patch.externalRef : (before.externalRef ?? null);
       const nextKind: ThreadKind = patch.kind !== undefined ? patch.kind : (before.kind === "topic" ? "topic" : "matter");
       sql`
@@ -496,6 +511,7 @@ export function createLedger(deps: LedgerDeps) {
           summaryAt = CASE WHEN ${patch.summary ?? null} IS NULL THEN summaryAt ELSE ${now()} END,
           pinnedRepoId = ${nextPinnedRepoId},
           ownerRoleId = ${nextOwnerRoleId},
+          projectId = ${nextProjectId},
           externalRef = ${nextExternalRef},
           kind = ${nextKind}
         WHERE threadId = ${threadId}
@@ -2685,6 +2701,17 @@ export function createLedger(deps: LedgerDeps) {
 
   const retention = createRetentionStore({ sql, tx, now });
 
+  const { projects, deps: threadDeps } = createProjectStores({
+    sql,
+    tx,
+    now,
+    getThread: (threadId) => threads.get(threadId),
+    getRoleStatus: (roleId) => roles.get(roleId)?.status ?? null,
+    hasProfile: (profileId) => profilesAndArtifacts.profiles.get(profileId) !== null,
+    getArtifactKind: (artifactId) => profilesAndArtifacts.artifacts.get(artifactId)?.kind ?? null,
+    timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs ?? null),
+  });
+
   return {
     machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound, retention,
     runs, ownerInputs, webRequests, wakes, notes, budget, telemetry, routines, followups, offers, skillOffers, handoff, proposals, cooldowns, inboundSources, skippedEvents, views, applyPendingEvents, recomputeThreadState, debug,
@@ -2698,6 +2725,8 @@ export function createLedger(deps: LedgerDeps) {
     roles,
     roleSuggestions,
     inboundRoutes,
+    projects,
+    deps: threadDeps,
   };
 }
 
