@@ -32,6 +32,7 @@ export interface StewardLifecycleDeps {
   notifyWorkspaces: () => void;
   logChannel: (reason: string, detail: string) => void;
   abortThreadSession?: (threadId: string, piSessionId: string, opts?: ArchiveSessionAbortOptions) => Promise<void>;
+  onThreadArchivedBlockingDownstreams?: (upstreamThreadId: string, edges: import("./ledger.ts").ThreadDepRow[]) => Promise<void> | void;
 }
 
 interface ArchiveCleanupPlan {
@@ -307,7 +308,9 @@ export class StewardLifecycleService {
       if (cancelledPrWatches.length > 0) notes.push(`停止 ${cancelledPrWatches.length} 项 PR 盯盘`);
       if (expiredProposals.length > 0) notes.push(`关闭 ${expiredProposals.length} 项待确认探针`);
 
+      let staleDownstreamEdges: import("./ledger.ts").ThreadDepRow[] = [];
       this.deps.ctx.storage.transactionSync(() => {
+        staleDownstreamEdges = this.deps.ledger.deps.blockingByUpstream(thread.threadId);
         this.deps.ledger.questions.closeOpen(thread.threadId, "Thread 已归档");
         this.deps.ledger.threads.setArchived(thread.threadId, true);
         this.deps.ledger.timeline.add(
@@ -327,6 +330,9 @@ export class StewardLifecycleService {
         );
         this.deps.ledger.webRequests.finish(key, JSON.stringify({ req: reqSig, res }));
       });
+      if (staleDownstreamEdges.length > 0 && this.deps.onThreadArchivedBlockingDownstreams) {
+        await this.deps.onThreadArchivedBlockingDownstreams(thread.threadId, staleDownstreamEdges);
+      }
       this.deps.logChannel("thread_archived", `${thread.threadId} policy=${policy}`);
       this.deps.notifyWorkspaces();
       return res;

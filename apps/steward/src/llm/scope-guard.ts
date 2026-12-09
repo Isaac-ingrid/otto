@@ -155,6 +155,7 @@ const THREAD_SCOPED_WRITE_TOOLS = new Set([
   "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
   "create_pr_watch", "cancel_pr_watch",
   "notify_user", "ask_user",
+  "project_attach_thread", "thread_dep_add",
 ]);
 
 const THREAD_AUTO_FILL_TOOLS = new Set([
@@ -162,6 +163,7 @@ const THREAD_AUTO_FILL_TOOLS = new Set([
   "update_thread", "archive_thread",
   "set_followup", "create_routine", "suggest_routine",
   "create_pr_watch",
+  "project_attach_thread", "thread_dep_add",
 ]);
 
 const HOME_BLOCKED_ON_ACTIVE_THREAD_SESSION = new Set([
@@ -170,6 +172,7 @@ const HOME_BLOCKED_ON_ACTIVE_THREAD_SESSION = new Set([
   "send_to_worker", "interrupt_worker", "answer_worker",
   "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
   "create_pr_watch", "cancel_pr_watch",
+  "project_attach_thread", "thread_dep_add",
 ]);
 
 function resolveToolTargetThreadId(
@@ -181,7 +184,7 @@ function resolveToolTargetThreadId(
     toolName === "start_worker" || toolName === "spawn_committee" || toolName === "dispatch_plan" ||
     toolName === "update_thread" || toolName === "archive_thread" ||
     toolName === "set_followup" || toolName === "create_routine" || toolName === "suggest_routine" ||
-    toolName === "create_pr_watch"
+    toolName === "create_pr_watch" || toolName === "project_attach_thread" || toolName === "thread_dep_add"
   ) {
     return typeof toolArgs.threadId === "string" && toolArgs.threadId.length > 0 ? toolArgs.threadId : null;
   }
@@ -243,7 +246,20 @@ export async function enforceThreadSessionScope(
         boundThread,
       };
     }
-    if (callName === "start_worker" || callName === "spawn_committee" || callName === "dispatch_plan") {
+    if (callName === "project_create") {
+      return {
+        block: `作用域限制：当前已在子话题「${boundThread.title}」（${boundThread.threadId}）独立会话内，禁止调用 project_create 新建项目；请提示用户回到主对话或常驻岗位主会话。`,
+        args,
+        mutatedArgs,
+        boundThread,
+      };
+    }
+    if (
+      callName === "start_worker" ||
+      callName === "spawn_committee" ||
+      callName === "dispatch_plan" ||
+      callName === "project_attach_thread"
+    ) {
       if (typeof args.newTitle === "string" && args.newTitle.trim().length > 0) {
         return {
           block: `作用域限制：当前会话绑定在子话题「${boundThread.title}」（${boundThread.threadId}），禁止在此用 newTitle 新建其他事项。若是本子话题的任务，请省略 newTitle 直接派发到 ${boundThread.threadId}；若要开启新事项，请提示用户回主对话或新建子话题。`,

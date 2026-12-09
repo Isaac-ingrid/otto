@@ -433,6 +433,26 @@ export function replayPendingSkippedEvents(
     const eventType = typeof payloadSummary.eventType === "string" ? payloadSummary.eventType : row.eventKey.split(":")[1] ?? "unknown";
     const externalRef = typeof payloadSummary.externalRef === "string" ? payloadSummary.externalRef : null;
     const url = typeof payloadSummary.url === "string" ? payloadSummary.url : null;
+    const rawDepSignal =
+      typeof payloadSummary.depSignal === "object" && payloadSummary.depSignal !== null
+        ? (payloadSummary.depSignal as { kind?: unknown; ref?: unknown })
+        : null;
+    const mergedPrRef =
+      rawDepSignal?.kind === "pr_merged" && typeof rawDepSignal.ref === "string"
+        ? rawDepSignal.ref.toLowerCase()
+        : payloadSummary.merged === true && externalRef
+          ? externalRef.toLowerCase()
+          : null;
+    if (mergedPrRef) {
+      ledger.deps.satisfyByPrMerged({
+        canonicalPrRef: mergedPrRef,
+        eventAt: row.receivedAt,
+        satisfiedReason: `pr:${row.eventKey}`,
+      });
+    }
+    if (payloadSummary.depOnly === true) {
+      continue;
+    }
     const routed = routeInboundWebhookEvent(ledger, {
       source: row.source === "gitlab" ? "gitlab" : "github",
       eventKey: row.eventKey,

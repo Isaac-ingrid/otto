@@ -71,6 +71,13 @@ const COST = {
   "roles-benchmark.test.ts": 8,
   "projects-ledger.test.ts": 3,
   "projects-api.test.ts": 4,
+  "projects-dep-gate.test.ts": 8,
+  "projects-dep-satisfy.test.ts": 8,
+  "projects-dep-delivery.test.ts": 8,
+  "projects-tools.test.ts": 10,
+  "projects-brief.test.ts": 8,
+  "projects-decision-grid.test.ts": 10,
+  "projects-benchmark.test.ts": 8,
 };
 const DEFAULT_COST = 3;
 

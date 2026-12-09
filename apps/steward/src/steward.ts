@@ -34,6 +34,7 @@ import {
   HISTORY_RELAY_TTL_MS,
   generatePairingCode,
   mintToken,
+  normalizePrUrl,
   parseToken,
   ulid,
   type ArtifactKind,
@@ -183,6 +184,7 @@ export { readJsonObject };
 export type { OutboxRow };
 import { runSweepOrchestration } from "./steward-orchestration.ts";
 import { StewardLifecycleService, type ArchiveSessionAbortOptions } from "./steward-lifecycle.ts";
+import { StewardProjectsRuntime } from "./steward-projects-runtime.ts";
 import { StewardSubtopicService, buildThreadSessionSeed } from "./steward-subtopics.ts";
 import { StewardRolesRuntime, buildRoleSessionSeed } from "./steward-roles-runtime.ts";
 import { exposedToolRemovalNames } from "./llm/role-tools.ts";
@@ -362,7 +364,10 @@ export class Steward extends Agent<Env> {
       armWorkerSweeps: () => this.armWorkerSweeps(),
       armQuestionFallback: () => this.armQuestionFallback(),
       dispatchApprovedProposals: () => this.dispatcher.dispatchApprovedProposals(),
-      onRelayWorkerReportedDone: (workerId) => { void this.maybeOfferRepoSkill(workerId); },
+      onRelayWorkerReportedDone: (workerId) => {
+        void this.projectsRuntime.scanAndDeliverPendingReadySignals();
+        void this.maybeOfferRepoSkill(workerId);
+      },
       onAdvisorWorkerReportedDone: (workerId) => this.dispatcher.relayCompletedAdvisor(workerId),
       onGatedBuilderReportedDone: (workerId, seq) => this.dispatcher.runBuilderQualityGate(workerId, seq),
       onGateVerifierSettled: (verifierWorkerId) => this.dispatcher.adjudicateGateVerifier(verifierWorkerId),
@@ -386,6 +391,8 @@ export class Steward extends Agent<Env> {
       enqueue: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
       notifyWorkspaces: () => this.notifyWorkspaces(),
       logChannel: (reason, detail) => this.logChannel(reason, detail),
+      onThreadArchivedBlockingDownstreams: (upstreamThreadId, edges) =>
+        this.projectsRuntime.deliverStaleUpstreamCards(upstreamThreadId, edges).then(() => undefined),
       abortThreadSession: async (_threadId, piSessionId, opts) => {
         const preserveActive = opts?.preserveSession === piSessionId && opts.preserveOperationId ? opts.preserveOperationId : null;
         if (preserveActive) {
@@ -537,6 +544,20 @@ export class Steward extends Agent<Env> {
       runBlindPrReviewForWatch: (watchId, opts) => this.runBlindPrReviewForWatch(watchId, opts),
       handleRoleSuggestionCard: (input) =>
         handleRoleSuggestionCardAction(this.buildRolesApiDeps(), (out) => this.enqueueOutbound(out), OWNER_ID, input),
+      handleDepCard: (input) => this.projectsRuntime.handleDepCardAction(input),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  private projectsRuntime_?: StewardProjectsRuntime;
+  private get projectsRuntime(): StewardProjectsRuntime {
+    return (this.projectsRuntime_ ??= new StewardProjectsRuntime({
+      ledger: this.ledger,
+      dispatcher: this.dispatcher,
+      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      ownerOpenIdSync: () => this.ownerOpenIdSync(),
+      enqueueOutbound: (input) => this.enqueueOutbound(input),
+      notifyWorkspaces: () => this.notifyWorkspaces(),
       logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }
@@ -566,6 +587,7 @@ export class Steward extends Agent<Env> {
       configureInboundSource: (source, secret, pausedUntil) => this.configureInboundSource(source, secret, pausedUntil),
       pauseInboundSource: (source, pausedUntil) => this.pauseInboundSource(source, pausedUntil),
       replaySkippedEvents: (opts) => this.replaySkippedEvents(opts),
+      onDepEdgesSatisfied: () => { void this.projectsRuntime.scanAndDeliverPendingReadySignals(); },
       logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }
@@ -638,6 +660,8 @@ export class Steward extends Agent<Env> {
     // Wakes queued by past reducers (crash between queue and submit, §11) drain now.
     void this.drainWakes();
     void this.pollRuns();
+    // ADR-0025 §5.3.3: crash-safe boot scan for satisfied edges still missing `readySignalAt`.
+    void this.projectsRuntime.scanAndDeliverPendingReadySignals();
     // Routine/follow-up rows and their SDK schedules live in different stores — a crash
     // between INSERT and schedule() must not silently kill a routine (issue #20, §11).
     void this.reconcileRoutineSchedules();
@@ -1088,11 +1112,13 @@ export class Steward extends Agent<Env> {
       drainWakesAndNotices: () => {
         void this.drainNotifications();
         void this.drainWakes();
+        void this.projectsRuntime.scanAndDeliverPendingReadySignals();
       },
       onGatedBuilderPassed: (workerId) => {
         void this.dispatcher.onParallelGroupWorkerSettled(workerId);
         void this.drainNotifications();
         void this.drainWakes();
+        void this.projectsRuntime.scanAndDeliverPendingReadySignals();
         void this.maybeOfferRepoSkill(workerId);
       },
     }));
@@ -1262,7 +1288,10 @@ export class Steward extends Agent<Env> {
           listPrWatches: () => this.prWatches.list(),
           summarizePrWatchFailure: (watch) => this.prWatches.summaryForWatch(watch),
           cancelPrWatch: (watchId) => this.prWatches.cancel(watchId),
-          onChanged: () => this.notifyWorkspaces(),
+          onChanged: () => {
+            this.notifyWorkspaces();
+            void this.projectsRuntime.scanAndDeliverPendingReadySignals();
+          },
         },
         rolesApi: this.buildRolesApiDeps(),
         webauthnRegisterOptions: (sid: string, rpId: string) => this.web.webauthnRegisterOptions(sid, rpId),
@@ -1830,6 +1859,7 @@ export class Steward extends Agent<Env> {
         intent: "now",
         provenance: input.ref,
         cmdId: `answer:${question.qid}:${ulid()}`,
+        inFlight: { kind: "answer", qid: question.qid },
       });
       if (outcome.kind === "refused") throw new Error(outcome.reason);
       if (!this.ledger.questions.close(question.qid, answer)) {
@@ -2674,6 +2704,7 @@ export class Steward extends Agent<Env> {
       // transient reducer failures recover automatically on maintenance ticks without waiting
       // for a new connector frame (and settled workers in event_inbox are never falsely reaped).
       this.connectorProto.applyLedgerEvents();
+      await this.projectsRuntime.scanAndDeliverPendingReadySignals();
       this.ledger.proposals.expireDue(now);
       // Query with the shorter threshold and classify per worker in one pass.
       for (const worker of this.ledger.workers.silentSince(Math.min(this.reapOfflineMs, this.stallAlarmMs))) {
@@ -2970,6 +3001,7 @@ export class Steward extends Agent<Env> {
         intent: "now",
         provenance: input.provenance,
         cmdId: input.cmdId,
+        inFlight: { kind: "answer", qid: question.qid },
       });
       if (outcome.kind === "refused") return { kind: "refused", reason: outcome.reason };
       if (!this.ledger.questions.close(question.qid, `总管代答：${input.text.slice(0, 160)}`)) {
@@ -3132,6 +3164,16 @@ export class Steward extends Agent<Env> {
           : readPrReviewAndConflictDetail(target, head, { token: this.env.OTTO_GITHUB_READ_TOKEN }),
       diagnoseFeedback: (snapshot, url) => this.diagnosePrFeedback(snapshot, url),
       record: (threadId, text, data) => { this.ledger.timeline.add(threadId, "note", text, data); },
+      onMerged: (watch) => {
+        const canonicalPrRef = normalizePrUrl(watch.url);
+        if (canonicalPrRef) {
+          this.ledger.deps.satisfyByPrMerged({
+            canonicalPrRef,
+            satisfiedReason: `pr:${watch.id}`,
+            inTx: true,
+          });
+        }
+      },
       notify: async (notice) => {
         const owner = this.ownerOpenIdSync();
         if (!owner) throw new Error("owner_not_ready");
@@ -3203,7 +3245,10 @@ export class Steward extends Agent<Env> {
   }
 
   /** SDK callback. Empty passes are local SQL only; evidence reads never dispatch work. */
-  async pollPrWatches(): Promise<void> { await this.prWatches.tick(); }
+  async pollPrWatches(): Promise<void> {
+    await this.prWatches.tick();
+    await this.projectsRuntime.scanAndDeliverPendingReadySignals();
+  }
 
   private async handlePrWatches(request: Request): Promise<Response> {
     return this.ownerApiSvc.handlePrWatches(request);
@@ -4580,6 +4625,7 @@ export class Steward extends Agent<Env> {
   async replaySkippedEvents(opts?: { source?: InboundWebhookSource; limit?: number }): Promise<{ replayed: number; eventKeys: string[] }> {
     const eventKeys = replayPendingSkippedEvents(this.ledger, opts);
     if (eventKeys.length > 0) {
+      await this.projectsRuntime.scanAndDeliverPendingReadySignals();
       await this.drainWakes();
       void this.pollRuns();
     }

@@ -118,6 +118,7 @@ export interface LedgerEventReducerDeps {
   recordModelObservations: (workerId: string, values: { launchObservedModel?: unknown; lastObservedModel?: unknown }) => void;
   recordBrokenQuestion: (worker: WorkerRow, qid: string, text: string) => void;
   recomputeThreadState: (threadId: string) => void;
+  satisfyReportDoneDeps?: (upstreamThreadId: string, satisfiedReason: string) => void;
 }
 
 class MalformedInboxEventError extends Error {
@@ -604,6 +605,9 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;
             }
             notifications.queue(`report:${workerId}:${seq}`, "done_report", worker.threadId, workerId);
+            if (freshWorker.mode === "write" && !freshWorker.legRole && gateReviewRow === null) {
+              deps.satisfyReportDoneDeps?.(worker.threadId, `report:${workerId}:${seq}`);
+            }
             relayDone = true;
           } else if (isParallelLeg && freshWorker.gateStatus !== "none") {
             sql`UPDATE sh_worker SET gateStatus = 'passed', updatedAt = ${now()} WHERE workerId = ${workerId}`;

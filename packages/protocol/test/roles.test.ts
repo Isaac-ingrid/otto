@@ -66,6 +66,40 @@ describe("resident roles protocol contracts", () => {
       }).success,
     ).toBe(true);
 
+    expect(
+      ProposedRoleActionSchema.safeParse({
+        kind: "add_thread_dep",
+        threadId: "t_down",
+        dependsOnThreadId: "t_up",
+      }).success,
+    ).toBe(true);
+    expect(
+      ProposedRoleActionSchema.safeParse({
+        kind: "add_thread_dep",
+        threadId: "t_down",
+        dependsOnThreadId: "t_up",
+        satisfyOn: "pr_merged",
+        prUrl: "https://github.com/Example-Org/Otto/pull/42",
+      }).success,
+    ).toBe(true);
+    expect(
+      ProposedRoleActionSchema.safeParse({
+        kind: "add_thread_dep",
+        threadId: "t_down",
+        dependsOnThreadId: "t_up",
+        satisfyOn: "pr_merged",
+      }).success,
+    ).toBe(false);
+    expect(
+      ProposedRoleActionSchema.safeParse({
+        kind: "add_thread_dep",
+        threadId: "t_down",
+        dependsOnThreadId: "t_up",
+        satisfyOn: "report_done",
+        prUrl: "https://github.com/Example-Org/Otto/pull/42",
+      }).success,
+    ).toBe(false);
+
     // Unknown action kind or extra unexpected field stays rejected
     expect(
       ProposedRoleActionSchema.safeParse({

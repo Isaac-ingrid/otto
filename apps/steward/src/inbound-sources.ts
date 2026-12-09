@@ -19,6 +19,8 @@ export interface NormalizedWebhookEvent {
   url: string | null;
   externalRef: string | null;
   actionable: boolean;
+  /** Deterministic dependency-unlock signal independent of `actionable` (ADR-0025 §5.2.2). */
+  depSignal?: { kind: "pr_merged"; ref: string } | null;
   /** When true, only wake if matched by an enabled Resident Role inbound route (never wakes Home unrouted). */
   routeOnly?: boolean;
   payloadSummary: Record<string, unknown>;
@@ -115,6 +117,10 @@ export function normalizeGitHubWebhook(
     const headSha = cleanField((pr.head as Record<string, unknown> | undefined)?.sha, 40);
     const url = cleanField(pr.html_url, 300) || null;
     const actionable = ["opened", "synchronize", "reopened", "ready_for_review"].includes(action);
+    const merged = action === "closed" && pr.merged === true;
+    const externalRef = prNum > 0 ? `github:${repoFullName}#pr:${prNum}` : null;
+    const depSignal =
+      merged && externalRef ? { kind: "pr_merged" as const, ref: externalRef.toLowerCase() } : null;
     return {
       source: "github",
       eventKey: `github:pr:${repoFullName}#${prNum}:${action || "event"}:${headSha.slice(0, 12) || deliveryHeader || "0"}`,
@@ -122,9 +128,18 @@ export function normalizeGitHubWebhook(
       repoFullName,
       summary: `[GitHub] ${repoFullName} PR #${prNum} (${action || "updated"}): ${title}`,
       url,
-      externalRef: prNum > 0 ? `github:${repoFullName}#pr:${prNum}` : null,
+      externalRef,
       actionable,
-      payloadSummary: { repoFullName, prNumber: prNum, action, headSha, title, url },
+      depSignal,
+      payloadSummary: {
+        repoFullName,
+        prNumber: prNum,
+        action,
+        ...(merged ? { merged: true } : {}),
+        headSha,
+        title,
+        url,
+      },
     };
   }
 
@@ -241,11 +256,17 @@ export function normalizeGitLabWebhook(
 
   if (rawKind === "merge_request" || eventHeader === "Merge Request Hook") {
     const iid = Number(attrs.iid ?? 0);
-    const action = cleanField(attrs.action ?? attrs.state, 40);
+    const rawAction = cleanField(attrs.action, 40);
+    const rawState = cleanField(attrs.state, 40);
+    const action = rawAction || rawState;
     const title = cleanField(attrs.title, 140);
     const lastCommit = cleanField((attrs.last_commit as Record<string, unknown> | undefined)?.id, 40);
     const url = cleanField(attrs.url, 300) || null;
     const actionable = ["open", "update", "reopen"].includes(action);
+    const merged = rawAction === "merge" || rawState === "merged";
+    const externalRef = iid > 0 ? `gitlab:${repoFullName}!${iid}` : null;
+    const depSignal =
+      merged && externalRef ? { kind: "pr_merged" as const, ref: externalRef.toLowerCase() } : null;
     return {
       source: "gitlab",
       eventKey: `gitlab:mr:${repoFullName}!${iid}:${action}:${lastCommit.slice(0, 12) || "0"}`,
@@ -253,9 +274,18 @@ export function normalizeGitLabWebhook(
       repoFullName,
       summary: `[GitLab] ${repoFullName} !${iid} (${action}): ${title}`,
       url,
-      externalRef: iid > 0 ? `gitlab:${repoFullName}!${iid}` : null,
+      externalRef,
       actionable,
-      payloadSummary: { repoFullName, mrIid: iid, action, lastCommit, title, url },
+      depSignal,
+      payloadSummary: {
+        repoFullName,
+        mrIid: iid,
+        action,
+        ...(merged ? { merged: true } : {}),
+        lastCommit,
+        title,
+        url,
+      },
     };
   }
 

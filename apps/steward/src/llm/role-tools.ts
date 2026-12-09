@@ -41,8 +41,15 @@ export function defineSuggestRoleActionTool(
             Type.Literal("create_pr_watch"),
             Type.Literal("confirm_note"),
             Type.Literal("create_thread"),
+            Type.Literal("add_thread_dep"),
           ]),
           threadId: Type.Optional(Type.String()),
+          dependsOnThreadId: Type.Optional(Type.String()),
+          satisfyOn: Type.Optional(
+            Type.Union([Type.Literal("report_done"), Type.Literal("pr_merged"), Type.Literal("manual")]),
+          ),
+          prUrl: Type.Optional(Type.String()),
+          satisfyRef: Type.Optional(Type.String()),
           newTitle: Type.Optional(Type.String()),
           repoRef: Type.Optional(Type.String()),
           prompt: Type.Optional(Type.String()),
@@ -83,15 +90,21 @@ export function defineSuggestRoleActionTool(
           return err(`refused: 目标 Thread ${targetThreadId} 不存在或已归档。`);
         }
         if (thread.ownerRoleId && thread.ownerRoleId !== boundRole.roleId) {
-          return err(`refused: Thread ${targetThreadId} 归属其他岗位（${thread.ownerRoleId}），不能为其代提建议。`);
+          const other = ctx.ledger.roles.get(thread.ownerRoleId);
+          if (other && other.status !== "archived") {
+            return err(`refused: Thread ${targetThreadId} 归属其他岗位（${thread.ownerRoleId}），不能为其代提建议。`);
+          }
         }
       }
 
       let cleanAction: ProposedRoleAction | null = null;
       if (args.proposedAction) {
-        const raw = Object.fromEntries(
+        const raw: Record<string, unknown> = Object.fromEntries(
           Object.entries(args.proposedAction).filter(([, v]) => v !== undefined),
         );
+        if (raw.kind === "add_thread_dep" && raw.threadId === undefined && targetThreadId) {
+          raw.threadId = targetThreadId;
+        }
         const parsed = ProposedRoleActionSchema.safeParse(raw);
         if (!parsed.success) {
           return err(`refused: proposedAction 格式不合法：${parsed.error.issues[0]?.message ?? "invalid action"}`);
@@ -152,6 +165,35 @@ export function defineSuggestRoleActionTool(
               return err(`refused: proposedAction.threadId ${cleanAction.threadId} 关联仓库 ${rid} 超出岗位作用域。`);
             }
           }
+        } else if (cleanAction.kind === "add_thread_dep") {
+          if (cleanAction.threadId === cleanAction.dependsOnThreadId) {
+            return err("refused: proposedAction.add_thread_dep 不能将事项设为依赖自身。");
+          }
+          const downThread = ctx.ledger.threads.get(cleanAction.threadId);
+          if (!downThread || downThread.archived || downThread.archiving) {
+            return err(`refused: proposedAction.threadId ${cleanAction.threadId} 不存在或已归档。`);
+          }
+          if (downThread.ownerRoleId && downThread.ownerRoleId !== boundRole.roleId) {
+            const other = ctx.ledger.roles.get(downThread.ownerRoleId);
+            if (other && other.status !== "archived") {
+              return err(`refused: proposedAction.threadId ${cleanAction.threadId} 归属其他活跃岗位（${other.roleId}）。`);
+            }
+          }
+          const downRepos = new Set<string>(ctx.ledger.threads.repoIds(downThread.threadId));
+          if (downThread.pinnedRepoId) downRepos.add(downThread.pinnedRepoId);
+          if (downRepos.size === 0 && downThread.ownerRoleId !== boundRole.roleId && !roleCoversRepo(boundRole, null)) {
+            return err(`refused: proposedAction.threadId ${cleanAction.threadId} 未绑定仓库，超出受限仓库岗位作用域。`);
+          }
+          for (const rid of downRepos) {
+            if (!roleCoversRepo(boundRole, rid)) {
+              return err(`refused: proposedAction.threadId ${cleanAction.threadId} 关联仓库 ${rid} 超出岗位作用域。`);
+            }
+            resolvedRepoId ??= rid;
+          }
+          const upThread = ctx.ledger.threads.get(cleanAction.dependsOnThreadId);
+          if (!upThread || upThread.archived || upThread.archiving) {
+            return err(`refused: proposedAction.dependsOnThreadId ${cleanAction.dependsOnThreadId} 不存在或已归档。`);
+          }
         }
       }
 
@@ -162,7 +204,7 @@ export function defineSuggestRoleActionTool(
         title: args.title.trim(),
         rationale: args.rationale.trim(),
         repoId: resolvedRepoId,
-        threadId: targetThreadId,
+        threadId: targetThreadId ?? (cleanAction?.kind === "add_thread_dep" ? cleanAction.threadId : null),
         proposedAction: cleanAction,
         provenance: run.provenance,
       });

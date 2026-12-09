@@ -15,7 +15,8 @@ export const canAnswerCard = (card, cardId, open) =>
   card.kind === 'question' &&
   !cardId.startsWith('prwatchapproval:') &&
   !cardId.startsWith('gate:') &&
-  !cardId.startsWith('race:');
+  !cardId.startsWith('race:') &&
+  !cardId.startsWith('depstale:');
 
 export function threadMatches(thread, query) {
   const needle = String(query ?? '').trim().toLowerCase();

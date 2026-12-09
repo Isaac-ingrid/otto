@@ -11,6 +11,13 @@
 // questions count even when the block itself had to go.
 import type { Ledger } from "../ledger.ts";
 import { roleCoversRepo } from "../role-templates.ts";
+import {
+  buildActiveProjectLineVariants,
+  buildFocusedProjectBriefExtension,
+  formatThreadProjectAndDepBadges,
+  resolveBlockedThreadSet,
+  resolveVisibleProjectSlugMap,
+} from "./project-brief.ts";
 import { roleThreadContextLine } from "./role-brief.ts";
 
 /** §12 "use fewer tokens": the brief stays inside this budget. */
@@ -31,6 +38,8 @@ interface BriefThread {
   state: string;
   unread: boolean;
   summary: string | null;
+  projectSlug: string | null;
+  blocked: boolean;
 }
 
 /** Renders the compact current-situation brief shown to the model on every request. */
@@ -78,13 +87,24 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
     if (q) questions.push({ threadId: thread.threadId, text: q.text });
   }
 
+  const slugByProjectId = resolveVisibleProjectSlugMap(ledger);
+  const blockedSet = resolveBlockedThreadSet(ledger);
+  const allUnarchivedThreads = ledger.threads.list();
+
   // Threads sorted waiting_you > running > idle; summaries show for non-idle only.
-  const threads: BriefThread[] = ledger.threads
-    .list()
+  const threads: BriefThread[] = allUnarchivedThreads
     .slice(0, MAX_THREADS)
-    .map((t) => ({ threadId: t.threadId, title: t.title, state: t.state, unread: t.unread, summary: t.summary }))
+    .map((t) => ({
+      threadId: t.threadId,
+      title: t.title,
+      state: t.state,
+      unread: t.unread,
+      summary: t.summary,
+      projectSlug: t.projectId ? (slugByProjectId.get(t.projectId) ?? null) : null,
+      blocked: blockedSet.has(t.threadId),
+    }))
     .sort((a, b) => (STATE_ORDER[a.state] ?? 3) - (STATE_ORDER[b.state] ?? 3));
-  const olderThreadCount = Math.max(0, ledger.threads.list().length - MAX_THREADS);
+  const olderThreadCount = Math.max(0, allUnarchivedThreads.length - MAX_THREADS);
 
   // Question lines keep the first `keep` questions (clipped) and ALWAYS count the dropped
   // ones — partial drops included (review round 2, finding B).
@@ -100,13 +120,18 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
   const threadLines = (withSummaries: boolean): string[] => {
     if (threads.length === 0) return ["Thread：还没有任何一件事。"];
     const lines = threads.map((t) => {
+      const badges = formatThreadProjectAndDepBadges(t.projectSlug, t.blocked);
       const flag = t.unread ? "（有未读汇报）" : "";
       const summary = withSummaries && t.summary && t.state !== "idle" ? `\n  摘要：${t.summary.slice(0, 120)}` : "";
-      return `- ${t.threadId}「${t.title}」${STATE_LABEL[t.state] ?? t.state}${flag}${summary}`;
+      return `- ${t.threadId}「${t.title}」${STATE_LABEL[t.state] ?? t.state}${badges}${flag}${summary}`;
     });
     if (olderThreadCount > 0) lines.push(`（另有 ${olderThreadCount} 件更早的 Thread 未列出）`);
     return ["Thread（等你 > 进行中 > 空闲）：", ...lines];
   };
+
+  const projectLineVariants = buildActiveProjectLineVariants(ledger);
+  const projectOptions: string[][] =
+    projectLineVariants.length > 0 ? [...projectLineVariants.map((line) => [line]), []] : [[]];
 
   const enabledProfiles = ledger.profiles?.list ? ledger.profiles.list({ enabledOnly: true }).slice(0, 6) : [];
   const profileLines =
@@ -118,16 +143,34 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
         ]
       : [];
 
-  const assemble = (keepQuestions: number, withSummaries: boolean, withProfiles: boolean): string =>
-    [header, machineLine, repoLine, ...(withProfiles ? profileLines : []), ...questionLines(keepQuestions), ...threadLines(withSummaries)].join("\n");
+  const assemble = (
+    keepQuestions: number,
+    withSummaries: boolean,
+    withProfiles: boolean,
+    projLines: string[],
+  ): string =>
+    [
+      header,
+      machineLine,
+      repoLine,
+      ...projLines,
+      ...(withProfiles ? profileLines : []),
+      ...questionLines(keepQuestions),
+      ...threadLines(withSummaries),
+    ].join("\n");
 
-  // Spend the budget in priority order: all questions with summaries, all questions without,
-  // then progressively fewer questions — every partial drop carries its count line.
+  // Spend the budget in monotonic priority order (§5.5): over-budget truncates/drops `projLines`
+  // FIRST before ever dropping `profiles`, non-idle `summaries`, or open `questions`.
+  const hasProfiles = enabledProfiles.length > 0;
+  for (const projLines of projectOptions) {
+    const brief = assemble(questions.length, true, hasProfiles, projLines);
+    if (brief.length <= SITUATION_BUDGET) return brief;
+  }
   for (let keep = questions.length; keep >= 0; keep--) {
     const withSummariesOptions = keep === questions.length ? [true, false] : [false];
     for (const withSummaries of withSummariesOptions) {
-      for (const withProfiles of enabledProfiles.length > 0 ? [true, false] : [false]) {
-        const brief = assemble(keep, withSummaries, withProfiles);
+      for (const withProfiles of hasProfiles ? [true, false] : [false]) {
+        const brief = assemble(keep, withSummaries, withProfiles, []);
         if (brief.length <= SITUATION_BUDGET) return brief;
       }
     }
@@ -193,9 +236,11 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
       ? `角色画像：${enabledProfiles.map((p) => `${p.profileId}[${p.agent}/${p.defaultMode}]（${clip(p.notes, 32)}）`).join("；")}`
       : null;
 
+  const projExt = buildFocusedProjectBriefExtension(ledger, thread, activeOwnerRole);
   const scopeLines: string[] = [
-    `当前子话题（本会话专属作用域，写操作仅限本子话题）：${thread.threadId}「${thread.title}」[${STATE_LABEL[thread.state] ?? thread.state}${thread.kind === "topic" ? "，纯话题" : ""}]`,
+    `当前子话题（本会话专属作用域，写操作仅限本子话题）：${thread.threadId}「${thread.title}」[${STATE_LABEL[thread.state] ?? thread.state}${thread.kind === "topic" ? "，纯话题" : ""}]${projExt.headerBadges}`,
   ];
+  if (projExt.projectLine) scopeLines.push(projExt.projectLine);
   const roleContext = roleThreadContextLine(ledger, thread);
   if (roleContext) scopeLines.push(roleContext);
   if (thread.pinnedRepoId) {
@@ -219,8 +264,7 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
     );
   }
 
-  const repoIds = [...new Set([...(thread.pinnedRepoId ? [thread.pinnedRepoId] : []), ...ledger.threads.repoIds(thread.threadId)])];
-  const projectNotes = repoIds.length > 0 && ledger.notes?.forRepos ? ledger.notes.forRepos(repoIds) : [];
+  const projectNotes = projExt.projectNotes;
   if (projectNotes.length > 0) {
     scopeLines.push(
       "关联仓库记忆：" +
@@ -231,25 +275,47 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
     );
   }
 
-  const timeline = ledger.timeline.list(thread.threadId).slice(-15);
-  if (timeline.length > 0) {
-    scopeLines.push("最近时间线：");
-    for (const entry of timeline) {
-      scopeLines.push(`- [${entry.kind}] ${clip(entry.text, 120)}`);
-    }
+  const allTimeline = ledger.timeline.list(thread.threadId);
+  let tailLines: string[];
+  if (projExt.relatedThreadsLines) {
+    tailLines = projExt.relatedThreadsLines;
+  } else {
+    const others = ledger.threads.list().filter((t) => t.threadId !== thread.threadId);
+    const runningCount = others.filter((t) => t.state === "running").length;
+    const waitingCount = others.filter((t) => t.state === "waiting_you").length;
+    const idleCount = others.length - runningCount - waitingCount;
+    tailLines = [
+      others.length === 0
+        ? "其余事项：无。"
+        : `其余事项概览：共 ${others.length} 件（等你 ${waitingCount}、进行中 ${runningCount}、空闲 ${idleCount}；如需跨事项查询可调 get_thread，禁止跨事项写入）。`,
+    ];
   }
 
-  const others = ledger.threads.list().filter((t) => t.threadId !== thread.threadId);
-  const runningCount = others.filter((t) => t.state === "running").length;
-  const waitingCount = others.filter((t) => t.state === "waiting_you").length;
-  const idleCount = others.length - runningCount - waitingCount;
-  const othersLine =
-    others.length === 0
-      ? "其余事项：无。"
-      : `其余事项概览：共 ${others.length} 件（等你 ${waitingCount}、进行中 ${runningCount}、空闲 ${idleCount}；如需跨事项查询可调 get_thread，禁止跨事项写入）。`;
+  const renderTimeline = (limit: number): string[] => {
+    if (limit <= 0 || allTimeline.length === 0) return [];
+    const slice = allTimeline.slice(-limit);
+    const dropped = allTimeline.length - slice.length;
+    return [
+      `最近时间线${dropped > 0 ? `（最近 ${slice.length}/${allTimeline.length} 条）` : ""}：`,
+      ...slice.map((entry) => `- [${entry.kind}] ${clip(entry.text, 120)}`),
+    ];
+  };
 
-  const full = [header, machineLine, repoLine, ...(profileLine ? [profileLine] : []), ...scopeLines, othersLine].join("\n");
-  if (full.length <= FOCUSED_BRIEF_BUDGET) return full;
+  for (const tlKeep of [15, 8, 4, 2, 0]) {
+    const candidate = [
+      header,
+      machineLine,
+      repoLine,
+      ...(profileLine ? [profileLine] : []),
+      ...scopeLines,
+      ...renderTimeline(tlKeep),
+      ...tailLines,
+    ].join("\n");
+    if (candidate.length <= FOCUSED_BRIEF_BUDGET) return candidate;
+  }
+
+  const minimal = [header, machineLine, repoLine, ...scopeLines, ...tailLines].join("\n");
+  if (minimal.length <= FOCUSED_BRIEF_BUDGET) return minimal;
   const SUFFIX = "…（已截断，用 get_thread 看完整细节）";
-  return `${full.slice(0, FOCUSED_BRIEF_BUDGET - SUFFIX.length)}${SUFFIX}`;
+  return `${minimal.slice(0, FOCUSED_BRIEF_BUDGET - SUFFIX.length)}${SUFFIX}`;
 }

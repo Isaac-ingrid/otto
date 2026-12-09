@@ -295,7 +295,20 @@ export function mutateThreadDepsControlPlane(deps: ProjectsApiDeps, body: Record
             createdBy: `user:web:${id}`,
           });
           const status = deps.ledger.deps.statusOf(edge.threadId);
-          const out = { ok: true, id, edge, depStatus: status.depStatus, blocking: status.blocking };
+          const warning =
+            edge.satisfyOn === "pr_merged" &&
+            edge.satisfyRef &&
+            !deps.ledger.deps.hasMergeObserver(edge.satisfyRef)
+              ? ("no_merge_observer" as const)
+              : undefined;
+          const out = {
+            ok: true,
+            id,
+            edge,
+            depStatus: status.depStatus,
+            blocking: status.blocking,
+            ...(warning ? { warning } : {}),
+          };
           saveReplay(deps.ledger, key, reqSig, out);
           return out;
         }

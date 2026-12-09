@@ -53,6 +53,7 @@ export interface StewardOwnerApiDeps {
   configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => Promise<void> | void;
   pauseInboundSource: (source: InboundWebhookSource, pausedUntil: number | null) => boolean;
   replaySkippedEvents: (opts?: { source?: InboundWebhookSource; limit?: number }) => Promise<{ replayed: number; eventKeys: string[] }>;
+  onDepEdgesSatisfied?: () => void;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -464,13 +465,19 @@ export class StewardOwnerApiService {
           )
         : normalizeGitLabWebhook(request.headers.get("x-gitlab-event"), payload);
 
-    if (!normalized.actionable) {
-      return Response.json({ ok: true, status: "ignored", eventKey: normalized.eventKey });
-    }
-
     const nowMs = Date.now();
+    let isPaused = false;
     if (cfg && cfg.pausedUntil !== null) {
       if (cfg.pausedUntil > nowMs) {
+        isPaused = true;
+      } else {
+        this.deps.ledger.inboundSources.setPausedUntil(source, null);
+      }
+    }
+
+    let satisfiedEdges = 0;
+    if (normalized.depSignal?.kind === "pr_merged") {
+      if (isPaused && !normalized.actionable) {
         const saved = this.deps.ledger.skippedEvents.record({
           source,
           eventKey: normalized.eventKey,
@@ -480,15 +487,61 @@ export class StewardOwnerApiService {
             eventType: normalized.eventType,
             externalRef: normalized.externalRef,
             url: normalized.url,
-            ...(normalized.routeOnly ? { routeOnly: true } : {}),
+            depSignal: normalized.depSignal,
+            depOnly: true,
           }),
         });
         return Response.json(
-          { ok: true, status: "paused_recorded", id: saved.id, duplicate: saved.duplicate, eventKey: normalized.eventKey },
+          {
+            ok: true,
+            status: "paused_recorded",
+            id: saved.id,
+            duplicate: saved.duplicate,
+            eventKey: normalized.eventKey,
+            depOnly: true,
+          },
           { status: 202 },
         );
       }
-      this.deps.ledger.inboundSources.setPausedUntil(source, null);
+      if (!isPaused) {
+        const sat = this.deps.ledger.deps.satisfyByPrMerged({
+          canonicalPrRef: normalized.depSignal.ref,
+          satisfiedReason: `pr:${normalized.eventKey}`,
+        });
+        satisfiedEdges = sat.satisfied.length;
+        if (sat.unlockedDownstreams.length > 0) {
+          this.deps.onDepEdgesSatisfied?.();
+        }
+      }
+    }
+
+    if (!normalized.actionable) {
+      return Response.json({
+        ok: true,
+        status: "ignored",
+        eventKey: normalized.eventKey,
+        ...(normalized.depSignal ? { satisfiedEdges } : {}),
+      });
+    }
+
+    if (isPaused) {
+      const saved = this.deps.ledger.skippedEvents.record({
+        source,
+        eventKey: normalized.eventKey,
+        summary: normalized.summary,
+        payloadJson: JSON.stringify({
+          ...normalized.payloadSummary,
+          eventType: normalized.eventType,
+          externalRef: normalized.externalRef,
+          url: normalized.url,
+          ...(normalized.depSignal ? { depSignal: normalized.depSignal } : {}),
+          ...(normalized.routeOnly ? { routeOnly: true } : {}),
+        }),
+      });
+      return Response.json(
+        { ok: true, status: "paused_recorded", id: saved.id, duplicate: saved.duplicate, eventKey: normalized.eventKey },
+        { status: 202 },
+      );
     }
 
     const routed = routeInboundWebhookEvent(this.deps.ledger, {

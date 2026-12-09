@@ -223,7 +223,17 @@ export type {
 };
 
 export function createLedger(deps: LedgerDeps) {
-  const { sql, tx } = deps;
+  const { sql } = deps;
+  let txDepth = 0;
+  const tx = <T>(fn: () => T): T => {
+    if (txDepth > 0) return fn();
+    txDepth += 1;
+    try {
+      return deps.tx(fn);
+    } finally {
+      txDepth -= 1;
+    }
+  };
   const now = deps.now ?? Date.now;
   const quietWindowMs = deps.quietWindowMs ?? (() => QUIET_MERGE_MS);
 
@@ -748,45 +758,54 @@ export function createLedger(deps: LedgerDeps) {
       return workers.get(workerId);
     },
     releaseGatedDoneReport(workerId: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker) return false;
-      const latest = reports.latestForWorker(workerId);
-      sql`
-        UPDATE sh_worker
-        SET gateStatus = 'passed', updatedAt = ${now()}
-        WHERE workerId = ${workerId}
-      `;
-      if (latest && latest.status === "done" && (worker.workerRelation ?? "relay") === "relay") {
-        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-        notifications.queue(`report:${workerId}:${latest.seq}`, "done_report", worker.threadId, workerId);
-        const currentThreadRow = threads.get(worker.threadId);
-        wakes.queue(
-          "event",
-          `report:${workerId}:${latest.seq}`,
-          eventWakeText({
-            thread: currentThreadRow,
-            worker: workers.get(workerId)!,
-            machine: machines.get(worker.deviceId),
-            report: {
-              status: "done",
-              summary: latest.summary,
-              changes: latest.changes,
-              decisions: latest.decisions,
-              leftovers: latest.leftovers,
-              labels: latest.labels ?? null,
-              tests: latest.tests,
-              question: latest.question,
-              answer: latest.answer,
-              git: latest.git,
-            },
-            notified: true,
-            ...(threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
-          }),
-          { priority: "normal", autoHops: (currentThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
-        );
-      }
-      recomputeThreadState(worker.threadId);
-      return true;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        if (!worker) return false;
+        const latest = reports.latestForWorker(workerId);
+        sql`
+          UPDATE sh_worker
+          SET gateStatus = 'passed', updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        if (latest && latest.status === "done" && (worker.workerRelation ?? "relay") === "relay") {
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          notifications.queue(`report:${workerId}:${latest.seq}`, "done_report", worker.threadId, workerId);
+          if (worker.mode === "write" && !worker.legRole) {
+            threadDeps.satisfyByReportDone({
+              upstreamThreadId: worker.threadId,
+              satisfiedReason: `report:${workerId}:${latest.seq}`,
+              inTx: true,
+            });
+          }
+          const currentThreadRow = threads.get(worker.threadId);
+          wakes.queue(
+            "event",
+            `report:${workerId}:${latest.seq}`,
+            eventWakeText({
+              thread: currentThreadRow,
+              worker: workers.get(workerId)!,
+              machine: machines.get(worker.deviceId),
+              report: {
+                status: "done",
+                summary: latest.summary,
+                changes: latest.changes,
+                decisions: latest.decisions,
+                leftovers: latest.leftovers,
+                labels: latest.labels ?? null,
+                tests: latest.tests,
+                question: latest.question,
+                answer: latest.answer,
+                git: latest.git,
+              },
+              notified: true,
+              ...(threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
+            }),
+            { priority: "normal", autoHops: (currentThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
+          );
+        }
+        recomputeThreadState(worker.threadId);
+        return true;
+      });
     },
     hasSurvivingBranch,
     markOutcome(workerId: string, outcome: string): void {
@@ -1961,6 +1980,7 @@ export function createLedger(deps: LedgerDeps) {
           id LIKE 'offer:%' OR id LIKE 'offline:%' OR id LIKE 'switch:%' OR id LIKE 'noteask:%'
           OR id LIKE 'noteconfirm:%' OR id LIKE 'skilloffer:%'
           OR id LIKE 'proposalapproval:%' OR id LIKE 'prwatchapproval:%' OR id LIKE 'roleurgent:%'
+          OR id LIKE 'depready:%' OR id LIKE 'depstale:%'
           OR id LIKE 'gate:%' OR id LIKE 'race:%'
           OR (id LIKE 'notify:report:%' AND payload LIKE '%pr_approve%')
           OR questionId IS NOT NULL OR payload LIKE '%"action":"ask:%' OR payload LIKE '%"action":"asknew:%'
@@ -2651,6 +2671,30 @@ export function createLedger(deps: LedgerDeps) {
     setLegWorkerIds(groupId: string, legWorkerIds: string[]): void {
       sql`UPDATE sh_parallel_group SET legWorkerIdsJson = ${JSON.stringify(legWorkerIds)} WHERE groupId = ${groupId}`;
     },
+    setWinner(groupId: string, winnerWorkerId: string) {
+      return tx(() => {
+        const before = baseParallelGroups.get(groupId);
+        if (!before || before.winnerWorkerId) return before;
+        const updated = baseParallelGroups.setWinner(groupId, winnerWorkerId);
+        if (!updated) return null;
+        const winner = workers.get(winnerWorkerId);
+        const latestReport = reports.latestForWorker(winnerWorkerId);
+        const gateStatus = winner?.gateStatus ?? "none";
+        if (
+          winner &&
+          winner.mode === "write" &&
+          latestReport?.status === "done" &&
+          (gateStatus === "none" || gateStatus === "passed")
+        ) {
+          threadDeps.satisfyByReportDone({
+            upstreamThreadId: updated.threadId,
+            satisfiedReason: `group:${groupId}:winner:${winnerWorkerId}`,
+            inTx: true,
+          });
+        }
+        return updated;
+      });
+    },
   };
 
 
@@ -2677,6 +2721,9 @@ export function createLedger(deps: LedgerDeps) {
     recordModelObservations,
     recordBrokenQuestion,
     recomputeThreadState,
+    satisfyReportDoneDeps: (upstreamThreadId, satisfiedReason) => {
+      threadDeps.satisfyByReportDone({ upstreamThreadId, satisfiedReason, inTx: true });
+    },
   });
 
   const { views, debug } = createLedgerViews({
@@ -2727,6 +2774,7 @@ export function createLedger(deps: LedgerDeps) {
     inboundRoutes,
     projects,
     deps: threadDeps,
+    tx,
   };
 }
 

@@ -22,6 +22,13 @@ import {
 import { isSpendQuery } from "./budget.ts";
 import { formatAdvisorReplyBody } from "./committee.ts";
 import type { ExportWorkerPatchReadResult, PremergeVerifyReadResult } from "./connector-protocol.ts";
+import {
+  checkSendToWorkerBlocked,
+  checkThreadWriteBlocked,
+  resolveEarlyStartMode,
+  type BlockingDepSummary,
+  type SendToWorkerInFlight,
+} from "./dispatch-dep-gate.ts";
 import { verifyRouteForRole } from "./roles-routing.ts";
 import {
   executeDispatchPlan,
@@ -209,7 +216,12 @@ export type StartWorkerOutcome =
     }
   /** The target is offline: the command is held until the wait/switch answer (spec §9). */
   | { kind: "asked_offline"; threadId: string; machineName: string }
-  | { kind: "refused"; reason: string };
+  | {
+      kind: "refused";
+      reason: string;
+      error?: "blocked_by_dependencies";
+      blocking?: BlockingDepSummary[];
+    };
 
 /** What the steward's send_to_worker tool asks the service to do (issue #9, §6.1 `send`). */
 export interface SendToWorkerInput {
@@ -220,6 +232,8 @@ export interface SendToWorkerInput {
   provenance: string;
   /** `tool:<taskId>` — the idempotency key for replays (protocol §7.1). */
   cmdId: string;
+  /** Internal-only server-verified in-flight continuation token (ADR-0025 §5.1; never exposed on LLM tool schemas or `web_direct`). */
+  inFlight?: SendToWorkerInFlight;
 }
 
 export type SendToWorkerOutcome =
@@ -231,7 +245,12 @@ export type SendToWorkerOutcome =
       delivery: "steer" | "follow_up" | "prompt" | "queued";
       machineOffline: boolean;
     }
-  | { kind: "refused"; reason: string };
+  | {
+      kind: "refused";
+      reason: string;
+      error?: "blocked_by_dependencies";
+      blocking?: BlockingDepSummary[];
+    };
 
 /** What the steward's interrupt_worker tool asks the service to do (§6.1 `interrupt`). */
 export interface InterruptWorkerInput {
@@ -244,7 +263,12 @@ export interface InterruptWorkerInput {
 
 export type InterruptWorkerOutcome =
   | { kind: "interrupted"; threadId: string; machineOffline: boolean; withdrawn?: boolean }
-  | { kind: "refused"; reason: string };
+  | {
+      kind: "refused";
+      reason: string;
+      error?: "blocked_by_dependencies";
+      blocking?: BlockingDepSummary[];
+    };
 
 export interface SpawnCommitteeInput {
   topic: string;
@@ -392,12 +416,11 @@ export class Dispatcher {
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止派发新任务（thread_archiving）` };
     }
-    if (attach?.archived) {
-      this.ledger.threads.setArchived(attach.threadId, false);
-      this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
-        provenance: input.provenance,
-        unarchived: true,
-      });
+    if (attach && resolveEarlyStartMode(this.ledger, input) === "write") {
+      const depGate = checkThreadWriteBlocked(this.ledger, attach.threadId);
+      if (depGate.blocked) {
+        return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+      }
     }
 
     let explicitBlueprint: StoredArtifact | null = null;
@@ -537,6 +560,19 @@ export class Dispatcher {
 
     const machine = this.ledger.machines.get(chosenDeviceId)!;
     const repoId = chosenRepoId;
+    if (attach && effectiveMode === "write") {
+      const depGate = checkThreadWriteBlocked(this.ledger, attach.threadId);
+      if (depGate.blocked) {
+        return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+      }
+    }
+    if (attach?.archived) {
+      this.ledger.threads.setArchived(attach.threadId, false);
+      this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
+        provenance: input.provenance,
+        unarchived: true,
+      });
+    }
     const agentSupportsReadonly = machine.agentCapabilities?.[agent]?.readonly === true;
     if (input.provenance.startsWith("route:")) {
       if (effectiveMode !== "readonly" || !agentSupportsReadonly) {
@@ -781,6 +817,15 @@ export class Dispatcher {
     if (this.#deps.commandExists(input.cmdId)) {
       return { kind: "sent", threadId: worker.threadId, delivery, machineOffline: offline };
     }
+    const depGate = checkSendToWorkerBlocked({
+      ledger: this.ledger,
+      worker,
+      inFlight: input.inFlight,
+      commandExists: this.#deps.commandExists,
+    });
+    if (depGate.blocked) {
+      return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+    }
     const { cmdId } = await this.#deps.enqueueCommand(
       worker.deviceId,
       "send",
@@ -826,6 +871,16 @@ export class Dispatcher {
     }
     if (this.#deps.commandExists(input.cmdId)) {
       return { kind: "interrupted", threadId: worker.threadId, machineOffline: offline };
+    }
+    if (input.then !== undefined && worker.state === "idle") {
+      const depGate = checkSendToWorkerBlocked({
+        ledger: this.ledger,
+        worker,
+        commandExists: this.#deps.commandExists,
+      });
+      if (depGate.blocked) {
+        return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+      }
     }
     // Pre-flight withdrawal (Three-Way Stop §4.1): if the start/resume command has not left
     // the DO yet (still `queued` in outbox, or an un-enqueued sibling proposal), withdraw it
@@ -951,7 +1006,12 @@ export class Dispatcher {
 
     if (input.action.startsWith("racepick:")) {
       await handleRacePickAction(
-        { ledger: this.ledger, sendText: this.#deps.sendText, enqueueCommand: this.#deps.enqueueCommand },
+        {
+          ledger: this.ledger,
+          sendText: this.#deps.sendText,
+          enqueueCommand: this.#deps.enqueueCommand,
+          onRaceWinnerPicked: () => this.#deps.drainWakesAndNotices?.(),
+        },
         input.action,
         threadId!,
       );
@@ -1419,6 +1479,7 @@ export class Dispatcher {
       intent: "after",
       provenance: `evt:advisor:${meta.id}`,
       cmdId: replyCmdId,
+      inFlight: { kind: "advisor", consultId: meta.id },
     });
     if (sendOut.kind === "sent") {
       this.ledger.timeline.add(

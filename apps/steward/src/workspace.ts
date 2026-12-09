@@ -252,11 +252,11 @@ export function cardView(card: unknown): CardView {
 
 export function cardKind(row: Pick<CardRow, "id" | "questionId">, view: CardView): CardKind {
   const { id } = row;
-  if (id.startsWith("offer:") || id.startsWith("skilloffer:")) return "offer";
+  if (id.startsWith("offer:") || id.startsWith("skilloffer:") || id.startsWith("depready:")) return "offer";
   if (id.startsWith("offline:") || id.startsWith("switch:")) return "offline";
   if (id.startsWith("noteask:") || id.startsWith("noteconfirm:")) return "memory";
   if (id.startsWith("proposalapproval:") || id.startsWith("roleurgent:")) return "consent";
-  if (id.startsWith("gate:") || id.startsWith("race:")) return "question";
+  if (id.startsWith("gate:") || id.startsWith("race:") || id.startsWith("depstale:")) return "question";
   if (id.startsWith("notify:report:")) return view.buttons.some((button) => button.action === "pr_approve") ? "consent" : "report";
   if (row.questionId !== null || view.buttons.some((button) => /^ask(?:new)?:/.test(button.action ?? ""))) return "question";
   return "update";
@@ -321,6 +321,14 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
     const groupId = id.slice("race:".length);
     const group = ledger.parallelGroups.get(groupId);
     return group !== null && group.winnerWorkerId === null && ledger.questions.get(id)?.status === "open";
+  }
+  if (id.startsWith("depready:")) {
+    const m = /^depready:([^:]+):(dep_[^:]+)$/.exec(id);
+    return m !== null && ledger.deps.isReadyCardOpen(m[1]!, m[2]!);
+  }
+  if (id.startsWith("depstale:")) {
+    const m = /^depstale:([^:]+):(dep_[^:]+)$/.exec(id);
+    return m !== null && ledger.deps.isStaleCardOpen(m[1]!, m[2]!);
   }
   if (id.startsWith("offer:")) return ledger.offers.get(id.slice("offer:".length))?.status === "offered";
   if (id.startsWith("skilloffer:")) {

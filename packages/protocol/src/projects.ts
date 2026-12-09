@@ -1,10 +1,10 @@
 // Sessionless multi-repo Projects and Thread dependency DAG contracts (ADR-0025 Stage 1).
 import { z } from "zod";
 import { PROFILE_ID_RE } from "./orchestration.ts";
-import { ROLE_ID_RE, ROLE_SLUG_RE } from "./roles.ts";
 
+const ROLE_ID_REF_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const PROJECT_ID_RE = /^prj_[A-Za-z0-9_-]{6,48}$/;
-export const PROJECT_SLUG_RE = ROLE_SLUG_RE;
+export const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const DEP_EDGE_ID_RE = /^dep_[A-Za-z0-9_-]{6,48}$/;
 
 export const MAX_DEPS_PER_THREAD = 8;
@@ -130,7 +130,7 @@ export const ProjectUpsertSchema = z.strictObject({
   specText: z.string().max(PROJECT_SPEC_MAX).optional(),
   blueprintArtifactId: z.string().trim().min(1).max(128).nullable().optional(),
   repoIds: z.array(z.string().trim().min(1).max(512)).max(64).default([]),
-  leadRoleId: z.string().trim().regex(ROLE_ID_RE).nullable().optional(),
+  leadRoleId: z.string().trim().regex(ROLE_ID_REF_RE).nullable().optional(),
   defaultProfileId: z.string().trim().regex(PROFILE_ID_RE).nullable().optional(),
   expectedUpdatedAt: z.number().int().positive().optional(),
 });

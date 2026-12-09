@@ -175,5 +175,21 @@ export function formatRoleSuggestionSummary(
           repoId: action.repoId ?? null,
         },
       };
+    case "add_thread_dep": {
+      const downTitle = ledger.threads.get(action.threadId)?.title ?? action.threadId;
+      const upTitle = ledger.threads.get(action.dependsOnThreadId)?.title ?? action.dependsOnThreadId;
+      const prLabel = action.prUrl ?? action.satisfyRef ?? null;
+      return {
+        kind: "add_thread_dep",
+        summary: `添加前置依赖：「${downTitle}」（${action.threadId}）依赖「${upTitle}」（${action.dependsOnThreadId}），满足条件=${action.satisfyOn}${prLabel ? `（PR=${prLabel}）` : ""}`,
+        details: {
+          threadId: action.threadId,
+          dependsOnThreadId: action.dependsOnThreadId,
+          satisfyOn: action.satisfyOn,
+          prUrl: action.prUrl ?? null,
+          satisfyRef: action.satisfyRef ?? null,
+        },
+      };
+    }
   }
 }

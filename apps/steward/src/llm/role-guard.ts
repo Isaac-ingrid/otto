@@ -23,6 +23,9 @@ export const OBSERVER_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   "cancel_schedule",
   "pause_schedule",
   "relay_to_thread",
+  "project_create",
+  "project_attach_thread",
+  "thread_dep_add",
 ]);
 
 export const TRIAGE_EVENT_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
@@ -40,6 +43,9 @@ export const TRIAGE_EVENT_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   "set_followup",
   "cancel_schedule",
   "pause_schedule",
+  "project_create",
+  "project_attach_thread",
+  "thread_dep_add",
 ]);
 
 /** Tool names removed from model exposure for `session` (`conv.configure({ tools: { remove } })`). */
@@ -52,12 +58,15 @@ export function exposedToolRemovalNames(ledger: Ledger, session: string): Readon
   }
   if (!boundRole || boundRole.status === "archived") {
     remove.add("suggest_role_action");
+  } else {
+    remove.add("thread_dep_add");
   }
   if (!boundRole || boundRole.status === "archived" || boundThread !== null) {
     remove.add("handoff_to_role");
   }
   if (boundThread !== null) {
     remove.add("relay_to_thread");
+    remove.add("project_create");
   }
   if (boundRole && boundRole.allowedToolPreset === "observer") {
     for (const toolName of OBSERVER_BLOCKED_TOOLS) {
@@ -73,6 +82,7 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
     callName === "situation" ||
     callName === "find_threads" ||
     callName === "get_thread" ||
+    callName === "project_info" ||
     callName === "inspect_worker_checkpoint" ||
     callName === "list_repo_skills" ||
     callName === "list_profiles" ||
@@ -123,6 +133,31 @@ export function enforceRoleToolBoundary(
   }
   if (callName === "handoff_to_role" && (!boundRole || boundRole.status === "archived" || boundThread !== null)) {
     return { block: "refused: handoff_to_role 只能在常驻岗位主会话内调用。" };
+  }
+  if (callName === "thread_dep_add" && boundRole && boundRole.status !== "archived") {
+    return {
+      block:
+        "refused: 常驻岗位（Role）在任何回合均禁止直接调用 thread_dep_add；请改用 suggest_role_action 提交 kind='add_thread_dep' 建议交由 Owner 批准。",
+    };
+  }
+  if (
+    callName === "project_create" ||
+    callName === "project_attach_thread" ||
+    callName === "thread_dep_add"
+  ) {
+    const isDirectUser = Boolean(
+      run &&
+        (run.kind === "user" || (run.kind === "verify" && run.provenance.startsWith("user:"))) &&
+        run.provenance.startsWith("user:") &&
+        !run.provenance.startsWith("route:") &&
+        !run.operationId.startsWith("webhook:") &&
+        !run.operationId.startsWith("routine:"),
+    );
+    if (!isDirectUser) {
+      return {
+        block: `权限限制：${callName} 仅允许在 Owner 主动发起的 user: 回合调用；非用户或外部事件回合只允许调用只读的 project_info。`,
+      };
+    }
   }
 
   let args = rawArgs;
@@ -258,6 +293,44 @@ export function enforceRoleToolBoundary(
     if (distinctIds.length === 1 && distinctIds[0] !== repoRef) {
       args = { ...args, repoRef: distinctIds[0] };
       mutated = true;
+    }
+  }
+
+  if (boundRole.scopeMode === "selected_repos") {
+    if (callName === "project_create" && Array.isArray(args.repoIds)) {
+      for (const rawRepo of args.repoIds) {
+        if (typeof rawRepo !== "string" || !rawRepo.trim()) continue;
+        const resolved = resolveStartWorkerRepoTarget(ledger, boundRole, rawRepo.trim());
+        if (!resolved.ok) {
+          return {
+            block: `作用域限制：仓库「${rawRepo}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内。`,
+          };
+        }
+      }
+    }
+    if (callName === "project_attach_thread") {
+      if (typeof args.pinnedRepoId === "string" && args.pinnedRepoId.trim()) {
+        const resolved = resolveStartWorkerRepoTarget(ledger, boundRole, args.pinnedRepoId.trim());
+        if (!resolved.ok) {
+          return {
+            block: `作用域限制：仓库「${args.pinnedRepoId}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内。`,
+          };
+        }
+      }
+      if (typeof args.threadId === "string" && args.threadId.trim()) {
+        const target = ledger.threads.get(args.threadId.trim());
+        if (target) {
+          const tRepos = new Set<string>(ledger.threads.repoIds(target.threadId));
+          if (target.pinnedRepoId) tRepos.add(target.pinnedRepoId);
+          for (const rid of tRepos) {
+            if (!roleCoversRepo(boundRole, rid)) {
+              return {
+                block: `作用域限制：Thread ${target.threadId} 关联仓库「${rid}」不在岗位 ${boundRole.name} 授权作用域内。`,
+              };
+            }
+          }
+        }
+      }
     }
   }
 

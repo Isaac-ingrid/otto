@@ -20,6 +20,11 @@ import {
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
 import type { ExportWorkerPatchReadResult, PremergeVerifyReadResult } from "./connector-protocol.ts";
+import {
+  checkThreadWriteBlocked,
+  type BlockingDepSummary,
+  type SendToWorkerInFlight,
+} from "./dispatch-dep-gate.ts";
 import type { Ledger } from "./ledger.ts";
 import { isGateHoldingParallelBarrier } from "./quality-gates.ts";
 import { askUserCard } from "./report-template.ts";
@@ -65,7 +70,12 @@ export type DispatchPlanOutcome =
       architectWorkerId?: string;
       legs: Array<{ legId: string; workerId: string; agent: string; machineName: string }>;
     }
-  | { kind: "refused"; reason: string };
+  | {
+      kind: "refused";
+      reason: string;
+      error?: "blocked_by_dependencies";
+      blocking?: BlockingDepSummary[];
+    };
 
 export interface StoredPendingPlanLeg {
   legId: string;
@@ -459,6 +469,7 @@ export interface ParallelOrchestratorDeps {
     intent: "now" | "after" | "auto";
     provenance: string;
     cmdId: string;
+    inFlight?: SendToWorkerInFlight;
   }) => Promise<{ kind: string; reason?: string }>;
   exportWorkerPatch?: (
     deviceId: string,
@@ -686,6 +697,12 @@ export async function executeDispatchPlan(
   }
   if (attach?.archiving) {
     return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发派发（thread_archiving）。` };
+  }
+  if (attach) {
+    const depGate = checkThreadWriteBlocked(ledger, attach.threadId);
+    if (depGate.blocked) {
+      return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+    }
   }
   const normalizedKeepBranch = input.keepBranchName?.trim();
   if (input.keepBranchName !== undefined && (!normalizedKeepBranch || !isSafeOttoBranchName(normalizedKeepBranch))) {
@@ -1304,26 +1321,35 @@ async function runClaimedPremerge(
         patchStoreNote = "（总补丁超过 256KiB 产物上限，已略过全文归档）";
       }
     }
-    const doneGroup = ledger.parallelGroups.complete(group.groupId, {
-      status: "completed",
-      baseSha,
-      premergeResult: payload,
-    });
-    if (!doneGroup) return;
-    ledger.recomputeThreadState(group.threadId);
     const headline = `并行组 ${group.groupId}（${legSummaries.length} 路分片）临时集成树预合并与验证通过${
       payload.keptBranch ? `，已生成集成分支 ${payload.keptBranch}` : ""
     }${patchStoreNote}。`;
-    ledger.timeline.add(group.threadId, "note", headline, {
-      groupId: group.groupId,
-      keptBranch: payload.keptBranch ?? null,
+    const doneGroup = ledger.tx(() => {
+      const completed = ledger.parallelGroups.complete(group.groupId, {
+        status: "completed",
+        baseSha,
+        premergeResult: payload,
+      });
+      if (!completed) return null;
+      ledger.deps.satisfyByReportDone({
+        upstreamThreadId: group.threadId,
+        satisfiedReason: `group:${group.groupId}`,
+        inTx: true,
+      });
+      ledger.recomputeThreadState(group.threadId);
+      ledger.timeline.add(group.threadId, "note", headline, {
+        groupId: group.groupId,
+        keptBranch: payload.keptBranch ?? null,
+      });
+      ledger.wakes.queue(
+        "event",
+        `pgroup:${group.groupId}:passed`,
+        formatParallelGroupWake({ group: completed, threadTitle: thread.title, headline, legSummaries }),
+        { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
+      );
+      return completed;
     });
-    ledger.wakes.queue(
-      "event",
-      `pgroup:${group.groupId}:passed`,
-      formatParallelGroupWake({ group: doneGroup, threadTitle: thread.title, headline, legSummaries }),
-      { priority: "normal", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },
-    );
+    if (!doneGroup) return;
     deps.drainWakesAndNotices?.();
     return;
   }
@@ -1347,6 +1373,7 @@ async function runClaimedPremerge(
       intent: "after",
       provenance: `evt:premerge:${group.groupId}:${refreshedGroup.integrationAttempts}`,
       cmdId: `premerge-repair:${group.groupId}:${refreshedGroup.integrationAttempts}:${targetWorkerId}`,
+      inFlight: { kind: "premerge", groupId: group.groupId },
     });
     if (repairSend.kind !== "refused") {
       ledger.recomputeThreadState(group.threadId);
@@ -1388,6 +1415,7 @@ async function runClaimedPremerge(
 export async function handleRacePickAction(
   deps: Pick<ParallelOrchestratorDeps, "ledger" | "sendText"> & {
     enqueueCommand?: ParallelOrchestratorDeps["enqueueCommand"];
+    onRaceWinnerPicked?: () => void;
   },
   action: string,
   threadId: string,
@@ -1408,8 +1436,10 @@ export async function handleRacePickAction(
     await deps.sendText(`已采纳过方案 ${group.winnerWorkerId}，无需重复选择。`, threadId);
     return;
   }
-  deps.ledger.questions.close(`race:${groupId}`, winnerWorkerId);
-  deps.ledger.parallelGroups.setWinner(groupId, winnerWorkerId);
+  deps.ledger.tx(() => {
+    deps.ledger.questions.close(`race:${groupId}`, winnerWorkerId);
+    deps.ledger.parallelGroups.setWinner(groupId, winnerWorkerId);
+  });
   const winner = deps.ledger.workers.get(winnerWorkerId);
 
   // Feature F8: automatically schedule best-effort cleanup for losing leg worktrees.
@@ -1444,6 +1474,7 @@ export async function handleRacePickAction(
     }`,
     { groupId, winnerWorkerId, cleanedLosers },
   );
+  deps.onRaceWinnerPicked?.();
   await deps.sendText(
     `已采纳方案 ${winnerWorkerId}${winner?.branch ? `（分支 ${winner.branch}）` : ""}，${
       cleanedLosers.length > 0

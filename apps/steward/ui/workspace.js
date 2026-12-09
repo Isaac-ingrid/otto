@@ -4395,6 +4395,14 @@ document.addEventListener('click', (event) => {
       }
       return;
     }
+    if (dataset.action.startsWith('open_thread:')) {
+      const targetThreadId = dataset.action.slice('open_thread:'.length);
+      if (targetThreadId) {
+        closeDialog();
+        go({ thread: targetThreadId });
+      }
+      return;
+    }
     return void act(dataset.card, dataset.action);
   }
   if (dataset.view) {

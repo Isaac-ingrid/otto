@@ -57,7 +57,9 @@ const viewSuggestion = (r: Record<string, unknown>): RoleSuggestionRow => {
   }
   const sev = r.severity === "urgent" || r.severity === "warn" ? r.severity : "info";
   const st =
-    r.status === "accepted" || r.status === "dismissed" || r.status === "snoozed" ? r.status : "pending";
+    r.status === "accepted" || r.status === "dismissed" || r.status === "snoozed" || r.status === "failed"
+      ? r.status
+      : "pending";
   return {
     suggestionId: r.suggestionId as string,
     roleId: r.roleId as string,
@@ -281,6 +283,28 @@ export function createRoleSuggestionAndRouteStores(deps: {
         }
         sql`
           UPDATE sh_role_suggestion SET status = 'accepted', resolvedThreadId = ${resolvedThreadId ?? current.threadId ?? null}, decidedAt = ${now()}
+          WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
+        `;
+        return roleSuggestions.get(suggestionId)!;
+      });
+    },
+    markFailed(
+      roleId: string,
+      suggestionId: string,
+      failureReason: string,
+      expectedCreatedAt?: number,
+    ): RoleSuggestionRow {
+      return tx(() => {
+        const current = roleSuggestions.get(suggestionId);
+        if (!current || current.roleId !== roleId) throw onStoreError("suggestion_not_found");
+        if (current.status !== "pending" && current.status !== "snoozed") throw onStoreError("suggestion_not_open");
+        if (expectedCreatedAt !== undefined && current.createdAt !== expectedCreatedAt) {
+          throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
+        }
+        const annotatedRationale = `${current.rationale}\n[批准校验失败: ${failureReason}]`.slice(0, 1200);
+        sql`
+          UPDATE sh_role_suggestion
+          SET status = 'failed', rationale = ${annotatedRationale}, decidedAt = ${now()}
           WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;

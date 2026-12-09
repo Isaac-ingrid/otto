@@ -562,9 +562,16 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       const existing = sql<{ id: string }>`SELECT id FROM sh_skipped_event WHERE eventKey = ${input.eventKey}`[0];
       if (existing) return { id: existing.id, duplicate: true };
       const id = `skip_${ulid()}`;
+      const baseNow = now();
+      const hasDepTable =
+        sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'sh_thread_dep'`.length > 0;
+      const maxDepTs = hasDepTable
+        ? (sql<{ m: number | null }>`SELECT MAX(createdAt) AS m FROM sh_thread_dep`[0]?.m ?? 0)
+        : 0;
+      const receivedAt = maxDepTs >= baseNow ? maxDepTs + 1 : baseNow;
       sql`
         INSERT INTO sh_skipped_event (id, source, eventKey, summary, payloadJson, receivedAt, replayedAt)
-        VALUES (${id}, ${input.source}, ${input.eventKey}, ${input.summary.slice(0, 400)}, ${input.payloadJson}, ${now()}, NULL)
+        VALUES (${id}, ${input.source}, ${input.eventKey}, ${input.summary.slice(0, 400)}, ${input.payloadJson}, ${receivedAt}, NULL)
       `;
       return { id, duplicate: false };
     },

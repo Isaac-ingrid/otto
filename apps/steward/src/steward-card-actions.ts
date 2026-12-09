@@ -43,6 +43,7 @@ export interface StewardCardActionsDeps {
     cardMsgId: string;
     expectedCreatedAt?: number;
   }) => Promise<void>;
+  handleDepCard?: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -186,6 +187,18 @@ export class StewardCardActionsService {
     }
     if (action.startsWith("open_role:")) {
       await this.deps.dispatcher.replyToCard(input.cardMsgId, "请打开岗位详情页查看完整指令后再批准。");
+      return;
+    }
+    if (action.startsWith("open_thread:")) {
+      const tid = action.slice("open_thread:".length) || null;
+      await this.deps.dispatcher.replyToCard(input.cardMsgId, "请在工作台切换到该事项会话查看详情。", tid);
+      return;
+    }
+    if ((action.startsWith("depready:") || action.startsWith("depstale:")) && this.deps.handleDepCard) {
+      const inbound = this.deps.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${input.msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
+      if (inbound.length === 1) {
+        await this.deps.handleDepCard(input);
+      }
       return;
     }
     if (action.startsWith("rolesug:")) {

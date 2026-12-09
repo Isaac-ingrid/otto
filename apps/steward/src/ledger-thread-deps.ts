@@ -8,7 +8,14 @@ import {
   type DepStatus,
   type ThreadDepStatus,
 } from "@isaac2ingrid/protocol";
+import {
+  createThreadDepRuntimeMethods,
+  type ThreadDepSatisfactionResult,
+  type UnlockedDownstreamSignal,
+} from "./ledger-thread-deps-runtime.ts";
 import type { LedgerSql, ThreadRow } from "./ledger-types.ts";
+
+export type { ThreadDepSatisfactionResult, UnlockedDownstreamSignal };
 
 export interface ThreadDepRow {
   edgeId: string;
@@ -108,6 +115,14 @@ const viewDep = (r: Record<string, unknown>): ThreadDepRow => ({
 
 export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
   const { sql, tx, now, getThread, timelineAdd } = storeDeps;
+  const runtimeMethods = createThreadDepRuntimeMethods({
+    sql,
+    tx,
+    now,
+    getThread,
+    viewDep,
+    timelineAdd,
+  });
 
   /** Finds a path along `status = 'blocking'` edges from `startThreadId` to `targetThreadId`. */
   function findBlockingPath(startThreadId: string, targetThreadId: string): string[] | null {
@@ -176,6 +191,7 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
       prUrl?: string;
       satisfyRef?: string | null;
       createdBy: string;
+      createdAt?: number;
     }): ThreadDepRow {
       return tx(() => {
         const downThread = getThread(input.threadId);
@@ -249,7 +265,7 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
         }
 
         const edgeId = input.edgeId ?? `dep_${ulid()}`;
-        const ts = now();
+        const ts = runtimeMethods.nextEdgeCreatedAt(input.createdAt);
         sql`
           INSERT INTO sh_thread_dep (
             edgeId, threadId, dependsOnThreadId, satisfyOn, satisfyRef,
@@ -274,6 +290,26 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
           },
         );
 
+        const inFlightWrite = sql<{ workerId: string }>`
+          SELECT workerId FROM sh_worker
+          WHERE threadId = ${input.threadId}
+            AND mode = 'write'
+            AND (
+              state IN ('queued', 'starting', 'running', 'recovering')
+              OR gateStatus IN ('checking_local', 'pending_review', 'repairing')
+            )
+          ORDER BY createdAt ASC, workerId ASC
+        `;
+        if (inFlightWrite.length > 0) {
+          const workerIds = inFlightWrite.map((r) => r.workerId);
+          timelineAdd(
+            input.threadId,
+            "note",
+            `依赖建立时已有写 Worker 在运行（${workerIds.join("、")}）`,
+            { edgeId, workerIds },
+          );
+        }
+
         return deps.get(edgeId)!;
       });
     },
@@ -295,6 +331,18 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
             removedBy: `user:web:${reqId}`,
           },
         );
+        if (existing.status === "blocking") {
+          const remainingBlocking = sql<{ n: number }>`
+            SELECT COUNT(*) AS n FROM sh_thread_dep
+            WHERE threadId = ${existing.threadId} AND status = 'blocking'
+          `[0]!.n;
+          if (remainingBlocking === 0) {
+            const latestSat = runtimeMethods.latestSatisfiedEdgeForThread(existing.threadId);
+            if (latestSat && latestSat.readySignalAt === null) {
+              runtimeMethods.onEdgesSatisfiedInTx([latestSat]);
+            }
+          }
+        }
         return existing;
       });
     },
@@ -327,7 +375,9 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
             satisfiedReason: reason,
           },
         );
-        return deps.get(edgeId)!;
+        const satisfied = deps.get(edgeId)!;
+        runtimeMethods.onEdgesSatisfiedInTx([satisfied]);
+        return satisfied;
       });
     },
 
@@ -394,6 +444,7 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
 
       return { depStatus, blocking, dependsOn, dependents };
     },
+    ...runtimeMethods,
   };
 
   return deps;

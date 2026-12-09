@@ -2,6 +2,12 @@
 // charter section rendering, and scoped Role situation brief generation.
 import type { Ledger, ResidentRoleRow, ThreadRow } from "../ledger.ts";
 import { roleCoversRepo } from "../role-templates.ts";
+import {
+  buildActiveProjectLineVariants,
+  formatThreadProjectAndDepBadges,
+  resolveBlockedThreadSet,
+  resolveVisibleProjectSlugMap,
+} from "./project-brief.ts";
 
 export const ROLE_BRIEF_BUDGET = 1_800;
 
@@ -136,13 +142,23 @@ export function buildRoleSituationBrief(
 
   const summaryLine = `本岗位待审建议：${pendingSuggestions.length} 条；本岗位未决问题：${openQuestions.length} 条；本岗位活跃 Threads：${sortedThreads.length} 个。`;
 
+  const slugByProjectId = resolveVisibleProjectSlugMap(ledger);
+  const blockedSet = resolveBlockedThreadSet(ledger);
+  const projectVariants = buildActiveProjectLineVariants(ledger, { role, roleThreads: sortedThreads });
+  const projectOptions: string[][] =
+    projectVariants.length > 0 ? [...projectVariants.map((line) => [line]), []] : [[]];
+
   const threadLines = sortedThreads.slice(0, 10).map((t) => {
     const q = openQuestionByThread.get(t.threadId) ?? null;
     const repo = t.pinnedRepoId ? ` repo=${t.pinnedRepoId}` : "";
+    const badges = formatThreadProjectAndDepBadges(
+      t.projectId ? (slugByProjectId.get(t.projectId) ?? null) : null,
+      blockedSet.has(t.threadId),
+    );
     const sum = t.summary ? ` — ${clip(t.summary, 100)}` : "";
     const qNote = q ? ` [待确认 ${q.qid}: ${clip(q.text, 60)}]` : "";
     const modeNote = t.piSessionId ? "（独立会话，需转交请调 relay_to_thread）" : "";
-    return `- ${t.threadId}「${clip(t.title, 40)}」[${STATE_LABEL[t.state] ?? t.state}${repo}]${modeNote}${qNote}${sum}`;
+    return `- ${t.threadId}「${clip(t.title, 40)}」[${STATE_LABEL[t.state] ?? t.state}${repo}]${badges}${modeNote}${qNote}${sum}`;
   });
 
   const extraThreads = sortedThreads.length > 10 ? [`（另有 ${sortedThreads.length - 10} 个本岗位 Thread，可用 find_threads/get_thread 查看）`] : [];
@@ -154,7 +170,23 @@ export function buildRoleSituationBrief(
         ]
       : [];
 
-  const body = [
+  // Over-budget truncates/drops `projLines` FIRST (§5.5) before slicing Thread or suggestion rows.
+  for (const projLines of projectOptions) {
+    const candidate = [
+      header,
+      roleHeader,
+      machineLine,
+      repoLine,
+      ...projLines,
+      summaryLine,
+      ...threadLines,
+      ...extraThreads,
+      ...suggestionPreview,
+    ].join("\n");
+    if (candidate.length <= ROLE_BRIEF_BUDGET) return candidate;
+  }
+
+  const bodyWithoutProjects = [
     header,
     roleHeader,
     machineLine,
@@ -164,8 +196,6 @@ export function buildRoleSituationBrief(
     ...extraThreads,
     ...suggestionPreview,
   ].join("\n");
-
-  if (body.length <= ROLE_BRIEF_BUDGET) return body;
   const SUFFIX = "…（已截断，用 get_thread 看详情）";
-  return `${body.slice(0, ROLE_BRIEF_BUDGET - SUFFIX.length)}${SUFFIX}`;
+  return `${bodyWithoutProjects.slice(0, ROLE_BRIEF_BUDGET - SUFFIX.length)}${SUFFIX}`;
 }

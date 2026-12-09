@@ -341,6 +341,7 @@ export interface FauxRequestRecord {
   rolePromptHead?: string | null;
   roleCharter?: string | null;
   roleNotes?: string | null;
+  projectSpec?: string | null;
   tools?: string[];
   toolSchemaChars?: number;
   totalPromptChars?: number;
@@ -451,6 +452,7 @@ export function buildStewardModels(config: StewardModelConfig, apiKey: string | 
         rolePromptHead: sections.get("otto-role")?.split("\n")[0] ?? null,
         roleCharter: sections.get("otto-role-charter") ?? null,
         roleNotes: sections.get("otto-role-notes") ?? null,
+        projectSpec: sections.get("otto-project-spec") ?? null,
         tools: optTools,
         toolSchemaChars,
         totalPromptChars: sectionChars + dialogueChars + toolSchemaChars,

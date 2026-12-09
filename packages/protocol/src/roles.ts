@@ -2,6 +2,7 @@
 // pattern matching shared across Steward and tests.
 import { z } from "zod";
 import { PROFILE_ID_RE } from "./orchestration.ts";
+import { DepSatisfyOnSchema, resolveCanonicalPrRef } from "./projects.ts";
 
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const ROLE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -27,7 +28,7 @@ export const SUGGESTION_SEVERITIES = ["info", "warn", "urgent"] as const;
 export const SuggestionSeveritySchema = z.enum(SUGGESTION_SEVERITIES);
 export type SuggestionSeverity = (typeof SUGGESTION_SEVERITIES)[number];
 
-export const SUGGESTION_STATUSES = ["pending", "accepted", "dismissed", "snoozed"] as const;
+export const SUGGESTION_STATUSES = ["pending", "accepted", "dismissed", "snoozed", "failed"] as const;
 export const SuggestionStatusSchema = z.enum(SUGGESTION_STATUSES);
 export type SuggestionStatus = (typeof SUGGESTION_STATUSES)[number];
 
@@ -98,12 +99,50 @@ export const ProposedCreateThreadActionSchema = z.strictObject({
   repoId: z.string().trim().min(1).max(512).optional(),
 });
 
-export const ProposedRoleActionSchema = z.discriminatedUnion("kind", [
-  ProposedStartWorkerActionSchema,
-  ProposedCreatePrWatchActionSchema,
-  ProposedConfirmNoteActionSchema,
-  ProposedCreateThreadActionSchema,
-]);
+export const ProposedAddThreadDepActionSchema = z.strictObject({
+  kind: z.literal("add_thread_dep"),
+  threadId: z.string().trim().min(1).max(128),
+  dependsOnThreadId: z.string().trim().min(1).max(128),
+  satisfyOn: DepSatisfyOnSchema.default("report_done"),
+  prUrl: z.string().trim().min(1).max(512).optional(),
+  satisfyRef: z.string().trim().min(1).max(512).optional(),
+});
+
+export const ProposedRoleActionSchema = z
+  .discriminatedUnion("kind", [
+    ProposedStartWorkerActionSchema,
+    ProposedCreatePrWatchActionSchema,
+    ProposedConfirmNoteActionSchema,
+    ProposedCreateThreadActionSchema,
+    ProposedAddThreadDepActionSchema,
+  ])
+  .superRefine((val, ctx) => {
+    if (val.kind !== "add_thread_dep") return;
+    if (val.satisfyOn === "pr_merged") {
+      const raw = val.prUrl ?? val.satisfyRef;
+      if (!raw) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["prUrl"],
+          message: "prUrl or satisfyRef is required when satisfyOn is pr_merged",
+        });
+        return;
+      }
+      if (!resolveCanonicalPrRef(raw)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [val.prUrl !== undefined ? "prUrl" : "satisfyRef"],
+          message: "invalid GitHub PR or GitLab MR URL",
+        });
+      }
+    } else if (val.prUrl !== undefined || val.satisfyRef !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [val.prUrl !== undefined ? "prUrl" : "satisfyRef"],
+        message: "prUrl/satisfyRef is only allowed when satisfyOn is pr_merged",
+      });
+    }
+  });
 export type ProposedRoleAction = z.infer<typeof ProposedRoleActionSchema>;
 
 const SAFE_SLUG_SEGMENT_RE = /^[a-z0-9._-]+$/;

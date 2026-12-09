@@ -8,8 +8,9 @@ import {
 import type { BudgetState } from "./budget.ts";
 import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
 import type { StartWorkerInput, StartWorkerOutcome } from "./dispatch.ts";
-import { RoleStoreError, roleCoversRepo, type Ledger } from "./ledger.ts";
+import { ProjectStoreError, RoleStoreError, roleCoversRepo, type Ledger } from "./ledger.ts";
 import { PrWatchInputError } from "./pr-watch.ts";
+import { mapProjectStoreError } from "./projects-api.ts";
 import { URGENT_CARD_ACTION_INLINE_LIMIT } from "./report-template.ts";
 import { formatRoleSuggestionSummary, resolveStartWorkerRepoTarget } from "./role-templates.ts";
 import type { SpendAttribution } from "./telemetry.ts";
@@ -233,6 +234,19 @@ async function executeAcceptSuggestion(
           throw new WorkspaceError("scope_violation", 403, { threadId: target.threadId, ownerRoleId: other.roleId });
         }
       }
+      if (suggestion.dedupeKey.startsWith("dep-ready:")) {
+        const depState = deps.ledger.deps.statusOf(target.threadId);
+        if (depState.depStatus === "blocked") {
+          throw new WorkspaceError("blocked_by_dependencies", 409, {
+            blocking: depState.blocking.map((b) => ({
+              threadId: b.threadId,
+              title: b.title,
+              satisfyOn: b.satisfyOn,
+              ...(b.satisfyRef ? { satisfyRef: b.satisfyRef } : {}),
+            })),
+          });
+        }
+      }
     }
     const repoTarget = resolveStartWorkerRepoTarget(deps.ledger, role, act.repoRef);
     if (!repoTarget.ok) {
@@ -264,6 +278,12 @@ async function executeAcceptSuggestion(
     }
     if (outcome.kind === "refused") {
       deps.ledger.webRequests.abandon(key);
+      if (outcome.error === "blocked_by_dependencies") {
+        throw new WorkspaceError("blocked_by_dependencies", 409, {
+          blocking: outcome.blocking ?? [],
+          reason: outcome.reason,
+        });
+      }
       throw new WorkspaceError("dispatch_refused", 409, { reason: outcome.reason });
     }
     const resolvedThreadId = outcome.threadId;
@@ -325,6 +345,89 @@ async function executeAcceptSuggestion(
       saveReplay(deps.ledger, key, reqSig, out);
       return out;
     });
+    deps.onChanged?.();
+    deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+    return accepted;
+  }
+
+  if (act.kind === "add_thread_dep") {
+    const target = deps.ledger.threads.get(act.threadId);
+    if (!target) throw new WorkspaceError("thread_not_found", 404);
+    if (target.archived || target.archiving) {
+      try {
+        deps.ledger.roleSuggestions.markFailed(roleId, suggestionId, "thread_archived", expectedCreatedAt);
+        deps.onChanged?.();
+      } catch {
+        // Ignore secondary stale/closed state while surfacing thread_archived.
+      }
+      throw new WorkspaceError("thread_archived", 409);
+    }
+    if (target.ownerRoleId && target.ownerRoleId !== role.roleId) {
+      const other = deps.ledger.roles.get(target.ownerRoleId);
+      if (other && other.status !== "archived") {
+        throw new WorkspaceError("scope_violation", 403, { threadId: target.threadId, ownerRoleId: other.roleId });
+      }
+    }
+    const threadRepos = new Set<string>(deps.ledger.threads.repoIds(target.threadId));
+    if (target.pinnedRepoId) threadRepos.add(target.pinnedRepoId);
+    if (threadRepos.size === 0 && target.ownerRoleId !== role.roleId && !roleCoversRepo(role, null)) {
+      throw new WorkspaceError("scope_violation", 403, { threadId: target.threadId, repoId: null });
+    }
+    for (const rid of threadRepos) {
+      if (!roleCoversRepo(role, rid)) {
+        throw new WorkspaceError("scope_violation", 403, { repoId: rid });
+      }
+    }
+    let accepted: unknown;
+    try {
+      accepted = deps.tx(() => {
+        const edge = deps.ledger.deps.add({
+          threadId: act.threadId,
+          dependsOnThreadId: act.dependsOnThreadId,
+          satisfyOn: act.satisfyOn,
+          ...(act.prUrl !== undefined ? { prUrl: act.prUrl } : {}),
+          ...(act.satisfyRef !== undefined ? { satisfyRef: act.satisfyRef } : {}),
+          createdBy: `user:web:${id}`,
+        });
+        const status = deps.ledger.deps.statusOf(edge.threadId);
+        const warning =
+          edge.satisfyOn === "pr_merged" &&
+          edge.satisfyRef &&
+          !deps.ledger.deps.hasMergeObserver(edge.satisfyRef)
+            ? ("no_merge_observer" as const)
+            : undefined;
+        const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId, expectedCreatedAt);
+        const out = {
+          ok: true,
+          id,
+          suggestion: updated,
+          renderedSummary: rendered.summary,
+          edge,
+          depStatus: status.depStatus,
+          blocking: status.blocking,
+          ...(warning ? { warning } : {}),
+        };
+        saveReplay(deps.ledger, key, reqSig, out);
+        return out;
+      });
+    } catch (err) {
+      if (err instanceof ProjectStoreError) {
+        const failureDetail =
+          err.code === "dependency_cycle_detected" && Array.isArray(err.details?.cycle)
+            ? `${err.code} (${(err.details.cycle as string[]).join(" -> ")})`
+            : err.code === "max_deps_exceeded" && typeof err.details?.max === "number"
+              ? `${err.code} (max=${err.details.max})`
+              : err.code;
+        try {
+          deps.ledger.roleSuggestions.markFailed(roleId, suggestionId, failureDetail, expectedCreatedAt);
+          deps.onChanged?.();
+        } catch {
+          // Ignore secondary stale/closed state while surfacing the primary validation error.
+        }
+        mapProjectStoreError(err);
+      }
+      throw err;
+    }
     deps.onChanged?.();
     deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
     return accepted;
@@ -436,7 +539,16 @@ export async function handleRoleSuggestionCardAction(
       urgency: "push",
     });
   } catch (err) {
-    const msg = err instanceof WorkspaceError ? err.code : err instanceof Error ? err.message : String(err);
+    let msg = err instanceof WorkspaceError ? err.code : err instanceof Error ? err.message : String(err);
+    if (err instanceof WorkspaceError) {
+      if (err.code === "dependency_cycle_detected" && Array.isArray(err.details?.cycle)) {
+        msg = `${err.code}（检测到依赖成环：${(err.details.cycle as string[]).join(" → ")}）`;
+      } else if (err.code === "max_deps_exceeded") {
+        msg = `${err.code}（超过单事项未满足前置依赖上限）`;
+      } else if (err.code === "upstream_thread_archived") {
+        msg = `${err.code}（上游前置事项已归档）`;
+      }
+    }
     await enqueueOutbound({
       kind: "text",
       to: ownerId,

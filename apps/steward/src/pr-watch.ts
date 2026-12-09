@@ -118,6 +118,7 @@ export interface PrWatchDeps {
   threadExists(id: string): boolean;
   notify(input: Notice): Promise<void>;
   notifyStuck?(alert: PrWatchStuckAlert): Promise<void>;
+  onMerged?(watch: PrWatchRow, observedAt: number): void;
   stuckThresholdMs?: number;
   record?(threadId: string, text: string, data: Record<string, unknown>): void;
   read?(target: PrTarget, mode: PrEvidenceMode): Promise<EvidenceResult>;
@@ -709,6 +710,19 @@ export class PrWatchService {
           checks = ${evidence.checks}, failed = ${evidence.failed}, pending = ${evidence.pending},
           stateSince = ${nextStateSince}, stuckNotifiedHead = ${nextStuckNotifiedHead},
           status = ${terminal ? 'completed' : 'active'}, nextCheckAt = ${tsNow + current.intervalMs} WHERE id = ${claim.id}`;
+
+        if (evidence.state === "merged") {
+          this.deps.onMerged?.(
+            {
+              ...current,
+              head: evidence.head,
+              observedState: evidence.state,
+              checkedAt: tsNow,
+              status: "completed",
+            },
+            tsNow,
+          );
+        }
 
         if (crossedStuckThreshold) {
           const stuckReason = mergeConflicted
