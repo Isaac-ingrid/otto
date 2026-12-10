@@ -199,7 +199,7 @@ export async function handlePatchThreadRequest(
       if (nextProjectId !== undefined) {
         const actor = `user:web:${id}`;
         if (nextProjectId !== null) {
-          deps.ledger.projects.attachThread(nextProjectId, targetId, actor);
+          if (nextProjectId !== before.projectId) deps.ledger.projects.attachThread(nextProjectId, targetId, actor);
         } else if (before.projectId) {
           if (deps.ledger.projects.get(before.projectId)) {
             deps.ledger.projects.detachThread(before.projectId, targetId, actor);

@@ -977,7 +977,8 @@ export async function settleParallelGroupWorker(
   // 1. Pipeline architect completed -> auto-fanout downstream write builders with captured blueprint!
   if (group.status === "awaiting_architect" && group.architectWorkerId === workerId) {
     const archReport = ledger.workers.reportsForWorker(workerId).at(-1) ?? null;
-    if (!archReport || archReport.status !== "done") {
+    const depGate = checkThreadWriteBlocked(ledger, thread.threadId);
+    if (depGate.blocked || !archReport || archReport.status !== "done") {
       const doneGroup = ledger.parallelGroups.complete(group.groupId, { status: "failed" });
       if (!doneGroup) return;
       ledger.recomputeThreadState(group.threadId);
@@ -987,7 +988,9 @@ export async function settleParallelGroupWorker(
         formatParallelGroupWake({
           group: doneGroup,
           threadTitle: thread.title,
-          headline: `Pipeline 架构蓝图阶段 ${workerId} 未能正常完成，已中止下游并发施工。`,
+          headline: depGate.blocked
+            ? `Pipeline 未启动下游写分片：${depGate.reason}`
+            : `Pipeline 架构蓝图阶段 ${workerId} 未能正常完成，已中止下游并发施工。`,
           legSummaries: [],
         }),
         { priority: "high", autoHops: (thread.autoHops ?? 0) + 1, threadId: group.threadId },

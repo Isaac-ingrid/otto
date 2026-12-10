@@ -374,6 +374,9 @@ export function defineProjectTools(
         }
       }
 
+      if (target.projectId && target.projectId !== project.projectId) {
+        return err("refused: 该事项已有项目归属；跨项目移动只能由 Owner 在控制面操作。");
+      }
       try {
         const updated = ctx.ledger.projects.attachThread(project.projectId, target.threadId, auth.provenance);
         ctx.audit("tool_project_attach_thread", `${project.projectId}:${updated.threadId}`);

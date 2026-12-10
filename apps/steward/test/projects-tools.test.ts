@@ -64,6 +64,7 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       tExisting = ledger.threads.create({ title: "Stage A API", goal: "Ship endpoints", pinnedRepoId: "repo-api" }).threadId;
+      ledger.projects.upsert({ name: "Another project", slug: "another-project" });
     });
 
     await scriptModel(
@@ -120,6 +121,7 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
         { stopReason: "toolUse" },
       ),
       fauxAssistantMessage([fauxToolCall("thread_dep_add", { threadId: tExisting, dependsOnThreadId: tStandbyB })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("project_attach_thread", { projectId: "#another-project", threadId: tExisting })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxToolCall("project_info", { slug: "auth-v2" })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxText("已建立跨仓 PR 依赖并核对项目摘要。")]),
     );
@@ -128,14 +130,16 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
     await waitRunsSettled();
 
     const reqs = await modelRequests();
-    expect(reqs.at(-3)?.lastToolResult ?? "").toContain("no_merge_observer");
-    expect(reqs.at(-3)?.lastToolResult ?? "").toContain("github:acme/api#pr:77");
-    expect(reqs.at(-2)?.lastToolResult ?? "").toContain(`检测到阻塞依赖成环：${tExisting} -> ${tStandbyB} -> ${tExisting}`);
+    expect(reqs.at(-4)?.lastToolResult ?? "").toContain("no_merge_observer");
+    expect(reqs.at(-4)?.lastToolResult ?? "").toContain("github:acme/api#pr:77");
+    expect(reqs.at(-3)?.lastToolResult ?? "").toContain(`检测到阻塞依赖成环：${tExisting} -> ${tStandbyB} -> ${tExisting}`);
+    expect(reqs.at(-2)?.lastToolResult ?? "").toContain("跨项目移动只能由 Owner");
     expect(reqs.at(-1)?.lastToolResult ?? "").toContain("Ed25519 JWTs");
     expect(reqs.at(-1)?.lastToolResult ?? "").toContain("blocked");
 
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      expect(ledger.threads.get(tExisting)?.projectId).toBe(projId);
       expect(ledger.deps.statusOf(tStandbyB).depStatus).toBe("blocked");
     });
   });
