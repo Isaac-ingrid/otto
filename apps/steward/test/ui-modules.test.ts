@@ -17,6 +17,9 @@ import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js
 import { ROLE_VIEW_I18N_KEYS, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
 import { PROJECTS_PANE_I18N_KEYS } from "../ui/projects-pane.js";
 import { validateProjectDraft, validateProjectSpecDraft } from "../ui/projects-pane-forms.js";
+import { DEP_OBSERVER_I18N_KEYS } from "../ui/dep-observer-view.js";
+import { DEP_READY_I18N_KEYS } from "../ui/dep-ready-view.js";
+import { PROJECT_ACTION_PANEL_I18N_KEYS } from "../ui/project-action-panel.js";
 import { PROJECT_VIEW_I18N_KEYS, buildWorkspaceHref, parseProjectQuerySlug, resolveActiveProjectLens } from "../ui/projects-view.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
 import { SUBTOPICS_I18N_KEYS, availableReposForPicker, canSubmitComposerText, createScopePager, extractSideAskQuestion, isSideAskInput, pageKeyFor } from "../ui/subtopics.js";
@@ -41,7 +44,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -153,7 +156,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -165,7 +168,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });

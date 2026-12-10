@@ -186,6 +186,10 @@ test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", ()
       await specTextarea.fill("## Stale Draft");
       await specForm.locator(`button[data-focus="proj-spec-save:${projectId}"]`).click();
       await expect(specForm.locator('[role="alert"]')).toContainText("updated elsewhere");
+      await expect(specTextarea).toHaveValue("## Stale Draft");
+      await expect(specForm.locator(`button[data-focus="proj-spec-save:${projectId}"]`)).toBeDisabled();
+      await specForm.locator('button[type="button"]').click();
+      await projectCard.locator('button[data-focus^="cp-proj-spec:"]').click();
       await expect(specTextarea).toHaveValue("## Concurrent Spec");
 
       const finalSpec = "## V2 Shared Contract\n1. m-api exposes Ed25519 JWKS.\n2. z-web switches login after API settles.";
@@ -225,7 +229,8 @@ test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(dialog.locator("#subtopic-project-select")).toHaveValue(projectId);
       await dialog.locator("#subtopic-title-input").fill("Stage B Web");
       await dialog.locator("#subtopic-goal-input").fill("Adopt Ed25519 token verification in web login");
-      await dialog.locator("#subtopic-repo-select").selectOption("repo-z-web");
+      // Leave Stage B Web unpinned so Slice 1 requires explicit repo choice from Project (#auth-v2: m-api, z-web).
+      await expect(dialog.locator("#subtopic-repo-select")).toHaveValue("");
       await dialog.locator('form.subtopic-form button[type="submit"]').click();
       await expect(dialog).toBeHidden();
       await expect(page.locator("#conversation-title")).toHaveText("Stage B Web");
@@ -304,8 +309,14 @@ test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", ()
       await page.locator('#scope-banner button[data-action="all"]').click();
       await expect(page).toHaveURL(/\/app\?project=auth-v2$/);
 
+      // Slice 3 Project home shows Stage B Web under "Ready to confirm & start" (choose from 2 candidate repos).
+      await expect(projBanner.locator('[data-project-group="ready"]')).toContainText("Stage B Web");
+      await expect(projBanner.locator('[data-project-group="ready"]')).toContainText("Choose target repository (2)");
+
       const startNowBtn = page.locator('#feed button[data-action="depready:start"]');
       await expect(startNowBtn).toBeVisible();
+      await expect(startNowBtn).toHaveText("Select repository & start");
+      await expect(startNowBtn).toBeDisabled();
       const readyMsg = page.locator("#feed article.message", {
         has: page.locator('button[data-action="depready:start"]'),
       });
@@ -313,12 +324,20 @@ test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(readyMsg.locator(".thread-reference")).toContainText("Stage B Web");
       await expect(readyMsg.locator(".card")).toContainText("Stage A API");
 
-      // 7. Click Start now -> dispatches downstream write Worker on z-web & rolls up 7-day spend.
+      // 7. Slice 1: Owner explicitly chooses z-web -> button shows "Start in z-web" -> dispatches ONLY to repo-z-web.
+      await readyMsg.locator('select[data-focus^="depready-repo:"]').selectOption("repo-z-web");
+      await expect(startNowBtn).toHaveText("Start in z-web");
+      await expect(startNowBtn).toBeEnabled();
       await startNowBtn.click();
       const downstreamCmd = await connector.waitForCmdCount(2);
       expect(downstreamCmd.args).toMatchObject({ threadId: stageBId, repoId: "repo-z-web", mode: "write" });
       expect(downstreamCmd.args.prompt).toContain("Published Ed25519 token signer and JWKS route");
       await expect(startNowBtn).toHaveCount(0);
+
+      // Already-started ready Thread leaves "Ready to confirm & start", moves to "Running now", and shows "No to-dos in this project".
+      await expect(projBanner.locator('[data-project-group="ready"]')).toHaveCount(0);
+      await expect(projBanner.locator('[data-project-group="running"]')).toContainText("Stage B Web");
+      await expect(projBanner).toContainText("No to-dos in this project");
 
       connector.completeWriteWorker(downstreamCmd, {
         branch: "otto/stage-b-web", summary: "Switched z-web login verification to Ed25519 JWKS",
@@ -337,6 +356,106 @@ test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", ()
 
       await page.locator('button[data-action="projects"]').first().click();
       await expect(dialog.locator(".cp-projects-root .cp-card", { hasText: "#auth-v2" })).toContainText("Agents 2.5k ($0.03)");
+    } finally {
+      connector.close();
+    }
+  });
+
+  test("surfaces PR/MR observer states & Follow-until-merged recovery without Watch on GitLab, and isolates Project empty state from All to-dos (2)", async () => {
+    const connector = await pairThreeRepoConnector(server);
+    try {
+      await signInToWorkspace(page, server);
+      const ws0 = await (await context.request.get(`${server.baseUrl}/app/api/workspace`)).json();
+      const csrfHeaders = { "x-csrf-token": ws0.csrf as string, origin: server.baseUrl };
+
+      // Configure GitLab platform webhook secret only (delivery to target repo remains unconfirmed).
+      server.ledger.inboundSources.upsert("gitlab", "sealed-gitlab-e2e-platform-secret");
+
+      const mkProj = async (slug: string, name: string, repoIds: string[]) =>
+        ((await (await context.request.post(`${server.baseUrl}/app/api/projects`, {
+          headers: csrfHeaders,
+          data: { id: `e2e-p-${slug}`, action: "upsert", slug, name, repoIds },
+        })).json()) as { project: { projectId: string } }).project.projectId;
+      const projA = await mkProj("proj-a", "Project A", ["repo-m-api"]);
+      const projB = await mkProj("proj-b", "Project B", ["repo-z-web"]);
+
+      const mkThread = async (key: string, title: string, projectId: string | null, pinnedRepoId: string | null) =>
+        ((await (await context.request.post(`${server.baseUrl}/app/api/threads`, {
+          headers: csrfHeaders,
+          data: { id: `e2e-t-${key}`, title, goal: title, projectId, pinnedRepoId },
+        })).json()) as { thread: { id: string } }).thread.id;
+
+      const tAUp = await mkThread("a-up", "A Upstream", projA, "repo-m-api");
+      const tAStarted = await mkThread("a-started", "A Started Ready", projA, "repo-m-api");
+      const tAPrWait = await mkThread("a-pr", "A PR Consumer", projA, "repo-m-api");
+      const tBUp = await mkThread("b-up", "B Upstream", projB, "repo-z-web");
+      const tBReady = await mkThread("b-ready", "B Ready Task", projB, "repo-z-web");
+      const tUnUp = await mkThread("u-up", "Unassigned Up", null, "repo-a-docs");
+      const tUnReady = await mkThread("u-ready", "Unassigned Ready", null, "repo-a-docs");
+
+      const addDep = async (key: string, threadId: string, dependsOnThreadId: string, satisfyOn: string, prUrl?: string) =>
+        ((await (await context.request.post(`${server.baseUrl}/app/api/thread-deps`, {
+          headers: csrfHeaders,
+          data: { id: `e2e-d-${key}`, action: "add", threadId, dependsOnThreadId, satisfyOn, ...(prUrl ? { prUrl } : {}) },
+        })).json()) as { edge: { edgeId: string } }).edge.edgeId;
+
+      const eAStarted = await addDep("a1", tAStarted, tAUp, "report_done");
+      const eGh = await addDep("gh", tAPrWait, tAUp, "pr_merged", "https://github.com/acme/m-api/pull/55");
+      const eGl = await addDep("gl", tAPrWait, tAStarted, "pr_merged", "https://gitlab.com/acme/platform/core/-/merge_requests/12");
+      const eB = await addDep("b1", tBReady, tBUp, "report_done");
+      const eUn = await addDep("u1", tUnReady, tUnUp, "report_done");
+
+      for (const [k, eid] of [["sa", eAStarted], ["sb", eB], ["su", eUn]] as const) {
+        await context.request.post(`${server.baseUrl}/app/api/thread-deps`, {
+          headers: csrfHeaders,
+          data: { id: `e2e-sat-${k}`, action: "satisfy_manual", edgeId: eid },
+        });
+      }
+      await expect.poll(async () => {
+        const wsReady = await (await context.request.get(`${server.baseUrl}/app/api/workspace`)).json();
+        return (wsReady.attention as Array<{ id: string }>).length;
+      }).toBe(3);
+      // Start Project A's ready card so A has a `depStatus=ready` Thread that is already started.
+      const startARes = await context.request.post(`${server.baseUrl}/app/api/actions`, {
+        headers: csrfHeaders,
+        data: { id: "e2e-act-a-start", cardId: `depready:${tAStarted}:${eAStarted}`, action: "depready:start", repoId: "repo-m-api", targetMode: "pinned" },
+      });
+      expect(startARes.status()).toBe(202);
+      const cmdA = await connector.waitForCmdCount(1);
+      expect(cmdA.args).toMatchObject({ threadId: tAStarted, repoId: "repo-m-api", mode: "write" });
+
+      // Inspect `A PR Consumer` dependencies: GitHub PR shows "Follow until merged"; GitLab MR shows unconfirmed Webhook & NO Watch button.
+      await page.goto(`${server.baseUrl}/app/threads/${tAPrWait}?project=proj-a`);
+      const ghBox = page.locator(`#context-panel [data-edge-observer="${eGh}"]`);
+      const glBox = page.locator(`#context-panel [data-edge-observer="${eGl}"]`);
+      await expect(ghBox).toContainText("No active observer");
+      await expect(ghBox.locator(`button[data-focus="dep-obs-start-watch:${eGh}"]`)).toHaveText("Follow until merged");
+      await expect(glBox).toContainText("platform configured, target repo delivery unconfirmed");
+      await expect(glBox.locator(`button[data-focus^="dep-obs-start-watch:"]`)).toHaveCount(0);
+
+      await ghBox.locator(`button[data-focus="dep-obs-start-watch:${eGh}"]`).click();
+      await expect(ghBox).toContainText("Watch following to merge · not checked yet");
+      await expect(page.locator("#context-panel .thread-deps-section .section-title .dep-status-pill.is-blocked")).toHaveText("blocked");
+
+      // Now remove `tAPrWait`'s two PR edges so Project A has ZERO to-dos (while `tAStarted` remains `depStatus=ready` & running).
+      for (const [k, eid] of [["rmgh", eGh], ["rmgl", eGl]] as const) {
+        await context.request.post(`${server.baseUrl}/app/api/thread-deps`, {
+          headers: csrfHeaders,
+          data: { id: `e2e-${k}`, action: "remove", edgeId: eid },
+        });
+      }
+
+      await page.goto(`${server.baseUrl}/app?project=proj-a`);
+      const projBanner = page.locator("#project-banner");
+      await expect(projBanner).toContainText("No to-dos in this project");
+      await expect(projBanner.locator('[data-project-group="ready"]')).toHaveCount(0);
+      const allTodosBtn = projBanner.locator('button[data-focus="project-all-todos"]');
+      await expect(allTodosBtn).toHaveText("All to-dos (2)");
+
+      await allTodosBtn.click();
+      await expect(page).toHaveURL(/\/app$/);
+      await expect(page.locator("#context-panel")).toContainText("B Ready Task");
+      await expect(page.locator("#context-panel")).toContainText("Unassigned Ready");
     } finally {
       connector.close();
     }

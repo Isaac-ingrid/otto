@@ -4,13 +4,14 @@
 // with two-step confirmation for loosening actions (manual satisfaction & edge removal).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';
-import { t, tOr } from './i18n.js';
+import { postWatchPrUntilMerged } from './dep-observer-view.js';
+import { t } from './i18n.js';
+import { renderProjectsDagSection } from './projects-dag-view.js';
 import { depErrorI18nKey } from './projects-view.js';
 import {
   draftFromProject,
   emptyEdgeDraft,
   emptyProjectDraft,
-  renderEdgeEditorForm,
   renderProjectEditorForm,
   renderProjectListCard,
   renderProjectSpecEditorForm,
@@ -79,10 +80,11 @@ export const PROJECTS_PANE_I18N_KEYS = [
 ];
 
 export function createProjectsPane(deps) {
-  const { request, uuid, toast, touch, refreshWorkspace, openThread, openProjectLens } = deps;
+  const { request, uuid, toast, touch, refreshWorkspace, openThread, openProjectLens, openSchedules } = deps;
 
   const st = {
     status: 'idle',
+    now: Date.now(),
     projects: [],
     edges: [],
     threads: [],
@@ -109,6 +111,7 @@ export function createProjectsPane(deps) {
       const { status, data } = await request('/app/api/projects');
       if (seq !== loadSeq) return;
       if (status === 200 && data) {
+        st.now = typeof data.now === 'number' ? data.now : Date.now();
         st.projects = Array.isArray(data.projects) ? data.projects : [];
         st.edges = Array.isArray(data.edges) ? data.edges : [];
         st.threads = Array.isArray(data.threads) ? data.threads : [];
@@ -148,17 +151,8 @@ export function createProjectsPane(deps) {
         const errCode = data?.error;
         const msg = mapProjectError(errCode);
         if (errCode === 'project_stale') {
+          if (errorTarget) errorTarget.conflicted = true;
           await load();
-          if (errorTarget && payload.projectId) {
-            const fresh = st.projects.find((p) => p.projectId === payload.projectId);
-            if (fresh) {
-              errorTarget.expectedUpdatedAt = fresh.updatedAt;
-              if ('initialSpecText' in errorTarget) {
-                errorTarget.specText = fresh.specText ?? '';
-                errorTarget.initialSpecText = fresh.specText ?? '';
-              }
-            }
-          }
         }
         if (errorTarget) errorTarget.error = msg;
         else toast(msg);
@@ -208,7 +202,7 @@ export function createProjectsPane(deps) {
 
   async function submitProjectEditor(e) {
     e.preventDefault();
-    if (!st.editor || st.busyKey) return;
+    if (!st.editor || st.editor.conflicted || st.busyKey) return;
     const checked = validateProjectDraft(st.editor);
     if (!checked.ok) {
       st.editor.error = t(checked.errorKey);
@@ -224,7 +218,7 @@ export function createProjectsPane(deps) {
 
   async function submitSpecEditor(e) {
     e.preventDefault();
-    if (!st.specEditor || st.busyKey) return;
+    if (!st.specEditor || st.specEditor.conflicted || st.busyKey) return;
     const checked = validateProjectSpecDraft(st.specEditor);
     if (!checked.ok) {
       st.specEditor.error = t(checked.errorKey);
@@ -256,125 +250,23 @@ export function createProjectsPane(deps) {
     }
   }
 
-  function renderDagSection(busy, projectsById) {
-    const filteredEdges = st.dagProjectFilter === 'all'
-      ? st.edges
-      : st.edges.filter((edge) =>
-        edge.downstreamProjectId === st.dagProjectFilter || edge.upstreamProjectId === st.dagProjectFilter);
-
-    return h('section', { class: 'cp-section', dataset: { projectSection: 'dag' } },
-      h('div', { class: 'cp-section-head' },
-        h('h4', null, icon('branch'), ' ', t('cpProjectsDagTitle')),
-        h('div', { class: 'cp-actions-row' },
-          h('select', {
-            class: 'cp-select',
-            'aria-label': t('cpProjectsDagFilterLabel'),
-            dataset: { focus: 'cp-dag-filter' },
-            onchange: (e) => { st.dagProjectFilter = e.target.value; touch(); },
-          },
-          h('option', { value: 'all', selected: st.dagProjectFilter === 'all' }, t('cpProjectsDagFilterAll')),
-          st.projects.map((p) => h('option', {
-            value: p.projectId,
-            selected: st.dagProjectFilter === p.projectId,
-          }, `#${p.slug} — ${p.name}`))),
-          st.threads.filter((th) => !th.archived).length >= 2
-            ? h('button', {
-              type: 'button',
-              class: 'cp-mini-btn',
-              disabled: busy ? true : null,
-              dataset: { focus: 'cp-dag-new-btn' },
-              onclick: () => { st.edgeEditor = emptyEdgeDraft(); touch(); },
-            }, icon('plus'), t('cpProjectsDagNewEdgeBtn'))
-            : null)),
-      renderEdgeEditorForm({
-        ed: st.edgeEditor,
-        threads: st.threads,
-        busy,
-        onSubmit: submitEdgeEditor,
-        onCancel: () => { st.edgeEditor = null; touch(); },
-        onTouch: touch,
-      }),
-      filteredEdges.length === 0
-        ? h('p', { class: 'dialog-hint' }, t('cpProjectsDagEmpty'))
-        : h('div', { class: 'ops-table-wrap' },
-          h('table', { class: 'ops-table cp-dag-table' },
-            h('thead', null,
-              h('tr', null,
-                h('th', null, t('cpProjectsDagColDownstream')),
-                h('th', null, t('cpProjectsDagColUpstream')),
-                h('th', null, t('cpProjectsDagColCondition')),
-                h('th', null, t('cpProjectsDagColStatus')),
-                h('th', null, t('cpProjectsDagColActions')))),
-            h('tbody', null,
-              filteredEdges.map((edge) => {
-                const downProj = edge.downstreamProjectId ? projectsById.get(edge.downstreamProjectId) : null;
-                const upProj = edge.upstreamProjectId ? projectsById.get(edge.upstreamProjectId) : null;
-                const isBlocking = edge.status === 'blocking';
-                const confirming = st.confirmEdgeAction?.edgeId === edge.edgeId ? st.confirmEdgeAction.kind : null;
-                return h('tr', null,
-                  h('td', null,
-                    downProj ? h('code', { class: 'project-slug-pill' }, `#${downProj.slug}`) : null,
-                    ' ',
-                    h('button', {
-                      type: 'button',
-                      class: 'link-btn',
-                      onclick: () => openThread?.(edge.threadId, edge.downstreamArchived),
-                    }, edge.downstreamTitle)),
-                  h('td', null,
-                    upProj ? h('code', { class: 'project-slug-pill' }, `#${upProj.slug}`) : null,
-                    ' ',
-                    h('button', {
-                      type: 'button',
-                      class: 'link-btn',
-                      onclick: () => openThread?.(edge.dependsOnThreadId, edge.upstreamArchived),
-                    }, edge.upstreamTitle),
-                    edge.upstreamArchived ? [' ', h('span', { class: 'cp-badge warn' }, t('archived'))] : null),
-                  h('td', null,
-                    h('span', null, tOr(`depSatisfy_${edge.satisfyOn}`, edge.satisfyOn)),
-                    edge.satisfyRef ? h('div', { class: 'cp-dag-sub' }, edge.satisfyRef) : null),
-                  h('td', null,
-                    h('span', {
-                      class: `dep-status-pill ${isBlocking ? 'is-blocked' : 'is-ready'}`,
-                    }, t(isBlocking ? 'depEdgeBlocking' : 'depEdgeSatisfied')),
-                    edge.satisfiedReason ? h('div', { class: 'cp-dag-sub' }, edge.satisfiedReason) : null),
-                  h('td', null,
-                    confirming
-                      ? h('div', { class: 'cp-dag-actions' },
-                        h('button', {
-                          type: 'button',
-                          class: confirming === 'remove' ? 'cp-action-btn danger' : 'cp-primary-btn',
-                          disabled: busy ? true : null,
-                          dataset: { focus: `cp-dag-confirm:${edge.edgeId}` },
-                          onclick: () => void mutateDeps(
-                            { action: confirming, edgeId: edge.edgeId },
-                            `${confirming}:${edge.edgeId}`,
-                            confirming === 'remove' ? 'cpProjectsDagRemovedToast' : 'cpProjectsDagSatisfiedToast',
-                          ),
-                        }, confirming === 'remove' ? t('cpProjectsDagConfirmRemoveBtn') : t('cpProjectsDagConfirmSatisfyBtn')),
-                        h('button', {
-                          type: 'button',
-                          class: 'cp-mini-btn',
-                          disabled: busy ? true : null,
-                          onclick: () => { st.confirmEdgeAction = null; touch(); },
-                        }, t('cpCancelEdit')))
-                      : h('div', { class: 'cp-dag-actions' },
-                        isBlocking
-                          ? h('button', {
-                            type: 'button',
-                            class: 'cp-action-btn',
-                            disabled: busy ? true : null,
-                            dataset: { focus: `cp-dag-sat:${edge.edgeId}` },
-                            onclick: () => { st.confirmEdgeAction = { edgeId: edge.edgeId, kind: 'satisfy_manual' }; touch(); },
-                          }, t('cpProjectsDagSatisfyBtn'))
-                          : null,
-                        h('button', {
-                          type: 'button',
-                          class: 'cp-action-btn',
-                          disabled: busy ? true : null,
-                          dataset: { focus: `cp-dag-rem:${edge.edgeId}` },
-                          onclick: () => { st.confirmEdgeAction = { edgeId: edge.edgeId, kind: 'remove' }; touch(); },
-                        }, t('cpProjectsDagRemoveBtn')))));
-              })))));
+  async function startEdgeMergeWatch(threadId, edgeId, prUrl) {
+    if (st.busyKey || !threadId || !prUrl) return;
+    st.busyKey = `watch:${edgeId}`;
+    touch();
+    try {
+      await postWatchPrUntilMerged({
+        request,
+        uuid,
+        toast,
+        threadId,
+        prUrl,
+        onSuccess: () => Promise.all([load(), refreshWorkspace()]),
+      });
+    } finally {
+      st.busyKey = null;
+      touch();
+    }
   }
 
   return {
@@ -482,7 +374,17 @@ export function createProjectsPane(deps) {
                   'cpProjectsStatusToast',
                 ),
               }))),
-        renderDagSection(busy, projectsById));
+        renderProjectsDagSection({
+          st,
+          busy,
+          projectsById,
+          touch,
+          openThread,
+          openSchedules,
+          onSubmitEdgeEditor: submitEdgeEditor,
+          onMutateDeps: (p, k, tk) => void mutateDeps(p, k, tk),
+          onStartMergeWatch: (tid, eid, url) => void startEdgeMergeWatch(tid, eid, url),
+        }));
     },
   };
 }

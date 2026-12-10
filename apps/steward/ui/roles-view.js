@@ -4,6 +4,7 @@
 import { h, icon } from './dom.js';
 import { formatUsd } from './format.js';
 import { t, tOr } from './i18n.js';
+import { renderDepReadyTargetControls } from './projects-view.js';
 import { formatCompactTokens } from './telemetry.js';
 
 export const ROLE_VIEW_I18N_KEYS = [
@@ -156,7 +157,17 @@ export function renderRoleHeaderBar({ role, busyAction, onTogglePause, onOpenArc
       h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)));
 }
 
-export function renderRoleSuggestionsStrip({ role, suggestions, busyKey, onDecide }) {
+export function renderRoleSuggestionsStrip({
+  role,
+  suggestions,
+  busyKey,
+  selectedRepos = null,
+  onSelectRepo = null,
+  onDecide,
+  onOpenThread = null,
+  onOpenMachines = null,
+  onEditThread = null,
+}) {
   const pending = (suggestions ?? []).filter((s) => s.status === 'pending');
   if (!role || pending.length === 0) return null;
   return h('section', { class: 'role-suggestions-box', 'aria-label': t('roleSuggestionsTitle') },
@@ -167,24 +178,42 @@ export function renderRoleSuggestionsStrip({ role, suggestions, busyKey, onDecid
       pending.map((sug) => {
         const cardBusy = busyKey === sug.suggestionId;
         const summary = sug.actionSummary?.summary ?? null;
+        const depReadyUi = sug.depReady
+          ? renderDepReadyTargetControls({
+            key: `sug:${sug.suggestionId}`,
+            depReady: sug.depReady,
+            selectedRepoId: selectedRepos ? selectedRepos.get(sug.suggestionId) : undefined,
+            busy: cardBusy || role.status !== 'active',
+            onSelectRepo: (val) => onSelectRepo?.(sug.suggestionId, val),
+            onConfirm: ({ repoId, targetMode, targetToken }) =>
+              onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt, { repoId, targetMode, targetToken }),
+            onOpenThread,
+            onOpenMachines,
+            onEditThread,
+          })
+          : null;
         return h('article', { class: `role-sug-card severity-${sug.severity}`, dataset: { suggestionId: sug.suggestionId } },
           h('div', { class: 'role-sug-head' },
             h('strong', null, sug.title),
             h('span', { class: `cp-badge${sug.severity === 'urgent' ? ' warn' : ''}` }, sug.severity)),
           h('p', { class: 'role-sug-rationale' }, sug.rationale),
-          summary
-            ? h('p', { class: 'role-sug-action-summary' }, summary)
-            : h('p', { class: 'role-sug-action-empty' }, t('roleSugNoAction')),
+          depReadyUi
+            ? depReadyUi.infoNode
+            : (summary
+              ? h('p', { class: 'role-sug-action-summary' }, summary)
+              : h('p', { class: 'role-sug-action-empty' }, t('roleSugNoAction'))),
           h('div', { class: 'role-sug-actions' },
-            summary
-              ? h('button', {
-                type: 'button',
-                class: 'button primary',
-                disabled: cardBusy || role.status !== 'active' ? true : null,
-                dataset: { focus: `sug-accept:${sug.suggestionId}` },
-                onclick: () => onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt),
-              }, t('roleSugApproveBtn'))
-              : null,
+            depReadyUi
+              ? depReadyUi.actionNodes
+              : (summary
+                ? h('button', {
+                  type: 'button',
+                  class: 'button primary',
+                  disabled: cardBusy || role.status !== 'active' ? true : null,
+                  dataset: { focus: `sug-accept:${sug.suggestionId}` },
+                  onclick: () => onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt),
+                }, t('roleSugApproveBtn'))
+                : null),
             h('button', {
               type: 'button',
               class: 'button quiet',

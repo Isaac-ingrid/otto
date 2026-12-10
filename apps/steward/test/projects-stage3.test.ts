@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
 import { setLocale } from "../ui/i18n.js";
 import { ACTION_KEYS, filterAttentionByProject, groupThreads, prioritizeProjectRepos, threadMatches } from "../ui/model.js";
+import { deriveProjectHomeOverview } from "../ui/project-action-panel.js";
 import {
   draftFromProject,
   emptyEdgeDraft,
@@ -308,6 +309,115 @@ describe("ADR-0025 Stage 3: workspace Project lens, dependency pills, dynamic #s
     const detachedCard = snapDetached.attention.find((a) => a.id === cardId)!;
     expect(detachedCard.projectId).toBeUndefined();
     expect(detachedCard.projectSlug).toBeUndefined();
+
+    mac.close();
+  });
+
+  it("derives Slice 3 Project home action focus without turning already-started ready Threads into to-dos or inflating global Needs you", async () => {
+    const mac = await pairFakeConnector("mac-slice3", {
+      autorun: false,
+      agents: ["pi"],
+      repos: [
+        { repoId: "repo-a", name: "service-a", remote: "git@github.com:acme/service-a.git" },
+        { repoId: "repo-b", name: "service-b", remote: "git@github.com:acme/service-b.git" },
+      ],
+    });
+    await mac.connect();
+    const { getWorkspace, post } = await browser();
+
+    let projAId = "";
+    let projBId = "";
+    let tAUp = "";
+    let tAStartedReady = "";
+    let tANormalBlocked = "";
+    let tBReady = "";
+    let tUnassignedReady = "";
+    let eAStarted = "";
+
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      projAId = ledger.projects.upsert({ slug: "proj-a", name: "Project A", repoIds: ["repo-a"] }).projectId;
+      projBId = ledger.projects.upsert({ slug: "proj-b", name: "Project B", repoIds: ["repo-b"] }).projectId;
+
+      tAUp = ledger.threads.create({ title: "A Upstream", goal: "", pinnedRepoId: "repo-a", projectId: projAId }).threadId;
+      tAStartedReady = ledger.threads.create({
+        title: "A Ready Already Started", goal: "Ship A2", pinnedRepoId: "repo-a", projectId: projAId,
+      }).threadId;
+      // Normal waiting thread on active upstream `tAUp` must NOT masquerade as a manual blocker
+      tANormalBlocked = ledger.threads.create({
+        title: "A Normal Waiting", goal: "Wait quietly", pinnedRepoId: "repo-a", projectId: projAId,
+      }).threadId;
+
+      const tBUp = ledger.threads.create({ title: "B Upstream", goal: "", pinnedRepoId: "repo-b", projectId: projBId }).threadId;
+      tBReady = ledger.threads.create({ title: "B Ready Pending", goal: "Ship B2", pinnedRepoId: "repo-b", projectId: projBId }).threadId;
+
+      const tUnUp = ledger.threads.create({ title: "Unassigned Upstream", goal: "", pinnedRepoId: "repo-b" }).threadId;
+      tUnassignedReady = ledger.threads.create({ title: "Unassigned Ready Pending", goal: "Ship Unassigned", pinnedRepoId: "repo-b" }).threadId;
+
+      eAStarted = ledger.deps.add({ threadId: tAStartedReady, dependsOnThreadId: tAUp, createdBy: "user:1" }).edgeId;
+      ledger.deps.add({ threadId: tANormalBlocked, dependsOnThreadId: tAUp, satisfyOn: "report_done", createdBy: "user:1" });
+      const eB = ledger.deps.add({ threadId: tBReady, dependsOnThreadId: tBUp, createdBy: "user:1" }).edgeId;
+      const eUn = ledger.deps.add({ threadId: tUnassignedReady, dependsOnThreadId: tUnUp, createdBy: "user:1" }).edgeId;
+
+      ledger.deps.satisfyManual(eAStarted, "sat-a");
+      ledger.deps.satisfyManual(eB, "sat-b");
+      ledger.deps.satisfyManual(eUn, "sat-un");
+
+      await (instance as unknown as { projectsRuntime: { scanAndDeliverPendingReadySignals: () => Promise<number> } }).projectsRuntime.scanAndDeliverPendingReadySignals();
+      await instance.deliverOutbound();
+    });
+
+    // Launch write Worker for Project A's ready card -> closes A's `depready:` card while keeping `depStatus = "ready"`
+    const launchARes = await post("actions", {
+      id: "s3-launch-a",
+      cardId: `depready:${tAStartedReady}:${eAStarted}`,
+      action: "depready:start",
+      repoId: "repo-a",
+      targetMode: "pinned",
+    });
+    expect(launchARes.status).toBe(202);
+    await mac.waitForCmds(1);
+
+    const snap1 = await getWorkspace();
+    expect(snap1.threads.find((t) => t.id === tAStartedReady)?.depStatus).toBe("ready");
+    // Global attention has exactly 2 items (Project B + unassigned), unpolluted by Project A
+    expect(snap1.attention).toHaveLength(2);
+
+    const overviewAEmpty = deriveProjectHomeOverview(snap1, projAId);
+    expect(overviewAEmpty.readyToStart).toHaveLength(0);
+    expect(overviewAEmpty.manualBlockers).toHaveLength(0);
+    expect(overviewAEmpty.hasProjectTodo).toBe(false);
+    expect(overviewAEmpty.globalAttentionCount).toBe(2);
+    expect(overviewAEmpty.runningThreads.map((t: { id: string }) => t.id)).toEqual([tAStartedReady]);
+
+    // Project B shows 1 `readyToStart` item and preserves `globalAttentionCount: 2`
+    const overviewB = deriveProjectHomeOverview(snap1, projBId);
+    expect(overviewB.readyToStart).toHaveLength(1);
+    expect(overviewB.readyToStart[0]).toMatchObject({ kind: "card", threadId: tBReady, repoLabel: "service-b" });
+    expect(overviewB.hasProjectTodo).toBe(true);
+    expect(overviewB.globalAttentionCount).toBe(2);
+
+    // Add a `pr_merged` edge without observer on Project A -> surfaces in `manualBlockers` ONLY (global `attention` stays 2!)
+    await post("thread-deps", {
+      id: "s3-a-pr-noobs",
+      action: "add",
+      threadId: tANormalBlocked,
+      dependsOnThreadId: tAStartedReady,
+      satisfyOn: "pr_merged",
+      prUrl: "https://github.com/acme/service-a/pull/99",
+    });
+    const snap2 = await getWorkspace();
+    expect(snap2.attention).toHaveLength(2);
+    const overviewABlocker = deriveProjectHomeOverview(snap2, projAId);
+    expect(overviewABlocker.manualBlockers).toEqual([
+      expect.objectContaining({
+        kind: "pr_no_observer",
+        threadId: tANormalBlocked,
+        displayRef: "acme/service-a#99",
+      }),
+    ]);
+    expect(overviewABlocker.hasProjectTodo).toBe(true);
+    expect(overviewABlocker.globalAttentionCount).toBe(2);
 
     mac.close();
   });

@@ -218,7 +218,7 @@ export function renderProjectEditorForm({ ed, repos, roles, profiles, busy, onSu
       : null,
     ed.error ? h('p', { class: 'cp-error', role: 'alert' }, ed.error) : null,
     h('div', { class: 'cp-form-actions' },
-      h('button', { type: 'submit', class: 'cp-primary-btn', disabled: busy ? true : null }, t('cpProjectsSaveBtn')),
+      h('button', { type: 'submit', class: 'cp-primary-btn', disabled: busy || ed.conflicted ? true : null }, t('cpProjectsSaveBtn')),
       h('button', { type: 'button', class: 'cp-mini-btn', disabled: busy ? true : null, onclick: onCancel }, t('cpCancelEdit'))));
 }
 
@@ -250,7 +250,7 @@ export function renderProjectSpecEditorForm({ specEd, busy, onSubmit, onCancel, 
       h('button', {
         type: 'submit',
         class: 'cp-primary-btn',
-        disabled: busy ? true : null,
+        disabled: busy || specEd.conflicted ? true : null,
         dataset: { focus: `proj-spec-save:${specEd.projectId}` },
       }, t('cpProjectsSaveSpecBtn')),
       h('button', {

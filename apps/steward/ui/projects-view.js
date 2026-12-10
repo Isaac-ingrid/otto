@@ -3,7 +3,23 @@
 // section (with owner control-plane edge creation), and dynamic `#slug` card/item badges.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';
+import { renderPrEdgeObserverBlock } from './dep-observer-view.js';
+import {
+  DEP_READY_I18N_KEYS,
+  depReadyErrorI18nKey,
+  renderDepReadyTargetControls,
+  resolveCardDepReadySlot,
+  resolveEffectiveDepReadySelection,
+} from './dep-ready-view.js';
 import { t, tOr } from './i18n.js';
+
+export {
+  DEP_READY_I18N_KEYS,
+  depReadyErrorI18nKey,
+  renderDepReadyTargetControls,
+  resolveCardDepReadySlot,
+  resolveEffectiveDepReadySelection,
+};
 
 const PROJECT_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 
@@ -53,6 +69,7 @@ export const PROJECT_VIEW_I18N_KEYS = [
   'depErr_duplicate_dependency',
   'depErr_invalid_pr_url',
   'depErr_failed',
+  ...DEP_READY_I18N_KEYS,
 ];
 
 /** Extracts and validates `?project=<slug>` from a URL search string. */
@@ -159,7 +176,14 @@ export function renderSidebarProjectLens({ projects, selectedSlug, onSelectSlug,
       })));
 }
 
-export function renderProjectLensBanner({ project, specOpen = false, onClear, onEditProject, onEditSpec }) {
+export function renderProjectLensBanner({
+  project,
+  actionPanel = null,
+  specOpen = false,
+  onClear,
+  onEditProject,
+  onEditSpec,
+}) {
   if (!project) return null;
   const counts = project.threadCounts ?? { total: 0, waiting_you: 0, running: 0, idle: 0, blocked: 0, ready: 0 };
   const statusLabel = tOr(`projectStatus_${project.status}`, project.status);
@@ -194,6 +218,7 @@ export function renderProjectLensBanner({ project, specOpen = false, onClear, on
       })),
       h('span', { class: 'dep-status-pill is-blocked' }, `${t('depBadgeBlocked')} ${counts.blocked ?? 0}`),
       h('span', { class: 'dep-status-pill is-ready' }, `${t('depBadgeReady')} ${counts.ready ?? 0}`)),
+    actionPanel,
     h('details', {
       class: 'project-spec-fold',
       dataset: { projectSpec: project.projectId },
@@ -212,10 +237,11 @@ export function renderProjectLensBanner({ project, specOpen = false, onClear, on
       }, t('projectEditSpecInCpBtn')))));
 }
 
-function renderEdgeRow(dep, threadHrefFor) {
+function renderEdgeRow(dep, threadHrefFor, observerOpts = null) {
   const isBlocking = dep.status === 'blocking';
   const cond = tOr(`depSatisfy_${dep.satisfyOn}`, dep.satisfyOn);
-  const metaText = dep.satisfyRef ? `${cond} · ${dep.satisfyRef}` : cond;
+  const showObs = isBlocking && dep.satisfyOn === 'pr_merged' && dep.prObserver;
+  const metaText = !showObs && dep.satisfyRef ? `${cond} · ${dep.satisfyRef}` : cond;
   return h('div', { class: 'thread-dep-row' },
     h('div', { class: 'thread-dep-row-top' },
       h('a', {
@@ -226,18 +252,32 @@ function renderEdgeRow(dep, threadHrefFor) {
       h('span', {
         class: `dep-status-pill ${isBlocking ? 'is-blocked' : 'is-ready'}`,
       }, t(isBlocking ? 'depEdgeBlocking' : 'depEdgeSatisfied'))),
-    h('div', { class: 'thread-dep-row-meta' }, metaText));
+    h('div', { class: 'thread-dep-row-meta' }, metaText),
+    showObs && observerOpts
+      ? renderPrEdgeObserverBlock({
+        edge: dep,
+        nowMs: observerOpts.nowMs,
+        watchBusy: Boolean(observerOpts.watchingEdges?.has(dep.edgeId)),
+        onOpenWatch: observerOpts.onOpenWatch,
+        onStartMergeWatch: observerOpts.onStartMergeWatch,
+        onOpenManualManage: observerOpts.onOpenManualManage,
+      })
+      : null);
 }
 
 export function renderThreadDependenciesSection({
   thread,
   allThreads,
   draft,
+  nowMs = Date.now(),
+  watchingEdges = null,
   threadHrefFor,
   onSelectProject,
   onDraftChange,
   onAddDep,
   onOpenControlPlane,
+  onOpenWatch = null,
+  onStartMergeWatch = null,
 }) {
   if (!thread) return null;
   const dependsOn = thread.dependsOn ?? [];
@@ -277,7 +317,13 @@ export function renderThreadDependenciesSection({
     h('div', { class: 'thread-deps-group' },
       h('div', { class: 'overline' }, `${t('threadDepsUpstreamTitle')} (${dependsOn.length})`),
       dependsOn.length > 0
-        ? dependsOn.map((dep) => renderEdgeRow(dep, threadHrefFor))
+        ? dependsOn.map((dep) => renderEdgeRow(dep, threadHrefFor, {
+          nowMs,
+          watchingEdges,
+          onOpenWatch,
+          onStartMergeWatch: !thread.archived ? onStartMergeWatch : null,
+          onOpenManualManage: () => onOpenControlPlane?.(thread),
+        }))
         : h('p', { class: 'muted-copy' }, t('threadDepsNoUpstream'))),
     h('div', { class: 'thread-deps-group' },
       h('div', { class: 'overline' }, `${t('threadDepsDownstreamTitle')} (${dependents.length})`),

@@ -115,6 +115,7 @@ export function createControlPlane(deps) {
       budget: null,
       showHistory: false,
       busyKey: null,
+      focusWatchId: null,
     },
     skills: {
       repoKey: '',
@@ -141,7 +142,21 @@ export function createControlPlane(deps) {
   };
   const profilesPane = createProfilesPane({ request, uuid, toast, touch, refreshWorkspace });
   const rolesPane = createRolesPane({ request, uuid, toast, touch, refreshWorkspace, openRole });
-  const projectsPane = createProjectsPane({ request, uuid, toast, touch, refreshWorkspace, openThread, openProjectLens });
+  const projectsPane = createProjectsPane({
+    request,
+    uuid,
+    toast,
+    touch,
+    refreshWorkspace,
+    openThread,
+    openProjectLens,
+    openSchedules: (watchId = null) => {
+      cp.tab = 'schedules';
+      cp.schedules.focusWatchId = watchId || null;
+      void loadSchedules();
+      touch();
+    },
+  });
   const telemetryPane = createTelemetryPane({ request, touch, openThread });
   const worktreePane = createWorktreeAuditPane({ request, uuid, toast, touch, refreshWorkspace, getMachines, openThread });
   const opsPane = createOpsPane({ request, uuid, toast, touch, openThread, refreshWorkspace });
@@ -246,16 +261,20 @@ export function createControlPlane(deps) {
     if (cp.tab === 'memory' && cp.memory.focusNoteId && cp.memory.status === 'ready') {
       const targetNoteId = cp.memory.focusNoteId;
       cp.memory.focusNoteId = null;
-      requestAnimationFrame(() => {
-        const card = document.querySelector(`.cp-note-card[data-note-id="${CSS.escape(targetNoteId)}"]`);
-        if (!card) return;
-        card.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
-        card.classList.remove('flash');
-        void card.offsetWidth;
-        card.classList.add('flash');
-        setTimeout(() => card.classList.remove('flash'), 1800);
-      });
+      flashCardElement(`.cp-note-card[data-note-id="${CSS.escape(targetNoteId)}"]`);
     }
+  }
+
+  function flashCardElement(selector) {
+    requestAnimationFrame(() => {
+      const card = document.querySelector(selector);
+      if (!card) return;
+      card.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+      card.classList.remove('flash');
+      void card.offsetWidth;
+      card.classList.add('flash');
+      setTimeout(() => card.classList.remove('flash'), 1800);
+    });
   }
 
   async function loadSchedules() {
@@ -268,6 +287,10 @@ export function createControlPlane(deps) {
         cp.schedules.followups = Array.isArray(data.followups) ? data.followups : [];
         cp.schedules.prWatches = Array.isArray(data.prWatches) ? data.prWatches : [];
         cp.schedules.budget = data.budget ?? null;
+        if (cp.schedules.focusWatchId) {
+          const hit = cp.schedules.prWatches.find((w) => w.id === cp.schedules.focusWatchId);
+          if (hit && hit.status !== 'active') cp.schedules.showHistory = true;
+        }
         cp.schedules.status = 'ready';
       } else if (status !== 401) {
         cp.schedules.status = 'error';
@@ -276,6 +299,11 @@ export function createControlPlane(deps) {
       cp.schedules.status = 'error';
     }
     touch();
+    if (cp.tab === 'schedules' && cp.schedules.focusWatchId && cp.schedules.status === 'ready') {
+      const targetWatchId = cp.schedules.focusWatchId;
+      cp.schedules.focusWatchId = null;
+      flashCardElement(`.cp-watch-card[data-watch-id="${CSS.escape(targetWatchId)}"]`);
+    }
   }
 
   async function loadRepoSkills() {
@@ -917,7 +945,7 @@ export function createControlPlane(deps) {
       w.hasFailureDetail && w.mergeState !== 'conflicted' && w.reviewDecision !== 'changes_requested'
         ? t('prDiagViewLogsBtn')
         : t('prDiagViewTriageBtn');
-    return h('article', { class: `cp-card${active ? '' : ' muted'}` },
+    return h('article', { class: `cp-card cp-watch-card${active ? '' : ' muted'}`, dataset: { watchId: w.id } },
       h('div', { class: 'cp-card-head' },
         h('div', { class: 'cp-badges' },
           h('span', { class: `cp-badge status-${w.status}` }, tOr(`cpWatchStatus_${w.status}`, w.status)),
@@ -1271,6 +1299,8 @@ export function createControlPlane(deps) {
         rolesPane.open(initialTarget ?? {});
       } else if (cp.tab === 'projects') {
         projectsPane.open(initialTarget ?? {});
+      } else if (cp.tab === 'schedules' && initialTarget?.watchId) {
+        cp.schedules.focusWatchId = initialTarget.watchId;
       } else if (cp.tab === 'worktrees') {
         worktreePane.open(initialTarget);
       } else if (initialTarget) {

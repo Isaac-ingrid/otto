@@ -35,16 +35,12 @@ import {
   renderRoleSuggestionsStrip,
   renderSidebarRoles,
 } from './roles-view.js';
+import { postWatchPrUntilMerged } from './dep-observer-view.js';
+import { deriveProjectHomeOverview, renderProjectActionPanel, renderProjectContextEmptyTodos } from './project-action-panel.js';
 import {
-  buildWorkspaceHref,
-  depErrorI18nKey,
-  formatThreadDepTooltip,
-  parseProjectQuerySlug,
-  renderProjectLensBanner,
-  renderProjectSlugBadge,
-  renderSidebarProjectLens,
-  renderThreadDependenciesSection,
-  resolveActiveProjectLens,
+  buildWorkspaceHref, depErrorI18nKey, depReadyErrorI18nKey, formatThreadDepTooltip, parseProjectQuerySlug,
+  renderProjectLensBanner, renderProjectSlugBadge, renderSidebarProjectLens, renderThreadDependenciesSection,
+  resolveActiveProjectLens, resolveCardDepReadySlot,
 } from './projects-view.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
@@ -71,6 +67,8 @@ const state = {
   roleBusyAction: null,
   roleSugBusy: null,
   roleArchiveDraft: null,
+  depReadySelections: new Map(),
+  watchingDepEdges: new Set(),
   filter: '',
   pending: new Map(), // request id -> { id, text, threadId, replyTo, at, status: 'sending' | 'failed' }
   busyCards: new Set(),
@@ -223,21 +221,28 @@ function buttonLabel(button) {
 const cardTitle = (card) => (KNOWN_TITLES[card.title] ? t(KNOWN_TITLES[card.title]) : card.title);
 const cardHeading = (card) => cardTitle(card) || card.body[0] || t(`kind${cap(card.kind)}`);
 
-function cardNode(card, cardId, open, skillOffer = null, projectAttr = null) {
+function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, depReady = null) {
   const busy = state.busyCards.has(cardId);
-  const actions = card.buttons.map((button) => {
-    const label = buttonLabel(button);
-    const className = `button${button.primary ? ' primary' : ''}`;
-    if (button.url) {
-      const safeHref = safeUrl(button.url);
-      return safeHref ? h('a', { class: className, href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external')) : null;
-    }
-    if (!open) return null;
-    return h('button', {
-      type: 'button', class: className, dataset: { card: cardId, action: button.action, focus: `card:${cardId}:${button.action}` },
-      'aria-busy': busy ? 'true' : null, disabled: busy ? true : null,
-    }, label);
-  }).filter(Boolean);
+  const depSlot = resolveCardDepReadySlot({
+    card, cardId, open, depReady, busy, selections: state.depReadySelections,
+    onChange: () => { renderFeed(false); renderContext(); },
+  });
+  const actions = [
+    ...depSlot.leadingActions,
+    ...depSlot.buttons.map((button) => {
+      const label = buttonLabel(button);
+      const className = `button${button.primary ? ' primary' : ''}`;
+      if (button.url) {
+        const safeHref = safeUrl(button.url);
+        return safeHref ? h('a', { class: className, href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external')) : null;
+      }
+      if (!open) return null;
+      return h('button', {
+        type: 'button', class: className, dataset: { card: cardId, action: button.action, focus: `card:${cardId}:${button.action}` },
+        'aria-busy': busy ? 'true' : null, disabled: busy ? true : null,
+      }, label);
+    }).filter(Boolean),
+  ];
   if (open && skillOffer) {
     actions.push(h('button', {
       type: 'button', class: 'button quiet',
@@ -253,6 +258,7 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null) {
       projectAttr?.projectSlug ? renderProjectSlugBadge(projectAttr.projectSlug, projectAttr.projectName) : null),
     cardTitle(card) ? h('h3', { class: 'card-title' }, cardTitle(card)) : null,
     card.body.length ? h('div', { class: 'card-body' }, card.body.map(markup)) : null,
+    depSlot.infoNode,
     actions.length || canAnswer ? h('div', { class: 'card-actions' }, actions,
       canAnswer ? h('button', { type: 'button', class: 'button quiet', dataset: { reply: cardId, focus: `reply:${cardId}` } }, t('answer')) : null) : null,
     busy ? h('div', { class: 'card-busy' }, t('cardWorking')) : null,
@@ -435,7 +441,7 @@ function assistantMessage(message) {
       h('span', { class: 'message-time' }, formatClock(message.at))),
     h('div', { class: 'message-body' },
       state.selected ? null : threadReference(message.threadId, message),
-      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr) : markup(message.text ?? '')));
+      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr, message.depReady ?? null) : markup(message.text ?? '')));
 }
 
 /** The reply being written, shown as it arrives; the finished message replaces it. */
@@ -574,6 +580,18 @@ async function addThreadDependencyFromPanel(threadId) {
   }
 }
 
+async function startEdgeMergeWatchFromPanel(threadId, edgeId, prUrl) {
+  if (!threadId || !edgeId || !prUrl || state.watchingDepEdges.has(edgeId)) return;
+  state.watchingDepEdges.add(edgeId);
+  renderContext();
+  try {
+    await postWatchPrUntilMerged({ request, uuid, toast, threadId, prUrl, onSuccess: () => refresh() });
+  } finally {
+    state.watchingDepEdges.delete(edgeId);
+    if (state.snapshot) renderContext();
+  }
+}
+
 function openControlPlaneTab(tab, target = null) {
   state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
   drawn.delete('dialog');
@@ -607,7 +625,7 @@ async function loadRolesDetail() {
   }
 }
 
-async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreatedAt) {
+async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreatedAt, extra = {}) {
   if (state.roleSugBusy) return;
   state.roleSugBusy = suggestionId;
   renderFeed(false);
@@ -617,6 +635,9 @@ async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreate
       suggestionId,
       action,
       ...(typeof expectedCreatedAt === 'number' ? { expectedCreatedAt } : {}),
+      ...(extra.repoId ? { repoId: extra.repoId } : {}),
+      ...(extra.targetMode ? { targetMode: extra.targetMode } : {}),
+      ...(extra.targetToken ? { targetToken: extra.targetToken } : {}),
     });
     if (status === 200) {
       const toastKey = action === 'accept'
@@ -627,7 +648,9 @@ async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreate
       toast(t(toastKey));
       await Promise.all([refresh(), loadRolesDetail()]);
     } else if (status !== 401) {
-      toast(typeof data?.error === 'string' ? data.error : t('roleActionFailed'));
+      const errKey = depReadyErrorI18nKey(data?.error);
+      toast(errKey ? t(errKey) : (typeof data?.error === 'string' ? data.error : t('roleActionFailed')));
+      if (status === 409) await Promise.all([refresh(), loadRolesDetail()]);
     }
   } catch {
     toast(t('roleActionFailed'));
@@ -724,12 +747,16 @@ function renderFeed(stick) {
   const sideAsking = state.sideAskingScopes.has(scopeId);
   const stopping = state.stoppingScopes.has(scopeId);
   const roleSuggestions = activeRole ? (state.rolesDetail?.suggestionsByRole?.[activeRole.roleId] ?? []) : [];
+  const projectOverview = activeProject && !thread && !activeRole
+    ? deriveProjectHomeOverview(snapshot, activeProject.projectId)
+    : null;
   const projBannerSig = activeProject ? [
     activeProject.projectId, activeProject.slug, activeProject.name, activeProject.status,
     activeProject.goal, activeProject.specText, activeProject.updatedAt,
     activeProject.threadCounts, activeProject.cappedRoleIds,
+    projectOverview,
   ] : null;
-  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
@@ -770,9 +797,23 @@ function renderFeed(stick) {
         const prevFold = projBanner.querySelector('details[data-project-spec]');
         const specOpen = prevFold?.dataset.projectSpec === activeProject.projectId && prevFold.open;
         projBanner.hidden = false;
+        const actionPanelNode = projectOverview
+          ? renderProjectActionPanel({
+            overview: projectOverview,
+            threadHrefFor: (tid) => urlFor(tid, null),
+            onOpenCard: (cardId, tid) => {
+              if (state.historySlice) { state.historySlice = null; renderFeed(false); }
+              if (snapshot.messages.some((m) => m.id === cardId) && jumpTo(cardId)) return;
+              if (tid) go({ thread: tid });
+              openDetails();
+            },
+            onOpenRole: (rid) => go({ role: rid }),
+            onOpenThread: (tid) => { go({ thread: tid }); openDetails(); },
+            onViewAllTodos: () => { setProjectFilter(null); openDetails(); },
+          })
+          : null;
         projBanner.replaceChildren(renderProjectLensBanner({
-          project: activeProject,
-          specOpen,
+          project: activeProject, actionPanel: actionPanelNode, specOpen,
           onClear: () => setProjectFilter(null),
           onEditProject: (proj) => openControlPlaneTab('projects', { projectId: proj.projectId }),
           onEditSpec: (proj) => openControlPlaneTab('projects', { projectId: proj.projectId, editSpec: true }),
@@ -796,10 +837,13 @@ function renderFeed(stick) {
       }));
       if (sugStrip) {
         const stripNode = renderRoleSuggestionsStrip({
-          role: activeRole,
-          suggestions: roleSuggestions,
-          busyKey: state.roleSugBusy,
-          onDecide: (rid, sid, action, createdAt) => void decideRoleSuggestion(rid, sid, action, createdAt),
+          role: activeRole, suggestions: roleSuggestions, busyKey: state.roleSugBusy,
+          selectedRepos: state.depReadySelections,
+          onSelectRepo: (sid, val) => { state.depReadySelections.set(sid, val); renderFeed(false); },
+          onDecide: (rid, sid, action, createdAt, extra) => void decideRoleSuggestion(rid, sid, action, createdAt, extra),
+          onOpenThread: (tid) => go({ thread: tid }),
+          onOpenMachines: () => openDialog('machines'),
+          onEditThread: (tid) => { const target = threadById(tid); if (target) openSubtopicDialog('edit', target); },
         });
         sugStrip.hidden = !stripNode;
         sugStrip.replaceChildren(...(stripNode ? [stripNode] : []));
@@ -1136,7 +1180,7 @@ function attentionNode(item) {
     projectName: thread?.projectName ?? item.projectName ?? null,
   };
   return h('div', null,
-    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr),
+    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr, item.depReady ?? null),
     inFeed ? h('button', { type: 'button', class: 'context-link', dataset: { jump: item.id } }, t('showInChat')) : null);
 }
 
@@ -1787,7 +1831,7 @@ function renderContext() {
   const thread = state.selected ? threadById(state.selected) : null;
   const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
   const activeProject = activeProjectLens();
-  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
+  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
@@ -1814,7 +1858,13 @@ function renderContext() {
             activeProject ? renderProjectSlugBadge(activeProject.slug, activeProject.name) : null,
             h('strong', { class: visibleAttention.length ? '' : 'clear-count' }, t(visibleAttention.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: visibleAttention.length }))),
           visibleAttention.length ? visibleAttention.map(attentionNode)
-            : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')), h('p', null, t('allClearHelp')))),
+            : activeProject
+              ? renderProjectContextEmptyTodos(
+                snapshot.attention.length,
+                Boolean(deriveProjectHomeOverview(snapshot, activeProject.projectId)?.hasProjectTodo),
+                () => setProjectFilter(null),
+              )
+              : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')), h('p', null, t('allClearHelp')))),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t('running'), h('span', null, String(running.length))),
           running.length ? running.map((entry) => h('a', { class: 'running-item', href: urlFor(entry.id, null), dataset: { nav: entry.id } },
@@ -1877,11 +1927,15 @@ function renderContext() {
           thread,
           allThreads: snapshot.threads,
           draft: state.threadDepDrafts.get(thread.id) ?? null,
+          nowMs: serverNow(),
+          watchingEdges: state.watchingDepEdges,
           threadHrefFor: (tid) => urlFor(tid, null),
           onSelectProject: (slug) => setProjectFilter(slug),
           onDraftChange: (tid, patch) => updateThreadDepDraft(tid, patch),
           onAddDep: (tid) => void addThreadDependencyFromPanel(tid),
           onOpenControlPlane: (th) => openControlPlaneTab('projects', { projectId: th.projectId ?? null, threadId: th.id }),
+          onOpenWatch: (watchId) => openControlPlaneTab('schedules', watchId ? { watchId } : null),
+          onStartMergeWatch: ({ edgeId, prUrl }) => void startEdgeMergeWatchFromPanel(thread.id, edgeId, prUrl),
         }),
         threadPlansSection(thread),
         threadArtifactsSection(thread),
@@ -2623,6 +2677,7 @@ function openSubtopicDialog(mode = 'create', thread = null) {
     title: thread?.title ?? '',
     goal: thread?.goal ?? '',
     projectId: prefilledProject,
+    initialProjectId: prefilledProject,
     pinnedRepoId: thread?.pinnedRepoId ?? '',
     firstMessage: '',
     saving: false,
@@ -2654,7 +2709,7 @@ async function saveSubtopic() {
       goal: draft.goal.trim() || null,
       pinnedRepoId: draft.pinnedRepoId || null,
       ...(isEdit
-        ? { projectId: draft.projectId || null }
+        ? (draft.projectId !== draft.initialProjectId ? { projectId: draft.projectId || null } : {})
         : (draft.projectId ? { projectId: draft.projectId } : {})),
     };
     const { status, data } = isEdit
@@ -3726,14 +3781,20 @@ async function stopTurn() {
   }
 }
 
-async function act(cardId, action) {
+async function act(cardId, action, extra = {}) {
   if (state.busyCards.has(cardId)) return;
   state.busyCards.add(cardId);
   renderFeed(false);
   renderContext();
   try {
-    const { status } = await request('/app/api/actions', { id: uuid(), cardId, action });
-    if (status === 409) toast(t('cardAlreadyHandled'));
+    const payload = {
+      id: uuid(), cardId, action,
+      ...(extra.repoId ? { repoId: extra.repoId } : {}),
+      ...(extra.targetMode ? { targetMode: extra.targetMode } : {}),
+      ...(extra.targetToken ? { targetToken: extra.targetToken } : {}),
+    };
+    const { status, data } = await request('/app/api/actions', payload);
+    if (status === 409) toast(t(depReadyErrorI18nKey(data?.error) ?? 'cardAlreadyHandled'));
     else if (status !== 202 && status !== 401) toast(t('actionFailed'));
     await refresh();
   } catch {
@@ -4445,15 +4506,16 @@ function changeLanguage(locale) {
 
 function jumpTo(messageId) {
   const message = state.snapshot.messages.find((entry) => entry.id === messageId);
-  if (!message) return;
+  if (!message) return false;
   if (state.selected && message.threadId !== state.selected) select(message.threadId);
   setMobile('chat');
   releaseDetailsOverlay({ restoreFocus: false });
   const target = document.getElementById(messageId);
-  if (!target) return;
+  if (!target) return false;
   target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
   target.classList.add('flash');
   setTimeout(() => target.classList.remove('flash'), 1600);
+  return true;
 }
 
 // ---- events -----------------------------------------------------------------------------------------------
@@ -4622,7 +4684,11 @@ document.addEventListener('click', (event) => {
       }
       return;
     }
-    return void act(dataset.card, dataset.action);
+    return void act(dataset.card, dataset.action, {
+      ...(dataset.repoId ? { repoId: dataset.repoId } : {}),
+      ...(dataset.targetMode ? { targetMode: dataset.targetMode } : {}),
+      ...(dataset.targetToken ? { targetToken: dataset.targetToken } : {}),
+    });
   }
   if (dataset.view) {
     const thread = state.selected ? threadById(state.selected) : null;
