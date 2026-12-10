@@ -37,6 +37,7 @@
 
     <aside class="sidebar" id="threads-panel" data-i18n-label="threads" aria-label="Threads">
       <div class="sidebar-top"><button type="button" class="icon-button sidebar-mobile-close" data-mobile-view="chat" data-i18n-label="backToChat" aria-label="Back to chat" data-icon="chevron-left"></button><span class="eyebrow" data-i18n="threads">Threads</span><button class="icon-button" data-action="new" data-i18n-title="newThread" data-i18n-label="newThread" title="New task" aria-label="New task" data-icon="plus"></button></div>
+      <div id="sidebar-projects" class="sidebar-projects" hidden></div>
       <a class="all-conversation active" href="/app" data-nav="all"><span data-icon="chat"></span><span data-i18n="allMessages">All messages</span></a>
       <div id="sidebar-roles" class="sidebar-roles"></div>
       <label class="search-box"><span data-icon="search"></span><input id="thread-search" type="search" data-i18n-placeholder="searchThreads" data-i18n-label="searchThreads" placeholder="Search threads" aria-label="Search threads" autocomplete="off"></label>
@@ -44,6 +45,7 @@
       <div class="sidebar-bottom">
         <button class="machine-heading" data-action="control-plane"><span class="eyebrow"><span data-i18n="controlPlaneShort">Memory &amp; Auto</span><span id="sidebar-control-count"></span></span><span data-icon="chevron-right"></span></button>
         <button class="machine-heading" data-action="roles"><span class="eyebrow"><span data-i18n="cpTabRoles">Roles</span></span><span data-icon="chevron-right"></span></button>
+        <button class="machine-heading" data-action="projects"><span class="eyebrow"><span data-i18n="cpTabProjects">Projects</span></span><span data-icon="chevron-right"></span></button>
         <button class="machine-heading" data-action="profiles"><span class="eyebrow"><span data-i18n="cpTabProfiles">Profiles</span></span><span data-icon="chevron-right"></span></button>
         <button class="machine-heading" data-action="telemetry"><span class="eyebrow"><span data-i18n="cpTabTelemetry">Budget &amp; Telemetry</span></span><span data-icon="chevron-right"></span></button>
         <button class="machine-heading" data-action="repo-skills"><span class="eyebrow"><span data-i18n="cpTabSkills">Repo Skills</span></span><span data-icon="chevron-right"></span></button>
@@ -58,6 +60,7 @@
       <header class="conversation-header"><button class="icon-button sidebar-toggle" type="button" data-action="sidebar" data-i18n-label="sidebarToggle" data-i18n-title="sidebarToggle" aria-label="Toggle threads" aria-controls="threads-panel" aria-expanded="true" data-icon="panel-left"></button><div class="conversation-heading"><div class="heading-line"><h1 id="conversation-title">All messages</h1></div><p id="conversation-subtitle"></p></div><button class="icon-button detail-toggle" data-action="details" data-i18n-label="detailToggle" data-i18n-title="detailToggle" aria-label="Toggle details" aria-controls="context-panel" aria-expanded="true" title="Toggle details" data-icon="panel"></button></header>
       <div class="view-tabs" id="view-tabs" role="group" data-i18n-label="viewTabs" aria-label="Thread views" hidden></div>
       <div class="setup-banner" id="setup-banner" hidden></div>
+      <div class="project-banner" id="project-banner" hidden></div>
       <div class="scope-banner" id="scope-banner" hidden></div>
       <div class="role-suggestions-strip" id="role-suggestions-strip" hidden></div>
       <div class="feed" id="feed" tabindex="0" data-i18n-label="history" aria-label="Message history"></div>

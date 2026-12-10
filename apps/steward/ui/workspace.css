@@ -1470,6 +1470,59 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .role-repo-checks { display: flex; flex-wrap: wrap; gap: 10px; }
 .role-dryrun-output { margin: 8px 0 0; padding: 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--page); font: 11px/1.5 var(--mono); color: var(--ink); white-space: pre-wrap; max-height: 220px; overflow: auto; }
 
+/* ADR-0025: Projects sidebar lens, progress/spec banner, dependency pills, card badges & DAG pane */
+.sidebar-projects { padding: 0 9px 10px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+.project-lens-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
+.project-filter-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 3px; border: 1px solid var(--line-strong); background: var(--inset); color: var(--muted); font: 10.5px/1.4 var(--mono); }
+.project-filter-chip:hover { border-color: var(--green-dark); color: var(--ink-strong); background: var(--hover); }
+.project-filter-chip.active { border-color: rgba(141, 255, 98, 0.45); background: var(--green-wash); color: var(--green); }
+.project-filter-chip code { font: inherit; color: inherit; }
+.project-chip-count { font-size: 9.5px; color: var(--muted-dim); font-variant-numeric: tabular-nums; }
+.project-filter-chip.active .project-chip-count { color: var(--green-deep); }
+.project-slug-pill { display: inline-flex; align-items: center; font: 9.5px/1.35 var(--mono); padding: 1px 5px; border-radius: 3px; border: 1px solid var(--line-strong); background: var(--inset); color: var(--ink); flex-shrink: 0; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-kind .project-slug-pill { margin-left: auto; }
+.thread-reference .project-slug-pill { margin-left: 5px; }
+.user-meta .project-slug-pill { margin-left: 6px; vertical-align: baseline; }
+.dep-status-pill { display: inline-flex; align-items: center; gap: 4px; font: 9.5px/1.35 var(--mono); padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line-strong); flex-shrink: 0; white-space: nowrap; }
+.dep-status-pill.is-blocked { color: var(--amber); border-color: rgba(245, 180, 85, 0.42); background: var(--amber-soft); }
+.dep-status-pill.is-ready { color: var(--green); border-color: rgba(141, 255, 98, 0.36); background: var(--green-soft); }
+.thread-title .project-slug-pill, .thread-title .dep-status-pill { margin-top: 2px; }
+.project-banner { padding: 10px 22px; border-bottom: 1px solid var(--line); background: var(--surface); flex-shrink: 0; }
+.project-banner-inner { display: flex; flex-direction: column; gap: 6px; }
+.project-banner-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.project-banner-heading { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.project-slug-chip { font: 600 11px var(--mono); color: var(--green); }
+.project-banner-name { font-size: 13px; color: var(--ink-strong); }
+.project-banner-goal { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.5; }
+.project-banner-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font: 11px var(--mono); color: var(--muted); }
+.project-spec-fold { margin-top: 2px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); padding: 6px 10px; }
+.project-spec-fold > summary { cursor: pointer; font: 11px var(--mono); color: var(--muted); user-select: none; }
+.project-spec-fold > summary:hover { color: var(--green); }
+.project-spec-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.project-spec-pre { margin: 0; padding: 8px 10px; border-radius: 3px; border: 1px solid var(--line); background: var(--page); font: 11px/1.55 var(--mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
+.cp-badge.status-completed { color: var(--green); border-color: rgba(141, 255, 98, 0.35); background: rgba(141, 255, 98, 0.08); }
+.thread-deps-section { display: flex; flex-direction: column; gap: 10px; }
+.thread-project-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.project-inline-link { display: inline-flex; align-items: center; gap: 5px; padding: 0; color: var(--ink); font-size: 12px; }
+.project-inline-link:hover { color: var(--green); }
+.thread-deps-group { display: flex; flex-direction: column; gap: 6px; }
+.thread-dep-row { padding: 7px 9px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); display: flex; flex-direction: column; gap: 3px; }
+.thread-dep-row-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.thread-dep-row-meta { font: 10.5px var(--mono); color: var(--muted-dim); overflow-wrap: anywhere; }
+.thread-dep-form { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.thread-dep-form-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.cp-projects-root { display: flex; flex-direction: column; gap: 14px; }
+.cp-spec-editor { border-color: rgba(141, 255, 98, 0.32); }
+.cp-project-cap-warn { margin: 4px 0 0; display: inline-flex; align-items: center; gap: 6px; font: 11px/1.45 var(--mono); color: var(--amber); }
+.cp-project-cap-warn svg { width: 13px; height: 13px; flex-shrink: 0; }
+.cp-project-meta-row { display: flex; flex-wrap: wrap; gap: 8px 14px; font: 11px var(--mono); color: var(--muted); margin-top: 4px; }
+.cp-project-spec-preview { margin: 6px 0 0; padding: 7px 9px; border-radius: 3px; border: 1px solid var(--line); background: var(--page); font: 10.5px/1.5 var(--mono); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 110px; overflow: hidden; }
+.cp-dag-table td { vertical-align: top; }
+.cp-dag-sub { font: 10px var(--mono); color: var(--muted-dim); margin-top: 2px; overflow-wrap: anywhere; }
+.cp-dag-actions { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cp-action-btn.danger { color: #ff9b93; border-color: rgba(235, 87, 87, 0.45); }
+.cp-action-btn.danger:hover:not(:disabled) { border-color: var(--red); background: var(--red-soft); }
+
 @media (max-width: 650px) {
   .cp-search input,
   .cp-select,

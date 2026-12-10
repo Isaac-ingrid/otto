@@ -2,10 +2,11 @@
 // browser draws — the continuous conversation, Threads, machines, and the decisions waiting
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
 // ledger keeps private (run text, wake text, worker transcripts, command ids) is exposed.
-import type { SurfaceScope } from "@isaac2ingrid/protocol";
+import type { SurfaceScope, ThreadDepStatus } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import { buildControlPlaneSummary } from "./control-plane.ts";
-import type { Ledger, ResidentRoleRow, ThreadRow } from "./ledger.ts";
+import type { Ledger, ResidentRoleRow, ThreadDepRef, ThreadRow } from "./ledger.ts";
+import { readProjectsControlPlane } from "./projects-api.ts";
 
 /** Where a message entered the conversation. New rows are all `local` (ADR-0003: the owner
  *  API and the web workspace are two views of one local channel); `feishu`/`web` remain only
@@ -405,6 +406,9 @@ export interface WorkspaceMessage {
   at: number;
   threadId: string | null;
   roleId?: string | null;
+  projectId?: string | null;
+  projectSlug?: string | null;
+  projectName?: string | null;
   surfaceScope?: "both" | "thread" | "role";
   sideAsk?: boolean;
   text?: string;
@@ -462,6 +466,38 @@ function createSkillOfferMetaResolver(
   };
 }
 
+interface ProjectAttribution {
+  projectId: string;
+  projectSlug: string;
+  projectName: string;
+}
+
+function createProjectAttributionResolver(
+  ledger: Ledger,
+  projectsById?: ReadonlyMap<string, { projectId: string; slug: string; name: string }>,
+): (threadId: string | null | undefined) => ProjectAttribution | null {
+  const projMap =
+    projectsById ??
+    new Map(
+      (typeof ledger.projects?.list === "function" ? ledger.projects.list({ includeArchived: true }) : []).map((p) => [
+        p.projectId,
+        p,
+      ]),
+    );
+  const cache = new Map<string, ProjectAttribution | null>();
+  return (threadId: string | null | undefined): ProjectAttribution | null => {
+    if (!threadId || projMap.size === 0) return null;
+    if (cache.has(threadId)) return cache.get(threadId)!;
+    const th = ledger.threads.get(threadId);
+    const proj = th?.projectId ? (projMap.get(th.projectId) ?? null) : null;
+    const attr = proj
+      ? { projectId: proj.projectId, projectSlug: proj.slug, projectName: proj.name }
+      : null;
+    cache.set(threadId, attr);
+    return attr;
+  };
+}
+
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
@@ -475,31 +511,39 @@ function formatWorkspaceMessages(
     surfaceScope?: "both" | "thread" | "role";
   }>,
   outbound: ReadonlyArray<Record<string, unknown>>,
+  projectAttrFor: (threadId: string | null | undefined) => ProjectAttribution | null = createProjectAttributionResolver(ledger),
 ): WorkspaceMessage[] {
   return [
-    ...inputs.map((row) => ({
-      id: `user:${row.id}`,
-      role: "user" as const,
-      channel: (row.channel as OwnerChannel) ?? "local",
-      at: row.at,
-      threadId: row.threadId,
-      ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
-      surfaceScope: (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role",
-      text: row.text,
-    })),
+    ...inputs.map((row) => {
+      const projAttr = projectAttrFor(row.threadId);
+      return {
+        id: `user:${row.id}`,
+        role: "user" as const,
+        channel: (row.channel as OwnerChannel) ?? "local",
+        at: row.at,
+        threadId: row.threadId,
+        ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
+        ...(projAttr ?? {}),
+        surfaceScope: (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role",
+        text: row.text,
+      };
+    }),
     ...outbound
       .filter((row) => !parsePayload({ payload: String(row.payload) }).private)
       .map((row): WorkspaceMessage => {
         const id = String(row.id);
         const payload = parsePayload({ payload: String(row.payload) });
         const surfaceScope = (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role";
+        const threadId = (row.threadId as string | null) ?? null;
+        const projAttr = projectAttrFor(threadId);
         const base = {
           id,
           role: "assistant" as const,
           channel: (row.channel as OwnerChannel) ?? "local",
           at: Number(row.createdAt),
-          threadId: (row.threadId as string | null) ?? null,
+          threadId,
           ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
+          ...(projAttr ?? {}),
           surfaceScope,
           ...(payload.sideAsk ? { sideAsk: true } : {}),
           status: String(row.status),
@@ -641,8 +685,74 @@ export function workspaceSnapshot(input: {
   }
   const repoName = new Map(view.repos.map((repo) => [repo.repoId, repo.name]));
   const ledgerMachines = new Map(view.machines.map((machine) => [machine.deviceId, machine]));
+  const projectSummaries =
+    typeof ledger.projects?.list === "function"
+      ? readProjectsControlPlane(ledger, undefined, now).projects
+      : [];
+  const projectById = new Map(projectSummaries.map((p) => [p.projectId, p]));
+  const projectAttrFor = createProjectAttributionResolver(ledger, projectById);
   const skillOfferMetaFor = createSkillOfferMetaResolver(ledger, repoName);
-  const messages = formatWorkspaceMessages(ledger, skillOfferMetaFor, view.inputs, view.outbound);
+  const messages = formatWorkspaceMessages(
+    ledger,
+    skillOfferMetaFor,
+    view.inputs,
+    view.outbound,
+    projectAttrFor,
+  );
+
+  const threadMetaById = new Map<string, { title: string; state: string; archived: boolean }>();
+  for (const t of view.threads) {
+    threadMetaById.set(t.threadId, { title: t.title, state: t.state, archived: Boolean(t.archived) });
+  }
+  const resolvePeerMeta = (peerId: string) => {
+    const cached = threadMetaById.get(peerId);
+    if (cached) return cached;
+    const row = ledger.threads.get(peerId);
+    const meta = { title: row?.title ?? peerId, state: row?.state ?? "idle", archived: Boolean(row?.archived) };
+    threadMetaById.set(peerId, meta);
+    return meta;
+  };
+  const upstreamByThread = new Map<string, ThreadDepRef[]>();
+  const downstreamByThread = new Map<string, ThreadDepRef[]>();
+  for (const edge of typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : []) {
+    const upPeer = resolvePeerMeta(edge.dependsOnThreadId);
+    const upRef: ThreadDepRef = {
+      edgeId: edge.edgeId,
+      threadId: edge.dependsOnThreadId,
+      title: upPeer.title,
+      state: upPeer.state,
+      archived: upPeer.archived,
+      satisfyOn: edge.satisfyOn,
+      satisfyRef: edge.satisfyRef,
+      status: edge.status,
+      createdAt: edge.createdAt,
+      createdBy: edge.createdBy,
+      satisfiedAt: edge.satisfiedAt,
+      satisfiedReason: edge.satisfiedReason,
+    };
+    const upList = upstreamByThread.get(edge.threadId);
+    if (upList) upList.push(upRef);
+    else upstreamByThread.set(edge.threadId, [upRef]);
+
+    const downPeer = resolvePeerMeta(edge.threadId);
+    const downRef: ThreadDepRef = {
+      edgeId: edge.edgeId,
+      threadId: edge.threadId,
+      title: downPeer.title,
+      state: downPeer.state,
+      archived: downPeer.archived,
+      satisfyOn: edge.satisfyOn,
+      satisfyRef: edge.satisfyRef,
+      status: edge.status,
+      createdAt: edge.createdAt,
+      createdBy: edge.createdBy,
+      satisfiedAt: edge.satisfiedAt,
+      satisfiedReason: edge.satisfiedReason,
+    };
+    const downList = downstreamByThread.get(edge.dependsOnThreadId);
+    if (downList) downList.push(downRef);
+    else downstreamByThread.set(edge.dependsOnThreadId, [downRef]);
+  }
 
   const roleRows = ledger.roles.list({ includeArchived: true });
   const roleById = new Map(roleRows.map((r) => [r.roleId, r]));
@@ -657,6 +767,7 @@ export function workspaceSnapshot(input: {
       const skillOffer = skillOfferMetaFor(row.id);
       const roleId = typeof row.roleId === "string" && row.roleId.trim() ? row.roleId.trim() : null;
       const roleRow = roleId ? roleById.get(roleId) ?? null : null;
+      const projAttr = projectAttrFor(row.threadId);
       return {
         id: row.id,
         kind: cardKind(row, card),
@@ -664,6 +775,7 @@ export function workspaceSnapshot(input: {
         questionId: row.questionId,
         ...(roleId ? { roleId } : {}),
         ...(roleRow ? { roleSlug: roleRow.slug, roleName: roleRow.name } : {}),
+        ...(projAttr ?? {}),
         at: Number(row.createdAt),
         ...(skillOffer ? { skillOffer } : {}),
         ...card,
@@ -684,6 +796,7 @@ export function workspaceSnapshot(input: {
     runningAutoRoleIds: view.runningAutoRoleIds ?? [],
     archivedCount: view.archivedCount,
     controlPlaneSummary: buildControlPlaneSummary(ledger, view.activePrWatches),
+    projects: projectSummaries,
     roles: roleRows.map((r) => {
       const usageToday = roleUsageToday.get(r.roleId) ?? { costUsd: 0, tokens: 0 };
       return {
@@ -710,6 +823,12 @@ export function workspaceSnapshot(input: {
     }),
     threads: view.threads.map((thread) => {
       const ownerRole = thread.ownerRoleId ? roleById.get(thread.ownerRoleId) ?? null : null;
+      const proj = thread.projectId ? (projectById.get(thread.projectId) ?? null) : null;
+      const dependsOn = upstreamByThread.get(thread.threadId) ?? [];
+      const blocking = dependsOn.filter((e) => e.status === "blocking");
+      const depStatus: ThreadDepStatus =
+        dependsOn.length === 0 ? "none" : blocking.length > 0 ? "blocked" : "ready";
+      const dependents = downstreamByThread.get(thread.threadId) ?? [];
       return {
       id: thread.threadId,
       title: thread.title,
@@ -718,6 +837,14 @@ export function workspaceSnapshot(input: {
       state: thread.state,
       kind: thread.kind ?? "matter",
       pinnedRepoId: thread.pinnedRepoId ?? null,
+      projectId: proj?.projectId ?? thread.projectId ?? null,
+      projectSlug: proj?.slug ?? null,
+      projectName: proj?.name ?? null,
+      projectStatus: proj?.status ?? null,
+      depStatus,
+      blocking,
+      dependsOn,
+      dependents,
       ownerRoleId: thread.ownerRoleId ?? null,
       ownerRoleSlug: ownerRole?.slug ?? null,
       ownerRoleName: ownerRole?.name ?? null,
@@ -809,9 +936,17 @@ export function workspaceSnapshot(input: {
       threadId: fold.threadId,
       count: Number(fold.count),
       lastAt: Number(fold.lastAt),
+      ...(projectAttrFor(fold.threadId) ?? {}),
     })),
     attention,
-    activity: view.activity.map((entry) => ({ id: entry.id, threadId: entry.threadId, at: entry.ts, kind: entry.kind, text: entry.text })),
+    activity: view.activity.map((entry) => ({
+      id: entry.id,
+      threadId: entry.threadId,
+      at: entry.ts,
+      kind: entry.kind,
+      text: entry.text,
+      ...(projectAttrFor(entry.threadId) ?? {}),
+    })),
     budget: {
       costUsd: budget.costUsd,
       tokens: budget.tokens,

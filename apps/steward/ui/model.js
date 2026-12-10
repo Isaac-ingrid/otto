@@ -22,15 +22,28 @@ export function threadMatches(thread, query) {
   const needle = String(query ?? '').trim().toLowerCase();
   if (needle === '') return true;
   const haystack = [
-    thread.title, thread.goal, thread.summary, thread.machine, ...thread.repos,
-    ...thread.workers.flatMap((worker) => [worker.agent, worker.profileId, worker.machine, worker.branch]),
+    thread.title, thread.goal, thread.summary, thread.machine,
+    thread.projectSlug ? `#${thread.projectSlug}` : null,
+    thread.projectName,
+    ...(thread.repos ?? []),
+    ...(thread.workers ?? []).flatMap((worker) => [worker.agent, worker.profileId, worker.machine, worker.branch]),
   ];
   return haystack.filter(Boolean).join('\n').toLowerCase().includes(needle);
 }
 
-/** Threads grouped for the sidebar: waiting on the owner first, then running, then idle, then archived. */
-export function groupThreads(threads, query) {
-  const shown = threads.filter((thread) => threadMatches(thread, query));
+/**
+ * Threads grouped for the sidebar: waiting on the owner first, then running, then idle, then archived.
+ * @template {{ state: string; archived?: boolean; projectId?: string | null }} T
+ * @param {T[]} threads
+ * @param {string} query
+ * @param {string | null} [projectId]
+ * @returns {Array<{ state: string; threads: T[] }>}
+ */
+export function groupThreads(threads, query, projectId = null) {
+  const scoped = projectId
+    ? threads.filter((thread) => thread.projectId === projectId)
+    : threads;
+  const shown = scoped.filter((thread) => threadMatches(thread, query));
   const active = shown.filter((thread) => !thread.archived);
   const archived = shown.filter((thread) => Boolean(thread.archived));
   const groups = THREAD_STATE_ORDER
@@ -38,6 +51,33 @@ export function groupThreads(threads, query) {
     .filter((group) => group.threads.length > 0);
   if (archived.length > 0) groups.push({ state: 'archived', threads: archived });
   return groups;
+}
+
+/**
+ * Filters **Needs you** attention cards to a selected Project lens (`projectId === null` shows all).
+ * @template {{ projectId?: string | null }} T
+ * @param {T[]} attention
+ * @param {string | null} [projectId]
+ * @returns {T[]}
+ */
+export function filterAttentionByProject(attention, projectId = null) {
+  const items = Array.isArray(attention) ? attention : [];
+  if (!projectId) return items;
+  return items.filter((item) => item?.projectId === projectId);
+}
+
+/** Prioritizes repositories belonging to `projectRepoIds` first while preserving relative order. */
+export function prioritizeProjectRepos(repos, projectRepoIds) {
+  const items = Array.isArray(repos) ? repos : [];
+  const pinSet = new Set(Array.isArray(projectRepoIds) ? projectRepoIds.filter(Boolean) : []);
+  if (pinSet.size === 0) return [...items];
+  const preferred = [];
+  const rest = [];
+  for (const repo of items) {
+    if (pinSet.has(repo.repoId)) preferred.push(repo);
+    else rest.push(repo);
+  }
+  return [...preferred, ...rest];
 }
 
 /** Messages belonging to a Role, a Thread, or Home (filtered when `homeMode === 'focused'`). */
@@ -168,6 +208,7 @@ export const ACTION_KEYS = {
   routine_accept: 'actionRoutineAccept', routine_decline: 'actionRoutineDecline', note_archive: 'actionArchive', note_keep: 'actionKeep',
   note_confirm: 'actionNoteConfirm', note_remove: 'actionNoteRemove',
   skill_offer_accept: 'actionSkillOfferAccept', skill_offer_decline: 'actionSkillOfferDecline',
+  'depready:start': 'actionDepReadyStart', 'depstale:satisfy': 'actionDepStaleSatisfy', 'depstale:remove': 'actionDepStaleRemove',
 };
 
 /** Fixed titles of the system's own cards. */

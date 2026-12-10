@@ -406,6 +406,10 @@ describe("the page and its files", () => {
     expect(script.headers.get("cache-control")).toContain("private");
     expect((await SELF.fetch(`${BASE}/app/assets/workspace.css`, { headers: { cookie } })).headers.get("content-type")).toContain("text/css");
     expect((await SELF.fetch(`${BASE}/app/assets/i18n.js`, { headers: { cookie } })).status).toBe(200);
+    expect((await SELF.fetch(`${BASE}/app/assets/projects-view.js`, { headers: { cookie } })).status).toBe(200);
+    expect((await SELF.fetch(`${BASE}/app/assets/projects-pane.js`, { headers: { cookie } })).status).toBe(200);
+    expect((await SELF.fetch(`${BASE}/app/assets/projects-pane-forms.js`, { headers: { cookie } })).status).toBe(200);
+    expect((await SELF.fetch(`${BASE}/app?project=auth-v2`, { headers: { cookie } })).status).toBe(200);
     expect((await SELF.fetch(`${BASE}/app/assets/workspace.js`)).status).toBe(401);
     for (const name of ["nope.js", "..%2Fpackage.json", ".hidden", "a/b.js", "%2e%2e/steward.ts"]) {
       expect((await SELF.fetch(`${BASE}/app/assets/${name}`, { headers: { cookie } })).status).toBe(404);

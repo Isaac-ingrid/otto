@@ -183,6 +183,13 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
       return row ? viewDep(row) : null;
     },
 
+    listAll(): ThreadDepRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_thread_dep
+        ORDER BY createdAt ASC, edgeId ASC
+      `.map(viewDep);
+    },
+
     add(input: {
       edgeId?: string;
       threadId: string;

@@ -75,11 +75,32 @@ export function mapProjectStoreError(err: unknown): never {
   }
 }
 
+export interface ProjectControlPlaneEdge {
+  edgeId: string;
+  threadId: string;
+  downstreamTitle: string;
+  downstreamState: string;
+  downstreamArchived: boolean;
+  downstreamProjectId: string | null;
+  dependsOnThreadId: string;
+  upstreamTitle: string;
+  upstreamState: string;
+  upstreamArchived: boolean;
+  upstreamProjectId: string | null;
+  satisfyOn: "report_done" | "pr_merged" | "manual";
+  satisfyRef: string | null;
+  status: "blocking" | "satisfied";
+  createdAt: number;
+  createdBy: string;
+  satisfiedAt: number | null;
+  satisfiedReason: string | null;
+}
+
 export function readProjectsControlPlane(
   ledger: Ledger,
   searchParams?: URLSearchParams,
   nowMs?: number,
-): { projects: ProjectControlPlaneItem[] } {
+) {
   const rawStatus = searchParams?.get("status");
   let projectRows: ProjectRow[];
   if (rawStatus !== null && rawStatus !== undefined && rawStatus !== "") {
@@ -145,7 +166,57 @@ export function readProjectsControlPlane(
     };
   });
 
-  return { projects };
+  const threadById = new Map(allThreads.map((t) => [t.threadId, t]));
+
+  return {
+    projects,
+    edges: (typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : []).map((edge): ProjectControlPlaneEdge => {
+      const down = threadById.get(edge.threadId) ?? ledger.threads.get(edge.threadId);
+      const up = threadById.get(edge.dependsOnThreadId) ?? ledger.threads.get(edge.dependsOnThreadId);
+      return {
+        edgeId: edge.edgeId,
+        threadId: edge.threadId,
+        downstreamTitle: down?.title ?? edge.threadId,
+        downstreamState: down?.state ?? "idle",
+        downstreamArchived: Boolean(down?.archived),
+        downstreamProjectId: down?.projectId ?? null,
+        dependsOnThreadId: edge.dependsOnThreadId,
+        upstreamTitle: up?.title ?? edge.dependsOnThreadId,
+        upstreamState: up?.state ?? "idle",
+        upstreamArchived: Boolean(up?.archived),
+        upstreamProjectId: up?.projectId ?? null,
+        satisfyOn: edge.satisfyOn,
+        satisfyRef: edge.satisfyRef,
+        status: edge.status,
+        createdAt: edge.createdAt,
+        createdBy: edge.createdBy,
+        satisfiedAt: edge.satisfiedAt,
+        satisfiedReason: edge.satisfiedReason,
+      };
+    }),
+    threads: allThreads.map((t) => ({
+      id: t.threadId,
+      title: t.title,
+      state: t.state,
+      archived: Boolean(t.archived),
+      projectId: t.projectId ?? null,
+      pinnedRepoId: t.pinnedRepoId ?? null,
+      ownerRoleId: t.ownerRoleId ?? null,
+    })),
+    repos: ledger.repos.list().map((r) => ({ repoId: r.repoId, name: r.name, deviceId: r.deviceId })),
+    roles: [...nonArchivedRoles.values()].map((r) => ({
+      roleId: r.roleId,
+      slug: r.slug,
+      name: r.name,
+      status: r.status,
+    })),
+    profiles: (typeof ledger.profiles?.list === "function" ? ledger.profiles.list() : []).map((p) => ({
+      profileId: p.profileId,
+      label: p.label,
+      roleKind: p.roleKind,
+      enabled: p.enabled,
+    })),
+  };
 }
 
 export function mutateProjectsControlPlane(deps: ProjectsApiDeps, body: Record<string, unknown>): unknown {

@@ -35,10 +35,21 @@ import {
   renderRoleSuggestionsStrip,
   renderSidebarRoles,
 } from './roles-view.js';
+import {
+  buildWorkspaceHref,
+  depErrorI18nKey,
+  formatThreadDepTooltip,
+  parseProjectQuerySlug,
+  renderProjectLensBanner,
+  renderProjectSlugBadge,
+  renderSidebarProjectLens,
+  renderThreadDependenciesSection,
+  resolveActiveProjectLens,
+} from './projects-view.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -52,6 +63,9 @@ const state = {
   csrf: '',
   selected: null,
   selectedRole: null,
+  projectSlug: null,
+  threadDepDrafts: new Map(),
+  depFormRev: 0,
   rolesDetail: null,
   rolesDetailRev: 0,
   roleBusyAction: null,
@@ -198,6 +212,7 @@ const KIND_ICONS = { question: 'help', consent: 'branch', offline: 'monitor', of
 function buttonLabel(button) {
   const action = button.action ?? '';
   if (action.startsWith('asknew:')) return t('actionNew');
+  if (action.startsWith('open_thread:')) return t('actionOpenThread');
   if (action === 'switch_machine') {
     const names = /^换台机器（(.+)）$/.exec(button.label)?.[1];
     return names ? t('actionSwitchTo', { names }) : t('actionSwitch');
@@ -208,7 +223,7 @@ function buttonLabel(button) {
 const cardTitle = (card) => (KNOWN_TITLES[card.title] ? t(KNOWN_TITLES[card.title]) : card.title);
 const cardHeading = (card) => cardTitle(card) || card.body[0] || t(`kind${cap(card.kind)}`);
 
-function cardNode(card, cardId, open, skillOffer = null) {
+function cardNode(card, cardId, open, skillOffer = null, projectAttr = null) {
   const busy = state.busyCards.has(cardId);
   const actions = card.buttons.map((button) => {
     const label = buttonLabel(button);
@@ -232,7 +247,10 @@ function cardNode(card, cardId, open, skillOffer = null) {
   }
   const canAnswer = canAnswerCard(card, cardId, open);
   return h('div', { class: `card${open ? ' is-open' : ''}`, dataset: { tone: card.tone, kind: card.kind } },
-    h('div', { class: 'card-kind' }, icon(KIND_ICONS[card.kind]), t(`kind${cap(card.kind)}`)),
+    h('div', { class: 'card-kind' },
+      icon(KIND_ICONS[card.kind]),
+      t(`kind${cap(card.kind)}`),
+      projectAttr?.projectSlug ? renderProjectSlugBadge(projectAttr.projectSlug, projectAttr.projectName) : null),
     cardTitle(card) ? h('h3', { class: 'card-title' }, cardTitle(card)) : null,
     card.body.length ? h('div', { class: 'card-body' }, card.body.map(markup)) : null,
     actions.length || canAnswer ? h('div', { class: 'card-actions' }, actions,
@@ -281,6 +299,21 @@ function renderSidebar() {
   const snapshot = state.snapshot;
   const list = $('#thread-list');
   const archivedCount = snapshot.archivedCount ?? 0;
+  const activeProject = activeProjectLens();
+  const projectsEl = $('#sidebar-projects');
+  if (projectsEl) {
+    const projRows = (snapshot.projects ?? []).map((p) => [p.projectId, p.slug, p.name, p.status, p.goal ?? '', p.threadCounts?.total ?? 0]);
+    redraw('projects-lens', [getLocale(), state.projectSlug, projRows], () => preservingFocus(projectsEl, () => {
+      const lensNode = renderSidebarProjectLens({
+        projects: snapshot.projects ?? [],
+        selectedSlug: state.projectSlug,
+        onSelectSlug: (slug) => setProjectFilter(slug),
+        onManage: () => openControlPlaneTab('projects'),
+      });
+      projectsEl.hidden = !lensNode;
+      projectsEl.replaceChildren(...(lensNode ? [lensNode] : []));
+    }));
+  }
   const rolesEl = $('#sidebar-roles');
   if (rolesEl) {
     const roleRows = (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status, r.pendingSuggestions, r.hasOpenAttention, Boolean(r.runningAuto)]);
@@ -295,12 +328,15 @@ function renderSidebar() {
     }));
   }
   const rows = snapshot.threads.map((thread) => [
-    thread.id, thread.title, thread.state, thread.kind ?? 'matter', thread.ownerRoleSlug ?? '', Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
+    thread.id, thread.title, thread.state, thread.kind ?? 'matter', thread.ownerRoleSlug ?? '',
+    thread.projectId ?? '', thread.projectSlug ?? '', thread.depStatus ?? 'none',
+    (thread.blocking ?? []).map((b) => [b.edgeId, b.title, b.satisfyOn]),
+    Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
     thread.workers.map((worker) => [worker.id, worker.agent, worker.state, worker.gateStatus, worker.workerRelation, worker.branch, worker.machine, worker.createdAt]),
     previewOf(thread, snapshot.messages),
   ]);
-  redraw('threads', [getLocale(), state.filter, state.selected, state.session, [...state.unfoldedThreads], state.showArchived, archivedCount, rows, minuteBucket()], () => preservingFocus(list, () => {
-    const groups = groupThreads(snapshot.threads, state.filter);
+  redraw('threads', [getLocale(), state.filter, state.projectSlug, activeProject?.projectId ?? null, state.selected, state.session, [...state.unfoldedThreads], state.showArchived, archivedCount, rows, minuteBucket()], () => preservingFocus(list, () => {
+    const groups = groupThreads(snapshot.threads, state.filter, activeProject?.projectId ?? null);
     const archivedToggle = archivedCount > 0 || state.showArchived
       ? h('div', { class: 'archived-toggle-wrap' }, h('button', {
         type: 'button', class: 'archived-toggle', 'aria-pressed': String(state.showArchived),
@@ -332,9 +368,15 @@ function renderSidebar() {
           selectedSession: state.session,
           agentName,
           ago,
+          threadHref: urlFor(thread.id, null),
+          workerHrefFor: (wid) => urlFor(thread.id, wid),
+          showProjectBadge: !activeProject,
         });
       }))), ...(archivedToggle ? [archivedToggle] : []));
   }));
+  const homeHref = urlFor(null, null, null);
+  $('.all-conversation').setAttribute('href', homeHref);
+  $('.brand')?.setAttribute('href', homeHref);
   const isHomeActive = !state.selected && !state.selectedRole;
   $('.all-conversation').classList.toggle('active', isHomeActive);
   if (!isHomeActive) $('.all-conversation').removeAttribute('aria-current');
@@ -353,24 +395,38 @@ function renderSidebar() {
 
 // ---- the conversation -----------------------------------------------------------------------------
 
-function threadReference(threadId) {
+function threadReference(threadId, fallbackAttr = null) {
   const thread = threadById(threadId);
-  return thread ? h('a', { class: 'thread-reference', href: `/app/threads/${thread.id}`, dataset: { nav: thread.id } }, icon('layers'), thread.title) : null;
+  if (!thread) return null;
+  const slug = thread.projectSlug ?? fallbackAttr?.projectSlug ?? null;
+  const projName = thread.projectName ?? fallbackAttr?.projectName ?? null;
+  return h('a', { class: 'thread-reference', href: urlFor(thread.id, null), dataset: { nav: thread.id } },
+    icon('layers'),
+    thread.title,
+    slug ? renderProjectSlugBadge(slug, projName) : null);
 }
 
 function userMessage(message) {
   const failed = message.pending === 'failed';
   const thread = state.selected ? null : threadById(message.threadId);
+  const projSlug = !state.selected ? (thread?.projectSlug ?? message.projectSlug ?? null) : null;
+  const projName = !state.selected ? (thread?.projectName ?? message.projectName ?? null) : null;
   return h('article', { class: `user-message${message.pending === 'sending' ? ' is-pending' : ''}${failed ? ' is-failed' : ''}`, id: message.id },
     h('div', { class: 'user-body' }, message.text),
     h('div', { class: 'user-meta' },
       `${t('you')} · ${formatClock(message.at)}${thread ? ` · ${thread.title}` : ''}`,
+      projSlug ? renderProjectSlugBadge(projSlug, projName) : null,
       message.channel === 'feishu' ? h('span', { class: 'channel-tag' }, t('viaFeishu')) : null,
       message.pending === 'sending' ? ` · ${t('sending')}` : null,
       failed ? [' · ', h('span', { class: 'failed' }, t('notSent')), h('button', { type: 'button', dataset: { retry: message.id.slice('user:web:'.length), focus: `retry:${message.id}` } }, t('retry'))] : null));
 }
 
 function assistantMessage(message) {
+  const thread = message.threadId ? threadById(message.threadId) : null;
+  const projAttr = {
+    projectSlug: thread?.projectSlug ?? message.projectSlug ?? null,
+    projectName: thread?.projectName ?? message.projectName ?? null,
+  };
   return h('article', { class: `message${message.sideAsk ? ' is-side-ask' : ''}`, id: message.id },
     h('div', { class: 'message-header' },
       h('img', { class: 'agent-avatar', src: '/brand/otto.svg', width: 26, height: 26, alt: '' }),
@@ -378,8 +434,8 @@ function assistantMessage(message) {
       message.sideAsk ? h('span', { class: 'side-ask-badge' }, t('sideAskBadge')) : null,
       h('span', { class: 'message-time' }, formatClock(message.at))),
     h('div', { class: 'message-body' },
-      state.selected ? null : threadReference(message.threadId),
-      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null) : markup(message.text ?? '')));
+      state.selected ? null : threadReference(message.threadId, message),
+      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr) : markup(message.text ?? '')));
 }
 
 /** The reply being written, shown as it arrives; the finished message replaces it. */
@@ -445,6 +501,77 @@ function liveForCurrentScope() {
   if (!state.selected && !state.selectedRole && state.homeMode === 'focused') return null;
   if (state.live && !state.selectedRole && (!state.selected || state.live.threadId === state.selected)) return state.live;
   return null;
+}
+
+function activeProjectLens() {
+  return resolveActiveProjectLens(state.snapshot?.projects, state.projectSlug);
+}
+
+function setProjectFilter(nextSlug, { push = true } = {}) {
+  const clean = nextSlug ? parseProjectQuerySlug(`?project=${nextSlug}`) : null;
+  const resolved = clean && state.snapshot
+    ? (resolveActiveProjectLens(state.snapshot.projects, clean)?.slug ?? null)
+    : clean;
+  if (resolved === state.projectSlug) return;
+  state.projectSlug = resolved;
+  if (push) history.pushState(null, '', urlFor(state.selected, state.session, state.selectedRole, resolved));
+  if (state.snapshot) {
+    renderSidebar();
+    renderFeed(false);
+    renderContext();
+  }
+}
+
+function ensureThreadDepDraft(threadId) {
+  let entry = state.threadDepDrafts.get(threadId);
+  if (!entry) {
+    entry = { dependsOnThreadId: '', satisfyOn: 'report_done', prUrl: '', busy: false, error: null };
+    state.threadDepDrafts.set(threadId, entry);
+  }
+  return entry;
+}
+
+function updateThreadDepDraft(threadId, patch) {
+  const entry = ensureThreadDepDraft(threadId);
+  Object.assign(entry, patch);
+  state.depFormRev += 1;
+  if (state.snapshot) renderContext();
+}
+
+async function addThreadDependencyFromPanel(threadId) {
+  const draft = ensureThreadDepDraft(threadId);
+  if (draft.busy || !draft.dependsOnThreadId) return;
+  draft.busy = true;
+  draft.error = null;
+  state.depFormRev += 1;
+  renderContext();
+  try {
+    const payload = {
+      id: uuid(),
+      action: 'add',
+      threadId,
+      dependsOnThreadId: draft.dependsOnThreadId,
+      satisfyOn: draft.satisfyOn || 'report_done',
+      ...(draft.satisfyOn === 'pr_merged' ? { prUrl: (draft.prUrl ?? '').trim() } : {}),
+    };
+    const { status, data } = await request('/app/api/thread-deps', payload);
+    if (status === 200 && data?.ok) {
+      state.threadDepDrafts.delete(threadId);
+      const addedToastKey = data.warning === 'no_merge_observer' ? 'threadDepNoObserverToast' : 'threadDepAddedToast';
+      toast(t(addedToastKey));
+      await refresh();
+      return;
+    }
+    draft.error = t(depErrorI18nKey(data?.error));
+  } catch {
+    draft.error = t('depErr_failed');
+  } finally {
+    if (state.threadDepDrafts.has(threadId)) {
+      draft.busy = false;
+    }
+    state.depFormRev += 1;
+    if (state.snapshot) renderContext();
+  }
 }
 
 function openControlPlaneTab(tab, target = null) {
@@ -583,7 +710,11 @@ function renderFeed(stick) {
   const feed = $('#feed');
   const thread = state.selected ? threadById(state.selected) : null;
   const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
-  const titles = snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.kind ?? 'matter', Boolean(entry.archived)]);
+  const activeProject = activeProjectLens();
+  const titles = snapshot.threads.map((entry) => [
+    entry.id, entry.title, entry.state, entry.kind ?? 'matter',
+    entry.projectSlug ?? '', entry.depStatus ?? 'none', Boolean(entry.archived),
+  ]);
   const threadCtxSig = thread ? thread.workers.map((w) => [w.id, w.state, w.contextPercent, w.contextTokens, w.compactionCount]) : null;
   const slice = state.historySlice;
   const page = getScopePage();
@@ -593,7 +724,12 @@ function renderFeed(stick) {
   const sideAsking = state.sideAskingScopes.has(scopeId);
   const stopping = state.stoppingScopes.has(scopeId);
   const roleSuggestions = activeRole ? (state.rolesDetail?.suggestionsByRole?.[activeRole.roleId] ?? []) : [];
-  redraw('feed', [getLocale(), state.selected, state.selectedRole, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  const projBannerSig = activeProject ? [
+    activeProject.projectId, activeProject.slug, activeProject.name, activeProject.status,
+    activeProject.goal, activeProject.specText, activeProject.updatedAt,
+    activeProject.threadCounts, activeProject.cappedRoleIds,
+  ] : null;
+  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
@@ -608,8 +744,18 @@ function renderFeed(stick) {
         ? [thread.repos.join(', '), [...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ')
         : (state.homeMode === 'focused' ? t('homeFocusedHint') : t('homeFullHint'));
     $('#conversation-subtitle').hidden = !$('#conversation-subtitle').textContent;
-    for (const badge of document.querySelectorAll('.heading-line .state-badge')) badge.remove();
+    for (const badge of document.querySelectorAll('.heading-line .state-badge, .heading-line .project-slug-pill, .heading-line .dep-status-pill')) badge.remove();
     if (thread) {
+      if (thread.projectSlug) {
+        $('.heading-line').append(renderProjectSlugBadge(thread.projectSlug, thread.projectName));
+      }
+      if (thread.depStatus === 'blocked' || thread.depStatus === 'ready') {
+        const depLabelKey = thread.depStatus === 'blocked' ? 'depBadgeBlocked' : 'depBadgeReady';
+        $('.heading-line').append(h('span', {
+          class: `dep-status-pill is-${thread.depStatus}`,
+          title: formatThreadDepTooltip(thread),
+        }, t(depLabelKey)));
+      }
       if ((thread.kind ?? 'matter') === 'topic' && thread.workers.length === 0) {
         $('.heading-line').append(h('span', { class: 'state-badge topic' }, t('topicBadge')));
       }
@@ -617,6 +763,24 @@ function renderFeed(stick) {
       if (thread.archived) $('.heading-line').append(stateBadge('archived'));
       const ctxBadge = threadContextBadge(thread);
       if (ctxBadge) $('.heading-line').append(ctxBadge);
+    }
+    const projBanner = $('#project-banner');
+    if (projBanner) {
+      if (activeProject) {
+        const prevFold = projBanner.querySelector('details[data-project-spec]');
+        const specOpen = prevFold?.dataset.projectSpec === activeProject.projectId && prevFold.open;
+        projBanner.hidden = false;
+        projBanner.replaceChildren(renderProjectLensBanner({
+          project: activeProject,
+          specOpen,
+          onClear: () => setProjectFilter(null),
+          onEditProject: (proj) => openControlPlaneTab('projects', { projectId: proj.projectId }),
+          onEditSpec: (proj) => openControlPlaneTab('projects', { projectId: proj.projectId, editSpec: true }),
+        }));
+      } else {
+        projBanner.hidden = true;
+        projBanner.replaceChildren();
+      }
     }
     const banner = $('#scope-banner');
     banner.hidden = false;
@@ -698,7 +862,7 @@ function renderFeed(stick) {
       for (const message of group.messages) body.push(message.role === 'user' ? userMessage(message) : assistantMessage(message));
     }
     if (!slice && !thread && !activeRole && state.homeMode === 'focused') {
-      const foldBar = renderHomeFoldBar(snapshot.threadFolds, threadById);
+      const foldBar = renderHomeFoldBar(snapshot.threadFolds, threadById, (id) => urlFor(id, null));
       if (foldBar) body.push(foldBar);
     }
     if (!slice) {
@@ -720,9 +884,8 @@ function renderFeed(stick) {
 
 const agentName = (agent) => ({ pi: 'pi', 'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agentica: 'Agentica' }[agent] ?? agent);
 
-function urlFor(threadId, workerId, roleId = null) {
-  if (roleId) return `/app/roles/${roleId}`;
-  return threadId ? `/app/threads/${threadId}${workerId ? `/workers/${workerId}` : ''}` : '/app';
+function urlFor(threadId, workerId, roleId = null, projectSlug = state.projectSlug) {
+  return buildWorkspaceHref({ threadId, workerId, roleId, projectSlug });
 }
 
 function findWorker(workerId) {
@@ -962,13 +1125,18 @@ function activityItem(entry) {
   const label = tOr(`kind_${entry.kind}`, entry.kind);
   const body = h('div', { class: 'activity-item', ...(entry.id != null ? { dataset: { timelineId: String(entry.id) } } : {}) }, h('time', null, ago(entry.at)), h('p', null, h('span', { class: 'timeline-kind' }, label), entry.text));
   const thread = entry.threadId ? threadById(entry.threadId) : null;
-  return thread ? h('a', { class: 'activity-link', href: `/app/threads/${thread.id}`, dataset: { nav: thread.id } }, body) : body;
+  return thread ? h('a', { class: 'activity-link', href: urlFor(thread.id, null), dataset: { nav: thread.id } }, body) : body;
 }
 
 function attentionNode(item) {
   const inFeed = state.snapshot.messages.some((message) => message.id === item.id);
+  const thread = item.threadId ? threadById(item.threadId) : null;
+  const projAttr = {
+    projectSlug: thread?.projectSlug ?? item.projectSlug ?? null,
+    projectName: thread?.projectName ?? item.projectName ?? null,
+  };
   return h('div', null,
-    cardNode(item, item.id, true, item.skillOffer ?? null),
+    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr),
     inFeed ? h('button', { type: 'button', class: 'context-link', dataset: { jump: item.id } }, t('showInChat')) : null);
 }
 
@@ -1618,8 +1786,9 @@ function renderContext() {
   const panel = $('#context-panel');
   const thread = state.selected ? threadById(state.selected) : null;
   const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
-  const signature = [getLocale(), state.selected, state.selectedRole, activeRole, state.rolesDetailRev, state.diffRev, [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
-    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
+  const activeProject = activeProjectLens();
+  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
+    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
     const top = panel.scrollTop;
@@ -1635,16 +1804,20 @@ function renderContext() {
         onOpenMemory: (roleId) => openControlPlaneTab('memory', { layer: 'role', roleId }),
       }));
     } else if (!thread) {
-      const running = snapshot.threads.filter((entry) => !entry.archived && entry.state === 'running');
+      const visibleAttention = filterAttentionByProject(snapshot.attention, activeProject?.projectId ?? null);
+      const running = snapshot.threads.filter((entry) => !entry.archived && entry.state === 'running' && (!activeProject || entry.projectId === activeProject.projectId));
       sections.push(
         h('header', { class: 'context-header' }, h('h2', null, t('workspace')), h('span', { class: 'overline' }, dayLabel(serverNow())), close),
         h('section', { class: 'context-section' },
-          h('h3', { class: 'section-title' }, t('needsYou'), h('strong', { class: snapshot.attention.length ? '' : 'clear-count' }, t(snapshot.attention.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: snapshot.attention.length }))),
-          snapshot.attention.length ? snapshot.attention.map(attentionNode)
+          h('h3', { class: 'section-title' },
+            t('needsYou'),
+            activeProject ? renderProjectSlugBadge(activeProject.slug, activeProject.name) : null,
+            h('strong', { class: visibleAttention.length ? '' : 'clear-count' }, t(visibleAttention.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: visibleAttention.length }))),
+          visibleAttention.length ? visibleAttention.map(attentionNode)
             : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')), h('p', null, t('allClearHelp')))),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t('running'), h('span', null, String(running.length))),
-          running.length ? running.map((entry) => h('a', { class: 'running-item', href: `/app/threads/${entry.id}`, dataset: { nav: entry.id } },
+          running.length ? running.map((entry) => h('a', { class: 'running-item', href: urlFor(entry.id, null), dataset: { nav: entry.id } },
             h('span', null, h('strong', null, entry.title), h('small', null, [...new Set(entry.workers.filter(isActiveWorker).map((worker) => worker.agent))].join(', '), entry.machine ? ` · ${entry.machine}` : '')),
             h('span', { class: 'status-dot green' }))) : h('p', { class: 'muted-copy' }, t('noRunning'))),
         h('section', { class: 'context-section' },
@@ -1666,7 +1839,16 @@ function renderContext() {
         h('header', { class: 'context-header' }, h('h2', null, t('threadDetails')), close),
         h('section', { class: 'context-section' },
           h('h2', { class: 'thread-detail-title' }, thread.title),
-          h('div', { class: 'thread-badge-row' }, stateBadge(thread.state), thread.archived ? stateBadge('archived') : null),
+          h('div', { class: 'thread-badge-row' },
+            thread.projectSlug ? renderProjectSlugBadge(thread.projectSlug, thread.projectName) : null,
+            thread.depStatus === 'blocked' || thread.depStatus === 'ready'
+              ? h('span', {
+                class: `dep-status-pill is-${thread.depStatus}`,
+                title: formatThreadDepTooltip(thread),
+              }, thread.depStatus === 'blocked' ? t('depBadgeBlocked') : t('depBadgeReady'))
+              : null,
+            stateBadge(thread.state),
+            thread.archived ? stateBadge('archived') : null),
           thread.goal && thread.goal !== thread.summary ? h('p', { class: 'detail-goal' }, `${t('goal')}: ${thread.goal}`) : null,
           thread.repos.length ? h('div', { class: 'repo-label' }, icon('folder'), thread.repos.join(', ')) : null,
           h('div', { class: 'thread-archive-actions' },
@@ -1691,6 +1873,16 @@ function renderContext() {
               dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
             }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))))),
         waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
+        renderThreadDependenciesSection({
+          thread,
+          allThreads: snapshot.threads,
+          draft: state.threadDepDrafts.get(thread.id) ?? null,
+          threadHrefFor: (tid) => urlFor(tid, null),
+          onSelectProject: (slug) => setProjectFilter(slug),
+          onDraftChange: (tid, patch) => updateThreadDepDraft(tid, patch),
+          onAddDep: (tid) => void addThreadDependencyFromPanel(tid),
+          onOpenControlPlane: (th) => openControlPlaneTab('projects', { projectId: th.projectId ?? null, threadId: th.id }),
+        }),
         threadPlansSection(thread),
         threadArtifactsSection(thread),
         h('section', { class: 'context-section' },
@@ -2422,11 +2614,15 @@ function finishSetup() {
 }
 
 function openSubtopicDialog(mode = 'create', thread = null) {
+  const prefilledProject = mode === 'edit'
+    ? (thread?.projectId ?? '')
+    : (activeProjectLens()?.projectId ?? '');
   state.subtopicDraft = {
     mode,
     threadId: thread?.id ?? null,
     title: thread?.title ?? '',
     goal: thread?.goal ?? '',
+    projectId: prefilledProject,
     pinnedRepoId: thread?.pinnedRepoId ?? '',
     firstMessage: '',
     saving: false,
@@ -2457,6 +2653,9 @@ async function saveSubtopic() {
       title: draft.title.trim(),
       goal: draft.goal.trim() || null,
       pinnedRepoId: draft.pinnedRepoId || null,
+      ...(isEdit
+        ? { projectId: draft.projectId || null }
+        : (draft.projectId ? { projectId: draft.projectId } : {})),
     };
     const { status, data } = isEdit
       ? await request(`/app/api/threads/${encodeURIComponent(draft.threadId)}`, body, 'PATCH')
@@ -2495,7 +2694,7 @@ function dialogContent() {
   if (state.dialog.type === 'subtopic') {
     return {
       title: state.subtopicDraft?.mode === 'edit' ? t('editSubtopicTitle') : t('newSubtopicTitle'),
-      body: renderSubtopicSection(state.subtopicDraft, snapshot?.machines, saveSubtopic),
+      body: renderSubtopicSection(state.subtopicDraft, snapshot?.machines, saveSubtopic, snapshot?.projects ?? [], () => bumpDialog()),
     };
   }
   if (state.dialog.type === 'provider') {
@@ -2619,6 +2818,10 @@ const controlPlane = createControlPlane({
   openRole: (roleId) => {
     closeDialog();
     go({ role: roleId });
+  },
+  openProjectLens: (slug) => {
+    closeDialog();
+    setProjectFilter(slug);
   },
   openPrDiagnosis: (watchId, opts) => openPrDiagnosisDialog(watchId, opts),
   prefillPrFix: (watchId, opts) => prDiagnosisModal.prefillQuickFix(watchId, opts),
@@ -3099,9 +3302,13 @@ function accept(data) {
   for (const message of data.messages) {
     if (message.id.startsWith('user:web:')) state.pending.delete(message.id.slice('user:web:'.length));
   }
+  if (state.projectSlug && !resolveActiveProjectLens(data.projects, state.projectSlug)) {
+    state.projectSlug = null;
+    history.replaceState(null, '', urlFor(state.selected, state.session, state.selectedRole, null));
+  }
   if (state.selectedRole && !roleById(state.selectedRole)) {
     state.selectedRole = null;
-    history.replaceState(null, '', '/app');
+    history.replaceState(null, '', urlFor(null, null, null));
   } else if (state.selectedRole) {
     const snapRole = roleById(state.selectedRole);
     const cachedRole = state.rolesDetail?.roles?.find((r) => r.roleId === state.selectedRole) ?? null;
@@ -3118,7 +3325,7 @@ function accept(data) {
   if (state.selected && !threadById(state.selected)) {
     state.selected = null; // archived or gone: fall back to the whole conversation
     state.session = null;
-    history.replaceState(null, '', '/app');
+    history.replaceState(null, '', urlFor(null, null, null));
   } else if (state.session && !threadById(state.selected)?.workers.some((worker) => worker.id === state.session)) {
     state.session = null; // that session is not part of this thread (any more)
     history.replaceState(null, '', urlFor(state.selected, null));
@@ -4092,36 +4299,48 @@ async function revokeOtherSessions() {
 
 const scopeKey = () => (state.selectedRole ? `role:${state.selectedRole}` : (state.selected ?? 'all'));
 
-/** Where the address says we are: a role, a thread, and within it one worker's recorded session. */
+/** Where the address says we are: a role, a thread, within it one worker's recorded session, and an optional `?project=<slug>` lens. */
 const routeFromLocation = () => {
+  const project = parseProjectQuerySlug(location.search);
   const roleMatch = /^\/app\/roles\/([\w-]+)\/?$/.exec(location.pathname);
-  if (roleMatch) return { thread: null, worker: null, role: roleMatch[1] };
+  if (roleMatch) return { thread: null, worker: null, role: roleMatch[1], project };
   const match = /^\/app\/threads\/([\w-]+)(?:\/workers\/([\w.-]+))?\/?$/.exec(location.pathname);
-  return { thread: match?.[1] ?? null, worker: match?.[2] ?? null, role: null };
+  return { thread: match?.[1] ?? null, worker: match?.[2] ?? null, role: null, project };
 };
 
-function go({ thread = null, worker = null, role = null } = {}, { push = true } = {}) {
+function go({ thread = null, worker = null, role = null, project = undefined } = {}, { push = true } = {}) {
   const nextRole = !thread && role && roleById(role) ? role : null;
   const next = !nextRole && thread && threadById(thread) ? thread : null;
   const nextWorker = next && worker && threadById(next).workers.some((entry) => entry.id === worker) ? worker : null;
+  const nextProject = project === undefined
+    ? state.projectSlug
+    : (project
+      ? (state.snapshot
+        ? (resolveActiveProjectLens(state.snapshot.projects, project)?.slug ?? null)
+        : parseProjectQuerySlug(`?project=${project}`))
+      : null);
   const input = $('#message-input');
   state.drafts.set(scopeKey(), input.value);
   const changed = next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
-  if (changed) state.replyTo = null;
-  state.historySlice = null;
+  const projectChanged = nextProject !== state.projectSlug;
+  if (changed) {
+    state.replyTo = null;
+    state.historySlice = null;
+  }
   state.selectedRole = nextRole;
   state.selected = next;
   state.session = nextWorker;
+  state.projectSlug = nextProject;
   input.value = state.drafts.get(scopeKey()) ?? '';
   const sideLocked = isSideAskInput(input.value) && state.sideAskingScopes.has(activeScopeId());
   $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(input.value);
-  if (push && changed) history.pushState(null, '', urlFor(next, nextWorker, nextRole));
+  if (push && (changed || projectChanged)) history.pushState(null, '', urlFor(next, nextWorker, nextRole, nextProject));
   setMobile('chat');
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
-  renderAll({ stick: true });
-  if (nextRole) void loadRolesDetail();
-  void ensureScopePage(changed);
+  renderAll({ stick: changed });
+  if (nextRole && changed) void loadRolesDetail();
+  if (changed) void ensureScopePage(true);
   markSelectedRead();
   subscribeThread();
 }
@@ -4479,6 +4698,7 @@ document.addEventListener('click', (event) => {
     case 'load-older': return void loadOlderMessages();
     case 'control-plane': return openDialog('control-plane');
     case 'roles': return openControlPlaneTab('roles');
+    case 'projects': return openControlPlaneTab('projects');
     case 'profiles':
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
@@ -4748,6 +4968,7 @@ try {
   state.selected = route.thread;
   state.session = route.worker;
   state.selectedRole = route.role;
+  state.projectSlug = route.project;
 }
 resizeInput();
 renderConnection();

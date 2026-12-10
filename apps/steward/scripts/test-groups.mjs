@@ -78,6 +78,7 @@ const COST = {
   "projects-brief.test.ts": 8,
   "projects-decision-grid.test.ts": 10,
   "projects-benchmark.test.ts": 8,
+  "projects-stage3.test.ts": 8,
 };
 const DEFAULT_COST = 3;
 

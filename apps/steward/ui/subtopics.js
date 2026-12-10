@@ -3,7 +3,8 @@
 // Built strictly with dom.js h() text nodes — zero HTML sinks or inline styles.
 import { h, icon } from './dom.js';
 import { t } from './i18n.js';
-import { isActiveWorker, mergeMessages, orderThreadWorkers, workerRelationKey } from './model.js';
+import { isActiveWorker, mergeMessages, orderThreadWorkers, prioritizeProjectRepos, workerRelationKey } from './model.js';
+import { formatThreadDepTooltip, renderProjectSlugBadge } from './projects-view.js';
 
 export const SUBTOPICS_I18N_KEYS = [
   'homeConversation',
@@ -24,8 +25,11 @@ export const SUBTOPICS_I18N_KEYS = [
   'subtopicTitlePlaceholder',
   'subtopicGoalLabel',
   'subtopicGoalPlaceholder',
+  'subtopicProjectLabel',
+  'subtopicProjectNone',
   'subtopicRepoLabel',
   'subtopicRepoNone',
+  'subtopicRepoProjectTag',
   'subtopicFirstMsgLabel',
   'subtopicFirstMsgPlaceholder',
   'subtopicCreateBtn',
@@ -97,8 +101,13 @@ export function renderThreadTreeNode({
   selectedSession,
   agentName,
   ago,
+  threadHref = `/app/threads/${thread.id}`,
+  workerHrefFor = (wid) => `/app/threads/${thread.id}/workers/${wid}`,
+  showProjectBadge = true,
 }) {
   const isPureTopic = (thread.kind ?? 'matter') === 'topic' && !hasWorkers;
+  const depStatus = thread.depStatus === 'blocked' || thread.depStatus === 'ready' ? thread.depStatus : null;
+  const depTooltip = depStatus ? formatThreadDepTooltip(thread) : '';
   return h('div', { class: `thread-tree-node${expanded ? ' is-expanded' : ''}` },
     h('div', { class: 'thread-row-shell' },
       hasWorkers ? h('button', {
@@ -111,12 +120,21 @@ export function renderThreadTreeNode({
       }, icon(expanded ? 'chevron-down' : 'chevron-right')) : null,
       h('a', {
         class: `thread-item${active ? ' active' : ''}${hasWorkers ? ' with-toggle' : ''}`,
-        href: `/app/threads/${thread.id}`,
+        href: threadHref,
         dataset: { nav: thread.id, focus: `thread:${thread.id}` },
         'aria-current': active ? 'page' : null,
       },
       h('div', { class: 'thread-title' },
         h('span', null, thread.title),
+        showProjectBadge && thread.projectSlug
+          ? renderProjectSlugBadge(thread.projectSlug, thread.projectName)
+          : null,
+        depStatus
+          ? h('span', {
+            class: `dep-status-pill is-${depStatus}`,
+            title: depTooltip,
+          }, depStatus === 'blocked' ? t('depBadgeBlocked') : t('depBadgeReady'))
+          : null,
         thread.ownerRoleSlug || thread.ownerRoleId
           ? h('span', { class: 'role-owner-pill' }, `@${thread.ownerRoleSlug ?? thread.ownerRoleId}`)
           : null,
@@ -136,7 +154,7 @@ export function renderThreadTreeNode({
         const sub = [rel, worker.branch ?? worker.machine].filter(Boolean).join(' / ');
         return h('a', {
           class: `thread-worker-row${workerActive ? ' active' : ''}`,
-          href: `/app/threads/${thread.id}/workers/${worker.id}`,
+          href: workerHrefFor(worker.id),
           dataset: { nav: thread.id, worker: worker.id, focus: `worker-row:${worker.id}` },
           'aria-current': workerActive ? 'page' : null,
         },
@@ -147,7 +165,7 @@ export function renderThreadTreeNode({
       })) : null);
 }
 
-export function renderHomeFoldBar(threadFolds, threadById) {
+export function renderHomeFoldBar(threadFolds, threadById, threadHrefFor = (id) => `/app/threads/${id}`) {
   if (!Array.isArray(threadFolds) || threadFolds.length === 0) return null;
   const foldItems = threadFolds
     .map((fold) => ({ fold, target: threadById(fold.threadId) }))
@@ -158,17 +176,23 @@ export function renderHomeFoldBar(threadFolds, threadById) {
   return h('div', { class: 'home-thread-folds' },
     foldItems.map(({ fold, target }) => h('a', {
       class: 'home-fold-pill',
-      href: `/app/threads/${target.id}`,
+      href: threadHrefFor(target.id),
       dataset: { nav: target.id },
     },
     icon('layers'),
+    target.projectSlug ? renderProjectSlugBadge(target.projectSlug, target.projectName) : null,
     h('strong', null, target.title),
     h('span', null, t(fold.count === 1 ? 'homeFoldCountOne' : 'homeFoldCount', { count: fold.count })))));
 }
 
-export function renderSubtopicSection(draft, machines, onSave) {
+export function renderSubtopicSection(draft, machines, onSave, projects = [], onProjectChange = null) {
   if (!draft) return null;
-  const repos = availableReposForPicker(machines);
+  const selectableProjects = (projects ?? []).filter(
+    (p) => p && (p.status !== 'archived' || p.projectId === draft.projectId),
+  );
+  const selectedProject = selectableProjects.find((p) => p.projectId === draft.projectId) ?? null;
+  const projectRepoSet = new Set(selectedProject?.repoIds ?? []);
+  const repos = prioritizeProjectRepos(availableReposForPicker(machines), selectedProject?.repoIds ?? []);
   const isEdit = draft.mode === 'edit';
   return h('form', {
     class: 'subtopic-form',
@@ -200,6 +224,23 @@ export function renderSubtopicSection(draft, machines, onSave) {
       disabled: draft.saving ? '' : null,
       oninput: (e) => { draft.goal = e.target.value; },
     }, draft.goal)),
+  selectableProjects.length > 0
+    ? h('label', { class: 'subtopic-field', for: 'subtopic-project-select' },
+      h('span', null, t('subtopicProjectLabel')),
+      h('select', {
+        id: 'subtopic-project-select',
+        disabled: draft.saving ? '' : null,
+        onchange: (e) => {
+          draft.projectId = e.target.value;
+          onProjectChange?.();
+        },
+      },
+      h('option', { value: '', selected: !draft.projectId ? '' : null }, t('subtopicProjectNone')),
+      selectableProjects.map((p) => h('option', {
+        value: p.projectId,
+        selected: draft.projectId === p.projectId ? '' : null,
+      }, `#${p.slug} — ${p.name}`))))
+    : null,
   h('label', { class: 'subtopic-field', for: 'subtopic-repo-select' },
     h('span', null, t('subtopicRepoLabel')),
     h('select', {
@@ -208,7 +249,10 @@ export function renderSubtopicSection(draft, machines, onSave) {
       onchange: (e) => { draft.pinnedRepoId = e.target.value; },
     },
     h('option', { value: '', selected: !draft.pinnedRepoId ? '' : null }, t('subtopicRepoNone')),
-    repos.map((r) => h('option', { value: r.repoId, selected: draft.pinnedRepoId === r.repoId ? '' : null }, `${r.name} (${r.machine})`)))),
+    repos.map((r) => h('option', {
+      value: r.repoId,
+      selected: draft.pinnedRepoId === r.repoId ? '' : null,
+    }, `${r.name} (${r.machine})${projectRepoSet.has(r.repoId) ? ` · ${t('subtopicRepoProjectTag')}` : ''}`)))),
   !isEdit ? h('label', { class: 'subtopic-field', for: 'subtopic-first-msg' },
     h('span', null, t('subtopicFirstMsgLabel')),
     h('textarea', {

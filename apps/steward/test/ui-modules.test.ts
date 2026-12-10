@@ -15,6 +15,9 @@ import { PROFILES_I18N_KEYS, isReadonlyLockedRole, normalizeProfileDraft } from 
 import { ROLES_PANE_I18N_KEYS } from "../ui/roles-pane.js";
 import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
 import { ROLE_VIEW_I18N_KEYS, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
+import { PROJECTS_PANE_I18N_KEYS } from "../ui/projects-pane.js";
+import { validateProjectDraft, validateProjectSpecDraft } from "../ui/projects-pane-forms.js";
+import { PROJECT_VIEW_I18N_KEYS, buildWorkspaceHref, parseProjectQuerySlug, resolveActiveProjectLens } from "../ui/projects-view.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
 import { SUBTOPICS_I18N_KEYS, availableReposForPicker, canSubmitComposerText, createScopePager, extractSideAskQuestion, isSideAskInput, pageKeyFor } from "../ui/subtopics.js";
 import { TELEMETRY_CATEGORIES, TELEMETRY_I18N_KEYS, classifyWorkerContext, computeStackedChartGeometry, formatCompactTokens } from "../ui/telemetry.js";
@@ -38,7 +41,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -150,7 +153,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -162,7 +165,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1016,9 +1019,10 @@ describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Ente
 
 describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px targets, webauthn autofill, forced-colors)", () => {
   it("cycles WAI-ARIA roving tabindex items across ArrowRight, ArrowLeft, Home, and End", () => {
-    expect(CONTROL_PLANE_TABS).toEqual(["memory", "roles", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
+    expect(CONTROL_PLANE_TABS).toEqual(["memory", "roles", "projects", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("roles");
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "roles", "ArrowRight")).toBe("profiles");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "roles", "ArrowRight")).toBe("projects");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "projects", "ArrowRight")).toBe("profiles");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("schedules");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("ops");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "ops", "ArrowRight")).toBe("memory");
@@ -1060,6 +1064,26 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
     expect(validateRouteDraft({ targetRoleId: "qa_bot", eventTypesText: "pull_request.opened, pull_request.synchronize" })).toMatchObject({
       ok: true,
       payload: { targetRoleId: "qa_bot", eventTypes: ["pull_request.opened", "pull_request.synchronize"] },
+    });
+    expect(parseProjectQuerySlug("?project=Auth-V2")).toBe("auth-v2");
+    expect(parseProjectQuerySlug("?project=-bad")).toBeNull();
+    expect(buildWorkspaceHref({ threadId: "t_1", projectSlug: "auth-v2" })).toBe("/app/threads/t_1?project=auth-v2");
+    expect(
+      resolveActiveProjectLens(
+        [
+          { projectId: "prj_1", slug: "auth-v2", status: "active" },
+          { projectId: "prj_2", slug: "old-proj", status: "archived" },
+        ],
+        "old-proj",
+      ),
+    ).toBeNull();
+    expect(validateProjectDraft({ isEdit: false, name: "Auth V2", slug: "#Auth-V2", goal: "Rollout", specText: "Spec", repoIds: ["r1", "r1"] })).toMatchObject({
+      ok: true,
+      payload: { action: "upsert", slug: "auth-v2", name: "Auth V2", repoIds: ["r1"] },
+    });
+    expect(validateProjectSpecDraft({ projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 })).toEqual({
+      ok: true,
+      payload: { action: "set_spec", projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 },
     });
     const mixedMessages = [
       { id: "m1", role: "user", threadId: null, surfaceScope: "both", text: "home" },
