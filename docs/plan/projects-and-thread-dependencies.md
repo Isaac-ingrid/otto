@@ -55,7 +55,7 @@
 - `DepSatisfyOn = "report_done" | "pr_merged" | "manual"`，`DepStatus = "blocking" | "satisfied"`
 - `ThreadDepStatus = "none" | "blocked" | "ready"`（只出现在读模型里）
 - `MAX_DEPS_PER_THREAD = 8`，`PROJECT_SPEC_MAX = 4000`，`PROJECT_GOAL_MAX = 500`
-- `normalizePrUrl(url)`：确定性纯函数，把 GitHub PR / GitLab MR URL 规范为全小写的 `github:<owner>/<repo>#pr:<n>` / `gitlab:<path>!<iid>`。格式与 `inbound-sources.ts` 的 `externalRef` 一致，但统一小写，匹配时对 webhook 一侧同样做小写（§5.2.2）。
+- `normalizePrUrl(url)`：将 GitHub PR / GitLab MR URL 规范为小写的 `github:<owner>/<repo>#pr:<n>` / `gitlab://<host[:port]>/<path>!<iid>`。GitLab 依赖使用 webhook 中 MR URL 的实例身份，不改变路由用的 `externalRef`。已有无主机名的阻塞边不自动解锁；Owner 可手动满足，或删除后用完整 MR URL 重建。
 
 ### 4.2 迁移
 
