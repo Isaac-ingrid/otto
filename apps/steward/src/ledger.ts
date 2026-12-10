@@ -529,8 +529,38 @@ export function createLedger(deps: LedgerDeps) {
       if (nextPinnedRepoId) {
         sql`INSERT OR IGNORE INTO sh_thread_repo (threadId, repoId) VALUES (${threadId}, ${nextPinnedRepoId})`;
       }
+      if (nextPinnedRepoId !== (before.pinnedRepoId ?? null)) {
+        const pinMetaKey = `meta:pinrev:${threadId}`;
+        const nextNonce = ulid();
+        sql`
+          INSERT INTO sh_web_request (id, payload, status, createdAt)
+          VALUES (${pinMetaKey}, ${nextNonce}, 'meta', ${now()})
+          ON CONFLICT (id) DO UPDATE SET payload = excluded.payload, createdAt = excluded.createdAt
+        `;
+      }
       if (changedSummary) recordSummaryVersion(threadId, patch.summary!, before.summary);
       return true;
+    },
+    pinNonce(threadId: string): string {
+      return (
+        sql<{ payload: string }>`
+          SELECT payload FROM sh_web_request WHERE id = ${`meta:pinrev:${threadId}`} AND status = 'meta'
+        `[0]?.payload ?? "0"
+      );
+    },
+    recordPinBinding(bindingKey: string, nonce: string): void {
+      sql`
+        INSERT INTO sh_web_request (id, payload, status, createdAt)
+        VALUES (${`meta:pinbind:${bindingKey}`}, ${nonce}, 'meta', ${now()})
+        ON CONFLICT (id) DO UPDATE SET payload = excluded.payload, createdAt = excluded.createdAt
+      `;
+    },
+    readPinBinding(bindingKey: string): string | null {
+      return (
+        sql<{ payload: string }>`
+          SELECT payload FROM sh_web_request WHERE id = ${`meta:pinbind:${bindingKey}`} AND status = 'meta'
+        `[0]?.payload ?? null
+      );
     },
     /** §2.6 (issue #8): the retained summary versions, newest first. */
     summaryVersions(threadId: string): Array<{ version: number; summary: string; at: number }> {
@@ -2721,8 +2751,8 @@ export function createLedger(deps: LedgerDeps) {
     recordModelObservations,
     recordBrokenQuestion,
     recomputeThreadState,
-    satisfyReportDoneDeps: (upstreamThreadId, satisfiedReason) => {
-      threadDeps.satisfyByReportDone({ upstreamThreadId, satisfiedReason, inTx: true });
+    satisfyReportDoneDeps: (upstreamThreadId, satisfiedReason, eventAt) => {
+      threadDeps.satisfyByReportDone({ upstreamThreadId, satisfiedReason, eventAt, inTx: true });
     },
   });
 

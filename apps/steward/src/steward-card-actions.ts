@@ -43,7 +43,15 @@ export interface StewardCardActionsDeps {
     cardMsgId: string;
     expectedCreatedAt?: number;
   }) => Promise<void>;
-  handleDepCard?: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
+  handleDepCard?: (input: {
+    msgId: string;
+    action: string;
+    cardMsgId: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+    throwOnRefused?: boolean;
+  }) => Promise<void>;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -175,7 +183,15 @@ export class StewardCardActionsService {
     );
   }
 
-  async dispatchCardAction(input: { msgId: string; action: string; cardMsgId: string }): Promise<void> {
+  async dispatchCardAction(input: {
+    msgId: string;
+    action: string;
+    cardMsgId: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+    throwOnRefused?: boolean;
+  }): Promise<void> {
     const action = input.action;
     if (action.startsWith('prwatch:')) {
       await this.handlePrWatchApprovalAction(input.msgId, action, input.cardMsgId);

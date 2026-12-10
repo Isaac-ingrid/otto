@@ -13,6 +13,7 @@ export interface PrEvidence {
   checks: number;
   failed: number;
   pending: number;
+  mergedAt?: number;
   mergeState?: PrMergeState;
   baseRef?: string;
   baseSha?: string;
@@ -81,6 +82,7 @@ type Pull = {
   user?: { login?: unknown } | null;
   state: string;
   merged: boolean;
+  merged_at?: unknown;
   mergeable?: unknown;
   mergeable_state?: unknown;
 };
@@ -158,7 +160,20 @@ export async function readPrEvidence(target: PrTarget, options: { token?: string
   };
   try {
     const first = pullOf(await get(`/pulls/${target.number}`));
-    if (first.state === "closed") return { ok: true, evidence: { head: first.head.sha, state: first.merged ? "merged" : "closed", checks: 0, failed: 0, pending: 0 } };
+    if (first.state === "closed") {
+      const mergedAtRaw = first.merged && typeof first.merged_at === "string" ? Date.parse(first.merged_at) : NaN;
+      return {
+        ok: true,
+        evidence: {
+          head: first.head.sha,
+          state: first.merged ? "merged" : "closed",
+          checks: 0,
+          failed: 0,
+          pending: 0,
+          ...(Number.isFinite(mergedAtRaw) ? { mergedAt: mergedAtRaw } : {}),
+        },
+      };
+    }
     const sha = first.head.sha;
     let checkRuns: Array<{ head_sha?: string; status?: string; conclusion?: string | null }> = [];
     if (mode === "checks-and-statuses") {

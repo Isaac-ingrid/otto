@@ -7,12 +7,15 @@ import {
 } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
+import { executeDepReadyRoleSuggestionAccept } from "./dep-ready-confirm.ts";
+import { parseDepReadySuggestionDedupeKey } from "./dep-ready-target.ts";
 import type { StartWorkerInput, StartWorkerOutcome } from "./dispatch.ts";
 import { ProjectStoreError, RoleStoreError, roleCoversRepo, type Ledger } from "./ledger.ts";
 import { PrWatchInputError } from "./pr-watch.ts";
 import { mapProjectStoreError } from "./projects-api.ts";
 import { URGENT_CARD_ACTION_INLINE_LIMIT } from "./report-template.ts";
 import { formatRoleSuggestionSummary, resolveStartWorkerRepoTarget } from "./role-templates.ts";
+import { buildDepReadyPrompt } from "./steward-projects-runtime.ts";
 import type { SpendAttribution } from "./telemetry.ts";
 import { WorkspaceError } from "./workspace.ts";
 
@@ -24,6 +27,7 @@ export interface RolesApiDeps {
   budget?: () => BudgetState;
   audit: (reason: string, detail: string) => void;
   onChanged?: () => void;
+  isDeviceOnline?: (deviceId: string) => boolean;
   startWorker?: (input: StartWorkerInput, session?: string) => Promise<StartWorkerOutcome>;
   createPrWatch?: (input: {
     id: string;
@@ -103,6 +107,33 @@ export async function mutateRoleSuggestionControlPlane(
   if (action === "accept" && expectedCreatedAt === undefined) {
     throw new WorkspaceError("missing_expected_version", 400);
   }
+  let requestedRepoId: string | undefined;
+  if (body.repoId !== undefined && body.repoId !== null && body.repoId !== "") {
+    if (typeof body.repoId !== "string" || !body.repoId.trim() || body.repoId.length > 512) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    requestedRepoId = body.repoId.trim();
+  }
+  let requestedTargetMode: "pinned" | "selected" | undefined;
+  if (body.targetMode !== undefined && body.targetMode !== null && body.targetMode !== "") {
+    if (body.targetMode !== "pinned" && body.targetMode !== "selected") {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    requestedTargetMode = body.targetMode;
+  }
+  let requestedTargetToken: string | undefined;
+  if (body.targetToken !== undefined && body.targetToken !== null && body.targetToken !== "") {
+    if (typeof body.targetToken !== "string" || !body.targetToken.trim() || body.targetToken.length > 128) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    requestedTargetToken = body.targetToken.trim();
+  }
+  if (
+    (requestedRepoId !== undefined) !== (requestedTargetMode !== undefined) ||
+    (requestedTargetToken !== undefined && requestedTargetMode === undefined)
+  ) {
+    throw new WorkspaceError("bad_request", 400);
+  }
 
   const key = `role-sug:${id}`;
   const { id: _ignored, ...rest } = body;
@@ -168,7 +199,11 @@ export async function mutateRoleSuggestionControlPlane(
       }
     }
 
-    return executeAcceptSuggestion(deps, roleId, id, key, reqSig, suggestionId, expectedCreatedAt!);
+    return executeAcceptSuggestion(deps, roleId, id, key, reqSig, suggestionId, expectedCreatedAt!, {
+      ...(requestedRepoId ? { requestedRepoId } : {}),
+      ...(requestedTargetMode ? { requestedTargetMode } : {}),
+      ...(requestedTargetToken ? { requestedTargetToken } : {}),
+    });
   });
 
   reqMap.set(key, { reqSig, promise: runPromise });
@@ -187,6 +222,7 @@ async function executeAcceptSuggestion(
   reqSig: string,
   suggestionId: string,
   expectedCreatedAt: number,
+  targetOpts?: { requestedRepoId?: string; requestedTargetMode?: "pinned" | "selected"; requestedTargetToken?: string },
 ): Promise<unknown> {
   const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
   if (replayed !== null) return replayed;
@@ -205,6 +241,35 @@ async function executeAcceptSuggestion(
   if (role.status !== "active") {
     throw new WorkspaceError("role_not_active", 409, { status: role.status });
   }
+
+  const depReadyKey = parseDepReadySuggestionDedupeKey(suggestion.dedupeKey);
+  if (depReadyKey) {
+    return executeDepReadyRoleSuggestionAccept({
+      ledger: deps.ledger,
+      tx: deps.tx,
+      ...(deps.startWorker ? { startWorker: deps.startWorker } : {}),
+      ...(deps.isDeviceOnline ? { isDeviceOnline: deps.isDeviceOnline } : {}),
+      ...(deps.onChanged ? { onChanged: deps.onChanged } : {}),
+      audit: deps.audit,
+      buildPrompt: (ledger, th, eid) => {
+        const edge = ledger.deps.get(eid);
+        return edge
+          ? buildDepReadyPrompt(ledger, th, edge)
+          : `前置依赖已满足，请推进事项「${th.title}」：${th.goal || th.title}`;
+      },
+      role,
+      suggestion,
+      depReadyKey,
+      id,
+      key,
+      reqSig,
+      expectedCreatedAt,
+      ...(targetOpts?.requestedRepoId ? { requestedRepoId: targetOpts.requestedRepoId } : {}),
+      ...(targetOpts?.requestedTargetMode ? { requestedTargetMode: targetOpts.requestedTargetMode } : {}),
+      ...(targetOpts?.requestedTargetToken ? { requestedTargetToken: targetOpts.requestedTargetToken } : {}),
+    });
+  }
+
   if (!suggestion.proposedActionJson) throw new WorkspaceError("invalid_proposed_action", 400);
 
   let parsedRaw: unknown;
@@ -232,19 +297,6 @@ async function executeAcceptSuggestion(
         const other = deps.ledger.roles.get(target.ownerRoleId);
         if (other && other.status !== "archived") {
           throw new WorkspaceError("scope_violation", 403, { threadId: target.threadId, ownerRoleId: other.roleId });
-        }
-      }
-      if (suggestion.dedupeKey.startsWith("dep-ready:")) {
-        const depState = deps.ledger.deps.statusOf(target.threadId);
-        if (depState.depStatus === "blocked") {
-          throw new WorkspaceError("blocked_by_dependencies", 409, {
-            blocking: depState.blocking.map((b) => ({
-              threadId: b.threadId,
-              title: b.title,
-              satisfyOn: b.satisfyOn,
-              ...(b.satisfyRef ? { satisfyRef: b.satisfyRef } : {}),
-            })),
-          });
         }
       }
     }

@@ -49,7 +49,22 @@ export interface StewardOwnerApiDeps {
     surfaceScope?: SurfaceScope;
   }) => Promise<void>;
   handleInlineStopCommand: (reqId: string, threadId: string | null, roleId?: string | null) => Promise<void>;
-  dispatchCardAction: (input: { msgId: string; action: string; cardMsgId: string }) => Promise<void>;
+  preflightLocalCardAction?: (input: {
+    cardMsgId: string;
+    action: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+  }) => void;
+  dispatchCardAction: (input: {
+    msgId: string;
+    action: string;
+    cardMsgId: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+    throwOnRefused?: boolean;
+  }) => Promise<void>;
   configureInboundSource: (source: InboundWebhookSource, secret: string, pausedUntil?: number | null) => Promise<void> | void;
   pauseInboundSource: (source: InboundWebhookSource, pausedUntil: number | null) => boolean;
   replaySkippedEvents: (opts?: { source?: InboundWebhookSource; limit?: number }) => Promise<{ replayed: number; eventKeys: string[] }>;
@@ -330,7 +345,7 @@ export class StewardOwnerApiService {
   /** POST /api/actions — a button callback on one of our messages (ask options, PR consent,
    *  note decisions, offline asks). Idempotent on (message, action). */
   async handleApiActions(request: Request): Promise<Response> {
-    let body: { cardMsgId?: unknown; action?: unknown };
+    let body: { cardMsgId?: unknown; action?: unknown; repoId?: unknown; targetMode?: unknown; targetToken?: unknown };
     try {
       body = (await readJson(request, 16 * 1024)) as typeof body;
     } catch (error) {
@@ -340,16 +355,69 @@ export class StewardOwnerApiService {
     if (typeof body.cardMsgId !== "string" || typeof body.action !== "string" || body.action.length === 0) {
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
-    // No request-level dedup on purpose: the handlers are idempotent (an answered question
-    // gets its polite "already answered" reply; a consent re-tap retries), and Feishu-style
-    // redelivery no longer exists. The sh_inbound row carries the provenance for answer relay.
+    let cleanRepoId: string | undefined;
+    if (body.repoId !== undefined && body.repoId !== null && body.repoId !== "") {
+      if (typeof body.repoId !== "string" || !body.repoId.trim() || body.repoId.length > 512) {
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      }
+      cleanRepoId = body.repoId.trim();
+    }
+    let cleanTargetMode: "pinned" | "selected" | undefined;
+    if (body.targetMode !== undefined && body.targetMode !== null && body.targetMode !== "") {
+      if (body.targetMode !== "pinned" && body.targetMode !== "selected") {
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      }
+      cleanTargetMode = body.targetMode;
+    }
+    let cleanTargetToken: string | undefined;
+    if (body.targetToken !== undefined && body.targetToken !== null && body.targetToken !== "") {
+      if (typeof body.targetToken !== "string" || !body.targetToken.trim() || body.targetToken.length > 128) {
+        return Response.json({ error: "bad_request" }, { status: 400 });
+      }
+      cleanTargetToken = body.targetToken.trim();
+    }
+    if (
+      (cleanRepoId !== undefined) !== (cleanTargetMode !== undefined) ||
+      (cleanTargetToken !== undefined && cleanTargetMode === undefined)
+    ) {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    try {
+      this.deps.preflightLocalCardAction?.({
+        cardMsgId: body.cardMsgId,
+        action: body.action,
+        ...(cleanRepoId ? { repoId: cleanRepoId } : {}),
+        ...(cleanTargetMode ? { targetMode: cleanTargetMode } : {}),
+        ...(cleanTargetToken ? { targetToken: cleanTargetToken } : {}),
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceError) {
+        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+      }
+      throw error;
+    }
     const msgId = `act:${body.cardMsgId}:${body.action}:${ulid()}`;
     this.deps.sql`
       INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized)
       VALUES ('local', ${msgId}, NULL, 'action', ${Date.now()}, 1)
     `;
     this.deps.logChannel("owner_action", `${body.cardMsgId} ${body.action}`);
-    await this.deps.dispatchCardAction({ msgId, action: body.action, cardMsgId: body.cardMsgId });
+    try {
+      await this.deps.dispatchCardAction({
+        msgId,
+        action: body.action,
+        cardMsgId: body.cardMsgId,
+        ...(cleanRepoId ? { repoId: cleanRepoId } : {}),
+        ...(cleanTargetMode ? { targetMode: cleanTargetMode } : {}),
+        ...(cleanTargetToken ? { targetToken: cleanTargetToken } : {}),
+        ...(body.action === "depready:start" ? { throwOnRefused: true } : {}),
+      });
+    } catch (error) {
+      if (error instanceof WorkspaceError) {
+        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+      }
+      throw error;
+    }
     return Response.json({ ok: true });
   }
 
@@ -592,6 +660,7 @@ export class StewardOwnerApiService {
       source,
       eventKey: normalized.eventKey,
       eventType: normalized.eventType,
+      ...(normalized.url ? { url: normalized.url } : {}),
     });
     void this.deps.drainWakes();
     return Response.json({ ok: true, status: "queued", eventKey: normalized.eventKey }, { status: 202 });

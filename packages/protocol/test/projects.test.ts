@@ -26,11 +26,13 @@ describe("projects and thread dependency protocol contracts (ADR-0025 Stage 1)",
       normalizePrUrl(httpsUrl("GITHUB.COM", "Example-Org/Otto-App/pull/42/?tab=checks#discussion_r1")),
     ).toBe("github:example-org/otto-app#pr:42");
     expect(normalizePrUrl(httpsUrl("gitlab.com", "Org/SubGroup/Repo/-/merge_requests/17/"))).toBe(
-      "gitlab:org/subgroup/repo!17",
+      "gitlab://gitlab.com/org/subgroup/repo!17",
     );
     expect(
       normalizePrUrl(httpsUrl("git.example.internal", "Team/Service/merge_requests/9?diff_id=3")),
-    ).toBe("gitlab:team/service!9");
+    ).toBe("gitlab://git.example.internal/team/service!9");
+    expect(normalizePrUrl(httpsUrl("git.example.internal:8443", "Team/Service/merge_requests/9")))
+      .toBe("gitlab://git.example.internal:8443/team/service!9");
 
     // Reject non-HTTPS, credentials, issues, non-positive numbers, subpaths, traversal, and bare refs
     expect(normalizePrUrl("")).toBeNull();
@@ -49,7 +51,8 @@ describe("projects and thread dependency protocol contracts (ADR-0025 Stage 1)",
       "github:owner/repo#pr:7",
     );
     expect(resolveCanonicalPrRef("github:owner/repo#pr:7")).toBe("github:owner/repo#pr:7");
-    expect(resolveCanonicalPrRef("gitlab:org/sub/repo!19")).toBe("gitlab:org/sub/repo!19");
+    expect(resolveCanonicalPrRef("gitlab://gitlab.com/org/sub/repo!19")).toBe("gitlab://gitlab.com/org/sub/repo!19");
+    expect(resolveCanonicalPrRef("gitlab:org/sub/repo!19")).toBeNull();
     expect(resolveCanonicalPrRef("github:Owner/Repo#pr:7")).toBeNull();
     expect(resolveCanonicalPrRef("github:owner/..#pr:7")).toBeNull();
   });

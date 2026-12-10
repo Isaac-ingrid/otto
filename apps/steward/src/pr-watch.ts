@@ -118,7 +118,7 @@ export interface PrWatchDeps {
   threadExists(id: string): boolean;
   notify(input: Notice): Promise<void>;
   notifyStuck?(alert: PrWatchStuckAlert): Promise<void>;
-  onMerged?(watch: PrWatchRow, observedAt: number): void;
+  onMerged?(watch: PrWatchRow, mergedEventAt: number | null): void;
   stuckThresholdMs?: number;
   record?(threadId: string, text: string, data: Record<string, unknown>): void;
   read?(target: PrTarget, mode: PrEvidenceMode): Promise<EvidenceResult>;
@@ -456,7 +456,7 @@ export class PrWatchService {
     if (!Number.isSafeInteger(expiresAt) || Number(expiresAt) <= now || Number(expiresAt) > now + 7 * DAY) throw new PrWatchInputError("expiry_must_be_within_seven_days");
     const { id, threadId } = input;
     return this.deps.tx(() => {
-      if (this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n >= MAX_ACTIVE) throw new PrWatchInputError("active_watch_limit");
+      if (this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active' AND expiresAt > ${now}`[0]!.n >= MAX_ACTIVE) throw new PrWatchInputError("active_watch_limit");
       this.sql`INSERT INTO sh_pr_watch (id, threadId, url, status, createdAt, expiresAt, intervalMs, nextCheckAt, generation, checks, failed, pending, evidenceMode, watchGoal)
         VALUES (${id}, ${threadId}, ${target.url}, 'active', ${now}, ${Number(expiresAt)}, ${intervalMs}, ${now}, 0, 0, 0, 0, ${evidenceMode}, ${watchGoal})`;
       const modeSuffix = evidenceMode === 'statuses-only' ? '（仅 commit statuses，未验证 Checks/Actions）' : '';
@@ -712,6 +712,10 @@ export class PrWatchService {
           status = ${terminal ? 'completed' : 'active'}, nextCheckAt = ${tsNow + current.intervalMs} WHERE id = ${claim.id}`;
 
         if (evidence.state === "merged") {
+          const mergedEventAt =
+            typeof evidence.mergedAt === "number" && Number.isFinite(evidence.mergedAt)
+              ? evidence.mergedAt
+              : null;
           this.deps.onMerged?.(
             {
               ...current,
@@ -720,7 +724,7 @@ export class PrWatchService {
               checkedAt: tsNow,
               status: "completed",
             },
-            tsNow,
+            mergedEventAt,
           );
         }
 

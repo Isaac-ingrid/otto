@@ -8,6 +8,7 @@ import {
   type DepStatus,
   type ThreadDepStatus,
 } from "@isaac2ingrid/protocol";
+import type { PrDepObserverView } from "./dep-pr-observer.ts";
 import {
   createThreadDepRuntimeMethods,
   type ThreadDepSatisfactionResult,
@@ -44,6 +45,7 @@ export interface ThreadDepRef {
   createdBy: string;
   satisfiedAt: number | null;
   satisfiedReason: string | null;
+  prObserver?: PrDepObserverView;
 }
 
 export type ProjectStoreErrorCode =
@@ -443,11 +445,16 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
         ORDER BY createdAt ASC, edgeId ASC
       `.map(viewDep);
 
-      const dependsOn = upstreamEdges.map((e) => toDepRef(e, e.dependsOnThreadId));
+      const obsMap = runtimeMethods.describePrObservers([...upstreamEdges, ...downstreamEdges]);
+      const withObs = (ref: ThreadDepRef): ThreadDepRef => {
+        const obs = obsMap.get(ref.edgeId);
+        return obs ? { ...ref, prObserver: obs } : ref;
+      };
+      const dependsOn = upstreamEdges.map((e) => withObs(toDepRef(e, e.dependsOnThreadId)));
       const blocking = dependsOn.filter((e) => e.status === "blocking");
       const depStatus: ThreadDepStatus =
         dependsOn.length === 0 ? "none" : blocking.length > 0 ? "blocked" : "ready";
-      const dependents = downstreamEdges.map((e) => toDepRef(e, e.threadId));
+      const dependents = downstreamEdges.map((e) => withObs(toDepRef(e, e.threadId)));
 
       return { depStatus, blocking, dependsOn, dependents };
     },

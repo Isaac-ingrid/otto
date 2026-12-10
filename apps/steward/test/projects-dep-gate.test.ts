@@ -41,6 +41,40 @@ async function browser() {
 }
 
 describe("ADR-0025 Stage 2 Step 1: Dispatcher write gate, inFlight verification, and add_thread_dep suggestions", () => {
+  it("does not launch Pipeline write legs when a dependency is added during the readonly architect phase", async () => {
+    const mac = await pairFakeConnector("mac-pipeline", {
+      autorun: false, agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-core", name: "core", remote: "git@github.com:acme/core.git" }],
+    });
+    await mac.connect();
+    const launched = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const { dispatcher, ledger } = instance as unknown as { dispatcher: Steward["dispatcher"]; ledger: Steward["ledger"] };
+      const up = ledger.threads.create({ title: "Prerequisite", goal: "" });
+      const down = ledger.threads.create({ title: "Pipeline", goal: "" });
+      const plan = await dispatcher.dispatchPlan({
+        topology: "pipeline", repoRef: "core", threadId: down.threadId, architectPrompt: "Draft plan",
+        legs: [
+          { legId: "l1", prompt: "Part 1", contract: { inScope: ["src/a/**"] } },
+          { legId: "l2", prompt: "Part 2", contract: { inScope: ["src/b/**"] } },
+        ],
+        provenance: "user:m1", cmdId: "test:pipeline:pending",
+      });
+      expect(plan.kind).toBe("dispatched");
+      if (plan.kind !== "dispatched" || !plan.architectWorkerId) throw new Error(JSON.stringify(plan));
+      ledger.deps.add({ threadId: down.threadId, dependsOnThreadId: up.threadId, createdBy: "user:m2" });
+      return { workerId: plan.architectWorkerId, groupId: plan.groupId };
+    });
+    await mac.emit("report", launched.workerId, { status: "done", summary: "Design finished" });
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const { dispatcher, ledger } = instance as unknown as { dispatcher: Steward["dispatcher"]; ledger: Steward["ledger"] };
+      ledger.applyPendingEvents();
+      await dispatcher.onParallelGroupWorkerSettled(launched.workerId);
+      const group = ledger.parallelGroups.get(launched.groupId);
+      expect(group?.status).toBe("failed");
+      expect(group?.legWorkerIds).toEqual([]);
+    });
+  });
+
   it("blocks write startWorker & all dispatchPlan topologies while allowing readonly, verifier profile, spawnCommittee, and overlap audit", async () => {
     const mac = await pairFakeConnector("mac-gate", {
       autorun: false,
@@ -339,6 +373,16 @@ describe("ADR-0025 Stage 2 Step 1: Dispatcher write gate, inFlight verification,
       const failedSug = ledger.roleSuggestions.get(sugCycleAB.id);
       expect(failedSug?.status).toBe("failed");
       expect(failedSug?.rationale).toContain(`dependency_cycle_detected (${tA} -> ${tB} -> ${tA})`);
+      const [edge] = ledger.deps.forThread(tB).dependsOn;
+      expect(edge).toBeDefined();
+      ledger.deps.satisfyManual(edge!.edgeId, "test-manual");
+      ledger.deps.remove(edge!.edgeId, "test-remove");
+      expect(ledger.deps.statusOf(tB).depStatus).toBe("none");
     });
+    const acceptStale = await post(`roles/${role.roleId}/suggestions`, {
+      id: "req-accept-no-longer-ready", action: "accept", suggestionId: sugWriteB.id, expectedCreatedAt: sugWriteB.ts,
+    });
+    expect(acceptStale.status).toBe(409);
+    expect(await acceptStale.json()).toMatchObject({ error: "suggestion_stale" });
   });
 });

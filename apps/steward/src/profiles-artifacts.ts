@@ -168,7 +168,7 @@ export function createProfilesAndArtifacts(deps: {
     runningCount: (deviceId: string) => number;
   };
   repos: {
-    machinesHaving: (repoRef: string) => ProfileRepoView[];
+    machinesHaving: (repoRef: string, opts?: { exactRepoId?: boolean }) => ProfileRepoView[];
   };
   cooldowns: {
     scopeFor: (args: { agent: string; model?: string | null; observedModelId?: string | null }) => { scopeKey: string; label: string };
@@ -342,6 +342,7 @@ export function createProfilesAndArtifacts(deps: {
     resolveForDispatch(args: {
       profileId: string;
       repoRef: string;
+      exactRepoId?: boolean;
       requestedMode?: "write" | "readonly";
       machineHint?: string | null;
       lastMachine?: string | null;
@@ -360,7 +361,7 @@ export function createProfilesAndArtifacts(deps: {
           reason: `角色画像「${args.profileId}」当前已停用。`,
         };
       }
-      const repoRows = deps.repos.machinesHaving(args.repoRef);
+      const repoRows = deps.repos.machinesHaving(args.repoRef, args.exactRepoId ? { exactRepoId: true } : undefined);
       if (repoRows.length === 0) {
         return {
           ok: false,

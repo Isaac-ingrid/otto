@@ -5,6 +5,11 @@
 import type { SurfaceScope, ThreadDepStatus } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
 import { buildControlPlaneSummary } from "./control-plane.ts";
+import {
+  collectWorkspaceDepReadySuggestions,
+  createDepReadyMetaResolver,
+  type DepReadyTargetView,
+} from "./dep-ready-target.ts";
 import type { Ledger, ResidentRoleRow, ThreadDepRef, ThreadRow } from "./ledger.ts";
 import { readProjectsControlPlane } from "./projects-api.ts";
 
@@ -30,6 +35,12 @@ export interface WorkspaceActionInput {
   id: string;
   cardId: string;
   action: string;
+  /** Bound repository identity confirmed by the owner for `depready:start`. */
+  repoId?: string;
+  /** Whether the owner confirmed a pinned repository or explicitly picked from candidates. */
+  targetMode?: "pinned" | "selected";
+  /** Display-version token proving the client rendered the current target state. */
+  targetToken?: string;
 }
 
 export class WorkspaceError extends Error {
@@ -417,6 +428,8 @@ export interface WorkspaceMessage {
   open?: boolean;
   /** Prefilled draft metadata for `skilloffer:<id>` cards so Web UI preview needs 0 extra LLM calls. */
   skillOffer?: WorkspaceSkillOfferMeta;
+  /** Live target repository state for open `depready:<threadId>:<edgeId>` cards. */
+  depReady?: DepReadyTargetView;
   /** Assistant delivery state; web rows are always `sent`. */
   status?: string;
 }
@@ -512,7 +525,9 @@ function formatWorkspaceMessages(
   }>,
   outbound: ReadonlyArray<Record<string, unknown>>,
   projectAttrFor: (threadId: string | null | undefined) => ProjectAttribution | null = createProjectAttributionResolver(ledger),
+  isDeviceOnline?: (deviceId: string) => boolean,
 ): WorkspaceMessage[] {
+  const depReadyMetaFor = createDepReadyMetaResolver(ledger, isDeviceOnline);
   return [
     ...inputs.map((row) => {
       const projAttr = projectAttrFor(row.threadId);
@@ -554,11 +569,14 @@ function formatWorkspaceMessages(
           const kind = cardKind(ref, card);
           if (!DECISION_KINDS.has(kind)) return { ...base, text: messageText(payload.card, card) };
           const skillOffer = skillOfferMetaFor(id);
+          const isOpen = cardOpen(ledger, ref, card);
+          const depReady = depReadyMetaFor(id, isOpen);
           return {
             ...base,
             card: { ...card, kind },
-            open: cardOpen(ledger, ref, card),
+            open: isOpen,
             ...(skillOffer ? { skillOffer } : {}),
+            ...(depReady ? { depReady } : {}),
           };
         }
         return { ...base, text: payload.text ?? "" };
@@ -646,6 +664,7 @@ export function workspaceSnapshot(input: {
   devices: WorkspaceDevice[];
   now: number;
   includeArchived?: boolean;
+  isDeviceOnline?: (deviceId: string) => boolean;
 }) {
   const { ledger, budget, devices, now } = input;
   const view = ledger.views.workspace({ includeArchived: input.includeArchived });
@@ -698,6 +717,7 @@ export function workspaceSnapshot(input: {
     view.inputs,
     view.outbound,
     projectAttrFor,
+    input.isDeviceOnline,
   );
 
   const threadMetaById = new Map<string, { title: string; state: string; archived: boolean }>();
@@ -714,8 +734,14 @@ export function workspaceSnapshot(input: {
   };
   const upstreamByThread = new Map<string, ThreadDepRef[]>();
   const downstreamByThread = new Map<string, ThreadDepRef[]>();
-  for (const edge of typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : []) {
+  const allDepEdges = typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : [];
+  const prObservers =
+    typeof ledger.deps?.describePrObservers === "function"
+      ? ledger.deps.describePrObservers(allDepEdges, now)
+      : new Map();
+  for (const edge of allDepEdges) {
     const upPeer = resolvePeerMeta(edge.dependsOnThreadId);
+    const prObs = prObservers.get(edge.edgeId);
     const upRef: ThreadDepRef = {
       edgeId: edge.edgeId,
       threadId: edge.dependsOnThreadId,
@@ -729,6 +755,7 @@ export function workspaceSnapshot(input: {
       createdBy: edge.createdBy,
       satisfiedAt: edge.satisfiedAt,
       satisfiedReason: edge.satisfiedReason,
+      ...(prObs ? { prObserver: prObs } : {}),
     };
     const upList = upstreamByThread.get(edge.threadId);
     if (upList) upList.push(upRef);
@@ -748,6 +775,7 @@ export function workspaceSnapshot(input: {
       createdBy: edge.createdBy,
       satisfiedAt: edge.satisfiedAt,
       satisfiedReason: edge.satisfiedReason,
+      ...(prObs ? { prObserver: prObs } : {}),
     };
     const downList = downstreamByThread.get(edge.dependsOnThreadId);
     if (downList) downList.push(downRef);
@@ -757,6 +785,7 @@ export function workspaceSnapshot(input: {
   const roleRows = ledger.roles.list({ includeArchived: true });
   const roleById = new Map(roleRows.map((r) => [r.roleId, r]));
 
+  const depReadyMetaFor = createDepReadyMetaResolver(ledger, input.isDeviceOnline);
   const attention = (view.decisionCards as unknown as CardRow[])
     .map((row) => {
       const card = cardView(parsePayload(row).card);
@@ -765,6 +794,7 @@ export function workspaceSnapshot(input: {
     .filter(({ row, card }) => cardOpen(ledger, row, card))
     .map(({ row, card }) => {
       const skillOffer = skillOfferMetaFor(row.id);
+      const depReady = depReadyMetaFor(row.id, true);
       const roleId = typeof row.roleId === "string" && row.roleId.trim() ? row.roleId.trim() : null;
       const roleRow = roleId ? roleById.get(roleId) ?? null : null;
       const projAttr = projectAttrFor(row.threadId);
@@ -778,11 +808,18 @@ export function workspaceSnapshot(input: {
         ...(projAttr ?? {}),
         at: Number(row.createdAt),
         ...(skillOffer ? { skillOffer } : {}),
+        ...(depReady ? { depReady } : {}),
         ...card,
       };
     });
 
   const rolePendingSuggestions = ledger.roleSuggestions.pendingCountsByRole();
+  const depReadySuggestions = collectWorkspaceDepReadySuggestions(
+    ledger,
+    roleRows,
+    rolePendingSuggestions,
+    input.isDeviceOnline,
+  );
   const allRoutes = ledger.inboundRoutes.list();
   const allRoutines = ledger.routines.list();
   const roleUsageToday = ledger.telemetry.roleUsageToday(now);
@@ -939,6 +976,7 @@ export function workspaceSnapshot(input: {
       ...(projectAttrFor(fold.threadId) ?? {}),
     })),
     attention,
+    depReadySuggestions,
     activity: view.activity.map((entry) => ({
       id: entry.id,
       threadId: entry.threadId,

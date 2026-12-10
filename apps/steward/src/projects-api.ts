@@ -10,6 +10,7 @@ import {
   ThreadDepAddSchema,
 } from "@isaac2ingrid/protocol";
 import { checkReplay, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
+import type { PrDepObserverView } from "./dep-pr-observer.ts";
 import {
   ProjectStoreError,
   type Ledger,
@@ -94,6 +95,7 @@ export interface ProjectControlPlaneEdge {
   createdBy: string;
   satisfiedAt: number | null;
   satisfiedReason: string | null;
+  prObserver?: PrDepObserverView;
 }
 
 export function readProjectsControlPlane(
@@ -167,12 +169,19 @@ export function readProjectsControlPlane(
   });
 
   const threadById = new Map(allThreads.map((t) => [t.threadId, t]));
+  const allEdges = typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : [];
+  const prObservers =
+    typeof ledger.deps?.describePrObservers === "function"
+      ? ledger.deps.describePrObservers(allEdges, nowMs)
+      : new Map<string, PrDepObserverView>();
 
   return {
+    now: nowMs ?? Date.now(),
     projects,
-    edges: (typeof ledger.deps?.listAll === "function" ? ledger.deps.listAll() : []).map((edge): ProjectControlPlaneEdge => {
+    edges: allEdges.map((edge): ProjectControlPlaneEdge => {
       const down = threadById.get(edge.threadId) ?? ledger.threads.get(edge.threadId);
       const up = threadById.get(edge.dependsOnThreadId) ?? ledger.threads.get(edge.dependsOnThreadId);
+      const prObserver = prObservers.get(edge.edgeId);
       return {
         edgeId: edge.edgeId,
         threadId: edge.threadId,
@@ -192,6 +201,7 @@ export function readProjectsControlPlane(
         createdBy: edge.createdBy,
         satisfiedAt: edge.satisfiedAt,
         satisfiedReason: edge.satisfiedReason,
+        ...(prObserver ? { prObserver } : {}),
       };
     }),
     threads: allThreads.map((t) => ({

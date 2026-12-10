@@ -35,6 +35,38 @@ async function browser() {
 }
 
 describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satisfaction triggers", () => {
+  it("uses the report event timestamp when a connector delivers an older report after edge creation", async () => {
+    const mac = await pairFakeConnector("mac-delayed-report", {
+      autorun: false, agents: ["pi"],
+      repos: [{ repoId: "repo-delayed", name: "delayed", remote: "git@github.com:acme/delayed.git" }],
+    });
+    await mac.connect();
+    const upstream = await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      return ledger.threads.create({ title: "Current milestone", goal: "" }).threadId;
+    });
+    const outcome = await ownerStub().dispatchForTest({ prompt: "Implement milestone", repoRef: "delayed", threadId: upstream, mode: "write" });
+    if (outcome.kind !== "dispatched") throw new Error(`Unexpected dispatch: ${outcome.kind === "refused" ? outcome.reason : outcome.kind}`);
+    const edge = await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      const down = ledger.threads.create({ title: "Next milestone", goal: "" });
+      return ledger.deps.add({ threadId: down.threadId, dependsOnThreadId: outcome.threadId, createdBy: "user:m1" });
+    });
+    await mac.emit("report", outcome.workerId, { ts: edge.createdAt - 1, status: "done", summary: "Previous milestone" });
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      ledger.applyPendingEvents();
+      expect(ledger.workers.reportsForWorker(outcome.workerId).at(-1)?.summary).toBe("Previous milestone");
+      expect(ledger.deps.get(edge.edgeId)?.status).toBe("blocking");
+    });
+    await mac.emit("report", outcome.workerId, { ts: edge.createdAt + 1, status: "done", summary: "New milestone" });
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+      ledger.applyPendingEvents();
+      expect(ledger.deps.get(edge.edgeId)?.satisfiedAt).toBe(edge.createdAt + 1);
+    });
+  });
+
   it("satisfies report_done only on post-edge write Worker done (after gate), split/pipeline premerge pass, and gated race winner", async () => {
     const mac = await pairFakeConnector("mac-sat", {
       autorun: false, agents: ["pi", "codex"],
@@ -239,7 +271,14 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
       const watches = (instance as unknown as { prWatches: PrWatchService }).prWatches;
       (watches as unknown as { deps: { read: () => Promise<EvidenceResult> } }).deps.read = async () => ({
         ok: true,
-        evidence: { state: mockWatchState, head: "deadbeef1234", checks: 3, failed: 0, pending: 0 },
+        evidence: {
+          state: mockWatchState,
+          head: "deadbeef1234",
+          checks: 3,
+          failed: 0,
+          pending: 0,
+          ...(mockWatchState === "merged" ? { mergedAt: Date.now() + 1_000 } : {}),
+        },
       });
       watches.create({ id: "watch_cipass_44", threadId: tWatchHost, url: pr44Url, watchGoal: "ci_pass" });
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
@@ -335,7 +374,10 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
     // GitLab merged MR (`state: "merged"`) with mixed-case namespace satisfies `glEdgeId` and queues ZERO wakes
     const glMergedBody = JSON.stringify({
       object_kind: "merge_request", project: { path_with_namespace: "Acme-Group/Sub/Service" },
-      object_attributes: { iid: 19, action: "close", state: "merged", title: "GL Feat", last_commit: { id: "aaaa1111" } },
+      object_attributes: {
+        iid: 19, action: "close", state: "merged", title: "GL Feat", last_commit: { id: "aaaa1111" },
+        url: httpsUrl("gitlab.com", "Acme-Group/Sub/Service/-/merge_requests/19"),
+      },
     });
     const glMergedRes = await SELF.fetch(`${BASE}/owner/in/gitlab`, {
       method: "POST",

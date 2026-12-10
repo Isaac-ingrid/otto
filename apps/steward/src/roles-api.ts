@@ -8,6 +8,13 @@ import {
 } from "@isaac2ingrid/protocol";
 import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
 import {
+  extractSuggestionStoredProfileId,
+  isRoleDepReadySuggestionLive,
+  parseDepReadySuggestionDedupeKey,
+  resolveDepReadyTarget,
+  type DepReadyTargetView,
+} from "./dep-ready-target.ts";
+import {
   ROLE_BUILTIN_TEMPLATES,
   roleCoversRepo,
   type InboundRouteRow,
@@ -26,7 +33,7 @@ import { parseBeforeCursor } from "./workspace-subtopics-api.ts";
 
 export { formatRoleSuggestionSummary, mutateRoleSuggestionControlPlane, type RolesApiDeps };
 
-export function readRolesControlPlane(ledger: Ledger) {
+export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId: string) => boolean) {
   const roleRows = ledger.roles.list({ includeArchived: true });
   const pendingCounts = ledger.roleSuggestions.pendingCountsByRole();
   const routes = ledger.inboundRoutes.list();
@@ -53,15 +60,42 @@ export function readRolesControlPlane(ledger: Ledger) {
     list.push(note);
     notesMap.set(note.scopeRoleId, list);
   }
-  const suggestionsByRole: Record<string, Array<RoleSuggestionRow & { actionSummary: ReturnType<typeof formatRoleSuggestionSummary> | null }>> = {};
+  const suggestionsByRole: Record<
+    string,
+    Array<
+      RoleSuggestionRow & {
+        actionSummary: ReturnType<typeof formatRoleSuggestionSummary> | null;
+        depReady?: DepReadyTargetView;
+      }
+    >
+  > = {};
   const notesByRole: Record<string, ReturnType<Ledger["notes"]["list"]>> = {};
   const routinesByRole: Record<string, ReturnType<Ledger["routines"]["list"]>> = {};
 
   const roles = roleRows.map((role) => {
-    const roleSuggestions = ledger.roleSuggestions.list(role.roleId).map((s) => ({
-      ...s,
-      actionSummary: s.proposedAction ? formatRoleSuggestionSummary(ledger, role, s.proposedAction) : null,
-    }));
+    const roleSuggestions = ledger.roleSuggestions.list(role.roleId).map((s) => {
+      const depKey = parseDepReadySuggestionDedupeKey(s.dedupeKey);
+      const depThread = depKey ? ledger.threads.get(depKey.threadId) : null;
+      const depLive = depKey ? isRoleDepReadySuggestionLive(ledger, role, depThread, depKey.edgeId) : false;
+      const depReady =
+        depKey && depLive && depThread
+          ? resolveDepReadyTarget({
+              ledger,
+              thread: depThread,
+              edgeId: depKey.edgeId,
+              role,
+              preferredProfileId: extractSuggestionStoredProfileId(s),
+              isDeviceOnline,
+            })
+          : undefined;
+      const hideStaleDepAction = Boolean(depKey && s.status === "pending" && !depLive);
+      return {
+        ...s,
+        actionSummary:
+          !hideStaleDepAction && s.proposedAction ? formatRoleSuggestionSummary(ledger, role, s.proposedAction) : null,
+        ...(depReady ? { depReady } : {}),
+      };
+    });
     suggestionsByRole[role.roleId] = roleSuggestions;
     const roleRoutes = routesByRole.get(role.roleId) ?? [];
     const roleRoutines = routinesMap.get(role.roleId) ?? [];

@@ -1,6 +1,7 @@
 // Runtime edge-satisfaction, unlock-signal tracking, merge-observer detection, and
 // upstream-archive queries for `sh_thread_dep` (ADR-0025 Stage 2, §5.2–§5.3).
-import { normalizePrUrl } from "@isaac2ingrid/protocol";
+import { normalizePrUrl, resolveCanonicalPrRef } from "@isaac2ingrid/protocol";
+import { inspectBlockingPrEdgeObservers, type PrDepObserverView } from "./dep-pr-observer.ts";
 import type { ThreadDepRow } from "./ledger-thread-deps.ts";
 import type { LedgerSql, ThreadRow } from "./ledger-types.ts";
 
@@ -204,7 +205,8 @@ export function createThreadDepRuntimeMethods(runtimeDeps: ThreadDepRuntimeDeps)
       satisfiedReason: string;
       inTx?: boolean;
     }): ThreadDepSatisfactionResult {
-      const cleanRef = input.canonicalPrRef.trim().toLowerCase();
+      // Legacy hostless GitLab keys are ambiguous; only the owner may resolve those edges.
+      const cleanRef = resolveCanonicalPrRef(input.canonicalPrRef.trim().toLowerCase());
       if (!cleanRef) return { satisfied: [], unlockedDownstreams: [] };
       const run = input.inTx ? <T>(fn: () => T): T => fn() : tx;
       return run(() => {
@@ -245,11 +247,13 @@ export function createThreadDepRuntimeMethods(runtimeDeps: ThreadDepRuntimeDeps)
      * with `watchGoal = 'merged'` or an enabled `sh_inbound_source` for that platform (§5.2.2).
      */
     hasMergeObserver(canonicalPrRef: string): boolean {
-      const cleanRef = canonicalPrRef.trim().toLowerCase();
+      const cleanRef = resolveCanonicalPrRef(canonicalPrRef.trim().toLowerCase());
       if (!cleanRef) return false;
+      const nowMs = now();
       if (hasTable("sh_pr_watch")) {
         const watches = sql<{ url: string }>`
-          SELECT url FROM sh_pr_watch WHERE status = 'active' AND watchGoal = 'merged'
+          SELECT url FROM sh_pr_watch
+          WHERE status = 'active' AND watchGoal = 'merged' AND expiresAt > ${nowMs}
         `;
         if (watches.some((w) => normalizePrUrl(w.url) === cleanRef)) {
           return true;
@@ -257,14 +261,26 @@ export function createThreadDepRuntimeMethods(runtimeDeps: ThreadDepRuntimeDeps)
       }
       const source = cleanRef.startsWith("github:")
         ? "github"
-        : cleanRef.startsWith("gitlab:")
+        : cleanRef.startsWith("gitlab://")
           ? "gitlab"
           : null;
       if (!source || !hasTable("sh_inbound_source")) return false;
-      const srcRow = sql<{ secretEnc: string }>`
-        SELECT secretEnc FROM sh_inbound_source WHERE source = ${source} LIMIT 1
+      const srcRow = sql<{ secretEnc: string; pausedUntil: number | null }>`
+        SELECT secretEnc, pausedUntil FROM sh_inbound_source WHERE source = ${source} LIMIT 1
       `[0];
-      return Boolean(srcRow && srcRow.secretEnc.length > 0);
+      if (!srcRow || srcRow.secretEnc.length === 0) return false;
+      return srcRow.pausedUntil === null || srcRow.pausedUntil <= nowMs;
+    },
+
+    describePrObservers(
+      edges: ReadonlyArray<Pick<ThreadDepRow, "edgeId" | "satisfyOn" | "satisfyRef" | "status">>,
+      explicitNowMs?: number,
+    ): Map<string, PrDepObserverView> {
+      return inspectBlockingPrEdgeObservers({
+        sql,
+        edges,
+        nowMs: explicitNowMs ?? now(),
+      });
     },
 
     /**

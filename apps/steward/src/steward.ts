@@ -189,6 +189,7 @@ import { StewardSubtopicService, buildThreadSessionSeed } from "./steward-subtop
 import { StewardRolesRuntime, buildRoleSessionSeed } from "./steward-roles-runtime.ts";
 import { exposedToolRemovalNames } from "./llm/role-tools.ts";
 import { replayPendingSkippedEvents, resolveWakeExecutionTarget, verifyRouteForRole } from "./roles-routing.ts";
+import { preflightWorkspaceDepReadyAction } from "./dep-ready-confirm.ts";
 import { handleRoleSuggestionCardAction } from "./role-suggestions-api.ts";
 import type { RolesApiDeps } from "./roles-api.ts";
 import { StewardNotificationService } from "./steward-notifications.ts";
@@ -447,6 +448,7 @@ export class Steward extends Agent<Env> {
       budget: () => this.budgetState(),
       audit: (reason, detail) => this.logChannel(reason, detail),
       onChanged: () => this.notifyWorkspaces(),
+      isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       startWorker: (input) => this.dispatcher.startWorker(input),
       createPrWatch: (input) => this.prWatches.create(input),
       armPrWatches: () => this.armPrWatches(),
@@ -556,6 +558,7 @@ export class Steward extends Agent<Env> {
       dispatcher: this.dispatcher,
       tx: (fn) => this.ctx.storage.transactionSync(fn),
       ownerOpenIdSync: () => this.ownerOpenIdSync(),
+      isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       enqueueOutbound: (input) => this.enqueueOutbound(input),
       notifyWorkspaces: () => this.notifyWorkspaces(),
       logChannel: (reason, detail) => this.logChannel(reason, detail),
@@ -583,6 +586,7 @@ export class Steward extends Agent<Env> {
       enqueueOutbound: (input) => this.enqueueOutbound(input),
       submitUserMessage: (input) => this.submitUserMessage(input),
       handleInlineStopCommand: (reqId, threadId, roleId) => this.handleInlineStopCommand(reqId, threadId, roleId),
+      preflightLocalCardAction: (input) => this.preflightLocalCardAction(input),
       dispatchCardAction: (input) => this.dispatchCardAction(input),
       configureInboundSource: (source, secret, pausedUntil) => this.configureInboundSource(source, secret, pausedUntil),
       pauseInboundSource: (source, pausedUntil) => this.pauseInboundSource(source, pausedUntil),
@@ -1059,6 +1063,7 @@ export class Steward extends Agent<Env> {
     return (this.dispatcher_ ??= new Dispatcher({
       ledger: this.ledger,
       agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
+      isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       enqueueCommand: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
       // Withdraw only what never left the DO (still `queued`); a sent command may already be
       // persisted connector-side, and at-most-once beats a maybe-duplicate cancel (§4.2).
@@ -1288,6 +1293,8 @@ export class Steward extends Agent<Env> {
           listPrWatches: () => this.prWatches.list(),
           summarizePrWatchFailure: (watch) => this.prWatches.summaryForWatch(watch),
           cancelPrWatch: (watchId) => this.prWatches.cancel(watchId),
+          createPrWatch: (input) => this.prWatches.create(input),
+          armPrWatches: () => this.armPrWatches(),
           onChanged: () => {
             this.notifyWorkspaces();
             void this.projectsRuntime.scanAndDeliverPendingReadySignals();
@@ -2467,6 +2474,12 @@ export class Steward extends Agent<Env> {
     return undefined;
   }
 
+  private isMachineLive(deviceId: string): boolean {
+    if (!this.ledger.machines.get(deviceId)?.online) return false;
+    const paired = this.sql`SELECT 1 AS ok FROM device WHERE deviceId = ${deviceId} AND revoked = 0`.length > 0;
+    return paired ? this.connFor(deviceId) !== undefined : true;
+  }
+
   // Sends one outbox row if the device has a live connection and the command hasn't expired;
   // (re)arms the ack-deadline alarm. Returns whether the command was actually sent.
   private deliver(cmdId: string, ackTimeoutMs = ACK_DEADLINE_MS): boolean {
@@ -3164,11 +3177,13 @@ export class Steward extends Agent<Env> {
           : readPrReviewAndConflictDetail(target, head, { token: this.env.OTTO_GITHUB_READ_TOKEN }),
       diagnoseFeedback: (snapshot, url) => this.diagnosePrFeedback(snapshot, url),
       record: (threadId, text, data) => { this.ledger.timeline.add(threadId, "note", text, data); },
-      onMerged: (watch) => {
+      onMerged: (watch, mergedEventAt) => {
+        if (mergedEventAt === null) return;
         const canonicalPrRef = normalizePrUrl(watch.url);
         if (canonicalPrRef) {
           this.ledger.deps.satisfyByPrMerged({
             canonicalPrRef,
+            ...(typeof mergedEventAt === "number" && Number.isFinite(mergedEventAt) ? { eventAt: mergedEventAt } : {}),
             satisfiedReason: `pr:${watch.id}`,
             inTx: true,
           });
@@ -3767,6 +3782,49 @@ export class Steward extends Agent<Env> {
    * The button must be one the card really carries, and the decision must still be open:
    * forged and stale taps are refused.
    */
+  private preflightLocalCardAction(input: {
+    cardMsgId: string;
+    action: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+  }): void {
+    const hasTargetParams = Boolean(input.repoId || input.targetMode || input.targetToken);
+    const outRow = this.ledger.outbound.rowForProviderMsg(input.cardMsgId);
+    if (!outRow) {
+      if (input.action === "depready:start" || hasTargetParams) {
+        throw new WorkspaceError("card_not_found", 404);
+      }
+      return;
+    }
+    if (!outRow.id.startsWith("depready:") && input.action !== "depready:start" && !hasTargetParams) {
+      return;
+    }
+    const fullRow = this.ledger.outbound.row(outRow.id);
+    if (!fullRow || fullRow.kind !== "card") throw new WorkspaceError("card_not_found", 404);
+    const parsedPayload = JSON.parse(String(fullRow.payload)) as { card?: unknown };
+    const view = cardView(parsedPayload.card);
+    const questionId = typeof fullRow.questionId === "string" ? fullRow.questionId : null;
+    if (!cardOpen(this.ledger, { id: outRow.id, questionId }, view)) {
+      throw new WorkspaceError("already_handled", 409);
+    }
+    preflightWorkspaceDepReadyAction({
+      ledger: this.ledger,
+      input: {
+        id: "local_api_preflight",
+        cardId: outRow.id,
+        action: input.action,
+        ...(input.repoId ? { repoId: input.repoId } : {}),
+        ...(input.targetMode ? { targetMode: input.targetMode } : {}),
+        ...(input.targetToken ? { targetToken: input.targetToken } : {}),
+      },
+      cardPayload: parsedPayload.card,
+      view,
+      isStartInFlight: (tid) => this.projectsRuntime.isStartInFlight(tid),
+      isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
+    });
+  }
+
   private async submitWorkspaceAction(input: WorkspaceActionInput): Promise<void> {
     const key = `action:${input.id}`;
     const payload = JSON.stringify(input);
@@ -3777,17 +3835,36 @@ export class Steward extends Agent<Env> {
     if (pending) return pending;
     const row = this.ledger.outbound.row(input.cardId);
     if (!row || row.kind !== "card") throw new WorkspaceError("card_not_found", 404);
-    const view = cardView((JSON.parse(String(row.payload)) as { card?: unknown }).card);
-    if (!view.buttons.some((button) => button.action === input.action)) throw new WorkspaceError("bad_action", 400);
+    const parsedPayload = JSON.parse(String(row.payload)) as { card?: unknown };
+    const view = cardView(parsedPayload.card);
     const questionId = typeof row.questionId === "string" ? row.questionId : null;
-    if (!previous && !cardOpen(this.ledger, { id: input.cardId, questionId }, view)) throw new WorkspaceError("already_handled", 409);
+    if (!input.cardId.startsWith("depready:") && !view.buttons.some((button) => button.action === input.action)) {
+      throw new WorkspaceError("bad_action", 400);
+    }
+    const depMatch = input.action === "depready:start" ? /^depready:([^:]+):(dep_[^:]+)$/.exec(input.cardId) : null;
+    const eventId = `web:${input.id}`;
+    const priorDepWorker = depMatch
+      ? this.ledger.workers.byCommand(`depready:${depMatch[2]}:${eventId.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 120))
+      : null;
+    if (!priorDepWorker) {
+      if (!previous && !cardOpen(this.ledger, { id: input.cardId, questionId }, view)) {
+        throw new WorkspaceError("already_handled", 409);
+      }
+      preflightWorkspaceDepReadyAction({
+        ledger: this.ledger,
+        input,
+        cardPayload: parsedPayload.card,
+        view,
+        isStartInFlight: (tid) => this.projectsRuntime.isStartInFlight(tid),
+        isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
+      });
+    }
     // Handlers find the card again through its provider message id; a local-channel card
     // always has one once settled.
     const cardMsgId = typeof row.providerMsgId === "string" ? row.providerMsgId : null;
     if (cardMsgId === null) throw new WorkspaceError("card_pending", 409);
     const owner = this.ownerOpenIdSync();
     if (owner === null) throw new WorkspaceError("not_ready", 409);
-    const eventId = `web:${input.id}`;
     this.ctx.storage.transactionSync(() => {
       this.ledger.webRequests.start(key, payload);
       this.sql`
@@ -3795,8 +3872,20 @@ export class Steward extends Agent<Env> {
         VALUES ('local', ${eventId}, NULL, 'action', ${Date.now()}, 1)
       `;
     });
-    const work = this.dispatchCardAction({ msgId: eventId, action: input.action, cardMsgId })
-      .then(() => { this.ledger.webRequests.complete(key); }).finally(() => { this.webInputs.delete(key); });
+    const work = this.dispatchCardAction({
+      msgId: eventId,
+      action: input.action,
+      cardMsgId,
+      ...(input.repoId ? { repoId: input.repoId } : {}),
+      ...(input.targetMode ? { targetMode: input.targetMode } : {}),
+      ...(input.targetToken ? { targetToken: input.targetToken } : {}),
+      ...(input.action === "depready:start" ? { throwOnRefused: true } : {}),
+    })
+      .then(
+        () => { this.ledger.webRequests.complete(key); },
+        (err) => { this.ledger.webRequests.abandon(key); throw err; },
+      )
+      .finally(() => { this.webInputs.delete(key); });
     this.webInputs.set(key, work);
     return work;
   }
@@ -4719,7 +4808,15 @@ export class Steward extends Agent<Env> {
   // into the steward as a user action with basis=user_reply_to.
   /** A button callback (ADR-0003: POST /api/actions), already deduped; the Thread comes from
    *  the card's providerMsgId — in the local channel, the outbound row / merged-group id. */
-  private async dispatchCardAction(input: { msgId: string; action: string; cardMsgId: string }): Promise<void> {
+  private async dispatchCardAction(input: {
+    msgId: string;
+    action: string;
+    cardMsgId: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+    throwOnRefused?: boolean;
+  }): Promise<void> {
     return this.cardActionsSvc.dispatchCardAction(input);
   }
 

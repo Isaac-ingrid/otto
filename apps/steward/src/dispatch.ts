@@ -137,6 +137,10 @@ export interface StartWorkerInput {
   prompt: string;
   /** Repo name / repoId / path as the user or ledger knows it. */
   repoRef: string;
+  /** When true, resolves `repoRef` strictly against `sh_repo.repoId` (never by name or path). */
+  exactRepoId?: boolean;
+  /** When true, refuses instead of queueing into `sh_offline_dispatch` or offline `outbox`. */
+  requireOnlineNow?: boolean;
   /** Attach to this Thread (from get_thread / the situation brief). */
   threadId?: string;
   /** Create a new Thread with this title (mutually exclusive with threadId). */
@@ -219,7 +223,7 @@ export type StartWorkerOutcome =
   | {
       kind: "refused";
       reason: string;
-      error?: "blocked_by_dependencies";
+      error?: "blocked_by_dependencies" | "machine_offline";
       blocking?: BlockingDepSummary[];
     };
 
@@ -297,6 +301,7 @@ export type SpawnCommitteeOutcome =
 export interface DispatcherDeps {
   ledger: Ledger;
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
+  isDeviceOnline?: (deviceId: string) => boolean;
   /** Enqueues a connector command (steward.enqueue); `notAfter: null` = wait until online. */
   enqueueCommand: (
     deviceId: string,
@@ -446,7 +451,10 @@ export class Dispatcher {
       validatedContract = parsedContract.data;
     }
 
-    const repoRows = this.ledger.repos.machinesHaving(input.repoRef);
+    const repoRows = this.ledger.repos.machinesHaving(
+      input.repoRef,
+      input.exactRepoId ? { exactRepoId: true } : undefined,
+    );
     if (repoRows.length === 0) {
       return {
         kind: "refused",
@@ -465,11 +473,15 @@ export class Dispatcher {
     let offline = false;
     let candidates: MachineCandidate[] = [];
     let profileModel: string | null | undefined;
+    const isOnlineNow = (deviceId: string): boolean =>
+      Boolean(this.ledger.machines.get(deviceId)?.online) &&
+      (this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : true);
 
     if (input.profile) {
       const profRes = this.ledger.profiles.resolveForDispatch({
         profileId: input.profile,
         repoRef: input.repoRef,
+        ...(input.exactRepoId ? { exactRepoId: true } : {}),
         requestedMode: input.mode,
         machineHint: input.machineHint ?? null,
         lastMachine: attach?.lastMachine ?? null,
@@ -491,13 +503,13 @@ export class Dispatcher {
       profileModel = profRes.model;
       chosenDeviceId = profRes.deviceId;
       chosenRepoId = profRes.repoId;
-      offline = !profRes.online;
+      offline = !profRes.online || !isOnlineNow(profRes.deviceId);
       candidates = repoRows.map((row) => {
         const m = this.ledger.machines.get(row.deviceId);
         return {
           deviceId: row.deviceId,
           name: m?.name ?? row.deviceId,
-          online: m?.online ?? false,
+          online: isOnlineNow(row.deviceId),
           freeSlots: Math.max(0, (m?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
       });
@@ -527,7 +539,7 @@ export class Dispatcher {
         return {
           deviceId: row.deviceId,
           name: machine?.name ?? row.deviceId,
-          online: machine?.online ?? false,
+          online: isOnlineNow(row.deviceId),
           freeSlots: Math.max(0, (machine?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
       });
@@ -700,6 +712,24 @@ export class Dispatcher {
         reason: thread?.archived
           ? `Thread ${attach.threadId} 在派发预检期间已完成归档，禁止继续写入（thread_archived）`
           : `Thread ${attach.threadId} 在派发预检期间正在归档清理中，禁止派发新任务（thread_archiving）`,
+      };
+    }
+    if (attach && effectiveMode === "write") {
+      const postExportDepGate = checkThreadWriteBlocked(this.ledger, attach.threadId);
+      if (postExportDepGate.blocked) {
+        return {
+          kind: "refused",
+          reason: postExportDepGate.reason,
+          error: postExportDepGate.error,
+          blocking: postExportDepGate.blocking,
+        };
+      }
+    }
+    if (input.requireOnlineNow && (offline || !isOnlineNow(chosenDeviceId))) {
+      return {
+        kind: "refused",
+        error: "machine_offline",
+        reason: `目标机器「${machine.name}」当前离线，未派发或入队写任务。`,
       };
     }
     let created = false;

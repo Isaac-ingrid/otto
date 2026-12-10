@@ -363,11 +363,42 @@ function parseMessage(body: Record<string, unknown>): WorkspaceInput {
 }
 
 function parseAction(body: Record<string, unknown>): WorkspaceActionInput {
-  const { id, cardId, action } = body;
+  const { id, cardId, action, repoId, targetMode, targetToken } = body;
   if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request");
   if (typeof cardId !== "string" || !CARD_ID.test(cardId)) throw new WorkspaceError("bad_request");
   if (typeof action !== "string" || action === "" || action.length > 256) throw new WorkspaceError("bad_request");
-  return { id, cardId, action };
+  let cleanRepoId: string | undefined;
+  if (repoId !== undefined && repoId !== null && repoId !== "") {
+    if (typeof repoId !== "string" || !repoId.trim() || repoId.length > 512) {
+      throw new WorkspaceError("bad_request");
+    }
+    cleanRepoId = repoId.trim();
+  }
+  let cleanTargetMode: "pinned" | "selected" | undefined;
+  if (targetMode !== undefined && targetMode !== null && targetMode !== "") {
+    if (targetMode !== "pinned" && targetMode !== "selected") {
+      throw new WorkspaceError("bad_request");
+    }
+    cleanTargetMode = targetMode;
+  }
+  let cleanTargetToken: string | undefined;
+  if (targetToken !== undefined && targetToken !== null && targetToken !== "") {
+    if (typeof targetToken !== "string" || !targetToken.trim() || targetToken.length > 128) {
+      throw new WorkspaceError("bad_request");
+    }
+    cleanTargetToken = targetToken.trim();
+  }
+  if ((cleanRepoId !== undefined) !== (cleanTargetMode !== undefined) || (cleanTargetToken !== undefined && cleanTargetMode === undefined)) {
+    throw new WorkspaceError("bad_request");
+  }
+  return {
+    id,
+    cardId,
+    action,
+    ...(cleanRepoId ? { repoId: cleanRepoId } : {}),
+    ...(cleanTargetMode ? { targetMode: cleanTargetMode } : {}),
+    ...(cleanTargetToken ? { targetToken: cleanTargetToken } : {}),
+  };
 }
 
 /** Issue #70: provider + modelId (+ optional baseUrl) and the matching API key, all required
@@ -512,6 +543,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         devices: deps.devices(),
         now: deps.now(),
         includeArchived,
+        isDeviceOnline: deps.rolesApi?.isDeviceOnline,
       }),
       csrf: session.csrf,
     });
@@ -587,7 +619,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   }
   if (url.pathname === "/app/api/roles") {
     if (request.method === "GET") {
-      return json(readRolesControlPlane(deps.ledger));
+      return json(readRolesControlPlane(deps.ledger, deps.rolesApi?.isDeviceOnline));
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }

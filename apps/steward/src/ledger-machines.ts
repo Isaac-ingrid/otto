@@ -171,8 +171,15 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
 
   const repos = {
     recordRegistration: recordRepository,
-    /** Machines that have a repo matching `ref` by name or exact repoId (routing signal 2). */
-    machinesHaving(ref: string): { deviceId: string; repoId: string; repoName: string }[] {
+    /** Machines that have a repo matching `ref` (or strictly `repoId = ref` when `exactRepoId` is set). */
+    machinesHaving(ref: string, opts?: { exactRepoId?: boolean }): { deviceId: string; repoId: string; repoName: string }[] {
+      if (opts?.exactRepoId) {
+        return sql<{ deviceId: string; repoId: string; repoName: string }>`
+          SELECT deviceId, repoId, name AS repoName FROM sh_repo
+          WHERE repoId = ${ref}
+          ORDER BY deviceId, repoId
+        `;
+      }
       return sql<{ deviceId: string; repoId: string; repoName: string }>`
         SELECT deviceId, repoId, name AS repoName FROM sh_repo
         WHERE name = ${ref} OR repoId = ${ref} OR path = ${ref}

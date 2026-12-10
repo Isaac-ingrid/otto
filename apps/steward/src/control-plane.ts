@@ -2,6 +2,7 @@
 // Zero LLM calls, zero worker dispatches: remains 100% operational when over daily budget or offline.
 import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
 import type { BudgetState } from "./budget.ts";
+import { watchPrUntilMergedForControlPlane } from "./dep-pr-observer.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow } from "./ledger.ts";
 import type { FtsIntegrityResult, StorageHealthReport } from "./ledger-retention.ts";
 import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
@@ -33,6 +34,13 @@ export interface ControlPlaneDeps {
   listPrWatches(): PrWatchRow[];
   summarizePrWatchFailure?(watch: PrWatchRow): PrWatchFailureBrief;
   cancelPrWatch(watchId: string): boolean;
+  createPrWatch?(input: {
+    id: string;
+    threadId: string;
+    url: string;
+    watchGoal?: "ci_pass" | "merged";
+  }): PrWatchRow;
+  armPrWatches?(): Promise<void>;
   onChanged?(): void;
   audit(reason: string, detail: string): void;
 }
@@ -367,6 +375,8 @@ export async function readSchedulesControlPlane(deps: ControlPlaneDeps) {
   };
 }
 
+const inFlightScheduleReqs = new WeakMap<object, Map<string, { reqSig: string; promise: Promise<unknown> }>>();
+
 export async function mutateSchedulesControlPlane(deps: ControlPlaneDeps, body: Record<string, unknown>): Promise<unknown> {
   const { id, action } = body;
   if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof action !== "string") {
@@ -378,59 +388,89 @@ export async function mutateSchedulesControlPlane(deps: ControlPlaneDeps, body: 
   const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
   if (replayed !== null) return replayed;
 
-  let result: unknown;
-  switch (action) {
-    case "pause_routine": {
-      const { routineId, paused } = body;
-      if (typeof routineId !== "string" || !/^r_[\w-]{1,120}$/.test(routineId) || typeof paused !== "boolean") {
-        throw new WorkspaceError("bad_request", 400);
-      }
-      const res = await deps.pauseRoutine(routineId, paused);
-      if (!res.ok) {
-        const exists = deps.ledger.routines.get(routineId) !== null;
-        throw new WorkspaceError(exists ? "routine_inactive" : "not_found", exists ? 409 : 404, { message: res.reason });
-      }
-      result = { ok: true, id, routine: deps.ledger.routines.get(routineId) };
-      break;
-    }
-    case "cancel_routine": {
-      const { routineId } = body;
-      if (typeof routineId !== "string" || !/^r_[\w-]{1,120}$/.test(routineId)) {
-        throw new WorkspaceError("bad_request", 400);
-      }
-      const res = await deps.cancelSchedule(routineId);
-      if (!res.ok) throw new WorkspaceError("not_found", 404, { message: res.reason });
-      result = { ok: true, id, routine: deps.ledger.routines.get(routineId) };
-      break;
-    }
-    case "cancel_followup": {
-      const { followupId } = body;
-      if (typeof followupId !== "string" || !/^f_[\w-]{1,120}$/.test(followupId)) {
-        throw new WorkspaceError("bad_request", 400);
-      }
-      const res = await deps.cancelSchedule(followupId);
-      if (!res.ok) throw new WorkspaceError("not_found", 404, { message: res.reason });
-      result = { ok: true, id, followup: deps.ledger.followups.get(followupId) };
-      break;
-    }
-    case "cancel_pr_watch": {
-      const { watchId } = body;
-      if (typeof watchId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(watchId)) {
-        throw new WorkspaceError("bad_request", 400);
-      }
-      const cancelled = deps.cancelPrWatch(watchId);
-      if (!cancelled) throw new WorkspaceError("not_found", 404);
-      result = { ok: true, id, watchId };
-      break;
-    }
-    default:
-      throw new WorkspaceError("bad_request", 400);
+  let reqMap = inFlightScheduleReqs.get(deps.ledger);
+  if (!reqMap) {
+    reqMap = new Map();
+    inFlightScheduleReqs.set(deps.ledger, reqMap);
+  }
+  const active = reqMap.get(key);
+  if (active) {
+    if (active.reqSig !== reqSig) throw new WorkspaceError("id_conflict", 409);
+    return await active.promise;
   }
 
-  deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
-  deps.audit("web_schedule_mutated", action);
-  deps.onChanged?.();
-  return result;
+  const runPromise = (async () => {
+    deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
+    let result: unknown;
+    try {
+      switch (action) {
+        case "pause_routine": {
+          const { routineId, paused } = body;
+          if (typeof routineId !== "string" || !/^r_[\w-]{1,120}$/.test(routineId) || typeof paused !== "boolean") {
+            throw new WorkspaceError("bad_request", 400);
+          }
+          const res = await deps.pauseRoutine(routineId, paused);
+          if (!res.ok) {
+            const exists = deps.ledger.routines.get(routineId) !== null;
+            throw new WorkspaceError(exists ? "routine_inactive" : "not_found", exists ? 409 : 404, { message: res.reason });
+          }
+          result = { ok: true, id, routine: deps.ledger.routines.get(routineId) };
+          break;
+        }
+        case "cancel_routine": {
+          const { routineId } = body;
+          if (typeof routineId !== "string" || !/^r_[\w-]{1,120}$/.test(routineId)) {
+            throw new WorkspaceError("bad_request", 400);
+          }
+          const res = await deps.cancelSchedule(routineId);
+          if (!res.ok) throw new WorkspaceError("not_found", 404, { message: res.reason });
+          result = { ok: true, id, routine: deps.ledger.routines.get(routineId) };
+          break;
+        }
+        case "cancel_followup": {
+          const { followupId } = body;
+          if (typeof followupId !== "string" || !/^f_[\w-]{1,120}$/.test(followupId)) {
+            throw new WorkspaceError("bad_request", 400);
+          }
+          const res = await deps.cancelSchedule(followupId);
+          if (!res.ok) throw new WorkspaceError("not_found", 404, { message: res.reason });
+          result = { ok: true, id, followup: deps.ledger.followups.get(followupId) };
+          break;
+        }
+        case "cancel_pr_watch": {
+          const { watchId } = body;
+          if (typeof watchId !== "string" || !/^[A-Za-z0-9_-]{1,80}$/.test(watchId)) {
+            throw new WorkspaceError("bad_request", 400);
+          }
+          const cancelled = deps.cancelPrWatch(watchId);
+          if (!cancelled) throw new WorkspaceError("not_found", 404);
+          result = { ok: true, id, watchId };
+          break;
+        }
+        case "watch_pr_until_merged": {
+          result = await watchPrUntilMergedForControlPlane(deps, id, body);
+          break;
+        }
+        default:
+          throw new WorkspaceError("bad_request", 400);
+      }
+    } catch (err) {
+      deps.ledger.webRequests.abandon(key);
+      throw err;
+    }
+
+    deps.tx(() => saveReplay(deps.ledger, key, reqSig, result));
+    deps.audit("web_schedule_mutated", action);
+    deps.onChanged?.();
+    return result;
+  })();
+
+  reqMap.set(key, { reqSig, promise: runPromise });
+  try {
+    return await runPromise;
+  } finally {
+    if (reqMap.get(key)?.promise === runPromise) reqMap.delete(key);
+  }
 }
 
 export interface ProfilesControlPlaneView {

@@ -118,7 +118,14 @@ export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRo
       null,
       "note",
       `入站路由 ${route.routeId} 命中但目标岗位未激活（skipped:${reason}）：${input.summary}`,
-      { source: input.source, eventKey: input.eventKey, routeId: route.routeId, roleId: route.targetRoleId, reason },
+      {
+        source: input.source,
+        eventKey: input.eventKey,
+        routeId: route.routeId,
+        roleId: route.targetRoleId,
+        reason,
+        ...(input.url ? { url: input.url } : {}),
+      },
     );
     return { matched: true, queued: false, reason: `skipped:${reason}`, routeId: route.routeId, roleId: route.targetRoleId };
   }
@@ -129,7 +136,13 @@ export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRo
       null,
       "note",
       `入站路由 ${route.routeId} 仓库「${input.repoFullName}」超出岗位「${role.name}」作用域，已拒绝自动唤醒（skipped:scope_mismatch）`,
-      { source: input.source, eventKey: input.eventKey, routeId: route.routeId, roleId: role.roleId },
+      {
+        source: input.source,
+        eventKey: input.eventKey,
+        routeId: route.routeId,
+        roleId: role.roleId,
+        ...(input.url ? { url: input.url } : {}),
+      },
     );
     return { matched: true, queued: false, reason: "skipped:scope_mismatch", routeId: route.routeId, roleId: role.roleId };
   }
@@ -208,6 +221,7 @@ export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRo
       eventType: input.eventType,
       routeId: route.routeId,
       roleId: role.roleId,
+      ...(input.url ? { url: input.url } : {}),
       ...(input.externalRef ? { externalRef: input.externalRef } : {}),
       ...(archivingFallback ? { archivingFallback: true } : {}),
       ...(input.isReplay ? { replayed: true } : {}),

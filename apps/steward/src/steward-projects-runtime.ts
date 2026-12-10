@@ -2,6 +2,12 @@
 // crash-safe idempotent redelivery scan, `depstale:` cards on upstream archive, and
 // interactive `depready:` / `depstale:` card action handlers.
 import type { ProposedRoleAction } from "@isaac2ingrid/protocol";
+import { extractCardDepReadyBinding, validateDepReadyConfirmation } from "./dep-ready-confirm.ts";
+import {
+  resolveDepReadyTarget,
+  resolveProjectDefaultBuilderProfile,
+  type DepReadyTargetView,
+} from "./dep-ready-target.ts";
 import type { Dispatcher } from "./dispatch.ts";
 import type { ProjectRow } from "./ledger-projects.ts";
 import type { ThreadDepRow } from "./ledger-thread-deps.ts";
@@ -112,74 +118,60 @@ export function buildDepReadyPrompt(ledger: Ledger, thread: ThreadRow, lastEdge:
   ].join("\n");
 }
 
-function resolveDownstreamRepo(
-  ledger: Ledger,
-  thread: ThreadRow,
-  project: ProjectRow | null,
-  upstreamThreadId: string,
-  role: ResidentRoleRow | null,
-): { repoId: string | null; repoRef: string | null } {
-  const accepts = (rid: string): boolean => !role || roleCoversRepo(role, rid);
-  if (thread.pinnedRepoId && accepts(thread.pinnedRepoId)) {
-    return { repoId: thread.pinnedRepoId, repoRef: thread.pinnedRepoId };
-  }
-  for (const rid of ledger.threads.repoIds(thread.threadId)) {
-    if (accepts(rid)) return { repoId: rid, repoRef: rid };
-  }
-  if (project) {
-    for (const rid of project.repoIds) {
-      if (accepts(rid)) return { repoId: rid, repoRef: rid };
-    }
-  }
-  const up = ledger.threads.get(upstreamThreadId);
-  if (up?.pinnedRepoId && accepts(up.pinnedRepoId)) {
-    return { repoId: up.pinnedRepoId, repoRef: up.pinnedRepoId };
-  }
-  for (const rid of ledger.threads.repoIds(upstreamThreadId)) {
-    if (accepts(rid)) return { repoId: rid, repoRef: rid };
-  }
-  const distinctCovered = [
-    ...new Set(
-      ledger.repos
-        .list()
-        .map((r) => r.repoId)
-        .filter((rid) => accepts(rid)),
-    ),
-  ];
-  if (distinctCovered.length === 1) {
-    return { repoId: distinctCovered[0]!, repoRef: distinctCovered[0]! };
-  }
-  return { repoId: null, repoRef: null };
-}
-
 export function depReadyCard(input: {
   thread: ThreadRow;
   project: ProjectRow | null;
   edge: ThreadDepRow;
   upstreamTitle: string;
   doneReport: ReportRow | null;
-}): LocalMessage {
+  target: DepReadyTargetView;
+  boundPinNonce: string;
+}): LocalMessage & { boundPinnedRepoId: string | null; boundPinNonce: string; staticConfirmAllowed: boolean } {
   const projBadge = input.project ? ` · #${input.project.slug}` : "";
-  const summaryLine = input.doneReport?.summary?.trim()
-    ? `上游汇报：${clip(input.doneReport.summary, 200)}`
-    : null;
+  const summaryLine = input.doneReport?.summary?.trim() ? `上游汇报：${clip(input.doneReport.summary, 200)}` : null;
   const gitLine = input.doneReport?.git ? `上游 Git：${formatGitLine(input.doneReport)}` : null;
   const goalLine = input.thread.goal?.trim() ? `当前目标：${clip(input.thread.goal, 200)}` : null;
+  const boundPinnedRepoId = input.thread.pinnedRepoId ?? null;
+  const staticConfirmAllowed = input.target.mode === "pinned_ready" && Boolean(input.target.pinnedRepo);
+  const buttons: LocalMessage["buttons"] = [];
+  let targetLine: string;
+  let footerLine: string;
+
+  if (staticConfirmAllowed && input.target.pinnedRepo) {
+    const label = input.target.pinnedRepo.displayLabel;
+    targetLine = `目标仓库：${label}`;
+    footerLine = `点击「启动于 ${label}」将校验当前依赖闸门并在该仓库派发写 Worker；也可先「打开事项」查看上下文。`;
+    buttons.push({ label: `启动于 ${label}`, action: "depready:start", primary: true });
+  } else if (input.target.mode === "pinned_unavailable" && input.target.pinnedRepo) {
+    const label = input.target.pinnedRepo.displayLabel;
+    const reason = input.target.unavailableDetail ?? input.target.unavailableReason ?? "当前不可派发";
+    targetLine = `固定目标仓库：${label}（不可派发：${reason}）`;
+    footerLine = "原固定目标仓库当前不可派发，系统不会静默切换到其他仓库；请重连目标机器，或打开事项查看与调整目标仓库。";
+  } else if (input.target.candidates.length > 0) {
+    targetLine = `候选仓库：${input.target.candidates.map((c) => c.displayLabel).join("、")}`;
+    footerLine = "当前事项尚未固定目标仓库；请在工作台确认目标仓库后启动，或先「打开事项」查看上下文。";
+  } else {
+    targetLine = "目标仓库：尚未关联候选仓库";
+    footerLine = "当前事项与所属项目尚未关联可用仓库；请「打开事项」进入常规派发流程。";
+  }
+  buttons.push({ label: "打开事项", action: `open_thread:${input.thread.threadId}` });
+
   return {
     text: [
       `【${clip(input.thread.title, 80)}${projBadge}】✅ 前置依赖已全部满足，可启动执行`,
       "",
       `最后满足依赖：「${clip(input.upstreamTitle, 80)}」（${input.edge.satisfyOn}${input.edge.satisfyRef ? ` · ${input.edge.satisfyRef}` : ""}）`,
+      targetLine,
       ...(summaryLine ? [summaryLine] : []),
       ...(gitLine ? [gitLine] : []),
       ...(goalLine ? [goalLine] : []),
       "",
-      "点击「确认启动」将按当前依赖闸门校验并派发写 Worker；也可先「打开事项」查看上下文。",
+      footerLine,
     ].join("\n"),
-    buttons: [
-      { label: "确认启动", action: "depready:start", primary: true },
-      { label: "打开事项", action: `open_thread:${input.thread.threadId}` },
-    ],
+    buttons,
+    boundPinnedRepoId,
+    boundPinNonce: input.boundPinNonce,
+    staticConfirmAllowed,
   };
 }
 
@@ -210,6 +202,7 @@ export interface StewardProjectsRuntimeDeps {
   dispatcher: Dispatcher;
   tx: <T>(fn: () => T) => T;
   ownerOpenIdSync: () => string | null;
+  isDeviceOnline?: (deviceId: string) => boolean;
   enqueueOutbound: (input: EnqueueOutboundInput) => Promise<{ id: string }>;
   notifyWorkspaces?: () => void;
   logChannel?: (reason: string, detail: string) => void;
@@ -223,9 +216,14 @@ export type ReadyDeliveryOutcome =
 export class StewardProjectsRuntime {
   readonly #deps: StewardProjectsRuntimeDeps;
   readonly #inFlightEdges = new Set<string>();
+  readonly #inFlightStarts = new Set<string>();
 
   constructor(deps: StewardProjectsRuntimeDeps) {
     this.#deps = deps;
+  }
+
+  isStartInFlight(threadId: string): boolean {
+    return this.#inFlightStarts.has(threadId);
   }
 
   private buildProjectsApiDeps(): ProjectsApiDeps {
@@ -266,44 +264,47 @@ export class StewardProjectsRuntime {
       const upThread = ledger.threads.get(edge.dependsOnThreadId);
       const upTitle = upThread?.title ?? edge.dependsOnThreadId;
 
+      const pinNonce = ledger.threads.pinNonce(thread.threadId);
       if (targetRole && targetRole.status === "active" && roleCoversThread(ledger, targetRole, thread)) {
-        const repoInfo = resolveDownstreamRepo(ledger, thread, project, edge.dependsOnThreadId, targetRole);
-        const prof = project?.defaultProfileId ? ledger.profiles.get(project.defaultProfileId) : null;
-        const defaultProfile =
-          prof && (prof.roleKind === "builder" || prof.roleKind === "general") ? prof.profileId : undefined;
-        const proposedAction: ProposedRoleAction | null = repoInfo.repoRef
-          ? {
-              kind: "start_worker",
-              threadId: thread.threadId,
-              repoRef: repoInfo.repoRef,
-              mode: "write",
-              prompt,
-              ...(defaultProfile ? { profileId: defaultProfile } : {}),
-            }
-          : null;
-        const recorded = ledger.roleSuggestions.record({
-          roleId: targetRole.roleId,
-          dedupeKey: `dep-ready:${thread.threadId}:${edge.edgeId}`,
-          severity: "info",
-          title: `依赖已就绪，建议启动「${clip(thread.title, 60)}」`,
-          rationale: `上游「${clip(upTitle, 60)}」已满足 ${edge.satisfyOn} 条件，当前事项已无阻塞依赖${repoInfo.repoRef ? "。" : "（尚未关联唯一目标仓库，请打开事项指定仓库后派发）。"}`,
-          repoId: repoInfo.repoId,
-          threadId: thread.threadId,
-          proposedAction,
-          provenance: "event:dep-ready",
+        const target = resolveDepReadyTarget({
+          ledger, thread, project, edgeId: edge.edgeId, role: targetRole, isDeviceOnline: this.#deps.isDeviceOnline,
         });
+        const defaultProfile = resolveProjectDefaultBuilderProfile(ledger, project);
+        const proposedAction: ProposedRoleAction | null =
+          target.mode === "pinned_ready" && target.pinnedRepo
+            ? {
+                kind: "start_worker", threadId: thread.threadId, repoRef: target.pinnedRepo.repoId,
+                mode: "write", prompt, ...(defaultProfile ? { profileId: defaultProfile } : {}),
+              }
+            : null;
+        const rationaleSuffix =
+          target.mode === "pinned_ready" && target.pinnedRepo
+            ? `，确认后将启动于仓库「${target.pinnedRepo.displayLabel}」。`
+            : target.mode === "pinned_unavailable" && target.pinnedRepo
+              ? `；固定目标仓库「${target.pinnedRepo.displayLabel}」当前不可派发（${target.unavailableDetail ?? target.unavailableReason ?? "不可用"}），未切换到其他仓库。`
+              : target.candidates.length > 0
+                ? `；当前事项未固定仓库，请在工作台从候选仓库（${target.candidates.map((c) => c.displayLabel).join("、")}）中确认目标后启动。`
+                : "（尚未关联目标仓库，请打开事项进入常规派发流程）。";
+        const recorded = ledger.roleSuggestions.record({
+          roleId: targetRole.roleId, dedupeKey: `dep-ready:${thread.threadId}:${edge.edgeId}`, severity: "info",
+          title: `依赖已就绪，建议启动「${clip(thread.title, 60)}」`,
+          rationale: `上游「${clip(upTitle, 60)}」已满足 ${edge.satisfyOn} 条件，当前事项已无阻塞依赖${rationaleSuffix}`,
+          repoId: target.mode === "pinned_ready" ? target.pinnedRepo!.repoId : (thread.pinnedRepoId ?? null),
+          threadId: thread.threadId, proposedAction, provenance: "event:dep-ready",
+        });
+        ledger.threads.recordPinBinding(`sug:${recorded.suggestion.suggestionId}`, pinNonce);
         ledger.deps.markReadySignalDelivered(edge.edgeId);
         this.#deps.notifyWorkspaces?.();
         return { kind: "role_suggestion", roleId: targetRole.roleId, suggestionId: recorded.suggestion.suggestionId };
       }
 
       const cardId = `depready:${thread.threadId}:${edge.edgeId}`;
+      const target = resolveDepReadyTarget({
+        ledger, thread, project, edgeId: edge.edgeId, role: null, isDeviceOnline: this.#deps.isDeviceOnline,
+      });
       const card = depReadyCard({
-        thread,
-        project,
-        edge,
-        upstreamTitle: upTitle,
-        doneReport: latestUpstreamDoneReport(ledger, edge.dependsOnThreadId),
+        thread, project, edge, upstreamTitle: upTitle,
+        doneReport: latestUpstreamDoneReport(ledger, edge.dependsOnThreadId), target, boundPinNonce: pinNonce,
       });
       await this.#deps.enqueueOutbound({
         id: cardId,
@@ -367,7 +368,15 @@ export class StewardProjectsRuntime {
   }
 
   /** Handles `depready:start`, `depstale:satisfy`, and `depstale:remove` card taps (already inbound-auth checked). */
-  async handleDepCardAction(input: { msgId: string; action: string; cardMsgId: string }): Promise<void> {
+  async handleDepCardAction(input: {
+    msgId: string;
+    action: string;
+    cardMsgId: string;
+    repoId?: string;
+    targetMode?: "pinned" | "selected";
+    targetToken?: string;
+    throwOnRefused?: boolean;
+  }): Promise<void> {
     const { action, msgId, cardMsgId } = input;
     const row = this.#deps.ledger.outbound.rowForProviderMsg(cardMsgId);
     const reply = async (text: string, threadId?: string | null) => {
@@ -383,64 +392,103 @@ export class StewardProjectsRuntime {
     if (action === "depready:start") {
       const m = row ? /^depready:([^:]+):([^:]+)$/.exec(row.id) : null;
       if (!m) {
+        if (input.throwOnRefused) throw new WorkspaceError("card_not_found", 404);
         await reply("这张依赖就绪卡片已失效。");
         return;
       }
       const [, threadId, edgeId] = m;
-      const thread = this.#deps.ledger.threads.get(threadId!);
-      if (!thread || thread.archived || thread.archiving) {
-        await reply("该事项不存在或已归档，未启动写任务。", threadId);
-        return;
-      }
-      const depState = this.#deps.ledger.deps.statusOf(thread.threadId);
-      if (depState.depStatus === "blocked") {
-        const names = depState.blocking.map((b) => `「${b.title}」`).join("、");
-        await reply(`当前事项仍受未满足的前置依赖阻塞（blocked_by_dependencies：${names}），未启动写 Worker。`, thread.threadId);
-        return;
-      }
-      if (depState.depStatus !== "ready") {
-        await reply("当前事项的依赖状态已变更，请打开事项确认后再派发。", thread.threadId);
-        return;
-      }
-      const edge = this.#deps.ledger.deps.get(edgeId!);
-      const project = thread.projectId ? this.#deps.ledger.projects.get(thread.projectId) : null;
-      const repoInfo = resolveDownstreamRepo(
-        this.#deps.ledger,
-        thread,
-        project,
-        edge?.dependsOnThreadId ?? thread.threadId,
-        null,
-      );
-      if (!repoInfo.repoRef) {
-        await reply("该事项尚未关联唯一的目标仓库，请打开事项指定仓库后再派发。", thread.threadId);
-        return;
-      }
-      const prof = project?.defaultProfileId ? this.#deps.ledger.profiles.get(project.defaultProfileId) : null;
-      const defaultProfile =
-        prof && (prof.roleKind === "builder" || prof.roleKind === "general") ? prof.profileId : undefined;
-      const prompt = edge
-        ? buildDepReadyPrompt(this.#deps.ledger, thread, edge)
-        : `前置依赖已满足，请推进事项「${thread.title}」：${thread.goal || thread.title}`;
-      this.#deps.ledger.ownerInputs.record("local", msgId, "确认启动已解锁事项", thread.threadId);
       const safeCmd = `depready:${edgeId}:${msgId.replace(/[^A-Za-z0-9_-]/g, "_")}`.slice(0, 120);
-      const outcome = await this.#deps.dispatcher.startWorker({
-        prompt,
-        repoRef: repoInfo.repoRef,
-        threadId: thread.threadId,
-        ...(defaultProfile ? { profile: defaultProfile } : {}),
-        mode: "write",
-        provenance: `user:${msgId}`,
-        cmdId: safeCmd,
-        createdFromMsg: msgId,
-      });
-      if (outcome.kind === "refused") {
-        await reply(`未能启动写 Worker：${outcome.reason}`, thread.threadId);
-      } else if (outcome.kind === "dispatched") {
-        await reply(`已启动写 Worker ${outcome.workerId}（@${outcome.machineName}）。`, thread.threadId);
-      } else {
-        await reply("目标机器当前离线，已生成离线派发确认卡。", thread.threadId);
+      if (this.#deps.ledger.workers.byCommand(safeCmd)) {
+        return;
       }
-      this.#deps.notifyWorkspaces?.();
+      let parsedCard: unknown = null;
+      try {
+        const fullRow = row ? this.#deps.ledger.outbound.row(row.id) : null;
+        parsedCard = (JSON.parse(String(fullRow?.payload ?? "{}")) as { card?: unknown }).card ?? null;
+      } catch {
+        // Ignore malformed legacy payload; extractCardDepReadyBinding defaults safely.
+      }
+      const binding = extractCardDepReadyBinding(parsedCard);
+      const check = validateDepReadyConfirmation({
+        ledger: this.#deps.ledger,
+        threadId: threadId!,
+        edgeId: edgeId!,
+        isDeviceOnline: this.#deps.isDeviceOnline,
+        requestedRepoId: input.repoId ?? null,
+        requestedTargetMode: input.targetMode ?? null,
+        requestedTargetToken: input.targetToken ?? null,
+        boundPinnedRepoId: binding.boundPinnedRepoId,
+        boundPinNonce: binding.boundPinNonce,
+        staticConfirmAllowed: binding.staticConfirmAllowed,
+      });
+      if (!check.ok) {
+        if (input.throwOnRefused) {
+          throw new WorkspaceError(
+            check.code === "ready_signal_stale" ? "already_handled" : check.code,
+            check.status,
+            { reason: check.reasonText, ...(check.details ?? {}) },
+          );
+        }
+        await reply(check.reasonText, threadId!);
+        this.#deps.notifyWorkspaces?.();
+        return;
+      }
+      if (this.#inFlightStarts.has(check.thread.threadId)) {
+        if (input.throwOnRefused) throw new WorkspaceError("already_handled", 409);
+        await reply("当前事项正在启动中，请勿重复确认。", check.thread.threadId);
+        return;
+      }
+      this.#inFlightStarts.add(check.thread.threadId);
+      try {
+        const edge = this.#deps.ledger.deps.get(edgeId!);
+        const prompt = edge
+          ? buildDepReadyPrompt(this.#deps.ledger, check.thread, edge)
+          : `前置依赖已满足，请推进事项「${check.thread.title}」：${check.thread.goal || check.thread.title}`;
+        const outcome = await this.#deps.dispatcher.startWorker({
+          prompt,
+          repoRef: check.repoId,
+          exactRepoId: true,
+          requireOnlineNow: true,
+          threadId: check.thread.threadId,
+          ...(check.defaultProfileId ? { profile: check.defaultProfileId } : {}),
+          mode: "write",
+          provenance: `user:${msgId}`,
+          cmdId: safeCmd,
+          createdFromMsg: msgId,
+        });
+        if (outcome.kind !== "dispatched") {
+          if (input.throwOnRefused) {
+            if (outcome.kind === "asked_offline" || outcome.error === "machine_offline") {
+              throw new WorkspaceError("machine_offline", 409, {
+                reason: outcome.kind === "refused" ? outcome.reason : "目标机器当前离线，未直接派发写 Worker。",
+              });
+            }
+            if (outcome.error === "blocked_by_dependencies") {
+              throw new WorkspaceError("blocked_by_dependencies", 409, {
+                reason: outcome.reason,
+                blocking: outcome.blocking ?? [],
+              });
+            }
+            throw new WorkspaceError("dispatch_refused", 409, { reason: outcome.reason });
+          }
+          await reply(
+            outcome.kind === "refused" ? `未能启动写 Worker：${outcome.reason}` : "目标机器当前离线，未直接派发写 Worker。",
+            check.thread.threadId,
+          );
+          this.#deps.notifyWorkspaces?.();
+          return;
+        }
+        this.#deps.ledger.ownerInputs.record(
+          "local",
+          msgId,
+          `确认启动已解锁事项（仓库：${check.displayLabel}）`,
+          check.thread.threadId,
+        );
+        await reply(`已在仓库「${check.displayLabel}」启动写 Worker ${outcome.workerId}（@${outcome.machineName}）。`, check.thread.threadId);
+        this.#deps.notifyWorkspaces?.();
+      } finally {
+        this.#inFlightStarts.delete(check.thread.threadId);
+      }
       return;
     }
 

@@ -6,6 +6,7 @@
 // - Pure synchronous payload normalization with `escapeMarkers` sanitization so untrusted PR/issue
 //   titles or commit messages can never smuggle `⟦…⟧` Steward system markers.
 // - Produces stable `eventKey` values so retries and `pausedUntil` -> `replay(since)` deduplicate cleanly.
+import { normalizePrUrl } from "@isaac2ingrid/protocol";
 import { escapeMarkers } from "./wake-text.ts";
 
 export type InboundWebhookSource = "github" | "gitlab";
@@ -248,7 +249,8 @@ export function normalizeGitLabWebhook(
     typeof payload.project === "object" && payload.project !== null
       ? (payload.project as Record<string, unknown>)
       : {};
-  const repoFullName = cleanField(project.path_with_namespace ?? project.name ?? "unknown/project", 120);
+  const rawRepoPath = cleanField(project.path_with_namespace ?? project.name ?? "unknown/project", 1024);
+  const repoFullName = rawRepoPath.slice(0, 120);
   const attrs =
     typeof payload.object_attributes === "object" && payload.object_attributes !== null
       ? (payload.object_attributes as Record<string, unknown>)
@@ -261,15 +263,19 @@ export function normalizeGitLabWebhook(
     const action = rawAction || rawState;
     const title = cleanField(attrs.title, 140);
     const lastCommit = cleanField((attrs.last_commit as Record<string, unknown> | undefined)?.id, 40);
-    const url = cleanField(attrs.url, 300) || null;
-    const actionable = ["open", "update", "reopen"].includes(action);
+    const url = cleanField(attrs.url, 512) || null;
     const merged = rawAction === "merge" || rawState === "merged";
+    const actionable = !merged && ["open", "update", "reopen"].includes(action);
     const externalRef = iid > 0 ? `gitlab:${repoFullName}!${iid}` : null;
-    const depSignal =
-      merged && externalRef ? { kind: "pr_merged" as const, ref: externalRef.toLowerCase() } : null;
+    const fullExpectedSuffix = iid > 0 ? `${rawRepoPath.toLowerCase()}!${iid}` : null;
+    const mrRef = merged && typeof attrs.url === "string" ? normalizePrUrl(attrs.url) : null;
+    const depSignal = mrRef?.startsWith("gitlab://") && fullExpectedSuffix &&
+      mrRef.slice(mrRef.indexOf("/", "gitlab://".length) + 1) === fullExpectedSuffix
+      ? { kind: "pr_merged" as const, ref: mrRef }
+      : null;
     return {
       source: "gitlab",
-      eventKey: `gitlab:mr:${repoFullName}!${iid}:${action}:${lastCommit.slice(0, 12) || "0"}`,
+      eventKey: `gitlab:mr:${depSignal?.ref ?? `${repoFullName}!${iid}`}:${action}:${lastCommit.slice(0, 12) || "0"}`,
       eventType: `merge_request.${action || "unknown"}`,
       repoFullName,
       summary: `[GitLab] ${repoFullName} !${iid} (${action}): ${title}`,

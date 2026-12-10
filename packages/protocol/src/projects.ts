@@ -29,7 +29,7 @@ export const ThreadDepStatusSchema = z.enum(THREAD_DEP_STATUSES);
 export type ThreadDepStatus = (typeof THREAD_DEP_STATUSES)[number];
 
 export const CANONICAL_PR_REF_RE =
-  /^(?:github:[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9_.-]{1,100}#pr:[1-9][0-9]{0,8}|gitlab:[a-z0-9_.-]{1,100}(?:\/[a-z0-9_.-]{1,100})+![1-9][0-9]{0,8})$/;
+  /^(?:github:[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9_.-]{1,100}#pr:[1-9][0-9]{0,8})$/;
 
 const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const PATH_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -41,7 +41,7 @@ function isSafeRepoSegment(seg: string): boolean {
 
 /**
  * Deterministically normalizes an HTTPS GitHub PR or GitLab MR URL into a lowercase canonical
- * reference (`github:<owner>/<repo>#pr:<n>` or `gitlab:<path>!<iid>`), stripping query strings,
+ * reference (`github:<owner>/<repo>#pr:<n>` or `gitlab://<host>/<path>!<iid>`), stripping query strings,
  * hashes, and trailing slashes. Returns `null` for malformed, non-HTTPS, or non-PR/MR inputs.
  */
 export function normalizePrUrl(raw: string | null | undefined): string | null {
@@ -105,7 +105,7 @@ export function normalizePrUrl(raw: string | null | undefined): string | null {
     if (!projectSegments.every((seg) => isSafeRepoSegment(seg) && seg !== "-")) {
       return null;
     }
-    return `gitlab:${projectSegments.join("/").toLowerCase()}!${iid}`;
+    return `gitlab://${parsed.host.toLowerCase()}/${projectSegments.join("/").toLowerCase()}!${iid}`;
   }
 
   return null;
@@ -119,6 +119,13 @@ export function resolveCanonicalPrRef(raw: string | null | undefined): string | 
   const fromUrl = normalizePrUrl(trimmed);
   if (fromUrl) return fromUrl;
   if (/(?:^|[/:])\.{1,2}(?:$|[/:!#])/.test(trimmed)) return null;
+  if (trimmed.startsWith("gitlab://")) {
+    const match = /^gitlab:\/\/([^/]+)\/(.+)!([1-9][0-9]{0,8})$/.exec(trimmed);
+    if (!match) return null;
+    return normalizePrUrl(`https://${match[1]}/${match[2]}/-/merge_requests/${match[3]}`) === trimmed
+      ? trimmed
+      : null;
+  }
   return CANONICAL_PR_REF_RE.test(trimmed) ? trimmed : null;
 }
 
