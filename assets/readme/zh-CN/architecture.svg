@@ -5,22 +5,20 @@
   <desc id="arch-zh-desc">三层系统架构图：浏览器工作台与外部通知渠道通过 HTTPS/WebSocket 连接自托管 Otto Steward（Node.js + SQLite 或 Cloudflare Workers），本地 macOS/Linux/Windows 连接器主动出站接入，代码与密钥留在本机。</desc>
 
   <defs>
-    <pattern id="arch-grid-zh" width="60" height="60" patternUnits="userSpaceOnUse">
-      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#10150F" stroke-width="1"/>
-    </pattern>
     <marker id="arr-green-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#5ECB4A"/>
     </marker>
   </defs>
 
-  <!-- Canvas -->
+  <!-- Solid canvas + vector grid lines -->
   <rect width="1200" height="470" rx="10" fill="#070A08"/>
-  <rect width="1200" height="470" rx="10" fill="url(#arch-grid-zh)"/>
+  <path d="M60 1V469M120 1V469M180 1V469M240 1V469M300 1V469M360 1V469M420 1V469M480 1V469M540 1V469M600 1V469M660 1V469M720 1V469M780 1V469M840 1V469M900 1V469M960 1V469M1020 1V469M1080 1V469M1140 1V469M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199M1 420H1199"
+        fill="none" stroke="#10150F" stroke-width="1"/>
   <rect x="0.75" y="0.75" width="1198.5" height="468.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
 
   <!-- Top Header -->
-  <text x="36" y="48" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" letter-spacing="0.8">系统架构与信任边界</text>
-  <text x="1164" y="48" text-anchor="end" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">单文件 SQLite 账本 · 纯出站连接器</text>
+  <text x="36" y="46" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" letter-spacing="0.8">系统架构与信任边界</text>
+  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">单文件 SQLite 账本 · 纯出站连接器</text>
   <line x1="36" y1="64" x2="1164" y2="64" stroke="#1E261D" stroke-width="1.2"/>
 
   <!-- Tier 1: Workspace & Channels -->
@@ -29,10 +27,10 @@
     <text x="22" y="36" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">01 · 工作台与外部通知</text>
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="24" font-weight="700">浏览器与通知渠道</text>
 
-    <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 7 页签控制面与蓝图预览</text>
-    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 全文检索</text>
-    <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 可选 Owner API 与入站验签</text>
-    <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• Push 与飞书 / 企微签名卡</text>
+    <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 9 页签控制面与项目透镜</text>
+    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 常驻岗位 @role 与子会话</text>
+    <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 全文检索</text>
+    <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 入站验签与飞书/企微卡片</text>
 
     <rect x="22" y="256" width="264" height="38" rx="4" fill="#0F1410" stroke="#1E261D"/>
     <text x="154" y="281" text-anchor="middle" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">Passkey · 密码强认证 · HMAC</text>
@@ -42,7 +40,7 @@
   <g id="link-web">
     <line x1="354" y1="244" x2="416" y2="244" stroke="#5ECB4A" stroke-width="2" marker-start="url(#arr-green-zh)" marker-end="url(#arr-green-zh)"/>
     <text x="385" y="226" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">HTTPS</text>
-    <text x="385" y="272" text-anchor="middle" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">实时同步</text>
+    <text x="385" y="272" text-anchor="middle" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">实时同步</text>
   </g>
 
   <!-- Tier 2: Steward (Highlighted Center) -->
@@ -57,24 +55,24 @@
     <!-- Layer A: Deterministic Core -->
     <rect x="20" y="90" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
     <text x="34" y="118" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">确定性核心（零模型开销）</text>
-    <text x="34" y="144" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">事件 · 冷却续跑 · PR 轮询 · 门禁屏障</text>
+    <text x="34" y="144" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">依赖闸门 · PR 轮询 · 冷却续跑</text>
 
-    <!-- Layer B: LLM Judgment -->
+    <!-- Layer B: Steward & Resident Roles -->
     <rect x="20" y="168" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
-    <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">模型协调层</text>
-    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">画像选路 · 并行编排 · 摘要 · 8 跳熔断</text>
+    <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">Steward 与常驻岗位</text>
+    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">事项子会话 · 并行拆单 · 8 跳熔断</text>
 
     <!-- Layer C: SQLite Ledger -->
     <rect x="20" y="246" width="312" height="66" rx="4" fill="#0B0F0C" stroke="#3D2E14" stroke-width="1.2"/>
     <text x="34" y="274" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">SQLite + FTS5 账本</text>
-    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">事项 · 蓝图/补丁 · 记忆 · 双账本遥测</text>
+    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 蓝图/补丁 · 双账本遥测</text>
   </g>
 
   <!-- Connector Arrow 2: Outbound ONLY (Points Left) -->
   <g id="link-connector">
     <line x1="848" y1="244" x2="786" y2="244" stroke="#5ECB4A" stroke-width="2" marker-end="url(#arr-green-zh)"/>
     <text x="815" y="224" text-anchor="middle" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">出站</text>
-    <text x="815" y="272" text-anchor="middle" fill="#6C7A70" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">免端口</text>
+    <text x="815" y="272" text-anchor="middle" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">免端口</text>
   </g>
 
   <!-- Tier 3: Local Connectors -->
@@ -93,7 +91,7 @@
   </g>
 
   <!-- Bottom Local Boundary Ribbon -->
-  <rect x="36" y="420" width="1128" height="34" rx="4" fill="#0B0F0C" stroke="#1E261D"/>
-  <circle cx="56" cy="437" r="4.5" fill="#8DFF62"/>
-  <text x="72" y="443" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">代码仓库、本地 Agent 密钥与完整会话记录始终留在你的电脑上，连接器主动出站无需开放入站端口。</text>
+  <rect x="36" y="420" width="1128" height="36" rx="4" fill="#0B0F0C" stroke="#1E261D"/>
+  <circle cx="56" cy="438" r="4.5" fill="#8DFF62"/>
+  <text x="72" y="444" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">代码仓库、本地 Agent 密钥与完整会话记录始终留在你的电脑上，连接器主动出站无需开放入站端口。</text>
 </svg>

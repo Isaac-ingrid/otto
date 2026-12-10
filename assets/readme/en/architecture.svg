@@ -5,83 +5,80 @@
   <desc id="arch-desc">Three-tier system map connecting Browsers and Alert Channels over HTTPS/WebSocket to the self-hosted Otto Steward on a VPS or Cloudflare Workers, with outbound-only WebSocket connections from local Connectors on macOS, Linux, and Windows.</desc>
 
   <defs>
-    <pattern id="arch-grid" width="60" height="60" patternUnits="userSpaceOnUse">
-      <path d="M 60 0 L 0 0 0 60" fill="none" stroke="#10150F" stroke-width="1"/>
-    </pattern>
     <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1 L 10 5 L 0 9 z" fill="#5ECB4A"/>
     </marker>
   </defs>
 
-  <!-- Canvas -->
+  <!-- Solid canvas + vector grid lines -->
   <rect width="1200" height="470" rx="10" fill="#070A08"/>
-  <rect width="1200" height="470" rx="10" fill="url(#arch-grid)"/>
+  <path d="M60 1V469M120 1V469M180 1V469M240 1V469M300 1V469M360 1V469M420 1V469M480 1V469M540 1V469M600 1V469M660 1V469M720 1V469M780 1V469M840 1V469M900 1V469M960 1V469M1020 1V469M1080 1V469M1140 1V469M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199M1 420H1199"
+        fill="none" stroke="#10150F" stroke-width="1"/>
   <rect x="0.75" y="0.75" width="1198.5" height="468.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
 
   <!-- Top Header -->
-  <text x="36" y="48" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="17" font-weight="600" letter-spacing="1.2">ARCHITECTURE &amp; TRUST BOUNDARIES</text>
-  <text x="1164" y="48" text-anchor="end" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SINGLE SQLITE LEDGER · OUTBOUND CONNECTORS</text>
+  <text x="36" y="46" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600" letter-spacing="0.8">ARCHITECTURE &amp; TRUST BOUNDARIES</text>
+  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">SINGLE SQLITE LEDGER · OUTBOUND CONNECTORS</text>
   <line x1="36" y1="64" x2="1164" y2="64" stroke="#1E261D" stroke-width="1.2"/>
 
   <!-- Tier 1: Workspace & Channels -->
   <g id="tier-workspace" transform="translate(36 86)">
     <rect x="0" y="0" width="308" height="316" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.5"/>
-    <text x="22" y="36" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.8">01 · WORKSPACE &amp; ALERTS</text>
+    <text x="22" y="36" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.6">01 · WORKSPACE &amp; ALERTS</text>
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="24" font-weight="700">Browser &amp; Channels</text>
 
-    <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• 7-tab Control Plane UI</text>
-    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 search</text>
-    <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Optional Owner API</text>
-    <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Push &amp; Feishu / Slack cards</text>
+    <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• 9-tab Control Plane UI</text>
+    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Projects &amp; @role views</text>
+    <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 search</text>
+    <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Webhooks &amp; Owner API</text>
 
     <rect x="22" y="256" width="264" height="38" rx="4" fill="#0F1410" stroke="#1E261D"/>
-    <text x="154" y="281" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Passkey · Password · HMAC</text>
+    <text x="154" y="281" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Passkey, Password, HMAC</text>
   </g>
 
   <!-- Connector Arrow 1: Bidirectional -->
   <g id="link-web">
     <line x1="354" y1="244" x2="416" y2="244" stroke="#5ECB4A" stroke-width="2" marker-start="url(#arr-green)" marker-end="url(#arr-green)"/>
     <text x="385" y="226" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">HTTPS</text>
-    <text x="385" y="272" text-anchor="middle" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">WS</text>
+    <text x="385" y="272" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">WS</text>
   </g>
 
   <!-- Tier 2: Steward (Highlighted Center) -->
   <g id="tier-steward" transform="translate(424 80)">
     <rect x="0" y="0" width="352" height="328" rx="5" fill="#0E150E" stroke="#5ECB4A" stroke-width="1.6"/>
-    <!-- Stamped corners -->
     <path d="M 0 14 V 0 H 14" fill="none" stroke="#8DFF62" stroke-width="2.2"/>
     <path d="M 352 314 V 328 H 338" fill="none" stroke="#8DFF62" stroke-width="2.2"/>
 
-    <text x="22" y="34" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.8">02 · STEWARD · YOUR VPS</text>
+    <text x="22" y="34" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.6">02 · STEWARD · YOUR VPS</text>
     <text x="22" y="70" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="24" font-weight="700">Node.js (or Workers)</text>
 
     <!-- Layer A: Deterministic Core -->
     <rect x="20" y="90" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
     <text x="34" y="118" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">Deterministic Core</text>
-    <text x="34" y="144" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Events · Cooldowns · PR Polls</text>
+    <text x="34" y="144" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Dep Gates · PR Polls · Cooldowns</text>
 
-    <!-- Layer B: LLM Judgment -->
+    <!-- Layer B: Steward & Resident Roles -->
     <rect x="20" y="168" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
-    <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">LLM Coordinator</text>
-    <text x="34" y="222" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Profiles · Plans · 8-Hop Cap</text>
+    <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">Steward &amp; Resident Roles</text>
+    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Subtopic Threads · 8-Hop Cap</text>
 
     <!-- Layer C: SQLite Ledger -->
     <rect x="20" y="246" width="312" height="66" rx="4" fill="#0B0F0C" stroke="#3D2E14" stroke-width="1.2"/>
     <text x="34" y="274" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">SQLite + FTS5 Ledger</text>
-    <text x="34" y="298" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Threads · Blueprints · Patches</text>
+    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Projects · Blueprints · Patches</text>
   </g>
 
   <!-- Connector Arrow 2: Outbound ONLY (Points Left) -->
   <g id="link-connector">
     <line x1="848" y1="244" x2="786" y2="244" stroke="#5ECB4A" stroke-width="2" marker-end="url(#arr-green)"/>
     <text x="815" y="224" text-anchor="middle" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">OUT</text>
-    <text x="815" y="272" text-anchor="middle" fill="#6C7A70" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">WSS</text>
+    <text x="815" y="272" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">WSS</text>
   </g>
 
   <!-- Tier 3: Local Connectors -->
   <g id="tier-connectors" transform="translate(856 86)">
     <rect x="0" y="0" width="308" height="316" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.5"/>
-    <text x="22" y="36" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.8">03 · LOCAL CONNECTORS</text>
+    <text x="22" y="36" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600" letter-spacing="0.6">03 · LOCAL CONNECTORS</text>
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="24" font-weight="700">Your Computers</text>
 
     <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• pi · Claude · Codex · ACP</text>
@@ -94,7 +91,7 @@
   </g>
 
   <!-- Bottom Local Boundary Ribbon -->
-  <rect x="36" y="420" width="1128" height="34" rx="4" fill="#0B0F0C" stroke="#1E261D"/>
-  <circle cx="56" cy="437" r="4.5" fill="#8DFF62"/>
-  <text x="72" y="443" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Repositories, local agent API keys &amp; full session records stay on your machines — no inbound ports required.</text>
+  <rect x="36" y="420" width="1128" height="36" rx="4" fill="#0B0F0C" stroke="#1E261D"/>
+  <circle cx="56" cy="438" r="4.5" fill="#8DFF62"/>
+  <text x="72" y="444" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Repositories, local agent API keys &amp; full session records stay on your machines — zero inbound ports required.</text>
 </svg>
