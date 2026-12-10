@@ -1,6 +1,6 @@
 # Otto 项目（Projects）与跨事项依赖实施计划
 
-状态：实施中（2026-12-09，Stage 1–2 已落地并验收，待实施 Stage 3–4；第 2 版）。决策记录：[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)（accepted）。
+状态：已完成（2026-12-10，Stages 1–4 已全部落地并验收；第 2 版）。决策记录：[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)（accepted）。
 前置：[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
 [ADR-0024](../adr/0024-resident-roles.md)（迁移 `070`–`071`，[实施计划](./resident-roles.md)）、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。

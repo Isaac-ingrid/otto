@@ -1,6 +1,6 @@
 # ADR-0025: Sessionless multi-repo projects and deterministic Thread dependency unlocking
 
-Status: accepted (2026-12-09; Stages 1–2 implemented and verified — Stages 3–4 pending, see the plan's stages). Builds on [ADR-0023](0023-conversable-thread-subtopics.md),
+Status: accepted (2026-12-09; Stages 1–4 implemented and verified, see the plan's stages). Builds on [ADR-0023](0023-conversable-thread-subtopics.md),
 [ADR-0024](0024-resident-roles.md), [ADR-0017](0017-turns-are-serial-and-cancellable.md),
 [ADR-0019](0019-pr-watch-owner-confirmation.md) and [ADR-0016](0016-dark-instrument-panel-theme.md).
 Extends the **Thread**, **Note**, **Needs you** and **Workspace** entries and adds **Project** in
