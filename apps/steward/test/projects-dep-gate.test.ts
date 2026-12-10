@@ -330,13 +330,15 @@ describe("ADR-0025 Stage 2 Step 1: Dispatcher write gate, inFlight verification,
       id: "req-accept-dep-cycle", action: "accept", suggestionId: sugCycleAB.id, expectedCreatedAt: sugCycleAB.ts,
     });
     expect(acceptCycle.status).toBe(409);
-    expect(((await acceptCycle.json()) as { error: string }).error).toBe("dependency_cycle_detected");
+    const acceptCycleBody = (await acceptCycle.json()) as { error: string; cyclePath?: string[] };
+    expect(acceptCycleBody.error).toBe("dependency_cycle_detected");
+    expect(acceptCycleBody.cyclePath).toEqual([tA, tB, tA]);
 
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       const failedSug = ledger.roleSuggestions.get(sugCycleAB.id);
       expect(failedSug?.status).toBe("failed");
-      expect(failedSug?.rationale).toContain("dependency_cycle_detected");
+      expect(failedSug?.rationale).toContain(`dependency_cycle_detected (${tA} -> ${tB} -> ${tA})`);
     });
   });
 });

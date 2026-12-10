@@ -80,8 +80,9 @@ function resolveRegisteredRepoId(
 }
 
 function formatProjectStoreFailure(error: ProjectStoreError): string {
-  if (error.code === "dependency_cycle_detected" && Array.isArray(error.details?.cycle)) {
-    return `refused: dependency_cycle_detected（检测到阻塞依赖成环：${(error.details.cycle as string[]).join(" -> ")}）。`;
+  const cyclePath = error.details?.cyclePath ?? error.details?.cycle;
+  if (error.code === "dependency_cycle_detected" && Array.isArray(cyclePath)) {
+    return `refused: dependency_cycle_detected（检测到阻塞依赖成环：${(cyclePath as string[]).join(" -> ")}）。`;
   }
   if (error.code === "max_deps_exceeded") {
     return `refused: max_deps_exceeded（下游事项未满足前置依赖数超过上限 ${String(error.details?.max ?? 8)}）。`;

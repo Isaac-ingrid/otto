@@ -119,6 +119,7 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
         [fauxToolCall("thread_dep_add", { threadId: tStandbyB, dependsOnThreadId: tExisting, satisfyOn: "pr_merged", prUrl: httpsUrl("github.com", "acme/api/pull/77") })],
         { stopReason: "toolUse" },
       ),
+      fauxAssistantMessage([fauxToolCall("thread_dep_add", { threadId: tExisting, dependsOnThreadId: tStandbyB })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxToolCall("project_info", { slug: "auth-v2" })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxText("已建立跨仓 PR 依赖并核对项目摘要。")]),
     );
@@ -127,8 +128,9 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
     await waitRunsSettled();
 
     const reqs = await modelRequests();
-    expect(reqs.at(-2)?.lastToolResult ?? "").toContain("no_merge_observer");
-    expect(reqs.at(-2)?.lastToolResult ?? "").toContain("github:acme/api#pr:77");
+    expect(reqs.at(-3)?.lastToolResult ?? "").toContain("no_merge_observer");
+    expect(reqs.at(-3)?.lastToolResult ?? "").toContain("github:acme/api#pr:77");
+    expect(reqs.at(-2)?.lastToolResult ?? "").toContain(`检测到阻塞依赖成环：${tExisting} -> ${tStandbyB} -> ${tExisting}`);
     expect(reqs.at(-1)?.lastToolResult ?? "").toContain("Ed25519 JWTs");
     expect(reqs.at(-1)?.lastToolResult ?? "").toContain("blocked");
 
@@ -382,7 +384,7 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       const cycRow = ledger.roleSuggestions.get(sugCycleId)!;
       expect(cycRow.status).toBe("failed");
-      expect(cycRow.rationale).toContain("dependency_cycle_detected");
+      expect(cycRow.rationale).toContain(`dependency_cycle_detected (${tUp} -> ${tDown} -> ${tUp})`);
       const capRow = ledger.roleSuggestions.get(sugCapId)!;
       expect(capRow.status).toBe("failed");
       expect(capRow.rationale).toContain("max_deps_exceeded");
@@ -390,6 +392,6 @@ describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/
 
     const wsAfter = await getWs();
     expect(wsAfter.attention.some((a) => a.id === urgentCard!.id)).toBe(false);
-    expect(wsAfter.messages.some((m) => (m.text ?? "").includes("dependency_cycle_detected"))).toBe(true);
+    expect(wsAfter.messages.some((m) => (m.text ?? "").includes(`dependency_cycle_detected（检测到依赖成环：${tUp} → ${tDown} → ${tUp}）`))).toBe(true);
   });
 });

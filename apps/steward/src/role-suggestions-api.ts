@@ -412,9 +412,10 @@ async function executeAcceptSuggestion(
       });
     } catch (err) {
       if (err instanceof ProjectStoreError) {
+        const cyclePath = err.details?.cyclePath ?? err.details?.cycle;
         const failureDetail =
-          err.code === "dependency_cycle_detected" && Array.isArray(err.details?.cycle)
-            ? `${err.code} (${(err.details.cycle as string[]).join(" -> ")})`
+          err.code === "dependency_cycle_detected" && Array.isArray(cyclePath)
+            ? `${err.code} (${(cyclePath as string[]).join(" -> ")})`
             : err.code === "max_deps_exceeded" && typeof err.details?.max === "number"
               ? `${err.code} (max=${err.details.max})`
               : err.code;
@@ -541,8 +542,9 @@ export async function handleRoleSuggestionCardAction(
   } catch (err) {
     let msg = err instanceof WorkspaceError ? err.code : err instanceof Error ? err.message : String(err);
     if (err instanceof WorkspaceError) {
-      if (err.code === "dependency_cycle_detected" && Array.isArray(err.details?.cycle)) {
-        msg = `${err.code}（检测到依赖成环：${(err.details.cycle as string[]).join(" → ")}）`;
+      const cyclePath = err.details?.cyclePath ?? err.details?.cycle;
+      if (err.code === "dependency_cycle_detected" && Array.isArray(cyclePath)) {
+        msg = `${err.code}（检测到依赖成环：${(cyclePath as string[]).join(" → ")}）`;
       } else if (err.code === "max_deps_exceeded") {
         msg = `${err.code}（超过单事项未满足前置依赖上限）`;
       } else if (err.code === "upstream_thread_archived") {
