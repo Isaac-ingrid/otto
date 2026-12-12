@@ -1,6 +1,6 @@
 # ADR-0025 产品补充方案：从依赖解锁到 Owner 确认开工
 
-**状态：提案，待确认。** 补充 [ADR-0025](../adr/0025-projects-and-thread-dependencies.md) 和[原实施计划](projects-and-thread-dependencies.md)，不表示功能已实现或验收。
+**状态：已落地（2026-12-10，`f5b1224` 后端、`82b9766` 工作台）。** 补充 [ADR-0025](../adr/0025-projects-and-thread-dependencies.md) 和[原实施计划](projects-and-thread-dependencies.md)。
 
 ## 目标与发布顺序
 
