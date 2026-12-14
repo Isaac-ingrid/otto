@@ -1,6 +1,6 @@
 # Otto 有界岗位扇出（Bounded Role Fan-out，蜂群式多子 Agent 派工）实施计划
 
-状态：提案，待确认（2026-12-12，第 3 版）。决策记录：[ADR-0027](../adr/0027-bounded-role-fanout.md)（proposed）。
+状态：已完成并验收（2026-12-12；Stage 1–4 全部落地并通过 360 格守卫穷举、3,120 格 ADR-0025 扩展决策表、workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0027](../adr/0027-bounded-role-fanout.md)（accepted）。
 前置：[ADR-0026 岗位托管技能](./managed-role-skills.md)（至少完成其 Stage 2 注入接缝）、
 [ADR-0025](../adr/0025-projects-and-thread-dependencies.md)、[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 
@@ -104,6 +104,8 @@ members?: Array<{
 ALTER TABLE sh_resident_role ADD COLUMN autoFanout INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE sh_resident_role ADD COLUMN maxConcurrentWorkers INTEGER;   -- NULL = 不限，只受机器 maxWorkers 约束
 ALTER TABLE sh_committee_run ADD COLUMN membersJson TEXT;               -- §3.2
+ALTER TABLE sh_committee_run ADD COLUMN provenance TEXT;                -- §3.2/§5.4 外部来源溯源
+ALTER TABLE sh_artifact ADD COLUMN metadataJson TEXT;                   -- §3.3 诊断制品关联 committeeId/groupId/memberId
 ALTER TABLE sh_inbound ADD COLUMN draftOnly INTEGER NOT NULL DEFAULT 0;  -- §5.4 快捷入口
 ALTER TABLE sh_run ADD COLUMN draftOnly INTEGER NOT NULL DEFAULT 0;      -- §5.4，随运行绑定传给 beforeTool
 ```
@@ -201,3 +203,15 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 ## 9. 开放问题
 
 无。
+
+## 10. 落地后体验补充（UX-1 至 UX-4）
+
+在不放松任何守卫的前提下，减少“点了被拒、不知道为什么”的情况：
+
+- **UX-1 技能变化开新会话说明原因**：`NewSessionReason` 新增 `skill_changed`。仅因托管技能集合或版本变化而强制新会话时，时间线写“原因：岗位技能已更新 slug old→new，新增 / 移除 …”。显式 `freshReview` 仍为 `fresh_review`。
+- **UX-2 批准时沿用卡片上的机器**：`launch_plan` 盖章新增 `resolvedArchitectDeviceId`。卡片预检与批准时，把已盖章的 `resolvedPlanSummary[].deviceId` 和架构师机器作为首选：首选机器仍托管该仓库（及 agent）时直接沿用，不再按空闲度重排；首选机器离线时明确返回 `machine_offline`，满载时由容量检查返回 `capacity_exceeded`，**绝不静默换机**。首次起草盖章时不传首选，行为不变。
+- **UX-3 变化清单与“按最新版本重新确认”**：
+  - 卡片预检、批准 409 都附带 `changes`（技能 slug 的 sha 变化，以及逐分片的机器 / agent / 仓库 / 画像变化）；`start_worker` 建议在控制面返回 `skillDrift`。
+  - 建议接口新增 `action: "restamp"`（Owner 显式动作，需要 CSRF 与 `expectedCreatedAt`）：只重新盖章服务端字段（`resolvedPlanSummary`、`resolvedArchitectDeviceId`、`resolved*Skills`、`planTargetToken`；`start_worker` 的 `skillVersions`），**不改**模型撰写的字段（prompt、范围、拓扑、标题）。优先沿用原机器，原机器离线或满载时在在线机器中重新挑选；解析失败不改动。成功后步进 `createdAt`（旧卡片批准得到 `suggestion_stale`），写审计 `role_suggestion_restamped`，**不派发**，Owner 需核对新卡片后再点批准。
+  - 这与 ADR-0024 决策 7（模型刷新不得替换待批卡片的动作）不冲突：restamp 只能由 Owner 发起，且只重盖服务端盖章字段。dep-ready 建议不支持 restamp（返回 `restamp_unsupported`）。
+- **UX-4 停止写入施工组前确认**：只读会诊仍一键停止；写入施工组（split / pipeline / race）弹确认，写明将中断的运行中成员数，且已产生的改动保留在各自 worktree（`cancel_fanout` 不触发 `cleanup_worktree`）。停止成功提示附带中断人数。

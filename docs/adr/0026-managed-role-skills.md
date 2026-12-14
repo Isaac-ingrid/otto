@@ -1,6 +1,6 @@
 # ADR-0026: Managed Role Skills — one owner-curated library, consumed by Roles and their Workers
 
-Status: proposed (2026-12-12). Builds on [ADR-0024](0024-resident-roles.md),
+Status: accepted (2026-12-12; Stages 1–3 implemented and verified on workerd, node, and Chromium Playwright). Builds on [ADR-0024](0024-resident-roles.md),
 [ADR-0022](0022-report-labels-worktree-hooks-and-readonly-proposals.md) and the repository skill
 catalog ([docs/plan/repo-skill-sync-and-catalog.md](../plan/repo-skill-sync-and-catalog.md)).
 Precedes [ADR-0027](0027-bounded-role-fanout.md), which lets fan-out members carry these skills.

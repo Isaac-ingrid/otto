@@ -1,6 +1,6 @@
 # Otto 岗位托管技能（Managed Role Skills）实施计划
 
-状态：提案，待确认（2026-12-12）。决策记录：[ADR-0026](../adr/0026-managed-role-skills.md)（proposed）。
+状态：已完成并验收（2026-12-12；Stage 1–3 全部落地并通过 workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0026](../adr/0026-managed-role-skills.md)（accepted）。
 前置：[ADR-0024](../adr/0024-resident-roles.md)（迁移 `070`–`071`）、[仓库技能目录](./repo-skill-sync-and-catalog.md)、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 后续：[ADR-0027 有界岗位扇出](./bounded-role-fanout.md) 依赖本计划 Stage 2 的注入接缝。
@@ -148,7 +148,17 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 
 ## 7. 成本实测记录
 
-待 Stage 1 出口补充。
+基于 `apps/steward/test/role-skills-benchmark.test.ts`（同一 Role 会话 0 / 6 / 12 份技能绑定及 Home 对照，含 `pi-durable` XML 段落标签 51 字符开销）：
+
+| 场景 | `otto-role-skills-index` 字符数 | 暴露工具数 | 工具 Schema 字符 | 系统+工具+输入总字符 | 近似输入 Token（chars / 3.2） | 相对 0 技能增量 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `role_0_skills`（Role，0 绑定） | `0`（省略） | 40 | 27,883 | 34,243 | ~10,701 | 基线 |
+| `role_6_skills_t1`（Role，6 绑定，首轮） | `584`（`<= 800`） | 40 | 27,883 | 34,827 | ~10,884 | **+1.7%** |
+| `role_6_skills_t2`（Role，6 绑定，二轮缓存命中） | `584`（字节完全一致，`cacheHits=1`） | 40 | 27,883 | 35,228 | ~11,009 | 缓存命中 |
+| `role_12_skills`（Role，12 绑定上限，含「另有 N 个」） | `739`（`<= 800`） | 40 | 27,883 | 34,985 | ~10,933 | **+2.2%** |
+| `home_session`（Home 会话对照） | `0`（省略） | 39（移除 `read_role_skill`） | 26,907 | 32,762 | ~10,239 | 零额外税 |
+
+结论：开启托管技能后，即使绑满 12 份技能，常驻提示增量也控制在 `+2.2%` 以内，且跨轮次字节稳定可命中提示词缓存；Home 与 0 绑定 Role 零额外开销。
 
 ## 8. 落地后同步
 

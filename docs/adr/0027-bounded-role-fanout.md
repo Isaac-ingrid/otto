@@ -1,6 +1,6 @@
 # ADR-0027: Bounded Role fan-out — swarm-style multi-agent dispatch on existing primitives
 
-Status: proposed (2026-12-12). Depends on [ADR-0026](0026-managed-role-skills.md) (per-member skills).
+Status: accepted (2026-12-12; Stages 1–4 implemented and verified on workerd, node, and Chromium Playwright). Depends on [ADR-0026](0026-managed-role-skills.md) (per-member skills).
 Builds on [ADR-0024](0024-resident-roles.md), [ADR-0025](0025-projects-and-thread-dependencies.md),
 [ADR-0017](0017-turns-are-serial-and-cancellable.md) and the multi-agent orchestration plan
 ([docs/plan/multi-agent-orchestration-and-gates.md](../plan/multi-agent-orchestration-and-gates.md),

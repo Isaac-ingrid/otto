@@ -13,7 +13,7 @@ Otto’s coordinating role: the agent that owns the conversation, memory and Thr
 _Avoid_: 总管 in interface copy.
 
 **Resident Role (常驻岗位)**:
-A Steward-layer standing responsibility (`sh_resident_role`, [ADR-0024](docs/adr/0024-resident-roles.md)) with its own lazily created `pi` session, charter (`soulText`), repository scope (`all_repos` or `selected_repos`), tool preset (`observer` or `triage_readonly`), `role`-layer working memory, and owner-reviewed suggestion queue (`sh_role_suggestion`). Owner-configured inbound routes (`sh_inbound_route`) grant narrow read-only standing `route:<routeId>` provenance inside an active Role's repository scope without exposing write dispatch. Pausing skips new automatic triggers while preserving direct owner chat and in-flight worker reports; archiving aborts the Role session and optionally hands off active Threads, routes, and routines to a successor Role.
+A Steward-layer standing responsibility (`sh_resident_role`, [ADR-0024](docs/adr/0024-resident-roles.md)) with its own lazily created `pi` session, charter (`soulText`), repository scope (`all_repos` or `selected_repos`), tool preset (`observer` or `triage_readonly`), `role`-layer working memory, optional managed skill bindings ([ADR-0026](docs/adr/0026-managed-role-skills.md)), optional fan-out brakes (`autoFanout`, default off; `maxConcurrentWorkers`, default unlimited — [ADR-0027](docs/adr/0027-bounded-role-fanout.md)), and owner-reviewed suggestion queue (`sh_role_suggestion`). Owner-configured inbound routes (`sh_inbound_route`) grant narrow read-only standing `route:<routeId>` provenance inside an active Role's repository scope without exposing write dispatch. Pausing skips new automatic triggers while preserving direct owner chat and in-flight worker reports; archiving aborts the Role session and optionally hands off active Threads, routes, and routines to a successor Role.
 _Avoid_: Worker profile (`sh_agent_profile`), multi-bot group chat.
 
 **Owner**:
@@ -71,6 +71,13 @@ _Avoid_: using "memory" for raw conversation history or the ledger; a blanket "f
 **Checkpoint & Repo skill (检查点与仓库技能)**:
 A **checkpoint** is a deterministic summary of a worker's progress and git state relayed from the connector for handoff or compaction. A **repo skill** is a whitelisted `SKILL.md` entry discovered or distilled in a repository under sandboxed connector rules and indexed in the Control Plane. Steward also aggregates recent repo sessions to detect recurring patterns and proposes either creating a new skill or incrementally updating an existing one (`offerKind: create | update`) only when evidence is sufficient and never writes to disk before owner confirmation.
 
+**Managed skill (托管技能)**:
+An owner-curated Markdown checklist stored in the Steward ledger (`sh_managed_skill`, `<= 8 KiB`, [ADR-0026](docs/adr/0026-managed-role-skills.md)) and bound per Resident Role (`always_worker`, `on_demand`, or `role_only`). Distinct from a disk **repo skill**, managed skills travel across repositories without touching Git worktrees, render a compact cached index (`otto-role-skills-index`, `<= 800` chars) for bound Role sessions, inject verbatim at server-side Worker dispatch (`<= 3` skills and `<= 16 KiB` per Worker, explicitly excluded from blind verifiers and advisors), and bind suggestion approvals to exact `{slug, sha256}` versions.
+
+**Fan-out (扇出)**:
+A Role-coordinated heterogeneous read-only committee (`sh_committee_run`, 2–4 members across lenses, profiles, repos, and skills without mutating `sh_thread_repo`) or parallel write plan (`sh_parallel_group`: `split` / `pipeline` / `race`) ([ADR-0027](docs/adr/0027-bounded-role-fanout.md)). Members are standard `sh_worker` sessions in a hub-and-spoke topology and never message each other; structured findings land in `sh_artifact(kind='diagnosis')`, roll into a bounded `committee_ready` digest, can be drafted into a target-bound `launch_plan` suggestion via a `draftOnly` shortcut, and can be halted at any time with `cancel_fanout`.
+_Avoid_: separate swarm runtime, peer-to-peer agent group chat.
+
 **Routine & Local probe (例行任务与本地探针)**:
 Work or a report the owner scheduled by conversation: a recurring `digest` rendered straight from the ledger, a recurring `instruction` that wakes Otto, or a scheduled local `probe` executing a SHA-256-approved script under `~/.otto/probes/` on a machine (`triggered: false` finishes at zero LLM tokens; `triggered: true` wakes Otto). Deterministic code fires routines and honors `pausedUntil` snooze windows. A routine *suggestion* only offers a card; the owner’s tap creates the routine.
 _Avoid_: cron job, reminder — a one-off reminder for a Thread is a follow-up.
@@ -93,7 +100,7 @@ Stopping an in-progress Steward **turn** (scoped independently to Home or to one
 Dual-ledger accounting that keeps Steward's own LLM spend separate from local coding-agent worker token/cost usage, surfaced alongside live worker context watermarks and compaction counts.
 
 **Needs you (待处理)**:
-A decision awaiting the owner, such as a question, PR-watch confirmation, PR stuck action, cross-machine probe approval, offline arrangement, routine offer, memory/skill suggestion, urgent Resident Role suggestion (`roleurgent:*`), dependency-ready start confirmation (`depready:*`), or stale archived-upstream dependency resolution (`depstale:*`). Several decisions may belong to one Thread; some belong to no Thread. Cards linked to a Thread in a Project carry its live `#slug` project badge derived at read time.
+A decision awaiting the owner, such as a question, PR-watch confirmation, PR stuck action, cross-machine probe approval, offline arrangement, routine offer, memory/skill suggestion, urgent Resident Role suggestion (`roleurgent:*`, including target-bound `launch_plan` parallel build proposals), dependency-ready start confirmation (`depready:*`), or stale archived-upstream dependency resolution (`depstale:*`). Several decisions may belong to one Thread; some belong to no Thread. Cards linked to a Thread in a Project carry its live `#slug` project badge derived at read time.
 _Avoid_: A separate inbox.
 
 **Workspace (工作台)**:
