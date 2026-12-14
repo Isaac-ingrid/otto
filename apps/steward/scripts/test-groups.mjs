@@ -79,6 +79,12 @@ const COST = {
   "projects-decision-grid.test.ts": 10,
   "projects-benchmark.test.ts": 8,
   "projects-stage3.test.ts": 8,
+  "role-skills-stage1.test.ts": 10,
+  "role-skills-stage2.test.ts": 12,
+  "role-skills-benchmark.test.ts": 8,
+  "fanout-stage1.test.ts": 12,
+  "fanout-stage2-grid.test.ts": 10,
+  "fanout-stage3.test.ts": 14,
 };
 const DEFAULT_COST = 3;
 

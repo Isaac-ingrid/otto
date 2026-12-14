@@ -13,8 +13,20 @@ import { CONTROL_PLANE_I18N_KEYS, CONTROL_PLANE_TABS, controlPlaneCounts, create
 import { PR_DIAGNOSIS_I18N_KEYS, formatPrDiagnosisPlainText, prActionButtonKey, prDiagnosisCategoryKey, prDiagnosisSkipKey, prDiagnosisSourceKey, prReviewDecisionKey } from "../ui/pr-diagnosis.js";
 import { PROFILES_I18N_KEYS, isReadonlyLockedRole, normalizeProfileDraft } from "../ui/profiles.js";
 import { ROLES_PANE_I18N_KEYS } from "../ui/roles-pane.js";
+import { MANAGED_SKILLS_I18N_KEYS, estimateRoleSkillIndexChars } from "../ui/managed-skills-pane.js";
+import {
+  DRAFT_PLAN_GRACE_MS,
+  FANOUT_VIEW_I18N_KEYS,
+  cancelFanoutErrorMessage,
+  fanoutStoppedToastText,
+  groupFindingsBySeverity,
+  launchPlanErrorMessage,
+  reconcileDraftRequestedCommittees,
+  stopWriteGroupConfirmText,
+} from "../ui/fanout-view.js";
+import { ROLE_SKILLS_INDEX_SECTION, renderRoleSkillsIndexSection } from "../src/llm/role-skill-tools.ts";
 import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
-import { ROLE_VIEW_I18N_KEYS, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
+import { ROLE_VIEW_I18N_KEYS, formatSuggestionChange, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
 import { PROJECTS_PANE_I18N_KEYS } from "../ui/projects-pane.js";
 import { validateProjectDraft, validateProjectSpecDraft } from "../ui/projects-pane-forms.js";
 import { DEP_OBSERVER_I18N_KEYS } from "../ui/dep-observer-view.js";
@@ -44,7 +56,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -156,7 +168,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -168,7 +180,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1311,5 +1323,228 @@ describe("conversable sub-topics helpers (ADR-0023)", () => {
     expect(pager.getScopePage("home:all").messages.map((m: { id: string }) => m.id)).toEqual(["fresh_1"]);
     expect(pager.getScopePage("home:all").hasOlder).toBe(false);
     expect(requestedPaths.length).toBe(7);
+  });
+});
+
+describe("ADR-0026 Stage 3 managed role skills UI helpers", () => {
+  it("estimates Role skills index characters accurately against server renderer, passes skills on timelineEntry, and keeps CONTROL_PLANE_TABS at 9", async () => {
+    expect(CONTROL_PLANE_TABS).toHaveLength(9);
+    expect(CONTROL_PLANE_TABS).toContain("skills");
+    expect(estimateRoleSkillIndexChars([], [])).toBe(0);
+    const sampleBindings = [
+      { skillId: "skl_1", attachMode: "always_worker", priority: 10 },
+      { skillId: "skl_2", attachMode: "on_demand", priority: 20 },
+    ];
+    const sampleSkills = [
+      { skillId: "skl_1", slug: "sec-audit", description: "Check auth and SQL boundaries", updatedAt: 1000 },
+      { skillId: "skl_2", slug: "perf-check", description: "Check hot queries and loops", updatedAt: 1000 },
+    ];
+    const est = estimateRoleSkillIndexChars(sampleBindings, sampleSkills);
+    const stubLedger = {
+      roleSkills: {
+        forRole: () =>
+          sampleBindings.map((b) => {
+            const s = sampleSkills.find((x) => x.skillId === b.skillId)!;
+            return { ...b, slug: s.slug, description: s.description, updatedAt: s.updatedAt };
+          }),
+      },
+    } as unknown as Parameters<typeof renderRoleSkillsIndexSection>[0];
+    const serverBody = renderRoleSkillsIndexSection(stubLedger, {
+      roleId: "role_est",
+      status: "active",
+    } as Parameters<typeof renderRoleSkillsIndexSection>[1]);
+    expect(serverBody).toBeTruthy();
+    const wrappedLen = `<${ROLE_SKILLS_INDEX_SECTION}>\n${serverBody}\n</${ROLE_SKILLS_INDEX_SECTION}>`.length;
+    expect(est).toBe(wrappedLen);
+
+    const { timelineEntry } = await import("../ui/thread-frames.js");
+    const entry = timelineEntry({
+      id: "tl_1",
+      kind: "dispatch",
+      text: "Started worker",
+      at: 1000,
+      skills: [{ slug: "sec-audit", sha256: "abcdef123456" }],
+    });
+    expect(entry.skills).toEqual([{ slug: "sec-audit", sha256: "abcdef123456" }]);
+  });
+});
+
+describe("ADR-0027 Stage 4 fan-out & Role brakes UI helpers", () => {
+  it("reconciles draftRequestedCommittees against bare roleId busyScopes and grace expiry (M2)", () => {
+    const reqs = new Map([
+      ["cmt_1", { roleId: "role_a", requestedAt: 1000, sawBusy: false }],
+    ]);
+    const committees = [{ committeeId: "cmt_1", canDraftPlan: true, pendingPlanSuggestionId: null, pendingPlanRoleId: "role_a" }];
+
+    // 1. Server emits bare roleId in busyScopes -> marks sawBusy=true and holds lock even past 30s.
+    const r1 = reconcileDraftRequestedCommittees(reqs, committees, ["role_a"], [], 1000 + DRAFT_PLAN_GRACE_MS + 5000);
+    expect(r1.changed).toBe(false);
+    expect(r1.nextDelayMs).toBeNull();
+    expect(reqs.get("cmt_1")?.sawBusy).toBe(true);
+
+    // 2. Role finishes drafting without creating a suggestion -> clears lock immediately.
+    const r2 = reconcileDraftRequestedCommittees(reqs, committees, [], [], 1000 + DRAFT_PLAN_GRACE_MS + 6000);
+    expect(r2.changed).toBe(true);
+    expect(reqs.has("cmt_1")).toBe(false);
+
+    // 3. Role never went busy -> returns remaining timer delay until 30s grace expires, then clears.
+    const reqs2 = new Map([["cmt_2", { roleId: "role_b", requestedAt: 5000, sawBusy: false }]]);
+    const c2 = [{ committeeId: "cmt_2", canDraftPlan: true, pendingPlanSuggestionId: null, pendingPlanRoleId: "role_b" }];
+    const r3 = reconcileDraftRequestedCommittees(reqs2, c2, [], [], 15000);
+    expect(r3.changed).toBe(false);
+    expect(r3.nextDelayMs).toBe(20000);
+    const r4 = reconcileDraftRequestedCommittees(reqs2, c2, [], [], 5000 + DRAFT_PLAN_GRACE_MS);
+    expect(r4.changed).toBe(true);
+    expect(reqs2.has("cmt_2")).toBe(false);
+
+    // 4. Switching away to another Thread/Role view (committee absent from current list) must NOT
+    // clear the lock at 30s while the owning Role is still busy in busyScopes.
+    const reqsAway = new Map([["cmt_away", { roleId: "role_away", requestedAt: 1000, sawBusy: false }]]);
+    const rAwayBusy = reconcileDraftRequestedCommittees(
+      reqsAway,
+      [],
+      ["role_away"],
+      [],
+      1000 + DRAFT_PLAN_GRACE_MS + 10_000,
+    );
+    expect(rAwayBusy.changed).toBe(false);
+    expect(rAwayBusy.nextDelayMs).toBeNull();
+    expect(reqsAway.has("cmt_away")).toBe(true);
+    expect(reqsAway.get("cmt_away")?.sawBusy).toBe(true);
+    const rAwayDone = reconcileDraftRequestedCommittees(
+      reqsAway,
+      [],
+      [],
+      [],
+      1000 + DRAFT_PLAN_GRACE_MS + 11_000,
+    );
+    expect(rAwayDone.changed).toBe(true);
+    expect(reqsAway.has("cmt_away")).toBe(false);
+
+    // S7: All LaunchPlanErrorCodes, skill refusal codes, and cancel errors localize in English without leaking Chinese.
+    const prevLoc = getLocale();
+    try {
+      setLocale("en");
+      for (const code of [
+        "invalid_plan",
+        "committee_not_found",
+        "committee_thread_mismatch",
+        "committee_repo_mismatch",
+        "finding_not_found",
+        "thread_not_found",
+        "thread_archived",
+        "thread_owner_mismatch",
+        "repo_out_of_scope",
+        "repo_not_found",
+        "skill_invalid",
+        "role_required",
+        "dispatch_refused",
+        "dispatch_unavailable",
+        "invalid_skill_slug",
+        "skill_not_found",
+        "skill_not_bound",
+        "skill_role_only",
+        "skill_limit_exceeded",
+        "member_limit_exceeded",
+        "write_disallowed_in_auto_turn",
+      ]) {
+        const msg = launchPlanErrorMessage(code, "中文兜底");
+        expect(msg).not.toBe("中文兜底");
+        expect(/[\u4e00-\u9fff]/.test(msg)).toBe(false);
+      }
+      expect(/[\u4e00-\u9fff]/.test(cancelFanoutErrorMessage("not_found"))).toBe(false);
+      expect(/[\u4e00-\u9fff]/.test(cancelFanoutErrorMessage("invalid_target"))).toBe(false);
+    } finally {
+      setLocale(prevLoc);
+    }
+  });
+
+  it("formats suggestion drift changes for skills and per-leg targets (UX-3)", () => {
+    const prevLoc = getLocale();
+    try {
+      setLocale("en");
+      expect(formatSuggestionChange({ kind: "skill", scope: "leg", legId: "l1", slug: "sec", from: "a".repeat(64), to: "b".repeat(64) }))
+        .toBe("Leg l1 · Skill sec: aaaaaaa → bbbbbbb");
+      expect(formatSuggestionChange({ slug: "perf", from: null, to: "c".repeat(64) })).toBe("Skill perf added (ccccccc)");
+      expect(formatSuggestionChange({ slug: "old", from: "d".repeat(64), to: null })).toBe("Skill old removed");
+      expect(formatSuggestionChange({ kind: "target", scope: "leg", legId: "l2", field: "deviceId", from: "dev_b", to: "dev_a", fromLabel: "mac-b", toLabel: "mac-a" }))
+        .toBe("Leg l2 · Machine: mac-b → mac-a");
+      expect(formatSuggestionChange({ kind: "target", scope: "architect", field: "deviceId", from: "x", to: "y" }))
+        .toBe("Blueprint · Machine: x → y");
+      setLocale("zh");
+      expect(formatSuggestionChange({ slug: "old", from: "d".repeat(64), to: null })).toBe("移除技能 old");
+    } finally {
+      setLocale(prevLoc);
+    }
+  });
+
+  it("builds write-group stop confirmation and post-stop toast with interrupted counts (UX-4)", () => {
+    const prevLoc = getLocale();
+    try {
+      setLocale("en");
+      const confirmText = stopWriteGroupConfirmText({
+        groupId: "pgrp_1",
+        members: [
+          { memberId: "leg-1", state: "running" },
+          { memberId: "leg-2", state: "starting" },
+          { memberId: "leg-3", state: "idle" },
+        ],
+      });
+      expect(confirmText).toContain("2 running member");
+      expect(confirmText).toContain("worktrees");
+      expect(fanoutStoppedToastText({ ok: true, kind: "cancelled", interruptedWorkerIds: ["w1", "w2", "w3"] })).toContain("3");
+      expect(fanoutStoppedToastText({ ok: true, kind: "already_terminal" })).toBe(t("fanoutAlreadyTerminalToast"));
+      setLocale("zh");
+      expect(stopWriteGroupConfirmText({ members: [{ state: "running" }] })).toContain("1 名");
+    } finally {
+      setLocale(prevLoc);
+    }
+  });
+
+  it("groups findings strictly by severity order and validates autoFanout / maxConcurrentWorkers", () => {
+    const grouped = groupFindingsBySeverity([
+      { severity: "info", title: "Note" },
+      { severity: "blocker", title: "Critical" },
+      { severity: "high", title: "Risk" },
+      { severity: "blocker", title: "Critical 2" },
+    ]);
+    expect(grouped.map((g) => g.severity)).toEqual(["blocker", "high", "info"]);
+    expect(grouped[0]!.items).toHaveLength(2);
+
+    const okBlank = validateRoleDraft({
+      roleId: "role_f1",
+      slug: "f1",
+      name: "Fanout Role",
+      soulText: "Charter",
+      autoFanout: true,
+      maxConcurrentWorkers: "",
+    });
+    expect(okBlank.ok).toBe(true);
+    if (okBlank.ok && okBlank.payload) {
+      expect(okBlank.payload.autoFanout).toBe(true);
+      expect(okBlank.payload.maxConcurrentWorkers).toBeNull();
+    }
+
+    const okBounded = validateRoleDraft({
+      roleId: "role_f1",
+      slug: "f1",
+      name: "Fanout Role",
+      soulText: "Charter",
+      autoFanout: false,
+      maxConcurrentWorkers: "6",
+    });
+    expect(okBounded.ok).toBe(true);
+    if (okBounded.ok && okBounded.payload) {
+      expect(okBounded.payload.maxConcurrentWorkers).toBe(6);
+    }
+
+    const badCap = validateRoleDraft({
+      roleId: "role_f1",
+      slug: "f1",
+      name: "Fanout Role",
+      soulText: "Charter",
+      maxConcurrentWorkers: "65",
+    });
+    expect(badCap.ok).toBe(false);
   });
 });

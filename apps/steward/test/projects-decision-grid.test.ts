@@ -24,7 +24,7 @@ const OTHER_PR_URL = `${"https"}://github.com/acme/api/pull/999`;
 const TARGET_PR_REF = normalizePrUrl(TARGET_PR_URL)!;
 
 type TriggerEvent =
-  | "write_done" | "readonly_done" | "parallel_leg_done" | "gate_pending_review"
+  | "write_done" | "readonly_done" | "committee_readonly_done" | "parallel_leg_done" | "gate_pending_review"
   | "gate_passed" | "group_premerge_passed" | "race_winner_gate_ok" | "race_winner_gate_unpassed"
   | "watch_merged" | "webhook_merged" | "unrelated_pr_merged" | "manual";
 type RoleCase = "none" | "active_covered" | "active_uncovered" | "paused" | "archived";
@@ -35,7 +35,7 @@ type CallerSource = "tool" | "web_direct" | "internal";
 
 const SATISFY_ONS: readonly DepSatisfyOn[] = ["report_done", "pr_merged", "manual"];
 const EVENTS: readonly TriggerEvent[] = [
-  "write_done", "readonly_done", "parallel_leg_done", "gate_pending_review",
+  "write_done", "readonly_done", "committee_readonly_done", "parallel_leg_done", "gate_pending_review",
   "gate_passed", "group_premerge_passed", "race_winner_gate_ok", "race_winner_gate_unpassed",
   "watch_merged", "webhook_merged", "unrelated_pr_merged", "manual",
 ];
@@ -112,7 +112,7 @@ describe("ADR-0025 Stage 2 §7.3 exhaustive decision tables", () => {
 
         const fireTrigger = (ev: TriggerEvent, upId: string, edgeId: string | null, eventAt: number, idx: number) => {
           const wId = `w_up_${idx}`;
-          const insertWorkerAndReport = (mode: "write" | "readonly", rel: "relay" | "parallel_leg", legRole: string | null, gated: boolean) => {
+          const insertWorkerAndReport = (mode: "write" | "readonly", rel: "relay" | "parallel_leg" | "sibling", legRole: string | null, gated: boolean) => {
             const recipe = gated ? "'gated-standard'" : "null";
             const contract = gated ? `'{"verifyCommands":["pnpm test"]}'` : "null";
             const gateSt = gated ? "'checking_local'" : "'none'";
@@ -132,6 +132,14 @@ describe("ADR-0025 Stage 2 §7.3 exhaustive decision tables", () => {
           switch (ev) {
             case "write_done": return insertWorkerAndReport("write", "relay", null, false);
             case "readonly_done": return insertWorkerAndReport("readonly", "relay", null, false);
+            case "committee_readonly_done": {
+              const cId = `cmt_g_${idx}`;
+              ledger.committees.create({ committeeId: cId, threadId: upId, repoId: "repo-a", topic: "Grid", memberWorkerIds: [wId] });
+              insertWorkerAndReport("readonly", "sibling", null, false);
+              exec(`UPDATE sh_worker SET state = 'idle' WHERE workerId = '${wId}'`);
+              ledger.committees.onMemberSettled(wId);
+              return;
+            }
             case "parallel_leg_done": return insertWorkerAndReport("write", "parallel_leg", "leg", false);
             case "gate_pending_review": return insertWorkerAndReport("write", "relay", null, true);
             case "gate_passed":
@@ -292,7 +300,7 @@ describe("ADR-0025 Stage 2 §7.3 exhaustive decision tables", () => {
       }
     });
 
-    expect(summary.total).toBe(2_880);
+    expect(summary.total).toBe(3_120);
     expect(summary.satisfiedCount).toBeGreaterThan(0);
     expect(summary.roleSugCount).toBeGreaterThan(0);
     expect(summary.cardCount).toBeGreaterThan(0);

@@ -675,5 +675,88 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
     });
   });
+
+  it("073_managed_role_skills: defers without sh_resident_role, installs tables idempotently, and enforces slug & binding uniqueness", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      const m73 = MIGRATIONS.filter((m) => m.id === "073_managed_role_skills");
+      expect(() => runMigrations(sql, m73, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
+      runMigrations(sql, MIGRATIONS, tx);
+      expect(
+        sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '073_managed_role_skills'`,
+      ).toEqual([{ id: "073_managed_role_skills" }]);
+
+      const tables = new Set(
+        sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`.map((r) => r.name),
+      );
+      expect(tables.has("sh_managed_skill")).toBe(true);
+      expect(tables.has("sh_role_skill_binding")).toBe(true);
+
+      const indexes = new Set(
+        sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'index'`.map((r) => r.name),
+      );
+      expect(indexes.has("idx_sh_role_skill_role")).toBe(true);
+
+      sql`INSERT INTO sh_managed_skill (skillId, slug, name, description, markdown, sha256, createdAt, updatedAt) VALUES ('skl_000001', 'sec-audit', 'Sec', 'Desc', '# Sec\n', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 1, 1)`;
+      expect(() => {
+        sql`INSERT INTO sh_managed_skill (skillId, slug, name, description, markdown, sha256, createdAt, updatedAt) VALUES ('skl_000002', 'sec-audit', 'Sec 2', 'Desc 2', '# Sec\n', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 2, 2)`;
+      }).toThrow(/UNIQUE/i);
+
+      sql`INSERT INTO sh_role_skill_binding (roleId, skillId, attachMode, priority, createdAt) VALUES ('role_a', 'skl_000001', 'always_worker', 10, 1)`;
+      expect(() => {
+        sql`INSERT INTO sh_role_skill_binding (roleId, skillId, attachMode, priority, createdAt) VALUES ('role_a', 'skl_000001', 'on_demand', 20, 2)`;
+      }).toThrow(/UNIQUE|PRIMARY/i);
+
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
+
+  it("074_role_fanout_controls: defers before prerequisites, adds fan-out & draftOnly columns with safe defaults, and is idempotent", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      const m74 = MIGRATIONS.filter((m) => m.id === "074_role_fanout_controls");
+      expect(() => runMigrations(sql, m74, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
+      runMigrations(sql, MIGRATIONS, tx);
+      expect(
+        sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '074_role_fanout_controls'`,
+      ).toEqual([{ id: "074_role_fanout_controls" }]);
+
+      const roleCols = new Set(sql<{ name: string }>`PRAGMA table_info(sh_resident_role)`.map((r) => r.name));
+      const cmtCols = new Set(sql<{ name: string }>`PRAGMA table_info(sh_committee_run)`.map((r) => r.name));
+      const artCols = new Set(sql<{ name: string }>`PRAGMA table_info(sh_artifact)`.map((r) => r.name));
+      const inCols = new Set(sql<{ name: string }>`PRAGMA table_info(sh_inbound)`.map((r) => r.name));
+      const runCols = new Set(sql<{ name: string }>`PRAGMA table_info(sh_run)`.map((r) => r.name));
+
+      expect(roleCols.has("autoFanout")).toBe(true);
+      expect(roleCols.has("maxConcurrentWorkers")).toBe(true);
+      expect(cmtCols.has("membersJson")).toBe(true);
+      expect(cmtCols.has("provenance")).toBe(true);
+      expect(artCols.has("metadataJson")).toBe(true);
+      expect(inCols.has("draftOnly")).toBe(true);
+      expect(runCols.has("draftOnly")).toBe(true);
+
+      sql`INSERT INTO sh_resident_role (roleId, slug, name, soulText, createdAt, updatedAt) VALUES ('role_f74', 'f74', 'F74', 'Charter', 1, 1)`;
+      const roleRow = sql<{ autoFanout: number; maxConcurrentWorkers: number | null }>`
+        SELECT autoFanout, maxConcurrentWorkers FROM sh_resident_role WHERE roleId = 'role_f74'
+      `[0]!;
+      expect(roleRow).toEqual({ autoFanout: 0, maxConcurrentWorkers: null });
+
+      expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
+    });
+  });
 });
 
