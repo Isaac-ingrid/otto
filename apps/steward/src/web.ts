@@ -292,6 +292,8 @@ export interface WebDeps {
     | "cleanupWorktrees"
     | "stopWorker"
     | "stopThread"
+    | "cancelFanout"
+    | "draftPlanFromCommittee"
     | "archiveThread"
     | "diagnosePrWatch"
     | "githubToken"

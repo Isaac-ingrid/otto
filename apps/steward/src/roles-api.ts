@@ -7,6 +7,8 @@ import {
   RoleStatusSchema,
 } from "@isaac2ingrid/protocol";
 import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
+import { inspectLaunchPlanSuggestion, type LaunchPlanLiveStatus } from "./fanout-plan-confirm.ts";
+import { inspectStartWorkerSkillDrift, type SuggestionSkillDrift } from "./role-suggestion-restamp.ts";
 import {
   extractSuggestionStoredProfileId,
   isRoleDepReadySuggestionLive,
@@ -40,6 +42,7 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
   const routines = ledger.routines.list();
   const allRoleNotes = ledger.notes.list({ layer: "role", includeAllRoles: true });
   const usageByRole = ledger.telemetry.roleUsageToday();
+  const workerTokensByRole = ledger.telemetry.roleWorkerTokensToday();
   const routesByRole = new Map<string, InboundRouteRow[]>();
   for (const rt of routes) {
     const list = routesByRole.get(rt.targetRoleId) ?? [];
@@ -66,6 +69,8 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
       RoleSuggestionRow & {
         actionSummary: ReturnType<typeof formatRoleSuggestionSummary> | null;
         depReady?: DepReadyTargetView;
+        launchPlan?: LaunchPlanLiveStatus;
+        skillDrift?: SuggestionSkillDrift;
       }
     >
   > = {};
@@ -89,11 +94,21 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
             })
           : undefined;
       const hideStaleDepAction = Boolean(depKey && s.status === "pending" && !depLive);
+      const launchPlan =
+        s.proposedAction?.kind === "launch_plan" && (s.status === "pending" || s.status === "snoozed")
+          ? inspectLaunchPlanSuggestion(ledger, role, s.proposedAction, isDeviceOnline)
+          : undefined;
+      const skillDrift =
+        !depKey && s.proposedAction?.kind === "start_worker" && (s.status === "pending" || s.status === "snoozed")
+          ? inspectStartWorkerSkillDrift(ledger, role, s.proposedAction)
+          : null;
       return {
         ...s,
         actionSummary:
           !hideStaleDepAction && s.proposedAction ? formatRoleSuggestionSummary(ledger, role, s.proposedAction) : null,
         ...(depReady ? { depReady } : {}),
+        ...(launchPlan ? { launchPlan } : {}),
+        ...(skillDrift ? { skillDrift } : {}),
       };
     });
     suggestionsByRole[role.roleId] = roleSuggestions;
@@ -109,6 +124,10 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
       routineCount: roleRoutines.length,
       todayTokens: today.tokens,
       todayCostUsd: today.costUsd,
+      todayWorkerTokens: workerTokensByRole.get(role.roleId) ?? 0,
+      skillBindings: ledger.roleSkills
+        .bindingsRawForRole(role.roleId)
+        .map(({ markdown: _omit, ...rest }) => rest),
     };
   });
 
@@ -121,6 +140,7 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
     templates: ROLE_BUILTIN_TEMPLATES,
     repos: ledger.repos.list(),
     profiles: ledger.profiles.list(),
+    managedSkills: ledger.roleSkills.list(),
   };
 }
 

@@ -10,17 +10,25 @@ import {
   ulid,
   acceptsAgentModel,
   agentModelCatalogFor,
+  CancelFanoutInputSchema,
+  CommitteeMembersArraySchema,
+  FANOUT_FINDINGS_PROMPT_HINT,
+  MAX_ACTIVE_COMMITTEES_PER_THREAD,
   MAX_REPAIR_ROUNDS_CAP,
   normalizeSquadRecipe,
   WorkerContractSchema,
+  type CommitteeMemberInput,
   type InitialPatch,
   type PremergeVerifyMessage,
   type ReasoningEffort,
+  type SkillVersionRef,
   type SquadRecipe,
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
 import { isSpendQuery } from "./budget.ts";
-import { formatAdvisorReplyBody } from "./committee.ts";
+import { formatAdvisorReplyBody, type CommitteeMemberMeta } from "./committee.ts";
+import { classifyFanoutOrigin, evaluateRoleFanoutGuard } from "./fanout-guards.ts";
+import { resolveStartWorkerRepoTarget } from "./role-templates.ts";
 import type { ExportWorkerPatchReadResult, PremergeVerifyReadResult } from "./connector-protocol.ts";
 import {
   checkSendToWorkerBlocked,
@@ -29,6 +37,17 @@ import {
   type BlockingDepSummary,
   type SendToWorkerInFlight,
 } from "./dispatch-dep-gate.ts";
+import {
+  diffSkillVersionRefs,
+  formatSkillRefChanges,
+  formatSkillRefsLabel,
+  resolveDispatchSkills,
+  resolveEffectiveSkillRoleId,
+  skillVersionRefsEqual,
+  SKILL_EXCLUDED_PURPOSES,
+  type RepoContextPurpose,
+  type ResolvedDispatchSkills,
+} from "./dispatch-skills.ts";
 import { verifyRouteForRole } from "./roles-routing.ts";
 import {
   executeDispatchPlan,
@@ -175,10 +194,19 @@ export interface StartWorkerInput {
   allowCooldownProbe?: boolean;
   /** The authorizing run: `user:<msgId>` / `evt:…` / `routine:…` (steward.md §7.1). */
   provenance: string;
+  /** Optional executing run kind / operationId for fail-closed fan-out origin classification. */
+  runKind?: string;
+  operationId?: string;
   /** `tool:<taskId>` — the idempotency key for replays (protocol §7.1). */
   cmdId: string;
   /** Optional owning Resident Role id assigned on new Thread creation (ADR-0024). */
   ownerRoleId?: string;
+  /** True when invoked from a Role session or Role suggestion accept (ADR-0026: explicit slugs must be bound). */
+  fromRoleSession?: boolean;
+  /** Optional explicit managed role skill slugs (ADR-0026). */
+  skillSlugs?: string[];
+  /** Optional approved skill version refs re-verified post-await right before dispatch (SOL-M4). */
+  expectedSkillVersions?: SkillVersionRef[];
   /** Event source repository bound to `route:` provenance (fail-closed cross-repo guard). */
   routeRepoId?: string | null;
   /** Channel message id that started it all, when the provenance is a user message. */
@@ -223,7 +251,15 @@ export type StartWorkerOutcome =
   | {
       kind: "refused";
       reason: string;
-      error?: "blocked_by_dependencies" | "machine_offline";
+      error?:
+        | "blocked_by_dependencies"
+        | "machine_offline"
+        | "skill_changed"
+        | "invalid_skill_slug"
+        | "skill_not_found"
+        | "skill_not_bound"
+        | "skill_role_only"
+        | "skill_limit_exceeded";
       blocking?: BlockingDepSummary[];
     };
 
@@ -281,9 +317,14 @@ export interface SpawnCommitteeInput {
   threadId?: string;
   newTitle?: string;
   profiles?: string[];
+  members?: CommitteeMemberInput[];
+  skillSlugs?: string[];
   ownerRoleId?: string;
+  fromRoleSession?: boolean;
   routeRepoId?: string | null;
   provenance: string;
+  runKind?: string;
+  operationId?: string;
   cmdId: string;
   createdFromMsg?: string | null;
 }
@@ -294,9 +335,40 @@ export type SpawnCommitteeOutcome =
       committeeId: string;
       threadId: string;
       created: boolean;
-      members: Array<{ workerId: string; agent: string; machineName: string; profileId?: string }>;
+      members: Array<{
+        memberId?: string;
+        workerId: string;
+        repoId?: string;
+        agent: string;
+        machineName: string;
+        profileId?: string;
+      }>;
     }
-  | { kind: "refused"; reason: string };
+  | { kind: "refused"; code?: string; reason: string };
+
+export interface CancelFanoutRequest {
+  committeeId?: string;
+  groupId?: string;
+  provenance: string;
+  cmdId: string;
+}
+
+export type CancelFanoutOutcome =
+  | {
+      kind: "cancelled";
+      target: "committee" | "parallel_group";
+      id: string;
+      threadId: string;
+      interruptedWorkerIds: string[];
+    }
+  | {
+      kind: "already_terminal";
+      target: "committee" | "parallel_group";
+      id: string;
+      threadId: string;
+      status: string;
+    }
+  | { kind: "refused"; code?: string; reason: string };
 
 export interface DispatcherDeps {
   ledger: Ledger;
@@ -350,11 +422,17 @@ export class Dispatcher {
     return {
       ledger: this.ledger,
       agentModelDefault: this.#deps.agentModelDefault,
-      buildRepoContextPrefix: (repoId: string, deviceId: string) => this.buildRepoContextPrefix(repoId, deviceId),
+      buildRepoContextPrefix: (
+        repoId: string,
+        deviceId: string,
+        skillCtx: { purpose: RepoContextPurpose; resolved?: ResolvedDispatchSkills },
+      ) => this.buildRepoContextPrefix(repoId, deviceId, skillCtx),
       enqueueCommand: this.#deps.enqueueCommand,
       sendText: this.#deps.sendText,
       sendCard: this.#deps.sendCard,
       sendToWorker: (inp: Parameters<Dispatcher["sendToWorker"]>[0]) => this.sendToWorker(inp),
+      interruptWorker: (inp: Parameters<Dispatcher["interruptWorker"]>[0]) => this.interruptWorker(inp),
+      isDeviceOnline: this.#deps.isDeviceOnline,
       exportWorkerPatch: this.#deps.exportWorkerPatch,
       premergeVerify: this.#deps.premergeVerify,
       drainWakesAndNotices: this.#deps.drainWakesAndNotices,
@@ -425,6 +503,50 @@ export class Dispatcher {
       const depGate = checkThreadWriteBlocked(this.ledger, attach.threadId);
       if (depGate.blocked) {
         return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
+      }
+    }
+
+    const isWorkerCountedActive = (w: WorkerRow): boolean =>
+      w.state === "queued" ||
+      w.state === "starting" ||
+      w.state === "running" ||
+      w.state === "recovering" ||
+      w.gateStatus === "pending_review" ||
+      w.gateStatus === "repairing";
+
+    const startRoleId = input.ownerRoleId ?? attach?.ownerRoleId ?? null;
+    const rawStartRole = startRoleId ? this.ledger.roles.get(startRoleId) : null;
+    // Archived Role's former Threads revert to Home control (ADR-0024/0026);
+    // only enforce role_archived when explicitly called on behalf of that Role.
+    const startRole =
+      rawStartRole && rawStartRole.status === "archived" && !input.ownerRoleId && !input.fromRoleSession
+        ? null
+        : rawStartRole;
+    if (startRole) {
+      // S3: If this call may resume an already-counted active worker on `attach`, defer the
+      // +1 concurrency check until post-resolution where decideContinuation + skill match are known
+      // (while still failing fast on paused/archived Role status here).
+      const earlyPrev = attach ? this.ledger.workers.latestOnThread(attach.threadId) : null;
+      const mayResumeActive =
+        earlyPrev !== null &&
+        earlyPrev.sessionId !== null &&
+        isWorkerCountedActive(earlyPrev) &&
+        !input.freshReview &&
+        !input.blueprintArtifactId &&
+        input.contract === undefined;
+      const activeRoleWorkers =
+        !mayResumeActive && startRole.maxConcurrentWorkers !== null
+          ? this.ledger.workers.activeCountForRole(startRole.roleId)
+          : 0;
+      const guardRes = evaluateRoleFanoutGuard({
+        origin: classifyFanoutOrigin(input.provenance, { runKind: input.runKind, operationId: input.operationId }),
+        action: "start_worker",
+        role: mayResumeActive ? { ...startRole, maxConcurrentWorkers: null } : startRole,
+        incomingCount: 1,
+        activeRoleWorkers,
+      });
+      if (!guardRes.allowed) {
+        return { kind: "refused", reason: guardRes.reason };
       }
     }
 
@@ -612,6 +734,11 @@ export class Dispatcher {
       }
     }
     const previous = attach ? this.ledger.workers.latestOnThread(attach.threadId) : null;
+    // Known, intentional gap: `reuses` does not consider managed-skill drift (skills resolve after the
+    // patch-export await below). When only skills changed, continueThread still opens a new_session on
+    // the SAME device/agent/repo/mode, so inheriting the previous model/cooldown scope and skipping the
+    // cross-machine patch preflight is harmless; the post-await Role guard re-checks skill drift itself.
+    // Revisit if new-session model defaults diverge from resume, or skill drift may switch device/agent.
     const requestedInputModel = input.model ?? profileModel ?? undefined;
     const explicitModel = input.modelSource === 'override' || (requestedInputModel && !input.modelSource) ? requestedInputModel : undefined;
     const reuses =
@@ -732,6 +859,80 @@ export class Dispatcher {
         reason: `目标机器「${machine.name}」当前离线，未派发或入队写任务。`,
       };
     }
+    const skillRoleId = resolveEffectiveSkillRoleId(this.ledger, {
+      ownerRoleId: input.ownerRoleId,
+      threadOwnerRoleId: thread?.ownerRoleId,
+    });
+    const skillRes = resolveDispatchSkills(this.ledger, {
+      purpose: "worker",
+      roleId: skillRoleId,
+      fromRoleSession: input.fromRoleSession === true,
+      explicitSlugs: input.skillSlugs,
+    });
+    if (!skillRes.ok) {
+      return {
+        kind: "refused",
+        error: input.expectedSkillVersions !== undefined ? "skill_changed" : skillRes.code,
+        reason: skillRes.reason,
+      };
+    }
+    // SOL-M4: Re-verify approved skill hashes right after async awaits so an edit during patch export
+    // can never inject V2 after the Owner approved V1.
+    if (
+      input.expectedSkillVersions !== undefined &&
+      !skillVersionRefsEqual(input.expectedSkillVersions, skillRes.resolved.refs)
+    ) {
+      return {
+        kind: "refused",
+        error: "skill_changed",
+        reason: "派发等待期间托管技能版本已发生变化，已中止派发（skill_changed）。",
+      };
+    }
+    // SOL-M6 + S3: Re-check Role concurrency/status right before creating Thread or registering Worker
+    // (closes TOCTOU across async cross-machine `exportWorkerPatch` await while letting `resume`
+    // follow-ups into an already-counted active worker pass with `incomingCount: 0`).
+    if (startRole) {
+      const freshRole = this.ledger.roles.get(startRole.roleId);
+      if (freshRole) {
+        const postPrev = thread ? this.ledger.workers.latestOnThread(thread.threadId) : null;
+        const postSkillsMismatch =
+          postPrev !== null &&
+          !skillVersionRefsEqual(
+            this.ledger.workers.appliedSkillRefs(thread!.threadId, postPrev.workerId),
+            skillRes.resolved.refs,
+          );
+        const postDecision =
+          explicitBlueprint || validatedContract || postSkillsMismatch
+            ? { action: "new_session" as const }
+            : decideContinuation({
+                previous: postPrev,
+                next: {
+                  agent,
+                  deviceId: chosenDeviceId,
+                  repoId,
+                  mode: effectiveMode,
+                  ...(selection.modelSource === "override" ? { model: selection.model } : {}),
+                },
+                freshReview: input.freshReview ?? false,
+              });
+        const resumesAlreadyCounted =
+          postDecision.action === "resume" && isWorkerCountedActive(postDecision.worker);
+        const postActiveRoleWorkers =
+          !resumesAlreadyCounted && freshRole.maxConcurrentWorkers !== null
+            ? this.ledger.workers.activeCountForRole(freshRole.roleId)
+            : 0;
+        const postGuardRes = evaluateRoleFanoutGuard({
+          origin: classifyFanoutOrigin(input.provenance, { runKind: input.runKind, operationId: input.operationId }),
+          action: "start_worker",
+          role: resumesAlreadyCounted ? { ...freshRole, maxConcurrentWorkers: null } : freshRole,
+          incomingCount: 1,
+          activeRoleWorkers: postActiveRoleWorkers,
+        });
+        if (!postGuardRes.allowed) {
+          return { kind: "refused", reason: postGuardRes.reason };
+        }
+      }
+    }
     let created = false;
     if (!thread) {
       thread = this.ledger.threads.create({
@@ -774,6 +975,7 @@ export class Dispatcher {
         initialPatch: preflightInitialPatch,
         recipe: effectiveRecipe,
         contract: validatedContract,
+        resolvedSkills: skillRes.resolved,
       },
     );
     if (offline) {
@@ -1210,18 +1412,32 @@ export class Dispatcher {
       initialPatch?: InitialPatch;
       recipe?: SquadRecipe;
       contract?: WorkerContract;
+      resolvedSkills?: ResolvedDispatchSkills;
     } = {},
   ): Promise<StartWorkerContinuation | undefined> {
     if (this.#deps.commandExists(cmdId)) return undefined;
     const previous = this.ledger.workers.latestOnThread(thread.threadId);
+    // SOL-M5: If the resolved managed skill set/versions differ from what `previous` had injected
+    // on startup (e.g., an approved on-demand skill or edited skill), force a clean `new_session`
+    // rather than resuming an old session that never received those skills.
+    const nextSkillRefs = orchestration.resolvedSkills?.refs ?? [];
+    const previousSkillRefs = previous ? this.ledger.workers.appliedSkillRefs(thread.threadId, previous.workerId) : [];
+    const skillsMismatchPrevious = previous !== null && !skillVersionRefsEqual(previousSkillRefs, nextSkillRefs);
     const decision =
       orchestration.explicitBlueprint || orchestration.contract
         ? { action: "new_session" as const, from: previous, reason: "fresh_review" as NewSessionReason }
-        : decideContinuation({
-            previous,
-            next: { agent, deviceId, repoId, mode, ...(selection.modelSource === 'override' ? { model: selection.model } : {}) },
-            freshReview,
-          });
+        : skillsMismatchPrevious
+          ? {
+              action: "new_session" as const,
+              from: previous,
+              reason: "skill_changed" as NewSessionReason,
+              skillDiff: formatSkillRefChanges(diffSkillVersionRefs(previousSkillRefs, nextSkillRefs)),
+            }
+          : decideContinuation({
+              previous,
+              next: { agent, deviceId, repoId, mode, ...(selection.modelSource === 'override' ? { model: selection.model } : {}) },
+              freshReview,
+            });
     if (decision.action === "resume") {
       if (orchestration.recipe !== undefined) {
         this.ledger.workers.setGateState(decision.worker.workerId, {
@@ -1282,11 +1498,19 @@ export class Dispatcher {
     return { action: "resume", parentWorker: null, crossMachine: false, brief: false };
   }
 
-  private buildRepoContextPrefix(repoId: string, deviceId: string): string {
+  private buildRepoContextPrefix(
+    repoId: string,
+    deviceId: string,
+    skillCtx: { purpose: RepoContextPurpose; resolved?: ResolvedDispatchSkills },
+  ): string {
     const repoName = this.ledger.repos.get(repoId, deviceId)?.name ?? repoId;
     const notes = this.ledger.notes.forRepos([repoId]);
     const { skills } = this.ledger.repos.contextFor(repoId, deviceId);
-    return renderRepoContextBrief({ repoName, notes, skills });
+    const repoBrief = renderRepoContextBrief({ repoName, notes, skills });
+    if (SKILL_EXCLUDED_PURPOSES.has(skillCtx.purpose) || !skillCtx.resolved?.promptBlock) {
+      return repoBrief;
+    }
+    return repoBrief ? `${repoBrief}\n\n${skillCtx.resolved.promptBlock}` : skillCtx.resolved.promptBlock;
   }
 
   /** The new-session half: new worker row (parentWorker = the leg it continues from), relay
@@ -1300,7 +1524,7 @@ export class Dispatcher {
     provenance: string,
     cmdId: string,
     mode: "write" | "readonly",
-    decision: { from: WorkerRow | null; reason?: NewSessionReason },
+    decision: { from: WorkerRow | null; reason?: NewSessionReason; skillDiff?: string },
     agent: string = DEFAULT_AGENT,
     selection: Pick<StartWorkerInput, 'model' | 'modelSource'> = {},
     orchestration: {
@@ -1311,6 +1535,7 @@ export class Dispatcher {
       initialPatch?: InitialPatch;
       recipe?: SquadRecipe;
       contract?: WorkerContract;
+      resolvedSkills?: ResolvedDispatchSkills;
     } = {},
   ): Promise<StartWorkerContinuation> {
     const workerId = `w_${ulid()}`;
@@ -1331,7 +1556,10 @@ export class Dispatcher {
     const blueprintBlock = blueprint
       ? `【前序架构与调研蓝图（${blueprint.artifactId}）】\n${blueprint.content}\n【/前序架构与调研蓝图】\n\n`
       : "";
-    const repoContext = this.buildRepoContextPrefix(repoId, deviceId);
+    const repoContext = this.buildRepoContextPrefix(repoId, deviceId, {
+      purpose: "worker",
+      resolved: orchestration.resolvedSkills,
+    });
     const taskPrompt = brief ? `${renderHandoffBrief(brief)}${blueprintBlock}${prompt}` : `${blueprintBlock}${prompt}`;
     const fullPrompt = repoContext
       ? brief || blueprint
@@ -1395,15 +1623,30 @@ export class Dispatcher {
         ? `，新会话从分支 ${baseWorker.branch} 起跑`
         : "，首棒无前序分支";
     const bpDesc = blueprint ? `，已注入蓝图 ${blueprint.artifactId}` : "";
+    const reasonLabel =
+      decision.reason === "skill_changed"
+        ? `原因：岗位技能已更新${decision.skillDiff ? ` ${decision.skillDiff}` : ""}`
+        : decision.reason
+          ? `原因 ${decision.reason}`
+          : "";
     const reasonText =
       decision.from === null
         ? bpDesc ? `（${bpDesc.slice(1)}）` : ""
-        : `（接续 ${decision.from.workerId}${decision.reason ? `，原因 ${decision.reason}` : ""}${brief ? "，已附交接简报" : ""}${bpDesc}${baseDesc}）`;
+        : `（接续 ${decision.from.workerId}${reasonLabel ? `，${reasonLabel}` : ""}${brief ? "，已附交接简报" : ""}${bpDesc}${baseDesc}）`;
+    const skillRefs = orchestration.resolvedSkills?.refs ?? [];
+    const skillText = skillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(skillRefs)}）` : "";
     this.ledger.timeline.add(
       thread.threadId,
       "dispatch",
-      `派发给 ${machineName}${orchestration.profileId ? ` [${orchestration.profileId}]` : ""}${queued ? "（离线：命令已扣住，等用户选「等它上线／换台机器／算了」" : ""}${reasonText}：${prompt}`,
-      { workerId, cmdId: finalCmdId, repoId, provenance, ...(useLocalBase ? { base: baseWorker!.branch } : {}) },
+      `派发给 ${machineName}${orchestration.profileId ? ` [${orchestration.profileId}]` : ""}${skillText}${queued ? "（离线：命令已扣住，等用户选「等它上线／换台机器／算了」" : ""}${reasonText}：${prompt}`,
+      {
+        workerId,
+        cmdId: finalCmdId,
+        repoId,
+        provenance,
+        ...(useLocalBase ? { base: baseWorker!.branch } : {}),
+        ...(skillRefs.length > 0 ? { skills: skillRefs } : {}),
+      },
     );
     return {
       action: "new_session",
@@ -1449,7 +1692,9 @@ export class Dispatcher {
       if (validModel) {
         this.ledger.workers.setModelRequest(proposal.spawnedWorkerId, validModel, "task-default");
       }
-      const repoContext = this.buildRepoContextPrefix(proposal.targetRepoId, proposal.targetDeviceId);
+      const repoContext = this.buildRepoContextPrefix(proposal.targetRepoId, proposal.targetDeviceId, {
+        purpose: proposal.kind === "advisor_consult" ? "advisor" : "proposal",
+      });
       const probeBody =
         proposal.kind === "advisor_consult"
           ? proposal.prompt
@@ -1523,8 +1768,9 @@ export class Dispatcher {
     return false;
   }
 
-  /** Launches 2–3 parallel read-only committee members across distinct profiles/agents and
-   *  registers a single barrier-merged `sh_committee_run`. */
+  /** Launches 2–4 parallel read-only committee members (legacy profiles/auto-discover or
+   *  heterogeneous `members[]` lenses across profiles/repos/skills) and registers a single
+   *  barrier-merged `sh_committee_run` without mutating `sh_thread_repo`. */
   async spawnCommittee(input: SpawnCommitteeInput): Promise<SpawnCommitteeOutcome> {
     if (input.prompt.trim().length === 0 || input.topic.trim().length === 0) {
       return { kind: "refused", reason: "会诊议题或 prompt 为空" };
@@ -1532,6 +1778,12 @@ export class Dispatcher {
     const existingCommitteeId = `cmt_${input.cmdId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const existing = this.ledger.committees.get(existingCommitteeId);
     if (existing) {
+      if (existing.status === "cancelled") {
+        return {
+          kind: "refused",
+          reason: `会诊 ${existing.committeeId} 已取消或派发失败，请使用新的 cmdId 重新发起。`,
+        };
+      }
       return {
         kind: "spawned",
         committeeId: existing.committeeId,
@@ -1540,11 +1792,14 @@ export class Dispatcher {
         members: existing.memberWorkerIds.map((id) => {
           const w = this.ledger.workers.get(id);
           const m = w ? this.ledger.machines.get(w.deviceId) : null;
+          const meta = existing.members.find((mm) => mm.workerId === id);
           return {
+            ...(meta?.memberId ? { memberId: meta.memberId } : {}),
             workerId: id,
-            agent: w?.agent ?? "pi",
-            machineName: m?.name ?? w?.deviceId ?? "unknown",
-            ...(w?.profileId ? { profileId: w.profileId } : {}),
+            ...(meta?.repoId ?? w?.repoId ? { repoId: meta?.repoId ?? w?.repoId ?? undefined } : {}),
+            agent: w?.agent ?? meta?.agent ?? "pi",
+            machineName: m?.name ?? meta?.machineName ?? w?.deviceId ?? "unknown",
+            ...(w?.profileId ?? meta?.profileId ? { profileId: (w?.profileId ?? meta?.profileId) ?? undefined } : {}),
           };
         }),
       };
@@ -1558,56 +1813,74 @@ export class Dispatcher {
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发会诊（thread_archiving）` };
     }
-    const repoRows = this.ledger.repos.machinesHaving(input.repoRef);
-    if (repoRows.length === 0) {
-      return { kind: "refused", reason: `没有机器登记过仓库「${input.repoRef}」。` };
+    if (attach && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
+      return {
+        kind: "refused",
+        code: "committee_in_progress",
+        reason: `Thread ${attach.threadId} 已有运行中的并行会诊（committee_in_progress），请等待结束或先调用 cancel_fanout 停止。`,
+      };
     }
 
-    const resolvedMembers: Array<{
+    const ownerRoleId = input.ownerRoleId ?? attach?.ownerRoleId ?? null;
+    const rawOwnerRole = ownerRoleId ? this.ledger.roles.get(ownerRoleId) : null;
+    const ownerRole =
+      rawOwnerRole && rawOwnerRole.status === "archived" && !input.ownerRoleId && !input.fromRoleSession
+        ? null
+        : rawOwnerRole;
+    const fanoutOrigin = classifyFanoutOrigin(input.provenance, { runKind: input.runKind, operationId: input.operationId });
+    const committeeSkillRoleId = resolveEffectiveSkillRoleId(this.ledger, {
+      ownerRoleId: input.ownerRoleId,
+      threadOwnerRoleId: attach?.ownerRoleId,
+    });
+
+    // Early ADR-0027 §4.3 Role fan-out check (before resolving members/profiles when count is known).
+    const knownIncomingCount =
+      input.members !== undefined
+        ? input.members.length
+        : input.profiles && input.profiles.length > 0
+          ? input.profiles.length
+          : 2;
+    const preGuard = evaluateRoleFanoutGuard({
+      origin: fanoutOrigin,
+      action: "spawn_committee",
+      role: ownerRole,
+      incomingCount: knownIncomingCount,
+      activeRoleWorkers:
+        ownerRole && ownerRole.maxConcurrentWorkers !== null
+          ? this.ledger.workers.activeCountForRole(ownerRole.roleId)
+          : 0,
+    });
+    if (!preGuard.allowed) {
+      return { kind: "refused", code: preGuard.code, reason: preGuard.reason };
+    }
+
+    interface ResolvedCommitteeMember {
+      memberId: string;
+      lens: string | null;
       deviceId: string;
       machineName: string;
       repoId: string;
       agent: string;
       profileId?: string;
       reasoningEffort?: ReasoningEffort;
-    }> = [];
+      resolvedSkills: ResolvedDispatchSkills;
+    }
 
-    if (input.profiles && input.profiles.length > 0) {
-      if (input.profiles.length < 2 || input.profiles.length > 3) {
-        return { kind: "refused", reason: "spawn_committee 需要指定 2 到 3 个角色画像（profiles）" };
-      }
-      for (const pid of input.profiles) {
-        const res = this.ledger.profiles.resolveForDispatch({
-          profileId: pid,
-          repoRef: input.repoRef,
-          requestedMode: "readonly",
-        });
-        if (!res.ok) return { kind: "refused", reason: res.reason };
-        if (!res.online) return { kind: "refused", reason: `角色画像「${pid}」对应机器当前离线，无法并发会诊` };
-        const memberMachine = this.ledger.machines.get(res.deviceId);
-        const memberCanRo = memberMachine?.agentCapabilities?.[res.agent]?.readonly === true;
-        if (res.mode !== "readonly" || !memberCanRo) {
-          return {
-            kind: "refused",
-            reason: `角色画像「${pid}」（引擎 ${res.agent}）不支持只读约束，禁止加入只读会诊（fail-closed）。`,
-          };
-        }
-        resolvedMembers.push({
-          deviceId: res.deviceId,
-          machineName: res.machineName,
-          repoId: res.repoId,
-          agent: res.agent,
-          profileId: res.profile.profileId,
-          ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
-        });
-      }
-    } else {
-      const seenAgents = new Set<string>();
-      for (const r of repoRows) {
+    const resolvedMembers: ResolvedCommitteeMember[] = [];
+    const preferredAgentOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
+    const agentUsageCount = new Map<string, number>();
+
+    const isLiveOnline = (deviceId: string, dbOnline: boolean): boolean =>
+      this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : dbOnline;
+
+    const pickHeterogeneousReadonlyTarget = (
+      repoRef: string,
+    ): { deviceId: string; machineName: string; repoId: string; agent: string } | null => {
+      const candidates: Array<{ deviceId: string; machineName: string; repoId: string; agent: string }> = [];
+      for (const r of this.ledger.repos.machinesHaving(repoRef)) {
         const m = this.ledger.machines.get(r.deviceId);
-        if (!m || !m.online) continue;
+        if (!m || !isLiveOnline(r.deviceId, m.online)) continue;
         for (const ag of m.agents) {
-          if (seenAgents.has(ag)) continue;
           const canRo = m.agentCapabilities?.[ag]?.readonly === true;
           if (!canRo || m.agentAuthStatus?.[ag] === "unauthenticated") continue;
           const cd = this.ledger.cooldowns.activeFor(
@@ -1615,28 +1888,205 @@ export class Dispatcher {
             this.ledger.cooldowns.scopeFor({ agent: ag, model: null }).scopeKey,
           );
           if (cd) continue;
-          seenAgents.add(ag);
-          resolvedMembers.push({
-            deviceId: r.deviceId,
-            machineName: m.name,
-            repoId: r.repoId,
-            agent: ag,
-          });
-          if (resolvedMembers.length >= 3) break;
+          candidates.push({ deviceId: r.deviceId, machineName: m.name, repoId: r.repoId, agent: ag });
         }
-        if (resolvedMembers.length >= 3) break;
       }
-      if (resolvedMembers.length < 2) {
+      if (candidates.length === 0) return null;
+      const rankOf = (ag: string) => {
+        const idx = preferredAgentOrder.indexOf(ag);
+        return idx === -1 ? preferredAgentOrder.length : idx;
+      };
+      candidates.sort((a, b) => {
+        const ua = agentUsageCount.get(a.agent) ?? 0;
+        const ub = agentUsageCount.get(b.agent) ?? 0;
+        if (ua !== ub) return ua - ub;
+        return rankOf(a.agent) - rankOf(b.agent);
+      });
+      const picked = candidates[0]!;
+      agentUsageCount.set(picked.agent, (agentUsageCount.get(picked.agent) ?? 0) + 1);
+      return picked;
+    };
+
+    if (input.members !== undefined) {
+      if (input.profiles && input.profiles.length > 0) {
+        return { kind: "refused", reason: "spawn_committee 的 members 与旧版 profiles 参数二选一，不可同时传入。" };
+      }
+      const parsedMembers = CommitteeMembersArraySchema.safeParse(input.members);
+      if (!parsedMembers.success) {
         return {
           kind: "refused",
-          reason: `并行会诊至少需要 2 个在线且支持只读模式的异构引擎，当前仅找到 ${resolvedMembers.length} 个。可直接用 start_worker 派单个只读调研。`,
+          reason: `members 参数不合法：${parsedMembers.error.issues[0]?.message ?? "需要 2–4 个不重复的 memberId 与非空 lens"}`,
         };
+      }
+      for (const mem of parsedMembers.data) {
+        const rawRepoRef = mem.repoRef?.trim() || input.repoRef.trim();
+        if (!rawRepoRef) {
+          return { kind: "refused", reason: `成员「${mem.memberId}」缺少仓库标识（repoRef）。` };
+        }
+        let effectiveRepoRef = rawRepoRef;
+        if (ownerRole) {
+          const scoped = resolveStartWorkerRepoTarget(this.ledger, ownerRole, rawRepoRef);
+          if (!scoped.ok) {
+            return {
+              kind: "refused",
+              reason: `成员「${mem.memberId}」的仓库「${rawRepoRef}」超出岗位「${ownerRole.name}」的授权作用域，禁止发起。`,
+            };
+          }
+          if (scoped.dispatchRepoRef) effectiveRepoRef = scoped.dispatchRepoRef;
+        }
+        if (this.ledger.repos.machinesHaving(effectiveRepoRef).length === 0) {
+          return { kind: "refused", reason: `成员「${mem.memberId}」的仓库「${rawRepoRef}」没有在线或已登记的机器。` };
+        }
+
+        let target: {
+          deviceId: string;
+          machineName: string;
+          repoId: string;
+          agent: string;
+          profileId?: string;
+          reasoningEffort?: ReasoningEffort;
+        };
+        if (mem.profile) {
+          const res = this.ledger.profiles.resolveForDispatch({
+            profileId: mem.profile,
+            repoRef: effectiveRepoRef,
+            requestedMode: "readonly",
+          });
+          if (!res.ok) return { kind: "refused", reason: `成员「${mem.memberId}」画像解析失败：${res.reason}` };
+          if (!isLiveOnline(res.deviceId, res.online)) {
+            return { kind: "refused", reason: `成员「${mem.memberId}」画像「${mem.profile}」对应机器当前离线，无法并发会诊` };
+          }
+          const memberMachine = this.ledger.machines.get(res.deviceId);
+          const memberCanRo = memberMachine?.agentCapabilities?.[res.agent]?.readonly === true;
+          if (res.mode !== "readonly" || !memberCanRo || res.profile.defaultMode !== "readonly") {
+            return {
+              kind: "refused",
+              reason: `成员「${mem.memberId}」的角色画像「${mem.profile}」（引擎 ${res.agent}）不是只读画像或不支持只读约束，禁止加入只读会诊（fail-closed）。`,
+            };
+          }
+          agentUsageCount.set(res.agent, (agentUsageCount.get(res.agent) ?? 0) + 1);
+          target = {
+            deviceId: res.deviceId,
+            machineName: res.machineName,
+            repoId: res.repoId,
+            agent: res.agent,
+            profileId: res.profile.profileId,
+            ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
+          };
+        } else {
+          const picked = pickHeterogeneousReadonlyTarget(effectiveRepoRef);
+          if (!picked) {
+            return {
+              kind: "refused",
+              reason: `成员「${mem.memberId}」的仓库「${rawRepoRef}」当前没有在线且支持只读模式的可用引擎（fail-closed）。`,
+            };
+          }
+          target = picked;
+        }
+
+        const skillRes = resolveDispatchSkills(this.ledger, {
+          purpose: "committee",
+          roleId: committeeSkillRoleId,
+          fromRoleSession: input.fromRoleSession === true,
+          explicitSlugs: mem.skillSlugs ?? input.skillSlugs,
+        });
+        if (!skillRes.ok) {
+          return { kind: "refused", reason: `成员「${mem.memberId}」技能校验失败：${skillRes.reason}` };
+        }
+        resolvedMembers.push({
+          memberId: mem.memberId,
+          lens: mem.lens,
+          ...target,
+          resolvedSkills: skillRes.resolved,
+        });
+      }
+    } else {
+      const repoRows = this.ledger.repos.machinesHaving(input.repoRef);
+      if (repoRows.length === 0) {
+        return { kind: "refused", reason: `没有机器登记过仓库「${input.repoRef}」。` };
+      }
+      const committeeSkillRes = resolveDispatchSkills(this.ledger, {
+        purpose: "committee",
+        roleId: committeeSkillRoleId,
+        fromRoleSession: input.fromRoleSession === true,
+        explicitSlugs: input.skillSlugs,
+      });
+      if (!committeeSkillRes.ok) {
+        return { kind: "refused", reason: committeeSkillRes.reason };
+      }
+
+      if (input.profiles && input.profiles.length > 0) {
+        if (input.profiles.length < 2 || input.profiles.length > 3) {
+          return { kind: "refused", reason: "spawn_committee 需要指定 2 到 3 个角色画像（profiles）" };
+        }
+        for (let idx = 0; idx < input.profiles.length; idx += 1) {
+          const pid = input.profiles[idx]!;
+          const res = this.ledger.profiles.resolveForDispatch({
+            profileId: pid,
+            repoRef: input.repoRef,
+            requestedMode: "readonly",
+          });
+          if (!res.ok) return { kind: "refused", reason: res.reason };
+          if (!isLiveOnline(res.deviceId, res.online)) return { kind: "refused", reason: `角色画像「${pid}」对应机器当前离线，无法并发会诊` };
+          const memberMachine = this.ledger.machines.get(res.deviceId);
+          const memberCanRo = memberMachine?.agentCapabilities?.[res.agent]?.readonly === true;
+          if (res.mode !== "readonly" || !memberCanRo || res.profile.defaultMode !== "readonly") {
+            return {
+              kind: "refused",
+              reason: `角色画像「${pid}」（引擎 ${res.agent}）不是只读画像或不支持只读约束，禁止加入只读会诊（fail-closed）。`,
+            };
+          }
+          resolvedMembers.push({
+            memberId: `member-${idx + 1}`,
+            lens: null,
+            deviceId: res.deviceId,
+            machineName: res.machineName,
+            repoId: res.repoId,
+            agent: res.agent,
+            profileId: res.profile.profileId,
+            ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
+            resolvedSkills: committeeSkillRes.resolved,
+          });
+        }
+      } else {
+        const seenAgents = new Set<string>();
+        for (const r of repoRows) {
+          const m = this.ledger.machines.get(r.deviceId);
+          if (!m || !isLiveOnline(r.deviceId, m.online)) continue;
+          for (const ag of m.agents) {
+            if (seenAgents.has(ag)) continue;
+            const canRo = m.agentCapabilities?.[ag]?.readonly === true;
+            if (!canRo || m.agentAuthStatus?.[ag] === "unauthenticated") continue;
+            const cd = this.ledger.cooldowns.activeFor(
+              r.deviceId,
+              this.ledger.cooldowns.scopeFor({ agent: ag, model: null }).scopeKey,
+            );
+            if (cd) continue;
+            seenAgents.add(ag);
+            resolvedMembers.push({
+              memberId: `member-${resolvedMembers.length + 1}`,
+              lens: null,
+              deviceId: r.deviceId,
+              machineName: m.name,
+              repoId: r.repoId,
+              agent: ag,
+              resolvedSkills: committeeSkillRes.resolved,
+            });
+            if (resolvedMembers.length >= 3) break;
+          }
+          if (resolvedMembers.length >= 3) break;
+        }
+        if (resolvedMembers.length < 2) {
+          return {
+            kind: "refused",
+            reason: `并行会诊至少需要 2 个在线且支持只读模式的异构引擎，当前仅找到 ${resolvedMembers.length} 个。可直接用 start_worker 派单个只读调研。`,
+          };
+        }
       }
     }
 
     if (input.provenance.startsWith("route:")) {
       const routeId = input.provenance.slice("route:".length);
-      const ownerRole = input.ownerRoleId ? this.ledger.roles.get(input.ownerRoleId) : null;
       const badRepo = resolvedMembers.find(
         (m) => !verifyRouteForRole(this.ledger, routeId, ownerRole, m.repoId, input.routeRepoId),
       )?.repoId;
@@ -1648,41 +2098,96 @@ export class Dispatcher {
       }
     }
 
-    if (input.ownerRoleId) {
-      const ownerRole = this.ledger.roles.get(input.ownerRoleId);
-      if (ownerRole && ownerRole.scopeMode === "selected_repos") {
-        const uncovered = resolvedMembers.find((m) => !ownerRole.scopedRepoIds.includes(m.repoId));
-        if (uncovered) {
-          return {
-            kind: "refused",
-            reason: `会诊仓库 ${uncovered.repoId} 超出岗位「${ownerRole.name}」的授权作用域，禁止发起。`,
-          };
-        }
+    if (ownerRole && ownerRole.scopeMode === "selected_repos") {
+      const uncovered = resolvedMembers.find((m) => !ownerRole.scopedRepoIds.includes(m.repoId));
+      if (uncovered) {
+        return {
+          kind: "refused",
+          reason: `会诊仓库 ${uncovered.repoId} 超出岗位「${ownerRole.name}」的授权作用域，禁止发起。`,
+        };
       }
+    }
+
+    // Re-check final resolved member count against ADR-0027 §4.3 brakes (covers legacy auto-discover 2 vs 3).
+    const finalGuard = evaluateRoleFanoutGuard({
+      origin: fanoutOrigin,
+      action: "spawn_committee",
+      role: ownerRole,
+      incomingCount: resolvedMembers.length,
+      activeRoleWorkers:
+        ownerRole && ownerRole.maxConcurrentWorkers !== null
+          ? this.ledger.workers.activeCountForRole(ownerRole.roleId)
+          : 0,
+    });
+    if (!finalGuard.allowed) {
+      return { kind: "refused", code: finalGuard.code, reason: finalGuard.reason };
     }
 
     let thread = attach;
     let created = false;
     if (!thread) {
+      // ADR-0027 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
       thread = this.ledger.threads.create({
         title: input.newTitle!,
         goal: input.topic,
         createdFromMsg: input.createdFromMsg ?? undefined,
         ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
-        repoIds: [resolvedMembers[0]!.repoId],
       });
       this.ledger.timeline.add(thread.threadId, "user_instruction", input.prompt, { provenance: input.provenance });
       created = true;
     } else if (thread.archived) {
+      if (fanoutOrigin === "route" || fanoutOrigin === "routine") {
+        return {
+          kind: "refused",
+          reason: `Thread ${thread.threadId} 已归档，自动回合禁止复活归档事项发起会诊。`,
+        };
+      }
       this.ledger.threads.setArchived(thread.threadId, false);
     }
 
-    const spawned: Array<{ workerId: string; agent: string; machineName: string; profileId?: string }> = [];
+    // Re-check single-active-committee & role concurrency right before synchronous registration.
+    if (this.ledger.committees.activeForThread(thread.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
+      return {
+        kind: "refused",
+        code: "committee_in_progress",
+        reason: `Thread ${thread.threadId} 已有运行中的并行会诊（committee_in_progress），请等待结束或先调用 cancel_fanout 停止。`,
+      };
+    }
+
+    const spawned: Array<{
+      memberId: string;
+      workerId: string;
+      repoId: string;
+      agent: string;
+      machineName: string;
+      profileId?: string;
+    }> = [];
+    const membersMeta: CommitteeMemberMeta[] = [];
+    const allSkillRefsMap = new Map<string, { slug: string; sha256: string }>();
+    const preparedCommands: Array<{
+      workerId: string;
+      deviceId: string;
+      repoId: string;
+      agent: string;
+      reasoningEffort?: ReasoningEffort;
+      memberCmdId: string;
+      memberPrompt: string;
+    }> = [];
+
+    // Phase 1 (synchronous): register all workers + persist sh_committee_run BEFORE any await so
+    // concurrent spawnCommittee cannot double-open, activeAdvisorSiblings sees all committee members
+    // immediately, and cancel_fanout can interrupt every registered worker cleanly.
     for (let i = 0; i < resolvedMembers.length; i += 1) {
       const m = resolvedMembers[i]!;
       const workerId = `w_${ulid()}`;
       const memberCmdId = `${input.cmdId}:m${i}`;
-      const repoContext = this.buildRepoContextPrefix(m.repoId, m.deviceId);
+      const repoContext = this.buildRepoContextPrefix(m.repoId, m.deviceId, {
+        purpose: "committee",
+        resolved: m.resolvedSkills,
+      });
+      for (const ref of m.resolvedSkills.refs) {
+        allSkillRefsMap.set(`${ref.slug}@${ref.sha256}`, ref);
+      }
       const memberPrompt = [
         ...(input.provenance.startsWith("route:")
           ? [
@@ -1691,10 +2196,16 @@ export class Dispatcher {
             ]
           : []),
         ...(repoContext ? [repoContext, ""] : []),
-        `【竞争性盲审会诊成员 #${i + 1}（议题：${input.topic.trim()}）】`,
+        `【竞争性盲审会诊成员 #${i + 1}（${m.memberId} · 议题：${input.topic.trim()}）】`,
         "请独立、只读地检查代码库并定位根因/评估方案（禁止修改任何文件）。完成后调用 report(status='done', summary='核心判断', answer='详细证据与方案')。",
         "",
+        "## 共同背景",
         input.prompt.trim(),
+        ...(m.lens
+          ? ["", `## 你的专项视角（${m.memberId}）`, m.lens]
+          : []),
+        "",
+        FANOUT_FINDINGS_PROMPT_HINT,
       ].join("\n");
 
       this.ledger.workers.register({
@@ -1709,26 +2220,32 @@ export class Dispatcher {
         workerRelation: "sibling",
         proposalDepth: 1,
       });
-      this.ledger.threads.addRepo(thread.threadId, m.repoId);
-      await this.#deps.enqueueCommand(
-        m.deviceId,
-        "start_worker",
-        {
-          workerId,
-          threadId: thread.threadId,
-          repoId: m.repoId,
-          mode: "readonly",
-          prompt: memberPrompt,
-          ...(m.agent !== DEFAULT_AGENT ? { agent: m.agent } : {}),
-          ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
-        },
-        { workerId, cmdId: memberCmdId },
-      );
-      spawned.push({
+      preparedCommands.push({
         workerId,
+        deviceId: m.deviceId,
+        repoId: m.repoId,
+        agent: m.agent,
+        ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
+        memberCmdId,
+        memberPrompt,
+      });
+      spawned.push({
+        memberId: m.memberId,
+        workerId,
+        repoId: m.repoId,
         agent: m.agent,
         machineName: m.machineName,
         ...(m.profileId ? { profileId: m.profileId } : {}),
+      });
+      membersMeta.push({
+        memberId: m.memberId,
+        workerId,
+        repoId: m.repoId,
+        agent: m.agent,
+        machineName: m.machineName,
+        ...(m.profileId ? { profileId: m.profileId } : {}),
+        lensSummary: (m.lens ?? input.prompt.trim()).slice(0, 240),
+        ...(m.resolvedSkills.refs.length > 0 ? { skillRefs: m.resolvedSkills.refs } : {}),
       });
     }
 
@@ -1738,13 +2255,81 @@ export class Dispatcher {
       repoId: resolvedMembers[0]!.repoId,
       topic: input.topic.trim(),
       memberWorkerIds: spawned.map((s) => s.workerId),
+      members: membersMeta,
+      provenance: input.provenance,
     });
+
+    // Phase 2 (async): enqueue commands; on mid-loop owner cancel settle un-enqueued workers quietly
+    // (`settleWithdrawnStart`, zero failure pushes/wakes); on enqueue throw mark them `start_failed`
+    // (releasing activeCountForRole immediately) and interrupt already-enqueued ones (SOL-M3 / S1).
+    const enqueuedSet = new Set<string>();
+    const cleanupUnenqueuedAndInterrupt = async (
+      reason: string,
+      opts: { quietWithdraw: boolean },
+    ): Promise<void> => {
+      for (const cmd of preparedCommands) {
+        if (!enqueuedSet.has(cmd.workerId)) {
+          if (opts.quietWithdraw) {
+            this.ledger.workers.settleWithdrawnStart(cmd.workerId);
+          } else {
+            this.ledger.workers.markStartFailed(cmd.workerId, cmd.memberCmdId, reason);
+          }
+        }
+      }
+      for (const wid of enqueuedSet) {
+        const w = this.ledger.workers.get(wid);
+        if (w && (w.state === "queued" || w.state === "starting" || w.state === "running" || w.state === "recovering")) {
+          await this.interruptWorker({
+            workerId: wid,
+            provenance: input.provenance,
+            cmdId: `${input.cmdId}:latecancel:${wid}`,
+          });
+        }
+      }
+    };
+    try {
+      for (const cmd of preparedCommands) {
+        if (this.ledger.committees.get(committee.committeeId)?.status === "cancelled") {
+          break;
+        }
+        const { cmdId: finalCmdId } = await this.#deps.enqueueCommand(
+          cmd.deviceId,
+          "start_worker",
+          {
+            workerId: cmd.workerId,
+            threadId: thread.threadId,
+            repoId: cmd.repoId,
+            mode: "readonly",
+            prompt: cmd.memberPrompt,
+            ...(cmd.agent !== DEFAULT_AGENT ? { agent: cmd.agent } : {}),
+            ...(cmd.reasoningEffort ? { reasoningEffort: cmd.reasoningEffort } : {}),
+          },
+          { workerId: cmd.workerId, cmdId: cmd.memberCmdId },
+        );
+        this.ledger.workers.setCmdId(cmd.workerId, finalCmdId);
+        enqueuedSet.add(cmd.workerId);
+      }
+    } catch (err) {
+      this.ledger.committees.cancel(committee.committeeId);
+      await cleanupUnenqueuedAndInterrupt("committee_enqueue_failed", { quietWithdraw: false });
+      this.ledger.recomputeThreadState(thread.threadId);
+      throw err;
+    }
+    if (this.ledger.committees.get(committee.committeeId)?.status === "cancelled") {
+      await cleanupUnenqueuedAndInterrupt("committee_cancelled_before_enqueue", { quietWithdraw: true });
+    }
     this.ledger.recomputeThreadState(thread.threadId);
+    const committeeSkillRefs = [...allSkillRefsMap.values()];
     this.ledger.timeline.add(
       thread.threadId,
       "dispatch",
-      `已发起并行只读会诊 ${committee.committeeId}（${spawned.map((s) => `${s.agent}@${s.machineName}`).join(" vs ")}）：${input.topic.trim()}`,
-      { committeeId: committee.committeeId, memberWorkerIds: spawned.map((s) => s.workerId), provenance: input.provenance },
+      `已发起并行只读会诊 ${committee.committeeId}（${spawned.map((s) => `${s.memberId}:${s.agent}@${s.machineName}`).join(" vs ")}）${committeeSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(committeeSkillRefs)}）` : ""}：${input.topic.trim()}`,
+      {
+        committeeId: committee.committeeId,
+        memberWorkerIds: spawned.map((s) => s.workerId),
+        provenance: input.provenance,
+        ...(committeeSkillRefs.length > 0 ? { skills: committeeSkillRefs } : {}),
+      },
     );
 
     return {
@@ -1753,6 +2338,145 @@ export class Dispatcher {
       threadId: thread.threadId,
       created,
       members: spawned,
+    };
+  }
+
+  /** ADR-0027 §3.5: CAS-cancels a running committee or active parallel group, interrupts all
+   *  in-flight member workers, and skips any unlaunched pipeline legs. */
+  async cancelFanout(input: CancelFanoutRequest): Promise<CancelFanoutOutcome> {
+    const parsed = CancelFanoutInputSchema.safeParse({
+      ...(input.committeeId !== undefined ? { committeeId: input.committeeId } : {}),
+      ...(input.groupId !== undefined ? { groupId: input.groupId } : {}),
+    });
+    if (!parsed.success) {
+      return {
+        kind: "refused",
+        code: "invalid_target",
+        reason: "cancel_fanout 必须且只能指定 committeeId 或 groupId 其中之一。",
+      };
+    }
+
+    const interruptActiveWorkers = async (workerIds: string[]): Promise<string[]> => {
+      const interrupted: string[] = [];
+      for (const wid of workerIds) {
+        const w = this.ledger.workers.get(wid);
+        if (!w) continue;
+        if (w.state === "queued" || w.state === "starting" || w.state === "running" || w.state === "recovering") {
+          // S1: If Phase-1 assigned a deterministic cmdId that has not yet been written to outbox,
+          // withdraw quietly without sending a bogus interrupt to Connector. If `cmdId` is null or
+          // already present in outbox, fail safe to `interruptWorker`.
+          if (
+            w.state === "starting" &&
+            w.sessionId === null &&
+            w.cmdId !== null &&
+            !this.#deps.commandExists(w.cmdId)
+          ) {
+            if (this.ledger.workers.settleWithdrawnStart(wid)) {
+              interrupted.push(wid);
+            }
+            continue;
+          }
+          const out = await this.interruptWorker({
+            workerId: wid,
+            provenance: input.provenance,
+            cmdId: `${input.cmdId}:int:${wid}`,
+          });
+          if (out.kind === "interrupted") interrupted.push(wid);
+        }
+      }
+      return interrupted;
+    };
+
+    if (parsed.data.committeeId) {
+      const existing = this.ledger.committees.get(parsed.data.committeeId);
+      if (!existing) {
+        return { kind: "refused", code: "not_found", reason: `会诊 ${parsed.data.committeeId} 不存在。` };
+      }
+      const cancelled = this.ledger.committees.cancel(existing.committeeId);
+      if (!cancelled) {
+        return {
+          kind: "already_terminal",
+          target: "committee",
+          id: existing.committeeId,
+          threadId: existing.threadId,
+          status: existing.status,
+        };
+      }
+      const interruptedWorkerIds = await interruptActiveWorkers(existing.memberWorkerIds);
+      this.ledger.recomputeThreadState(existing.threadId);
+      this.ledger.timeline.add(
+        existing.threadId,
+        "note",
+        `已停止并行只读会诊 ${existing.committeeId}（中断 ${interruptedWorkerIds.length} 名运行中成员）`,
+        { committeeId: existing.committeeId, cancelled: true, interruptedWorkerIds, provenance: input.provenance },
+      );
+      return {
+        kind: "cancelled",
+        target: "committee",
+        id: existing.committeeId,
+        threadId: existing.threadId,
+        interruptedWorkerIds,
+      };
+    }
+
+    const groupId = parsed.data.groupId!;
+    const existingGroup = this.ledger.parallelGroups.get(groupId);
+    if (!existingGroup) {
+      return { kind: "refused", code: "not_found", reason: `并行施工组 ${groupId} 不存在。` };
+    }
+    const cancelledGroup = this.ledger.parallelGroups.cancel(existingGroup.groupId);
+    if (!cancelledGroup) {
+      return {
+        kind: "already_terminal",
+        target: "parallel_group",
+        id: existingGroup.groupId,
+        threadId: existingGroup.threadId,
+        status: existingGroup.status,
+      };
+    }
+    // Close any open race/gate cards, cancel running blind reviews for legs, and clear gateStatus
+    // so cancelled legs never leak `activeCountForRole` or resurrect via late verifier verdicts.
+    const legSet = new Set(existingGroup.legWorkerIds);
+    const verifierWorkerIds: string[] = [];
+    for (const rev of this.ledger.qualityGates.listRunning()) {
+      if (legSet.has(rev.builderWorkerId)) {
+        this.ledger.qualityGates.completeReview(rev.reviewId, "cancelled", null);
+        verifierWorkerIds.push(rev.verifierWorkerId);
+      }
+    }
+    for (const legId of existingGroup.legWorkerIds) {
+      const legW = this.ledger.workers.get(legId);
+      if (
+        legW &&
+        (legW.gateStatus === "pending_review" ||
+          legW.gateStatus === "repairing" ||
+          legW.gateStatus === "escalated")
+      ) {
+        this.ledger.workers.setGateState(legId, { gateStatus: "none" });
+        this.ledger.questions.close(`gate:${legId}`, "owner_cancelled");
+      }
+    }
+    this.ledger.questions.close(`race:${existingGroup.groupId}`, "owner_cancelled");
+
+    const workerIds = [
+      ...(existingGroup.architectWorkerId ? [existingGroup.architectWorkerId] : []),
+      ...existingGroup.legWorkerIds,
+      ...verifierWorkerIds,
+    ];
+    const interruptedWorkerIds = await interruptActiveWorkers(workerIds);
+    this.ledger.recomputeThreadState(existingGroup.threadId);
+    this.ledger.timeline.add(
+      existingGroup.threadId,
+      "note",
+      `已停止并行施工组 ${existingGroup.groupId}（中断 ${interruptedWorkerIds.length} 名运行中成员）`,
+      { groupId: existingGroup.groupId, cancelled: true, interruptedWorkerIds, provenance: input.provenance },
+    );
+    return {
+      kind: "cancelled",
+      target: "parallel_group",
+      id: existingGroup.groupId,
+      threadId: existingGroup.threadId,
+      interruptedWorkerIds,
     };
   }
 
@@ -2030,10 +2754,23 @@ export class Dispatcher {
     let reviewBaseSha: string | null = report.git?.base ?? null;
     let reviewPatchExcerpt: string | null = null;
 
+    const isBuilderGateStillValid = (): boolean => {
+      const freshBuilder = this.ledger.workers.get(builderWorkerId);
+      if (!freshBuilder || freshBuilder.gateStatus !== "pending_review") return false;
+      if (freshBuilder.groupId) {
+        const grp = this.ledger.parallelGroups.get(freshBuilder.groupId);
+        if (grp && grp.status === "cancelled") return false;
+      }
+      return true;
+    };
+    if (!isBuilderGateStillValid()) return;
+
     if (needsPatch && this.#deps.exportWorkerPatch) {
       const exported = await this.#deps.exportWorkerPatch(builder.deviceId, { workerId: builderWorkerId });
       const freshThread = this.ledger.threads.get(builder.threadId);
-      if (!freshThread || freshThread.archived || freshThread.archiving) return;
+      // SOL-M2: Re-check thread, builder gateStatus, and parallel group cancellation AFTER async patch export
+      // so `cancel_fanout` during export can never be bypassed by launching a new verifier or gate-repair.
+      if (!freshThread || freshThread.archived || freshThread.archiving || !isBuilderGateStillValid()) return;
       if (exported.ok) {
         const stored = this.ledger.artifacts.store({
           threadId: builder.threadId,
@@ -2143,7 +2880,9 @@ export class Dispatcher {
       this.ledger.artifacts.listByThread(builder.threadId, "blueprint").at(-1)?.artifactId ??
       null;
     const blueprint = latestBpId ? this.ledger.artifacts.get(latestBpId) : null;
-    const repoContext = this.buildRepoContextPrefix(target.repoId, target.deviceId);
+    const repoContext = this.buildRepoContextPrefix(target.repoId, target.deviceId, {
+      purpose: "gate_verifier",
+    });
     const rawVerifierPrompt = formatBlindVerifierPrompt({
       threadGoal: thread.goal ?? thread.title,
       blueprintContent: blueprint?.content ?? null,
@@ -2285,6 +3024,9 @@ export class Dispatcher {
     }
 
     // `needs_revision`
+    if (builder.groupId && this.ledger.parallelGroups.get(builder.groupId)?.status === "cancelled") {
+      return;
+    }
     const maxRounds = maxRepairRoundsFor(builder.contract);
     if (curRound < maxRounds && builder.state !== "broken" && builder.state !== "lost") {
       const nextRound = curRound + 1;

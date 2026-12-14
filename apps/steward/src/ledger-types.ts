@@ -219,6 +219,7 @@ export interface TimelineRow {
   ts: number;
   kind: string;
   text: string;
+  refs?: string | null;
 }
 
 export interface MachineRow {
@@ -441,6 +442,7 @@ export interface RunRow {
   relaySource?: string | null;
   roleId?: string | null;
   routeRepoId?: string | null;
+  draftOnly?: number | boolean;
   text: string;
   /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */

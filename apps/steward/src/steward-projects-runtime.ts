@@ -9,6 +9,7 @@ import {
   type DepReadyTargetView,
 } from "./dep-ready-target.ts";
 import type { Dispatcher } from "./dispatch.ts";
+import { resolveDispatchSkills } from "./dispatch-skills.ts";
 import type { ProjectRow } from "./ledger-projects.ts";
 import type { ThreadDepRow } from "./ledger-thread-deps.ts";
 import type { ThreadRow } from "./ledger-types.ts";
@@ -270,11 +271,18 @@ export class StewardProjectsRuntime {
           ledger, thread, project, edgeId: edge.edgeId, role: targetRole, isDeviceOnline: this.#deps.isDeviceOnline,
         });
         const defaultProfile = resolveProjectDefaultBuilderProfile(ledger, project);
+        const readySkillRes = resolveDispatchSkills(ledger, {
+          purpose: "worker",
+          roleId: targetRole.roleId,
+          fromRoleSession: true,
+        });
         const proposedAction: ProposedRoleAction | null =
           target.mode === "pinned_ready" && target.pinnedRepo
             ? {
                 kind: "start_worker", threadId: thread.threadId, repoRef: target.pinnedRepo.repoId,
                 mode: "write", prompt, ...(defaultProfile ? { profileId: defaultProfile } : {}),
+                // Always stamp skillVersions (including empty []) so 0 -> N always_worker additions trigger 409 skill_changed.
+                skillVersions: readySkillRes.ok ? readySkillRes.resolved.refs : [],
               }
             : null;
         const rationaleSuffix =

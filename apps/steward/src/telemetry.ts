@@ -883,6 +883,24 @@ export function createTelemetry({
       `[0];
       return Math.max(0, Math.round(row?.tokens ?? 0));
     },
+
+    /** Today's (UTC) Worker tokens attributed to each Resident Role via `sh_worker_usage ⋈ sh_thread.ownerRoleId`
+     *  (ADR-0027 §4.2: strictly read-only telemetry display; never enforced in any guard). */
+    roleWorkerTokensToday(at = now()): Map<string, number> {
+      const day = budgetDay(at);
+      const rows = sql<{ roleId: string; tokens: number }>`
+        SELECT t.ownerRoleId AS roleId, COALESCE(SUM(u.totalTokens), 0) AS tokens
+        FROM sh_worker_usage u
+        INNER JOIN sh_thread t ON t.threadId = u.threadId
+        WHERE u.day = ${day} AND t.ownerRoleId IS NOT NULL
+        GROUP BY t.ownerRoleId
+      `;
+      const out = new Map<string, number>();
+      for (const row of rows) {
+        out.set(row.roleId, Math.max(0, Math.round(row.tokens)));
+      }
+      return out;
+    },
   };
 }
 

@@ -23,6 +23,8 @@ import { escapeMarkers } from "../wake-text.ts";
 import { LOW_TRUST_SOURCES, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
 import {
   titleOf,
+  type CancelFanoutOutcome,
+  type CancelFanoutRequest,
   type DispatchPlanInput,
   type DispatchPlanOutcome,
   type InterruptWorkerInput,
@@ -54,9 +56,15 @@ import {
   defineHandoffToRoleTool,
   defineSuggestRoleActionTool,
   enforceRoleToolBoundary,
+  isToolPermittedInDraftOnlyTurn,
   isToolPermittedInRouteTurn,
 } from "./role-tools.ts";
 import { defineProjectTools } from "./project-tools.ts";
+import {
+  ROLE_SKILLS_INDEX_SECTION,
+  defineReadRoleSkillTool,
+  renderRoleSkillsIndexSection,
+} from "./role-skill-tools.ts";
 
 /** What the tools may reach. Implemented by the Steward DO; faked nowhere else. */
 export interface StewardExtensionContext {
@@ -68,11 +76,12 @@ export interface StewardExtensionContext {
   /** The run currently generating in `session` (default `"1"`): the pi submission an active run
    *  owns (review #3), not merely the oldest unsettled sh_run — a queued followUp starts executing
    *  the moment the previous run answers, before the 2s poll settles its row. */
-  currentRun(session?: string): Promise<{ operationId: string; kind: string; provenance: string; routedThreadId: string | null; autoHops?: number; routeRepoId?: string | null } | null>;
+  currentRun(session?: string): Promise<{ operationId: string; kind: string; provenance: string; routedThreadId: string | null; autoHops?: number; routeRepoId?: string | null; draftOnly?: boolean } | null>;
   /** The deterministic dispatch service (ADR-0001 decision 6). */
   startWorker(input: StartWorkerInput, session?: string): Promise<StartWorkerOutcome>;
   spawnCommittee?(input: SpawnCommitteeInput, session?: string): Promise<SpawnCommitteeOutcome>;
   dispatchPlan?(input: DispatchPlanInput, session?: string): Promise<DispatchPlanOutcome>;
+  cancelFanout?(input: CancelFanoutRequest, session?: string): Promise<CancelFanoutOutcome>;
   /** In-chat intervention (issue #9, connector-pi.md §6.1): send/interrupt land in the same
    *  deterministic service — the outcomes tell the model how the message will be delivered. */
   sendToWorker(input: SendToWorkerInput, session?: string): Promise<SendToWorkerOutcome>;
@@ -567,11 +576,11 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   const spawnCommittee = defineTool({
     name: "spawn_committee",
     description:
-      "针对高风险架构选型或疑难隐蔽 Bug，在同一仓库并发启动 2–3 个异构只读引擎（双盲竞争性会诊），待所有成员全部完成后通过单一 committee_ready 事件一次性汇总唤醒。",
+      "针对高风险架构选型、代码审计或疑难 Bug，并发启动 2–4 个只读会诊成员（支持旧版同仓 profiles 或新版异构 members[]，各成员可带独立视角 lens、只读画像、不同仓库与托管技能），待全部完成后通过单一 committee_ready 事件汇总发现板并唤醒。",
     parameters: Type.Object({
       topic: Type.String({ description: "会诊核心议题（≤80 字）" }),
-      prompt: Type.String({ description: "自包含的只读诊断/评审指令" }),
-      repoRef: Type.String({ description: "仓库名或 repoId" }),
+      prompt: Type.String({ description: "所有成员共享的只读诊断/评审共同背景" }),
+      repoRef: Type.String({ description: "默认仓库名或 repoId（members 中未单独指定 repoRef 时沿用此值）" }),
       threadId: Type.Optional(Type.String({ description: "挂靠到已有 Thread" })),
       newTitle: Type.Optional(Type.String({ description: "新开 Thread 标题（≤24 字）" })),
       routing: Type.Optional(
@@ -580,7 +589,25 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           reason: Type.String({ description: "为什么是它：引用 find_threads 的匹配或接续措辞" }),
         }),
       ),
-      profiles: Type.Optional(Type.Array(Type.String(), { minItems: 2, maxItems: 3, description: "可选：指定 2–3 个只读角色画像 ID" })),
+      profiles: Type.Optional(Type.Array(Type.String(), { minItems: 2, maxItems: 3, description: "旧版可选：指定 2–3 个只读角色画像 ID（与 members 二选一）" })),
+      members: Type.Optional(
+        Type.Array(
+          Type.Object({
+            memberId: Type.String({ description: "组内唯一成员标识（小写字母/数字/-/_，≤32 字符，如 sec、perf、arch）" }),
+            lens: Type.String({ description: "该成员自包含的独立只读视角指令（≤4000 字）" }),
+            profile: Type.Optional(Type.String({ description: "可选：只读角色画像 ID（写画像会被拒绝）" })),
+            repoRef: Type.Optional(Type.String({ description: "可选：覆盖顶层 repoRef（只读成员不写入 sh_thread_repo）" })),
+            skillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3, description: "可选：该成员附带的托管技能 slug（≤3 份）" })),
+          }),
+          { minItems: 2, maxItems: 4, description: "新版异构只读会诊成员列表（2–4 人，与 profiles 二选一）" },
+        ),
+      ),
+      skillSlugs: Type.Optional(
+        Type.Array(Type.String(), {
+          maxItems: 3,
+          description: "可选：默认附加托管技能 slug（≤3 份；常驻 always_worker 已自动附带，无需重复点名）",
+        }),
+      ),
       provenanceRef: Type.Optional(Type.String({ description: "事件触发运行必填：user:<msgId>" })),
       basis: Type.Union([
         Type.Literal("user_explicit"),
@@ -620,14 +647,75 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
         ...(args.newTitle !== undefined ? { newTitle: titleOf(args.newTitle) } : {}),
         ...(args.profiles !== undefined ? { profiles: args.profiles } : {}),
+        ...(args.members !== undefined ? { members: args.members } : {}),
+        ...(args.skillSlugs !== undefined ? { skillSlugs: args.skillSlugs } : {}),
         ...(provenance.startsWith("route:") && run?.routeRepoId ? { routeRepoId: run.routeRepoId } : {}),
         provenance,
+        runKind: run.kind,
+        operationId: run.operationId,
         cmdId: `tool:${api.taskId}`,
         createdFromMsg: provenance.startsWith("user:") ? provenance.slice("user:".length) : null,
       }, session);
       if (out.kind === "refused") return err(`refused: ${out.reason}`);
       return ok(
-        `已在 Thread ${out.threadId} 发起并行只读会诊 ${out.committeeId}（成员：${out.members.map((m) => `${m.workerId}[${m.agent}@${m.machineName}]`).join("、")}），全部完成后将统一汇总汇报。`,
+        `已在 Thread ${out.threadId} 发起并行只读会诊 ${out.committeeId}（成员：${out.members.map((m) => `${m.memberId ? `${m.memberId}:` : ""}${m.workerId}[${m.agent}@${m.machineName}]`).join("、")}），全部完成后将统一汇总汇报。`,
+      );
+    },
+  });
+
+  const cancelFanout = defineTool({
+    name: "cancel_fanout",
+    description:
+      "停止一个正在运行的并行只读会诊（committeeId）或并行施工组（groupId），中断运行中成员并跳过未启动分片。属收紧操作，任意 provenance 与预设（含 observer、route:）均可对本会话有权操作的 Thread 调用。",
+    parameters: Type.Object({
+      committeeId: Type.Optional(Type.String({ description: "要停止的只读会诊 ID（如 cmt_…，与 groupId 二选一）" })),
+      groupId: Type.Optional(Type.String({ description: "要停止的并行施工组 ID（如 pgrp_…，与 committeeId 二选一）" })),
+    }),
+    replay: "safe",
+    execute: async (args, api) => {
+      if (!ctx.cancelFanout) return err("当前环境未启用 cancel_fanout。");
+      const hasCmt = Boolean(args.committeeId?.trim());
+      const hasGrp = Boolean(args.groupId?.trim());
+      if (hasCmt === hasGrp) {
+        return err("refused: cancel_fanout 必须且只能指定 committeeId 或 groupId 其中之一。");
+      }
+      const session = sessionOf(api);
+      const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
+      const targetThreadId = hasCmt
+        ? ctx.ledger.committees.get(args.committeeId!.trim())?.threadId ?? null
+        : ctx.ledger.parallelGroups.get(args.groupId!.trim())?.threadId ?? null;
+      if (!targetThreadId) {
+        return err(`refused: 指定的${hasCmt ? `会诊 ${args.committeeId}` : `并行组 ${args.groupId}`}不存在。`);
+      }
+      if (boundThread !== null) {
+        if (boundThread.threadId !== targetThreadId) {
+          return err(`refused: 当前会话绑定在 Thread ${boundThread.threadId}，无权停止其他 Thread（${targetThreadId}）上的扇出任务。`);
+        }
+      } else if (boundRole !== null) {
+        if (boundRole.status === "archived") {
+          return err("refused: 已归档岗位无权停止扇出任务。");
+        }
+        const targetThread = ctx.ledger.threads.get(targetThreadId);
+        if (!targetThread || targetThread.ownerRoleId !== boundRole.roleId) {
+          return err(`refused: Thread ${targetThreadId} 不属于当前岗位 ${boundRole.roleId}，无权停止该扇出任务。`);
+        }
+      }
+      const run = await ctx.currentRun(session);
+      const provenance = run?.provenance ?? `session:${session}`;
+      const out = await ctx.cancelFanout(
+        {
+          ...(hasCmt ? { committeeId: args.committeeId!.trim() } : { groupId: args.groupId!.trim() }),
+          provenance,
+          cmdId: `tool:${api.taskId}`,
+        },
+        session,
+      );
+      if (out.kind === "refused") return err(`refused: ${out.reason}`);
+      if (out.kind === "already_terminal") {
+        return ok(`${out.target === "committee" ? "会诊" : "并行组"} ${out.id} 已处于终态（${out.status}），无需重复停止。`);
+      }
+      return ok(
+        `已停止${out.target === "committee" ? "只读会诊" : "并行施工组"} ${out.id}（Thread ${out.threadId}，已中断 ${out.interruptedWorkerIds.length} 名运行中成员）。`,
       );
     },
   });
@@ -653,6 +741,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       goal: Type.Optional(Type.String({ description: "整体任务目标" })),
       architectPrompt: Type.Optional(Type.String({ description: "pipeline 拓扑必填：前序只读蓝图阶段指令" })),
       architectProfile: Type.Optional(Type.String({ description: "pipeline 可选：指定只读架构画像 ID" })),
+      architectSkillSlugs: Type.Optional(
+        Type.Array(Type.String(), { maxItems: 3, description: "pipeline 可选：蓝图阶段附加托管技能 slug（≤3 份）" }),
+      ),
       legs: Type.Array(
         Type.Object({
           legId: Type.String({ description: "分片标识（如 api、ui、plan-a）" }),
@@ -660,6 +751,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           profile: Type.Optional(Type.String({ description: "可选角色画像 ID" })),
           machineHint: Type.Optional(Type.String({ description: "可选指定机器名" })),
           agent: Type.Optional(Type.String({ description: "可选指定 agent 种类" })),
+          skillSlugs: Type.Optional(
+            Type.Array(Type.String(), { maxItems: 3, description: "可选：该分片附加托管技能 slug（≤3 份）" }),
+          ),
           recipe: Type.Optional(
             Type.Union([Type.Literal("solo-fast"), Type.Literal("gated-standard"), Type.Literal("blueprint-first")]),
           ),
@@ -707,11 +801,14 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         ...(args.goal !== undefined ? { goal: args.goal } : {}),
         ...(args.architectPrompt !== undefined ? { architectPrompt: args.architectPrompt } : {}),
         ...(args.architectProfile !== undefined ? { architectProfile: args.architectProfile } : {}),
+        ...(args.architectSkillSlugs !== undefined ? { architectSkillSlugs: args.architectSkillSlugs } : {}),
         legs: args.legs,
         ...(args.verifyCommands !== undefined ? { verifyCommands: args.verifyCommands } : {}),
         ...(args.integrationMachineHint !== undefined ? { integrationMachineHint: args.integrationMachineHint } : {}),
         ...(args.keepBranchName !== undefined ? { keepBranchName: args.keepBranchName } : {}),
         provenance,
+        runKind: run.kind,
+        operationId: run.operationId,
         cmdId: `tool:${api.taskId}`,
         createdFromMsg: provenance.startsWith("user:") ? provenance.slice("user:".length) : null,
       }, session);
@@ -788,6 +885,12 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       agent: Type.Optional(
         Type.String({ description: "agent 种类，如 claude-code、codex、opencode（机器上报过才行）；已填 profile 或用户没点名就别填（默认 pi）" }),
       ),
+      skillSlugs: Type.Optional(
+        Type.Array(Type.String(), {
+          maxItems: 3,
+          description: "可选：附带托管技能 slug（≤3 份；常驻 always_worker 会自动附带，无需重复点名）",
+        }),
+      ),
       basis: Type.Union([
         Type.Literal("user_explicit"),
         Type.Literal("user_reply_to"),
@@ -850,8 +953,11 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         ...(args.mode !== undefined ? { mode: args.mode } : {}),
         ...(args.freshReview !== undefined ? { freshReview: args.freshReview } : {}),
         ...(args.agent !== undefined ? { agent: args.agent } : {}),
+        ...(args.skillSlugs !== undefined ? { skillSlugs: args.skillSlugs } : {}),
         ...(provenance.startsWith("route:") && run?.routeRepoId ? { routeRepoId: run.routeRepoId } : {}),
         provenance,
+        runKind: run.kind,
+        operationId: run.operationId,
         cmdId: `tool:${api.taskId}`,
         createdFromMsg: provenance.startsWith("user:") ? provenance.slice("user:".length) : null,
       }, session);
@@ -1884,6 +1990,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   const suggestRoleAction = defineSuggestRoleActionTool(ctx, sessionOf);
   const delegateToRole = defineDelegateToRoleTool(ctx, sessionOf);
   const handoffToRole = defineHandoffToRoleTool(ctx, sessionOf);
+  const readRoleSkill = defineReadRoleSkillTool(ctx, sessionOf);
   const { projectInfo, projectCreate, projectAttachThread, threadDepAdd } = defineProjectTools(ctx, sessionOf);
 
   // Policy hook (§7.2 + §3.3, issue #7, plus ADR-0023 §5.3 per-session write-scope lock):
@@ -1897,6 +2004,13 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       let mutatedArgs = scopeCheck.mutatedArgs;
       const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
       const run = await ctx.currentRun(session);
+
+      // ADR-0027 §5.4: committee-to-plan `draftOnly` turns obey strict whitelist before any dispatch/relay/mutation.
+      if (run?.draftOnly && !isToolPermittedInDraftOnlyTurn(call.name, args)) {
+        return {
+          block: `refused: 当前回合为「起草施工方案」只读草案模式（draftOnly），禁止调用 ${call.name}${call.name === "start_worker" ? "（写模式）" : ""}；请调用 suggest_role_action(kind='launch_plan') 提交待审建议交由 Owner 批准。`,
+        };
+      }
 
       // A web result is untrusted, even when the owner requested the search. Require a fresh
       // owner turn before it can influence persistent state or a connector command.
@@ -2117,12 +2231,12 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     name: "otto-steward",
     tools: [
       ...(webSearch ? [webSearch] : []),
-      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, sendToWorker, interruptWorker,
+      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, cancelFanout, sendToWorker, interruptWorker,
       notifyUser, askUser, answerWorker, noAction,
       createRoutine, suggestRoutine, setFollowup, listSchedules, cancelSchedule, pauseSchedule,
       createPrWatch, listPrWatches, cancelPrWatch,
       notesPropose, notesCommit, notesConfirm, notesPin, notesRemove, notesList, notesSearch,
-      suggestRoleAction, delegateToRole, handoffToRole,
+      suggestRoleAction, delegateToRole, handoffToRole, readRoleSkill,
       projectInfo, projectCreate, projectAttachThread, threadDepAdd,
     ],
     hooks: [guard, briefHook],
@@ -2131,6 +2245,10 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       section(ROLE_CHARTER_SECTION, (input) => {
         const { boundRole } = resolveSessionRoleBinding(ctx.ledger, String(input.conversationId));
         return renderRoleCharterSection(boundRole);
+      }),
+      section(ROLE_SKILLS_INDEX_SECTION, (input) => {
+        const { boundRole } = resolveSessionRoleBinding(ctx.ledger, String(input.conversationId));
+        return renderRoleSkillsIndexSection(ctx.ledger, boundRole);
       }),
       section(PROJECT_SPEC_SECTION, (input) =>
         renderProjectSpecSection(ctx.ledger, String(input.conversationId)),

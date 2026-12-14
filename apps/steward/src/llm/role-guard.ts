@@ -1,5 +1,6 @@
 // Resident Roles Stage 2 tool exposure filtering and preset/repo hard guards (ADR-0024 §5.2).
 import type { Ledger, ResidentRoleRow, ThreadRow } from "../ledger.ts";
+import { classifyFanoutOrigin, evaluateRoleFanoutGuard } from "../fanout-guards.ts";
 import { resolveStartWorkerRepoTarget, roleCoversRepo } from "../role-templates.ts";
 import { verifyRouteForRole } from "../roles-routing.ts";
 import { resolveSessionRoleBinding } from "./role-brief.ts";
@@ -58,6 +59,7 @@ export function exposedToolRemovalNames(ledger: Ledger, session: string): Readon
   }
   if (!boundRole || boundRole.status === "archived") {
     remove.add("suggest_role_action");
+    remove.add("read_role_skill");
   } else {
     remove.add("thread_dep_add");
   }
@@ -85,6 +87,7 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
     callName === "project_info" ||
     callName === "inspect_worker_checkpoint" ||
     callName === "list_repo_skills" ||
+    callName === "read_role_skill" ||
     callName === "list_profiles" ||
     callName === "list_schedules" ||
     callName === "list_pr_watches" ||
@@ -98,7 +101,8 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
     callName === "suggest_role_action" ||
     callName === "handoff_to_role" ||
     callName === "relay_to_thread" ||
-    callName === "spawn_committee"
+    callName === "spawn_committee" ||
+    callName === "cancel_fanout"
   ) {
     return true;
   }
@@ -115,21 +119,68 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
   return false;
 }
 
+/** Strict whitelist for ADR-0027 §5.4 `draftOnly` committee-to-plan turns:
+ *  ONLY readonly inspection, `suggest_role_action`, user communication, and readonly `start_worker`
+ *  are permitted; `relay_to_thread`, `dispatch_plan`, write `start_worker`, and all mutating tools are blocked. */
+export function isToolPermittedInDraftOnlyTurn(callName: string, args: Record<string, unknown>): boolean {
+  if (
+    callName === "situation" ||
+    callName === "find_threads" ||
+    callName === "get_thread" ||
+    callName === "project_info" ||
+    callName === "inspect_worker_checkpoint" ||
+    callName === "list_repo_skills" ||
+    callName === "read_role_skill" ||
+    callName === "list_profiles" ||
+    callName === "list_schedules" ||
+    callName === "list_pr_watches" ||
+    callName === "notes_list" ||
+    callName === "notes_search" ||
+    callName === "suggest_role_action" ||
+    callName === "notify_user" ||
+    callName === "ask_user" ||
+    callName === "no_action"
+  ) {
+    return true;
+  }
+  if (callName === "start_worker") {
+    return args.mode === "readonly";
+  }
+  return false;
+}
+
 /** Defense-in-depth preset & repo-scope enforcement inside `guard.beforeTool`. */
 export function enforceRoleToolBoundary(
   ledger: Ledger,
   session: string,
   callName: string,
   rawArgs: Record<string, unknown>,
-  run: { kind: string; provenance: string; operationId: string; routeRepoId?: string | null } | null,
+  run: { kind: string; provenance: string; operationId: string; routeRepoId?: string | null; draftOnly?: boolean } | null,
   boundThread: ThreadRow | null,
   boundRole: ResidentRoleRow | null,
 ): { block?: string; args?: Record<string, unknown> } {
+  if (run?.draftOnly && !isToolPermittedInDraftOnlyTurn(callName, rawArgs)) {
+    return {
+      block: `refused: 当前回合为「起草施工方案」只读草案模式（draftOnly），禁止调用 ${callName}${callName === "start_worker" ? "（写模式）" : ""}；请调用 suggest_role_action(kind='launch_plan') 提交待审建议交由 Owner 批准。`,
+    };
+  }
   if (callName === "delegate_to_role" && session !== "1") {
     return { block: "refused: delegate_to_role 只能在 Home 主对话中调用。" };
   }
   if (callName === "suggest_role_action" && (!boundRole || boundRole.status === "archived")) {
     return { block: "refused: suggest_role_action 只能在活跃或暂停状态的常驻岗位会话内调用。" };
+  }
+  if (callName === "read_role_skill") {
+    if (!boundRole || boundRole.status === "archived") {
+      return { block: "refused: read_role_skill 只能在活跃或暂停状态的常驻岗位会话内调用。" };
+    }
+    const slug = typeof rawArgs.slug === "string" ? rawArgs.slug.trim().toLowerCase() : "";
+    const bound = ledger.roleSkills.forRole(boundRole.roleId);
+    if (!slug || !bound.some((s) => s.slug === slug)) {
+      return {
+        block: `refused: 技能「${slug || "(空)"}」未绑定到当前岗位 ${boundRole.name}（@${boundRole.slug}），禁止跨岗位读取。`,
+      };
+    }
   }
   if (callName === "handoff_to_role" && (!boundRole || boundRole.status === "archived" || boundThread !== null)) {
     return { block: "refused: handoff_to_role 只能在常驻岗位主会话内调用。" };
@@ -241,6 +292,27 @@ export function enforceRoleToolBoundary(
   }
 
   if (!boundRole) {
+    // SOL-M1: Even without a bound Role (Home session), automatic/event/routine turns may NEVER
+    // launch multi-leg write `dispatch_plan` via a historical `provenanceRef`.
+    if (callName === "dispatch_plan" && run) {
+      const origin = classifyFanoutOrigin(run.provenance, {
+        runKind: run.kind,
+        operationId: run.operationId,
+      });
+      const guardDecision = evaluateRoleFanoutGuard({
+        origin,
+        action: "dispatch_plan",
+        role: null,
+        incomingCount: Array.isArray(args.legs) ? args.legs.length : 0,
+        ...(args.topology === "split" || args.topology === "pipeline" || args.topology === "race"
+          ? { topology: args.topology }
+          : {}),
+        activeRoleWorkers: 0,
+      });
+      if (!guardDecision.allowed) {
+        return { block: `refused: ${guardDecision.reason}` };
+      }
+    }
     return mutated ? { args } : {};
   }
 
@@ -264,20 +336,72 @@ export function enforceRoleToolBoundary(
     }
   }
 
+  // ADR-0027 §4.3: defense-in-depth Role fan-out brakes in beforeTool.
+  if (callName === "spawn_committee" || callName === "start_worker" || callName === "dispatch_plan") {
+    const origin = classifyFanoutOrigin(run?.provenance ?? "user:", {
+      runKind: run?.kind,
+      operationId: run?.operationId,
+    });
+    const incomingCount =
+      callName === "spawn_committee"
+        ? Array.isArray(args.members)
+          ? args.members.length
+          : Array.isArray(args.profiles)
+            ? args.profiles.length
+            : 2
+        : callName === "dispatch_plan"
+          ? Array.isArray(args.legs)
+            ? args.legs.length
+            : 0
+          : 1;
+    const activeRoleWorkers =
+      boundRole.maxConcurrentWorkers !== null ? ledger.workers.activeCountForRole(boundRole.roleId) : 0;
+    const guardDecision = evaluateRoleFanoutGuard({
+      origin,
+      action: callName,
+      role: boundRole,
+      incomingCount,
+      ...(callName === "dispatch_plan" && (args.topology === "split" || args.topology === "pipeline" || args.topology === "race")
+        ? { topology: args.topology }
+        : {}),
+      activeRoleWorkers,
+    });
+    if (!guardDecision.allowed) {
+      return { block: `refused: ${guardDecision.reason}` };
+    }
+  }
+
   if (
     boundRole.scopeMode === "selected_repos" &&
     (callName === "start_worker" || callName === "spawn_committee" || callName === "dispatch_plan" || callName === "list_repo_skills")
   ) {
     const repoRef = typeof args.repoRef === "string" ? args.repoRef.trim() : "";
-    const resolved = resolveStartWorkerRepoTarget(ledger, boundRole, repoRef);
-    if (!resolved.ok) {
-      return {
-        block: `作用域限制：仓库「${repoRef}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内（allowed=${boundRole.scopedRepoIds.join(", ") || "无"}）。`,
-      };
+    if (repoRef || callName !== "spawn_committee" || !Array.isArray(args.members)) {
+      const resolved = resolveStartWorkerRepoTarget(ledger, boundRole, repoRef);
+      if (!resolved.ok) {
+        return {
+          block: `作用域限制：仓库「${repoRef}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内（allowed=${boundRole.scopedRepoIds.join(", ") || "无"}）。`,
+        };
+      }
+      if (resolved.dispatchRepoRef && resolved.dispatchRepoRef !== repoRef) {
+        args = { ...args, repoRef: resolved.dispatchRepoRef };
+        mutated = true;
+      }
     }
-    if (resolved.dispatchRepoRef && resolved.dispatchRepoRef !== repoRef) {
-      args = { ...args, repoRef: resolved.dispatchRepoRef };
-      mutated = true;
+    if (callName === "spawn_committee" && Array.isArray(args.members)) {
+      for (const rawMem of args.members) {
+        if (!rawMem || typeof rawMem !== "object") continue;
+        const memRepo = typeof (rawMem as Record<string, unknown>).repoRef === "string"
+          ? String((rawMem as Record<string, unknown>).repoRef).trim()
+          : "";
+        if (!memRepo) continue;
+        const resolved = resolveStartWorkerRepoTarget(ledger, boundRole, memRepo);
+        if (!resolved.ok) {
+          return {
+            block: `作用域限制：会诊成员仓库「${memRepo}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内（allowed=${boundRole.scopedRepoIds.join(", ") || "无"}）。`,
+          };
+        }
+      }
     }
   }
 

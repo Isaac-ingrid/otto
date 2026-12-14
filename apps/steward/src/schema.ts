@@ -2379,4 +2379,69 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef) WHERE satisfyRef IS NOT NULL AND status = 'blocking'`;
     },
   },
+  {
+    // ADR-0026 Stage 1: owner-curated managed skill library (`sh_managed_skill`) and per-Role
+    // bindings (`sh_role_skill_binding`) with attachMode & priority ordering.
+    id: "073_managed_role_skills",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_resident_role")) return false;
+      sql`CREATE TABLE IF NOT EXISTS sh_managed_skill (
+        skillId TEXT PRIMARY KEY,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        markdown TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE TABLE IF NOT EXISTS sh_role_skill_binding (
+        roleId TEXT NOT NULL,
+        skillId TEXT NOT NULL,
+        attachMode TEXT NOT NULL DEFAULT 'on_demand',
+        priority INTEGER NOT NULL DEFAULT 100,
+        createdAt INTEGER NOT NULL,
+        PRIMARY KEY (roleId, skillId)
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_role_skill_role ON sh_role_skill_binding (roleId, priority)`;
+    },
+  },
+  {
+    // ADR-0027: Role fan-out controls (`autoFanout`, optional `maxConcurrentWorkers`),
+    // heterogeneous committee metadata (`membersJson`, `provenance`), diagnosis artifact metadata
+    // (`sh_artifact.metadataJson`), and committee-to-plan draft-only turns (`draftOnly`).
+    id: "074_role_fanout_controls",
+    up: (sql) => {
+      if (
+        !hasTable(sql, "sh_resident_role") ||
+        !hasTable(sql, "sh_committee_run") ||
+        !hasTable(sql, "sh_artifact") ||
+        !hasTable(sql, "sh_inbound") ||
+        !hasTable(sql, "sh_run")
+      ) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN autoFanout INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN maxConcurrentWorkers INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_committee_run ADD COLUMN membersJson TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_committee_run ADD COLUMN provenance TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_artifact ADD COLUMN metadataJson TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_inbound ADD COLUMN draftOnly INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_run ADD COLUMN draftOnly INTEGER NOT NULL DEFAULT 0`;
+      });
+    },
+  },
 ];

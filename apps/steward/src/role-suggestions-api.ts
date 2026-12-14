@@ -10,7 +10,11 @@ import { checkReplay, ENTITY_ID, REQUEST_ID, saveReplay } from "./control-plane-
 import { executeDepReadyRoleSuggestionAccept } from "./dep-ready-confirm.ts";
 import { parseDepReadySuggestionDedupeKey } from "./dep-ready-target.ts";
 import type { StartWorkerInput, StartWorkerOutcome } from "./dispatch.ts";
+import { diffSkillVersionRefs, resolveDispatchSkills, skillVersionRefsEqual } from "./dispatch-skills.ts";
+import { executeLaunchPlanSuggestionAccept } from "./fanout-plan-confirm.ts";
+import { executeRestampSuggestion } from "./role-suggestion-restamp.ts";
 import { ProjectStoreError, RoleStoreError, roleCoversRepo, type Ledger } from "./ledger.ts";
+import type { DispatchPlanInput, DispatchPlanOutcome } from "./parallel-groups.ts";
 import { PrWatchInputError } from "./pr-watch.ts";
 import { mapProjectStoreError } from "./projects-api.ts";
 import { URGENT_CARD_ACTION_INLINE_LIMIT } from "./report-template.ts";
@@ -29,6 +33,7 @@ export interface RolesApiDeps {
   onChanged?: () => void;
   isDeviceOnline?: (deviceId: string) => boolean;
   startWorker?: (input: StartWorkerInput, session?: string) => Promise<StartWorkerOutcome>;
+  dispatchPlan?: (input: DispatchPlanInput, session?: string) => Promise<DispatchPlanOutcome>;
   createPrWatch?: (input: {
     id: string;
     threadId: string;
@@ -92,7 +97,7 @@ export async function mutateRoleSuggestionControlPlane(
     !REQUEST_ID.test(id) ||
     typeof suggestionId !== "string" ||
     !ENTITY_ID.test(suggestionId) ||
-    (action !== "accept" && action !== "snooze" && action !== "dismiss")
+    (action !== "accept" && action !== "snooze" && action !== "dismiss" && action !== "restamp")
   ) {
     throw new WorkspaceError("bad_request", 400);
   }
@@ -104,7 +109,7 @@ export async function mutateRoleSuggestionControlPlane(
     }
     expectedCreatedAt = rawExpected;
   }
-  if (action === "accept" && expectedCreatedAt === undefined) {
+  if ((action === "accept" || action === "restamp") && expectedCreatedAt === undefined) {
     throw new WorkspaceError("missing_expected_version", 400);
   }
   let requestedRepoId: string | undefined;
@@ -127,6 +132,13 @@ export async function mutateRoleSuggestionControlPlane(
       throw new WorkspaceError("bad_request", 400);
     }
     requestedTargetToken = body.targetToken.trim();
+  }
+  let requestedPlanTargetToken: string | undefined;
+  if (body.planTargetToken !== undefined && body.planTargetToken !== null && body.planTargetToken !== "") {
+    if (typeof body.planTargetToken !== "string" || !body.planTargetToken.trim() || body.planTargetToken.length > 128) {
+      throw new WorkspaceError("bad_request", 400);
+    }
+    requestedPlanTargetToken = body.planTargetToken.trim();
   }
   if (
     (requestedRepoId !== undefined) !== (requestedTargetMode !== undefined) ||
@@ -199,10 +211,21 @@ export async function mutateRoleSuggestionControlPlane(
       }
     }
 
+    if (action === "restamp") {
+      const replayedRestamp = checkReplay<unknown>(deps.ledger, key, reqSig);
+      if (replayedRestamp !== null) return replayedRestamp;
+      return executeRestampSuggestion(
+        deps,
+        { roleId, id, key, reqSig, suggestionId, expectedCreatedAt: expectedCreatedAt! },
+        mapRoleStoreError,
+      );
+    }
+
     return executeAcceptSuggestion(deps, roleId, id, key, reqSig, suggestionId, expectedCreatedAt!, {
       ...(requestedRepoId ? { requestedRepoId } : {}),
       ...(requestedTargetMode ? { requestedTargetMode } : {}),
       ...(requestedTargetToken ? { requestedTargetToken } : {}),
+      ...(requestedPlanTargetToken ? { requestedPlanTargetToken } : {}),
     });
   });
 
@@ -222,7 +245,12 @@ async function executeAcceptSuggestion(
   reqSig: string,
   suggestionId: string,
   expectedCreatedAt: number,
-  targetOpts?: { requestedRepoId?: string; requestedTargetMode?: "pinned" | "selected"; requestedTargetToken?: string },
+  targetOpts?: {
+    requestedRepoId?: string;
+    requestedTargetMode?: "pinned" | "selected";
+    requestedTargetToken?: string;
+    requestedPlanTargetToken?: string;
+  },
 ): Promise<unknown> {
   const replayed = checkReplay<unknown>(deps.ledger, key, reqSig);
   if (replayed !== null) return replayed;
@@ -307,6 +335,27 @@ async function executeAcceptSuggestion(
     if (act.profileId && !deps.ledger.profiles.get(act.profileId)) {
       throw new WorkspaceError("profile_not_found", 404, { profileId: act.profileId });
     }
+    const liveSkills = resolveDispatchSkills(deps.ledger, {
+      purpose: "worker",
+      roleId: role.roleId,
+      fromRoleSession: true,
+      explicitSlugs: act.skillSlugs,
+    });
+    if (!liveSkills.ok) {
+      throw new WorkspaceError("skill_changed", 409, {
+        reason: liveSkills.reason,
+        expected: act.skillVersions ?? [],
+        current: [],
+      });
+    }
+    if (act.skillVersions !== undefined && !skillVersionRefsEqual(act.skillVersions, liveSkills.resolved.refs)) {
+      throw new WorkspaceError("skill_changed", 409, {
+        reason: "建议绑定的托管技能版本已发生变化，请刷新并重新确认建议。",
+        expected: act.skillVersions,
+        current: liveSkills.resolved.refs,
+        changes: diffSkillVersionRefs(act.skillVersions, liveSkills.resolved.refs),
+      });
+    }
     if (!deps.startWorker) throw new WorkspaceError("dispatch_unavailable", 503);
 
     deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
@@ -318,7 +367,10 @@ async function executeAcceptSuggestion(
         ...(act.threadId ? { threadId: act.threadId } : {}),
         ...(act.newTitle ? { newTitle: act.newTitle } : {}),
         ...(act.profileId ? { profile: act.profileId } : {}),
+        ...(act.skillSlugs ? { skillSlugs: act.skillSlugs } : {}),
+        ...(act.skillVersions !== undefined ? { expectedSkillVersions: act.skillVersions } : {}),
         ownerRoleId: role.roleId,
+        fromRoleSession: true,
         mode: act.mode,
         provenance: `user:web:${id}`,
         cmdId: `role-sug:${suggestion.suggestionId}:${suggestion.createdAt}`,
@@ -330,6 +382,9 @@ async function executeAcceptSuggestion(
     }
     if (outcome.kind === "refused") {
       deps.ledger.webRequests.abandon(key);
+      if (outcome.error === "skill_changed") {
+        throw new WorkspaceError("skill_changed", 409, { reason: outcome.reason });
+      }
       if (outcome.error === "blocked_by_dependencies") {
         throw new WorkspaceError("blocked_by_dependencies", 409, {
           blocking: outcome.blocking ?? [],
@@ -486,6 +541,41 @@ async function executeAcceptSuggestion(
     return accepted;
   }
 
+  if (act.kind === "launch_plan") {
+    deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
+    let outcome: DispatchPlanOutcome;
+    try {
+      outcome = await executeLaunchPlanSuggestionAccept({
+        ledger: deps.ledger,
+        role,
+        suggestionId,
+        suggestionCreatedAt: expectedCreatedAt,
+        action: act,
+        requestId: id,
+        requestedTargetToken: targetOpts?.requestedPlanTargetToken,
+        ...(deps.isDeviceOnline ? { isDeviceOnline: deps.isDeviceOnline } : {}),
+        ...(deps.dispatchPlan ? { dispatchPlan: deps.dispatchPlan } : {}),
+      });
+    } catch (err) {
+      deps.ledger.webRequests.abandon(key);
+      throw err;
+    }
+    const accepted = deps.tx(() => {
+      const updated = deps.ledger.roleSuggestions.markAccepted(
+        roleId,
+        suggestionId,
+        outcome.kind === "dispatched" ? outcome.threadId : suggestion.threadId,
+        expectedCreatedAt,
+      );
+      const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, outcome };
+      saveReplay(deps.ledger, key, reqSig, out);
+      return out;
+    });
+    deps.onChanged?.();
+    deps.audit("role_suggestion_accepted", `${roleId}:${suggestionId}:${act.kind}`);
+    return accepted;
+  }
+
   // act.kind === "create_pr_watch" (`PrWatchService.create` requires `^[A-Za-z0-9_-]{1,80}$` id)
   const target = deps.ledger.threads.get(act.threadId);
   if (!target) throw new WorkspaceError("thread_not_found", 404);
@@ -555,6 +645,18 @@ export async function handleRoleSuggestionCardAction(
   }
   const expectedCreatedAt = input.expectedCreatedAt ?? sug.createdAt;
   if (input.action === "accept" && sug.proposedAction) {
+    if (sug.proposedAction.kind === "launch_plan") {
+      await enqueueOutbound({
+        kind: "text",
+        to: ownerId,
+        text: `岗位建议「${sug.title}」为多路并行施工方案（launch_plan），需在工作台岗位详情页核对各分片目标仓库、机器容量与技能版本后再批准执行。`,
+        threadId: sug.threadId ?? null,
+        roleId: sug.roleId,
+        surfaceScope: "both",
+        urgency: "push",
+      });
+      return;
+    }
     const role = deps.ledger.roles.get(sug.roleId);
     if (role) {
       const rendered = formatRoleSuggestionSummary(deps.ledger, role, sug.proposedAction);

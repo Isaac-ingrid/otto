@@ -14,7 +14,10 @@ import {
   AgentProfileSchema,
   ARTIFACT_BLUEPRINT_MAX_BYTES,
   ARTIFACT_PATCH_MAX_BYTES,
+  FANOUT_FINDINGS_ARTIFACT_MAX_BYTES,
+  parseFanoutFindings,
   READONLY_LOCKED_ROLE_KINDS,
+  truncateUtf8,
   ulid,
   type AgentModelCatalog,
   type AgentProfile,
@@ -22,6 +25,7 @@ import {
   type ArtifactFileSummary,
   type ArtifactKind,
   type ArtifactRecord,
+  type FanoutFinding,
   type ReasoningEffort,
 } from "@isaac2ingrid/protocol";
 import type { SqlExecutor } from "./schema.ts";
@@ -69,7 +73,11 @@ export type ProfileResolution =
       reason: string;
     };
 
-export interface StoredArtifact extends ArtifactRecord {
+export interface StewardArtifactRecord extends ArtifactRecord {
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface StoredArtifact extends StewardArtifactRecord {
   content: string;
 }
 
@@ -82,6 +90,7 @@ export interface StoreArtifactInput {
   headSha?: string | null;
   summary: string;
   files?: ArtifactFileSummary[];
+  metadata?: Record<string, unknown> | null;
   content: string;
 }
 
@@ -139,9 +148,10 @@ function viewProfileRow(r: Record<string, unknown>): AgentProfile {
 }
 
 function viewArtifactRow(r: Record<string, unknown>, includeContent: true): StoredArtifact;
-function viewArtifactRow(r: Record<string, unknown>, includeContent: false): ArtifactRecord;
-function viewArtifactRow(r: Record<string, unknown>, includeContent: boolean): StoredArtifact | ArtifactRecord {
-  const base: ArtifactRecord = {
+function viewArtifactRow(r: Record<string, unknown>, includeContent: false): StewardArtifactRecord;
+function viewArtifactRow(r: Record<string, unknown>, includeContent: boolean): StoredArtifact | StewardArtifactRecord {
+  const metadata = parseJsonOr<Record<string, unknown> | null>(r.metadataJson, null);
+  const base: StewardArtifactRecord = {
     artifactId: String(r.artifactId),
     threadId: String(r.threadId),
     workerId: typeof r.workerId === "string" && r.workerId.length > 0 ? r.workerId : null,
@@ -153,6 +163,7 @@ function viewArtifactRow(r: Record<string, unknown>, includeContent: boolean): S
     byteLength: Number(r.byteLength ?? 0),
     sha256: String(r.sha256 ?? ""),
     createdAt: Number(r.createdAt ?? 0),
+    ...(metadata ? { metadata } : {}),
   };
   if (!includeContent) return base;
   return { ...base, content: String(r.content ?? "") };
@@ -547,11 +558,13 @@ export function createProfilesAndArtifacts(deps: {
   const artifacts = {
     store(input: StoreArtifactInput): StoredArtifact {
       const maxBytes =
-        input.kind === "blueprint"
-          ? ARTIFACT_BLUEPRINT_MAX_BYTES
-          : input.kind === "patch"
-            ? ARTIFACT_PATCH_MAX_BYTES
-            : ARTIFACT_BLUEPRINT_MAX_BYTES;
+        input.kind === "diagnosis"
+          ? FANOUT_FINDINGS_ARTIFACT_MAX_BYTES
+          : input.kind === "blueprint"
+            ? ARTIFACT_BLUEPRINT_MAX_BYTES
+            : input.kind === "patch"
+              ? ARTIFACT_PATCH_MAX_BYTES
+              : ARTIFACT_BLUEPRINT_MAX_BYTES;
       const safeContent = redactArtifactText(input.content);
       const byteLength = utf8ByteLength(safeContent);
       if (byteLength > maxBytes) {
@@ -562,16 +575,17 @@ export function createProfilesAndArtifacts(deps: {
       const ts = now();
       const summary = redactArtifactText(input.summary.trim()).slice(0, 600) || input.kind;
       const files = (input.files ?? []).slice(0, 500);
+      const metadataJson = input.metadata ? redactArtifactText(JSON.stringify(input.metadata)) : null;
 
       sql`
         INSERT INTO sh_artifact (
           artifactId, threadId, workerId, kind, baseSha, headSha,
-          summary, filesJson, content, byteLength, sha256, createdAt
+          summary, filesJson, metadataJson, content, byteLength, sha256, createdAt
         )
         VALUES (
           ${artifactId}, ${input.threadId}, ${input.workerId ?? null}, ${input.kind},
           ${input.baseSha ?? null}, ${input.headSha ?? null},
-          ${summary}, ${JSON.stringify(files)}, ${safeContent}, ${byteLength}, ${sha256}, ${ts}
+          ${summary}, ${JSON.stringify(files)}, ${metadataJson}, ${safeContent}, ${byteLength}, ${sha256}, ${ts}
         )
       `;
       return artifacts.get(artifactId)!;
@@ -584,21 +598,97 @@ export function createProfilesAndArtifacts(deps: {
       return row ? viewArtifactRow(row, true) : null;
     },
 
-    listByThread(threadId: string, kind?: ArtifactKind): ArtifactRecord[] {
+    listByThread(threadId: string, kind?: ArtifactKind): StewardArtifactRecord[] {
       const rows = kind
         ? sql<Record<string, unknown>>`
-            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, byteLength, sha256, createdAt
+            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, metadataJson, byteLength, sha256, createdAt
             FROM sh_artifact
             WHERE threadId = ${threadId} AND kind = ${kind}
             ORDER BY createdAt ASC, artifactId ASC
           `
         : sql<Record<string, unknown>>`
-            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, byteLength, sha256, createdAt
+            SELECT artifactId, threadId, workerId, kind, baseSha, headSha, summary, filesJson, metadataJson, byteLength, sha256, createdAt
             FROM sh_artifact
             WHERE threadId = ${threadId}
             ORDER BY createdAt ASC, artifactId ASC
           `;
       return rows.map((r) => viewArtifactRow(r, false));
+    },
+
+    /** Captures a structured `diagnosis` artifact (<= 4 KiB) from a fan-out member report (ADR-0027 §3.3). */
+    captureDiagnosisFromReport(args: {
+      threadId: string;
+      workerId: string;
+      committeeId?: string | null;
+      groupId?: string | null;
+      memberId?: string | null;
+      repoId?: string | null;
+      summary: string | null | undefined;
+      answer: string | null | undefined;
+    }): StoredArtifact {
+      const existing = artifacts.latestForWorker(args.workerId, "diagnosis");
+      if (existing) return existing;
+
+      const parsed = parseFanoutFindings(args.answer, args.summary);
+      let findings: FanoutFinding[] = parsed.findings.map((f) => ({
+        title: redactArtifactText(f.title),
+        severity: f.severity,
+        detail: redactArtifactText(f.detail),
+      }));
+
+      // Fit serialized JSON (including JSON escape expansion & redaction) strictly inside 4 KiB.
+      const encodeSafe = (list: FanoutFinding[]) =>
+        redactArtifactText(JSON.stringify({ findings: list, parsedFromJson: parsed.parsedFromJson }));
+      let content = encodeSafe(findings);
+      if (utf8ByteLength(content) > FANOUT_FINDINGS_ARTIFACT_MAX_BYTES) {
+        const perItemDetailBytes = Math.max(80, Math.floor((FANOUT_FINDINGS_ARTIFACT_MAX_BYTES - 512) / Math.max(1, findings.length)) - 140);
+        findings = findings.map((f) => ({
+          title: truncateUtf8(f.title, 120),
+          severity: f.severity,
+          detail: truncateUtf8(f.detail, perItemDetailBytes),
+        }));
+        content = encodeSafe(findings);
+        while (findings.length > 1 && utf8ByteLength(content) > FANOUT_FINDINGS_ARTIFACT_MAX_BYTES) {
+          findings = findings.slice(0, -1);
+          content = encodeSafe(findings);
+        }
+        // Account for JSON escaping (\n, ", \, \u00xx) expansion by halving detail/title until strictly <= 4 KiB.
+        let detailBudget = FANOUT_FINDINGS_ARTIFACT_MAX_BYTES - 300;
+        let titleBudget = 120;
+        while (utf8ByteLength(content) > FANOUT_FINDINGS_ARTIFACT_MAX_BYTES && detailBudget > 0) {
+          findings = [
+            {
+              title: truncateUtf8(findings[0]!.title, titleBudget),
+              severity: findings[0]!.severity,
+              detail: truncateUtf8(findings[0]!.detail, detailBudget),
+            },
+          ];
+          content = encodeSafe(findings);
+          detailBudget = Math.floor(detailBudget / 2);
+          if (detailBudget < 64 && titleBudget > 32) titleBudget = Math.floor(titleBudget / 2);
+        }
+        if (utf8ByteLength(content) > FANOUT_FINDINGS_ARTIFACT_MAX_BYTES) {
+          findings = [{ title: "diagnosis", severity: findings[0]?.severity ?? "info", detail: "" }];
+          content = encodeSafe(findings);
+        }
+      }
+
+      const headline = findings[0]?.title || (args.summary ?? "").trim() || "diagnosis";
+      return artifacts.store({
+        threadId: args.threadId,
+        workerId: args.workerId,
+        kind: "diagnosis",
+        summary: headline,
+        metadata: {
+          ...(args.committeeId ? { committeeId: args.committeeId } : {}),
+          ...(args.groupId ? { groupId: args.groupId } : {}),
+          ...(args.memberId ? { memberId: args.memberId } : {}),
+          ...(args.repoId ? { repoId: args.repoId } : {}),
+          parsedFromJson: parsed.parsedFromJson,
+          findingCount: findings.length,
+        },
+        content,
+      });
     },
 
     latestForWorker(workerId: string, kind?: ArtifactKind): StoredArtifact | null {

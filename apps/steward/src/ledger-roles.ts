@@ -1,6 +1,6 @@
 // Resident Roles (ADR-0024): durable sh_resident_role store and transactional lifecycle
 // transitions, re-exporting suggestion, route, and template helpers for ledger consumers.
-import type { ResidentRoleUpsert, RoleScopeMode, RoleStatus, RoleToolPreset } from "@isaac2ingrid/protocol";
+import type { ResidentRoleUpsertInput, RoleScopeMode, RoleStatus, RoleToolPreset } from "@isaac2ingrid/protocol";
 import { jsonOrNull, type LedgerSql } from "./ledger-types.ts";
 import {
   createRoleSuggestionAndRouteStores,
@@ -35,6 +35,8 @@ export interface ResidentRoleRow {
   allowedToolPreset: RoleToolPreset;
   workerProfileId: string | null;
   dailyTokenCap: number | null;
+  autoFanout: boolean;
+  maxConcurrentWorkers: number | null;
   lastActiveAt: number | null;
   createdAt: number;
   updatedAt: number;
@@ -83,6 +85,8 @@ const viewRole = (r: Record<string, unknown>): ResidentRoleRow => ({
   allowedToolPreset: r.allowedToolPreset === "observer" ? "observer" : "triage_readonly",
   workerProfileId: (r.workerProfileId as string | null) ?? null,
   dailyTokenCap: typeof r.dailyTokenCap === "number" ? r.dailyTokenCap : null,
+  autoFanout: Number(r.autoFanout ?? 0) === 1,
+  maxConcurrentWorkers: typeof r.maxConcurrentWorkers === "number" ? r.maxConcurrentWorkers : null,
   lastActiveAt: typeof r.lastActiveAt === "number" ? r.lastActiveAt : null,
   createdAt: Number(r.createdAt ?? 0),
   updatedAt: Number(r.updatedAt ?? 0),
@@ -128,7 +132,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
         : sql<Record<string, unknown>>`SELECT * FROM sh_resident_role WHERE status != 'archived' ORDER BY createdAt ASC, roleId ASC`;
       return rows.map(viewRole);
     },
-    upsert(input: ResidentRoleUpsert): ResidentRoleRow {
+    upsert(input: ResidentRoleUpsertInput): ResidentRoleRow {
       return tx(() => {
         const ts = now();
         let roleId = input.roleId ?? `role_${input.slug}`;
@@ -149,18 +153,27 @@ export function createRoleStores(deps: RoleStoresDeps) {
         if (slugOwner) {
           throw new RoleStoreError("slug_conflict", { slug: input.slug, roleId: slugOwner.roleId });
         }
+        const scopeMode = input.scopeMode ?? "all_repos";
         const scopedJson = JSON.stringify(
-          input.scopeMode === "selected_repos" ? [...new Set(input.scopedRepoIds)] : [],
+          scopeMode === "selected_repos" ? [...new Set(input.scopedRepoIds ?? [])] : [],
         );
+        const allowedToolPreset = input.allowedToolPreset ?? "triage_readonly";
+        const autoFanoutVal = input.autoFanout !== undefined ? (input.autoFanout ? 1 : 0) : existing ? (existing.autoFanout ? 1 : 0) : 0;
+        const maxConcurrentVal =
+          input.maxConcurrentWorkers !== undefined
+            ? input.maxConcurrentWorkers
+            : existing
+              ? existing.maxConcurrentWorkers
+              : null;
         if (!existing) {
           sql`
             INSERT INTO sh_resident_role (
               roleId, slug, name, status, soulText, piSessionId, scopeMode, scopedRepoIdsJson,
-              allowedToolPreset, workerProfileId, dailyTokenCap, lastActiveAt, createdAt, updatedAt
+              allowedToolPreset, workerProfileId, dailyTokenCap, autoFanout, maxConcurrentWorkers, lastActiveAt, createdAt, updatedAt
             )
             VALUES (
-              ${roleId}, ${input.slug}, ${input.name}, 'active', ${input.soulText}, NULL, ${input.scopeMode}, ${scopedJson},
-              ${input.allowedToolPreset}, ${input.workerProfileId ?? null}, ${input.dailyTokenCap ?? null}, NULL, ${ts}, ${ts}
+              ${roleId}, ${input.slug}, ${input.name}, 'active', ${input.soulText}, NULL, ${scopeMode}, ${scopedJson},
+              ${allowedToolPreset}, ${input.workerProfileId ?? null}, ${input.dailyTokenCap ?? null}, ${autoFanoutVal}, ${maxConcurrentVal}, NULL, ${ts}, ${ts}
             )
           `;
         } else {
@@ -169,11 +182,13 @@ export function createRoleStores(deps: RoleStoresDeps) {
               slug = ${input.slug},
               name = ${input.name},
               soulText = ${input.soulText},
-              scopeMode = ${input.scopeMode},
+              scopeMode = ${scopeMode},
               scopedRepoIdsJson = ${scopedJson},
-              allowedToolPreset = ${input.allowedToolPreset},
+              allowedToolPreset = ${allowedToolPreset},
               workerProfileId = ${input.workerProfileId ?? null},
               dailyTokenCap = ${input.dailyTokenCap ?? null},
+              autoFanout = ${autoFanoutVal},
+              maxConcurrentWorkers = ${maxConcurrentVal},
               updatedAt = ${ts}
             WHERE roleId = ${roleId}
           `;

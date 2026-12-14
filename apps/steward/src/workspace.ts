@@ -823,6 +823,16 @@ export function workspaceSnapshot(input: {
   const allRoutes = ledger.inboundRoutes.list();
   const allRoutines = ledger.routines.list();
   const roleUsageToday = ledger.telemetry.roleUsageToday(now);
+  const roleSugsCache = new Map<string, ReturnType<typeof ledger.roleSuggestions.list>>();
+  const getRoleSuggestionsCached = (roleId: string) => {
+    let cached = roleSugsCache.get(roleId);
+    if (!cached) {
+      cached = ledger.roleSuggestions.list(roleId);
+      roleSugsCache.set(roleId, cached);
+    }
+    return cached;
+  };
+  const roleWorkerTokensToday = ledger.telemetry.roleWorkerTokensToday(now);
   const attentionRoleIds = new Set(attention.map((a) => a.roleId).filter((id): id is string => Boolean(id)));
   const runningAutoRoleSet = new Set(view.runningAutoRoleIds ?? []);
 
@@ -847,6 +857,8 @@ export function workspaceSnapshot(input: {
         allowedToolPreset: r.allowedToolPreset,
         workerProfileId: r.workerProfileId,
         dailyTokenCap: r.dailyTokenCap,
+        autoFanout: r.autoFanout,
+        maxConcurrentWorkers: r.maxConcurrentWorkers,
         lastActiveAt: r.lastActiveAt,
         updatedAt: r.updatedAt,
         pendingSuggestions: rolePendingSuggestions.get(r.roleId) ?? 0,
@@ -856,6 +868,7 @@ export function workspaceSnapshot(input: {
         routineCount: allRoutines.filter((rt) => rt.roleId === r.roleId && rt.status !== "cancelled").length,
         todayTokens: usageToday.tokens,
         todayCostUsd: usageToday.costUsd,
+        todayWorkerTokens: roleWorkerTokensToday.get(r.roleId) ?? 0,
       };
     }),
     threads: view.threads.map((thread) => {
@@ -941,6 +954,140 @@ export function workspaceSnapshot(input: {
         };
       }),
       orchestration: thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 },
+      fanouts: (() => {
+        const workerMap = new Map(thread.workers.map((w) => [w.workerId, w]));
+        const recentCommittees = ledger.committees.listByThread(thread.threadId).slice(-5).reverse();
+        const recentGroups = ledger.parallelGroups.listByThread(thread.threadId).slice(-5).reverse();
+        const visibleCommitteeIds = new Set(recentCommittees.map((c) => c.committeeId));
+        const visibleGroupIds = new Set(recentGroups.map((g) => g.groupId));
+        const diagList =
+          visibleCommitteeIds.size === 0 && visibleGroupIds.size === 0
+            ? []
+            : ledger.artifacts.listByThread(thread.threadId, "diagnosis").filter((meta) => {
+                const cid = typeof meta.metadata?.committeeId === "string" ? meta.metadata.committeeId : null;
+                const gid = typeof meta.metadata?.groupId === "string" ? meta.metadata.groupId : null;
+                return (cid !== null && visibleCommitteeIds.has(cid)) || (gid !== null && visibleGroupIds.has(gid));
+              });
+        const parsedDiag = diagList.map((meta) => {
+          const full = ledger.artifacts.get(meta.artifactId);
+          let findings: Array<{ title: string; severity: string; detail: string }> = [];
+          if (full) {
+            try {
+              const p = JSON.parse(full.content) as { findings?: Array<{ title: string; severity: string; detail: string }> };
+              if (Array.isArray(p?.findings)) findings = p.findings;
+            } catch {
+              // ignore
+            }
+          }
+          return {
+            artifactId: meta.artifactId,
+            workerId: meta.workerId,
+            committeeId: typeof meta.metadata?.committeeId === "string" ? meta.metadata.committeeId : null,
+            groupId: typeof meta.metadata?.groupId === "string" ? meta.metadata.groupId : null,
+            memberId: typeof meta.metadata?.memberId === "string" ? meta.metadata.memberId : (meta.workerId ?? "member"),
+            findings: findings.map((f, idx) => ({
+              index: idx,
+              ref: `${meta.artifactId}#${idx}`,
+              title: f.title,
+              severity: f.severity,
+              detail: f.detail,
+            })),
+          };
+        });
+        const activeOwnerRole = ownerRole && ownerRole.status !== "archived" ? ownerRole : null;
+        const ownerSugs = activeOwnerRole ? getRoleSuggestionsCached(activeOwnerRole.roleId) : [];
+        const committees = recentCommittees.map((cmt) => {
+            const pendingPlan = ownerSugs.find(
+              (s) => s.dedupeKey === `fanout-plan:${cmt.committeeId}` && s.status === "pending",
+            );
+            const cmtFindings = parsedDiag
+              .filter((d) => d.committeeId === cmt.committeeId)
+              .flatMap((d) =>
+                d.findings.map((f) => ({
+                  artifactId: d.artifactId,
+                  memberId: d.memberId,
+                  workerId: d.workerId,
+                  ...f,
+                })),
+              );
+            return {
+              committeeId: cmt.committeeId,
+              topic: cmt.topic,
+              status: cmt.status,
+              provenance: cmt.provenance,
+              createdAt: cmt.createdAt,
+              completedAt: cmt.completedAt,
+              canDraftPlan: Boolean(cmt.status === "completed" && activeOwnerRole && !pendingPlan),
+              pendingPlanSuggestionId: pendingPlan?.suggestionId ?? null,
+              pendingPlanRoleId: activeOwnerRole?.roleId ?? null,
+              members: cmt.memberWorkerIds.map((wid, idx) => {
+                const w = workerMap.get(wid);
+                const meta = cmt.members.find((m) => m.workerId === wid);
+                const repoId = meta?.repoId ?? w?.repoId ?? cmt.repoId;
+                return {
+                  memberId: meta?.memberId ?? `member-${idx + 1}`,
+                  workerId: wid,
+                  repoId,
+                  repoName: repoId ? (repoName.get(repoId) ?? repoId) : null,
+                  agent: w?.agent ?? meta?.agent ?? "pi",
+                  machineName: w?.machineName ?? meta?.machineName ?? "unknown",
+                  profileId: w?.profileId ?? meta?.profileId ?? null,
+                  state: w?.state ?? "idle",
+                  outcome: w?.lastOutcome ?? null,
+                  skillRefs: meta?.skillRefs ?? [],
+                  summary: w?.report?.summary ?? null,
+                  answer: w?.report?.answer ? w.report.answer.slice(0, 1200) : null,
+                };
+              }),
+              findings: cmtFindings,
+            };
+          });
+        const parallelGroups = recentGroups.map((grp) => {
+            const grpFindings = parsedDiag
+              .filter((d) => d.groupId === grp.groupId)
+              .flatMap((d) =>
+                d.findings.map((f) => ({
+                  artifactId: d.artifactId,
+                  memberId: d.memberId,
+                  workerId: d.workerId,
+                  ...f,
+                })),
+              );
+            const memberIds = [
+              ...(grp.architectWorkerId ? [{ wid: grp.architectWorkerId, roleLabel: "architect" }] : []),
+              ...grp.legWorkerIds.map((wid, idx) => ({ wid, roleLabel: `leg-${idx + 1}` })),
+            ];
+            return {
+              groupId: grp.groupId,
+              topology: grp.topology,
+              repoRef: grp.repoRef,
+              status: grp.status,
+              winnerWorkerId: grp.winnerWorkerId,
+              createdAt: grp.createdAt,
+              completedAt: grp.completedAt,
+              members: memberIds.map(({ wid, roleLabel }) => {
+                const w = workerMap.get(wid);
+                const repoId = w?.repoId ?? null;
+                return {
+                  memberId: w?.legRole || roleLabel,
+                  workerId: wid,
+                  repoId,
+                  repoName: repoId ? (repoName.get(repoId) ?? repoId) : grp.repoRef,
+                  agent: w?.agent ?? "pi",
+                  machineName: w?.machineName ?? "unknown",
+                  profileId: w?.profileId ?? null,
+                  state: w?.state ?? "idle",
+                  gateStatus: w?.gateStatus ?? "none",
+                  branch: w?.branch ?? null,
+                  summary: w?.report?.summary ?? null,
+                  answer: w?.report?.answer ? w.report.answer.slice(0, 1200) : null,
+                };
+              }),
+              findings: grpFindings,
+            };
+          });
+        return { committees, parallelGroups };
+      })(),
       plans: thread.plans,
       artifacts: (thread.artifacts ?? []).map((a) => ({
         id: a.artifactId,
@@ -950,7 +1097,31 @@ export function workspaceSnapshot(input: {
         byteLength: a.byteLength,
         createdAt: a.createdAt,
       })),
-      timeline: thread.timeline.map((entry) => ({ id: entry.id, at: entry.ts, kind: entry.kind, text: entry.text })),
+      timeline: thread.timeline.map((entry) => {
+        let skills: Array<{ slug: string; sha256: string }> | undefined;
+        if (entry.refs) {
+          try {
+            const parsed = JSON.parse(entry.refs) as { skills?: unknown };
+            if (Array.isArray(parsed.skills) && parsed.skills.length > 0) {
+              skills = parsed.skills
+                .filter(
+                  (s): s is { slug: string; sha256: string } =>
+                    Boolean(s && typeof s === "object" && typeof (s as { slug?: unknown }).slug === "string" && typeof (s as { sha256?: unknown }).sha256 === "string"),
+                )
+                .map((s) => ({ slug: s.slug, sha256: s.sha256 }));
+            }
+          } catch {
+            // Ignore malformed refs JSON.
+          }
+        }
+        return {
+          id: entry.id,
+          at: entry.ts,
+          kind: entry.kind,
+          text: entry.text,
+          ...(skills && skills.length > 0 ? { skills } : {}),
+        };
+      }),
     };
     }),
     machines: devices.map((device) => {

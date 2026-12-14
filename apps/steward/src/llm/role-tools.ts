@@ -3,6 +3,8 @@
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { ProposedRoleActionSchema, type ProposedRoleAction } from "@isaac2ingrid/protocol";
+import { resolveDispatchSkills } from "../dispatch-skills.ts";
+import { prepareLaunchPlanSuggestion } from "../fanout-plan-confirm.ts";
 import { resolveStartWorkerRepoTarget, roleCoversRepo } from "../role-templates.ts";
 import type { StewardExtensionContext } from "./extension.ts";
 import { resolveSessionRoleBinding } from "./role-brief.ts";
@@ -12,6 +14,7 @@ export {
   TRIAGE_EVENT_BLOCKED_TOOLS,
   enforceRoleToolBoundary,
   exposedToolRemovalNames,
+  isToolPermittedInDraftOnlyTurn,
   isToolPermittedInRouteTurn,
 } from "./role-guard.ts";
 
@@ -25,15 +28,14 @@ export function defineSuggestRoleActionTool(
   return defineTool({
     name: "suggest_role_action",
     description:
-      "在常驻岗位（Role）会话中提交一条岗位待审建议到队列（支持去重 dedupeKey 与 30 天忽略冷静期）。" +
-      "当职责超出只读边界或需要写派发/PR跟进/确认记忆/新开事项时使用；severity='urgent' 时会同时推送一张带岗位标签的 Needs you 卡片给 Owner。",
+      "在常驻岗位会话中提交待审建议（dedupeKey 去重 + 30 天冷静期；urgent 推 Needs you）。支持 start_worker / launch_plan / create_pr_watch / confirm_note / create_thread / add_thread_dep。",
     parameters: Type.Object({
-      dedupeKey: Type.String({ minLength: 1, maxLength: 120, description: "幂等去重键，如 pr:owner/repo#42:tests" }),
+      dedupeKey: Type.String({ minLength: 1, maxLength: 120 }),
       severity: Type.Union([Type.Literal("info"), Type.Literal("warn"), Type.Literal("urgent")]),
-      title: Type.String({ minLength: 1, maxLength: 120, description: "简短标题" }),
-      rationale: Type.String({ minLength: 1, maxLength: 1000, description: "依据、影响与建议理由" }),
-      repoRef: Type.Optional(Type.String({ description: "关联仓库名或 repoId" })),
-      threadId: Type.Optional(Type.String({ description: "关联 Thread ID" })),
+      title: Type.String({ minLength: 1, maxLength: 120 }),
+      rationale: Type.String({ minLength: 1, maxLength: 1000 }),
+      repoRef: Type.Optional(Type.String()),
+      threadId: Type.Optional(Type.String()),
       proposedAction: Type.Optional(
         Type.Object({
           kind: Type.Union([
@@ -42,6 +44,7 @@ export function defineSuggestRoleActionTool(
             Type.Literal("confirm_note"),
             Type.Literal("create_thread"),
             Type.Literal("add_thread_dep"),
+            Type.Literal("launch_plan"),
           ]),
           threadId: Type.Optional(Type.String()),
           dependsOnThreadId: Type.Optional(Type.String()),
@@ -55,12 +58,37 @@ export function defineSuggestRoleActionTool(
           prompt: Type.Optional(Type.String()),
           profileId: Type.Optional(Type.String()),
           mode: Type.Optional(Type.Union([Type.Literal("write"), Type.Literal("readonly")])),
+          skillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),
           url: Type.Optional(Type.String()),
           evidenceMode: Type.Optional(Type.Union([Type.Literal("checks-and-statuses"), Type.Literal("statuses-only")])),
           noteId: Type.Optional(Type.String()),
           title: Type.Optional(Type.String()),
           goal: Type.Optional(Type.String()),
           repoId: Type.Optional(Type.String()),
+          // ADR-0027 Stage 3: launch_plan fields (strictly validated by ProposedRoleActionSchema.safeParse)
+          topology: Type.Optional(Type.Union([Type.Literal("split"), Type.Literal("pipeline"), Type.Literal("race")])),
+          architectPrompt: Type.Optional(Type.String()),
+          architectProfile: Type.Optional(Type.String()),
+          architectSkillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),
+          legs: Type.Optional(
+            Type.Array(
+              Type.Object({
+                legId: Type.String(),
+                prompt: Type.String(),
+                profile: Type.Optional(Type.String()),
+                machineHint: Type.Optional(Type.String()),
+                agent: Type.Optional(Type.String()),
+                recipe: Type.Optional(Type.String()),
+                contract: Type.Optional(Type.Record(Type.String(), Type.Unknown())),
+                skillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),
+                addressesFindings: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+              }),
+              { minItems: 1, maxItems: 4 },
+            ),
+          ),
+          verifyCommands: Type.Optional(Type.Array(Type.String(), { maxItems: 8 })),
+          keepBranchName: Type.Optional(Type.String()),
+          sourceCommitteeId: Type.Optional(Type.String()),
         }),
       ),
     }),
@@ -98,11 +126,13 @@ export function defineSuggestRoleActionTool(
       }
 
       let cleanAction: ProposedRoleAction | null = null;
+      let effectiveDedupeKey = args.dedupeKey.trim();
+      let effectiveThreadId = targetThreadId;
       if (args.proposedAction) {
         const raw: Record<string, unknown> = Object.fromEntries(
           Object.entries(args.proposedAction).filter(([, v]) => v !== undefined),
         );
-        if (raw.kind === "add_thread_dep" && raw.threadId === undefined && targetThreadId) {
+        if ((raw.kind === "add_thread_dep" || raw.kind === "launch_plan") && raw.threadId === undefined && targetThreadId) {
           raw.threadId = targetThreadId;
         }
         const parsed = ProposedRoleActionSchema.safeParse(raw);
@@ -130,6 +160,16 @@ export function defineSuggestRoleActionTool(
           if (!check.ok) {
             return err(`refused: proposedAction.repoRef「${cleanAction.repoRef}」不在本岗位作用域内。`);
           }
+          const skillRes = resolveDispatchSkills(ctx.ledger, {
+            purpose: "worker",
+            roleId: boundRole.roleId,
+            fromRoleSession: true,
+            explicitSlugs: cleanAction.skillSlugs,
+          });
+          if (!skillRes.ok) {
+            return err(`refused: proposedAction 托管技能校验失败：${skillRes.reason}`);
+          }
+          cleanAction = { ...cleanAction, skillVersions: skillRes.resolved.refs };
           resolvedRepoId ??= check.checkRepoId;
         } else if (cleanAction.kind === "create_thread" && cleanAction.repoId) {
           if (!roleCoversRepo(boundRole, cleanAction.repoId)) {
@@ -194,17 +234,29 @@ export function defineSuggestRoleActionTool(
           if (!upThread || upThread.archived || upThread.archiving) {
             return err(`refused: proposedAction.dependsOnThreadId ${cleanAction.dependsOnThreadId} 不存在或已归档。`);
           }
+        } else if (cleanAction.kind === "launch_plan") {
+          const prepared = prepareLaunchPlanSuggestion(ctx.ledger, boundRole, cleanAction);
+          if (!prepared.ok) {
+            return err(`refused: proposedAction.launch_plan 校验失败：${prepared.reason}`);
+          }
+          cleanAction = prepared.stamped;
+          resolvedRepoId ??= prepared.resolvedRepoId;
+          if (prepared.threadId) effectiveThreadId = prepared.threadId;
+          if (cleanAction.sourceCommitteeId) {
+            // ADR-0027 §5.4: canonical dedupeKey so one committee has at most one pending launch_plan suggestion.
+            effectiveDedupeKey = `fanout-plan:${cleanAction.sourceCommitteeId}`;
+          }
         }
       }
 
       const recorded = ctx.ledger.roleSuggestions.record({
         roleId: boundRole.roleId,
-        dedupeKey: args.dedupeKey.trim(),
+        dedupeKey: effectiveDedupeKey,
         severity: args.severity,
         title: args.title.trim(),
         rationale: args.rationale.trim(),
         repoId: resolvedRepoId,
-        threadId: targetThreadId ?? (cleanAction?.kind === "add_thread_dep" ? cleanAction.threadId : null),
+        threadId: effectiveThreadId ?? (cleanAction?.kind === "add_thread_dep" ? cleanAction.threadId : null),
         proposedAction: cleanAction,
         provenance: run.provenance,
       });

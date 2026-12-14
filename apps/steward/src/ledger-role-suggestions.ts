@@ -268,6 +268,33 @@ export function createRoleSuggestionAndRouteStores(deps: {
         return roleSuggestions.get(suggestionId)!;
       });
     },
+    /**
+     * UX-3b: Owner-explicit replacement of a pending/snoozed suggestion's proposed action with a
+     * server re-stamped version (targets / skill versions / token only). Bumps `createdAt` so any
+     * stale approval card receives `suggestion_stale`. Never invoked from model tools.
+     */
+    restampAction(
+      roleId: string,
+      suggestionId: string,
+      expectedCreatedAt: number,
+      nextAction: ProposedRoleAction,
+    ): RoleSuggestionRow {
+      return tx(() => {
+        const current = roleSuggestions.get(suggestionId);
+        if (!current || current.roleId !== roleId) throw onStoreError("suggestion_not_found");
+        if (current.status !== "pending" && current.status !== "snoozed") throw onStoreError("suggestion_not_open");
+        if (current.createdAt !== expectedCreatedAt) {
+          throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
+        }
+        const actionJson = JSON.stringify(ProposedRoleActionSchema.parse(nextAction));
+        const nextCreatedAt = Math.max(now(), current.createdAt + 1);
+        sql`
+          UPDATE sh_role_suggestion SET proposedActionJson = ${actionJson}, createdAt = ${nextCreatedAt}
+          WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
+        `;
+        return roleSuggestions.get(suggestionId)!;
+      });
+    },
     markAccepted(
       roleId: string,
       suggestionId: string,

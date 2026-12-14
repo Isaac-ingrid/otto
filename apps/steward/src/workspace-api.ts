@@ -8,6 +8,7 @@ import type { ConnectionTestResult } from "./llm/connection-test.ts";
 import type { BudgetState } from "./budget.ts";
 import {
   AgentModelIdSchema,
+  CancelFanoutInputSchema,
   DirectoryBrowseArgsSchema,
   isSafeRelativeGitPath,
   isValidSkillSlug,
@@ -27,6 +28,8 @@ import {
   type WorkerDiffPayload,
   type WorktreeCleanupArgs,
 } from "@isaac2ingrid/protocol";
+import type { CancelFanoutOutcome, CancelFanoutRequest } from "./dispatch.ts";
+import { checkReplay, saveReplay } from "./control-plane-replay.ts";
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
   mutateMemoryControlPlane,
@@ -87,6 +90,13 @@ import {
   readThreadDepsControlPlane,
   type ProjectsApiDeps,
 } from "./projects-api.ts";
+import {
+  mutateRoleSkillBindingsControlPlane,
+  mutateRoleSkillsControlPlane,
+  readRoleSkillDetailControlPlane,
+  readRoleSkillsControlPlane,
+  type RoleSkillsApiDeps,
+} from "./role-skills-api.ts";
 
 export interface MachineDirectoryInput {
   id: string;
@@ -262,6 +272,8 @@ export interface WorkspaceApiDeps {
   cleanupWorktrees?(input: { id: string; deviceId: string; op: WorktreeCleanupArgs }, signal: AbortSignal): Promise<ReconciledWorktreeCleanupResponse>;
   stopWorker?(input: WorkerStopInput): Promise<WorkerStopResult>;
   stopThread?(input: ThreadStopInput): Promise<ThreadStopResult>;
+  cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
+  draftPlanFromCommittee?(input: { id: string; committeeId: string }): Promise<Record<string, unknown>>;
   archiveThread?(input: ThreadArchiveInput): Promise<ThreadArchiveResult>;
   diagnosePrWatch?(input: PrWatchDiagnosisInput, signal: AbortSignal): Promise<PrWatchDiagnosisResponse>;
   githubToken?(): string | undefined;
@@ -442,6 +454,46 @@ function parseModelSwitch(body: Record<string, unknown>): ModelSwitchInput {
     ...(declaration !== undefined ? { thinkingJson: declaration } : {}),
     ...(autoTest !== undefined ? { autoTest } : {}),
   };
+}
+
+const inFlightFanoutRequests = new Map<
+  string,
+  { fingerprint: string; promise: Promise<{ status: number; body: Record<string, unknown> }> }
+>();
+
+async function runIdempotentFanoutRequest(
+  deps: WorkspaceApiDeps,
+  reqKey: string,
+  fingerprint: string,
+  execute: () => Promise<{ status: number; body: Record<string, unknown> }>,
+): Promise<Response> {
+  const existingInFlight = inFlightFanoutRequests.get(reqKey);
+  if (existingInFlight) {
+    if (existingInFlight.fingerprint !== fingerprint) {
+      throw new WorkspaceError("id_conflict", 409);
+    }
+    const res = await existingInFlight.promise;
+    return json(res.body, res.status);
+  }
+  const replay = checkReplay<{ status: number; body: Record<string, unknown> }>(deps.ledger, reqKey, fingerprint);
+  if (replay) return json(replay.body, replay.status);
+
+  deps.ledger.webRequests.start(reqKey, JSON.stringify({ req: fingerprint }));
+  const work = (async () => {
+    try {
+      const res = await execute();
+      saveReplay(deps.ledger, reqKey, fingerprint, res);
+      return res;
+    } catch (err) {
+      deps.ledger.webRequests.abandon(reqKey);
+      throw err;
+    } finally {
+      inFlightFanoutRequests.delete(reqKey);
+    }
+  })();
+  inFlightFanoutRequests.set(reqKey, { fingerprint, promise: work });
+  const res = await work;
+  return json(res.body, res.status);
 }
 
 function parseBoundedIntParam(raw: string | null, min: number, max: number, fallback: number): number {
@@ -633,6 +685,25 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       throw error;
     }
   }
+  if (/^\/app\/api\/roles\/[\w-]{1,128}\/skills$/.test(url.pathname)) {
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/role-skills") {
+    if (request.method === "GET") {
+      return json(readRoleSkillsControlPlane(deps.ledger));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  const roleSkillDetailMatch = /^\/app\/api\/role-skills\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname);
+  if (roleSkillDetailMatch) {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    try {
+      return json(readRoleSkillDetailControlPlane(deps.ledger, roleSkillDetailMatch[1]!));
+    } catch (error) {
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      throw error;
+    }
+  }
   if (url.pathname === "/app/api/inbound-routes") {
     if (request.method === "GET") {
       return json(readInboundRoutesControlPlane(deps.ledger));
@@ -731,10 +802,14 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname === "/app/api/profiles" ||
     url.pathname === "/app/api/roles" ||
     /^\/app\/api\/roles\/[\w-]{1,128}\/suggestions$/.test(url.pathname) ||
+    /^\/app\/api\/roles\/[\w-]{1,128}\/skills$/.test(url.pathname) ||
+    url.pathname === "/app/api/role-skills" ||
     url.pathname === "/app/api/inbound-routes" ||
     url.pathname === "/app/api/projects" ||
     /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/.test(url.pathname) ||
     url.pathname === "/app/api/thread-deps" ||
+    url.pathname === "/app/api/fanouts/cancel" ||
+    url.pathname === "/app/api/fanouts/draft-plan" ||
     url.pathname === "/app/api/ops" ||
     url.pathname === "/app/api/schedules" ||
     url.pathname === "/app/api/threads" ||
@@ -1233,6 +1308,21 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const body = await readJson(request);
       return json(await mutateRoleSuggestionControlPlane(buildRolesDeps(), roleSuggestMatch[1]!, body));
     }
+    const buildRoleSkillsDeps = (): RoleSkillsApiDeps => ({
+      ledger: deps.ledger,
+      tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+      ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+      audit: deps.audit,
+    });
+    if (url.pathname === "/app/api/role-skills") {
+      const body = await readJson(request);
+      return json(mutateRoleSkillsControlPlane(buildRoleSkillsDeps(), body));
+    }
+    const roleSkillsBindMatch = /^\/app\/api\/roles\/([\w-]{1,128})\/skills$/.exec(url.pathname);
+    if (roleSkillsBindMatch) {
+      const body = await readJson(request);
+      return json(mutateRoleSkillBindingsControlPlane(buildRoleSkillsDeps(), roleSkillsBindMatch[1]!, body));
+    }
     if (url.pathname === "/app/api/inbound-routes") {
       const body = await readJson(request);
       return json(mutateInboundRoutesControlPlane(buildRolesDeps(), body));
@@ -1256,6 +1346,46 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (url.pathname === "/app/api/thread-deps") {
       const body = await readJson(request);
       return json(mutateThreadDepsControlPlane(buildProjectsDeps(), body));
+    }
+    if (url.pathname === "/app/api/fanouts/cancel" && deps.cancelFanout) {
+      const body = await readJson(request);
+      const id = typeof body.id === "string" ? body.id : "";
+      if (!REQUEST_ID.test(id)) throw new WorkspaceError("bad_request", 400);
+      const parsed = CancelFanoutInputSchema.safeParse({
+        ...(body.committeeId !== undefined ? { committeeId: body.committeeId } : {}),
+        ...(body.groupId !== undefined ? { groupId: body.groupId } : {}),
+      });
+      if (!parsed.success) throw new WorkspaceError("bad_request", 400);
+      const reqKey = `fanout:cancel:${id}`;
+      const fingerprint = JSON.stringify(parsed.data);
+      return await runIdempotentFanoutRequest(deps, reqKey, fingerprint, async () => {
+        const outcome = await deps.cancelFanout!({
+          ...(parsed.data.committeeId ? { committeeId: parsed.data.committeeId } : {}),
+          ...(parsed.data.groupId ? { groupId: parsed.data.groupId } : {}),
+          provenance: `user:web:${id}`,
+          cmdId: `web:fanout-cancel:${id}`,
+        });
+        if (outcome.kind === "refused") {
+          const status = outcome.code === "not_found" ? 404 : 400;
+          return { status, body: { ok: false, error: outcome.code ?? "refused", message: outcome.reason } };
+        }
+        deps.controlPlane?.onChanged?.();
+        return { status: 200, body: { ok: true, ...outcome } };
+      });
+    }
+    if (url.pathname === "/app/api/fanouts/draft-plan" && deps.draftPlanFromCommittee) {
+      const body = await readJson(request);
+      const id = typeof body.id === "string" ? body.id : "";
+      const committeeId = typeof body.committeeId === "string" ? body.committeeId.trim() : "";
+      if (!REQUEST_ID.test(id) || !committeeId || committeeId.length > 128) {
+        throw new WorkspaceError("bad_request", 400);
+      }
+      const reqKey = `fanout:draft-plan:${id}`;
+      const fingerprint = JSON.stringify({ committeeId });
+      return await runIdempotentFanoutRequest(deps, reqKey, fingerprint, async () => {
+        const result = await deps.draftPlanFromCommittee!({ id, committeeId });
+        return { status: result.alreadyPending ? 200 : 202, body: result };
+      });
     }
     if (url.pathname === "/app/api/ops") {
       const body = await readJson(request);

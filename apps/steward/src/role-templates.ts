@@ -7,6 +7,7 @@ import type {
   RoleToolPreset,
 } from "@isaac2ingrid/protocol";
 import type { Ledger, ResidentRoleRow } from "./ledger.ts";
+import { formatSkillRefsLabel, resolveDispatchSkills } from "./dispatch-skills.ts";
 
 export interface RoleBuiltinTemplate {
   templateId: "pr-gatekeeper" | "ci-sentinel";
@@ -135,9 +136,21 @@ export function formatRoleSuggestionSummary(
     case "start_worker": {
       const target = resolveStartWorkerRepoTarget(ledger, role, action.repoRef);
       const repoId = target.ok ? target.checkRepoId : null;
+      const skills =
+        action.skillVersions ??
+        (() => {
+          const live = resolveDispatchSkills(ledger, {
+            purpose: "worker",
+            roleId: role.roleId,
+            fromRoleSession: true,
+            explicitSlugs: action.skillSlugs,
+          });
+          return live.ok ? live.resolved.refs : [];
+        })();
+      const skillText = skills.length > 0 ? ` 技能=${formatSkillRefsLabel(skills)}` : "";
       return {
         kind: "start_worker",
-        summary: `派发 Worker [${action.mode}] 仓库=${action.repoRef}${repoId ? ` (${repoId})` : ""}${action.profileId ? ` 画像=${action.profileId}` : ""}${action.threadId ? ` Thread=${action.threadId}` : action.newTitle ? ` 新建=${action.newTitle}` : ""}\nPrompt: ${action.prompt}`,
+        summary: `派发 Worker [${action.mode}] 仓库=${action.repoRef}${repoId ? ` (${repoId})` : ""}${action.profileId ? ` 画像=${action.profileId}` : ""}${skillText}${action.threadId ? ` Thread=${action.threadId}` : action.newTitle ? ` 新建=${action.newTitle}` : ""}\nPrompt: ${action.prompt}`,
         details: {
           repoRef: action.repoRef,
           repoId,
@@ -146,6 +159,7 @@ export function formatRoleSuggestionSummary(
           threadId: action.threadId ?? null,
           newTitle: action.newTitle ?? null,
           prompt: action.prompt,
+          skills,
         },
       };
     }
@@ -188,6 +202,42 @@ export function formatRoleSuggestionSummary(
           satisfyOn: action.satisfyOn,
           prUrl: action.prUrl ?? null,
           satisfyRef: action.satisfyRef ?? null,
+        },
+      };
+    }
+    case "launch_plan": {
+      const repoLabel =
+        ledger.repos.list().find((r) => r.repoId === (action.resolvedRepoId ?? action.repoRef))?.name ??
+        action.resolvedRepoId ??
+        action.repoRef;
+      const legSummaryList =
+        action.resolvedPlanSummary && action.resolvedPlanSummary.length > 0
+          ? action.resolvedPlanSummary.map(
+              (l) =>
+                `${l.legId}(${l.agent}@${l.machineName}${l.inScope.length > 0 ? ` · ${l.inScope.join(",")}` : ""})`,
+            )
+          : action.legs.map((l) => l.legId);
+      const extTag = action.fromExternalRoute ? " [含外部事件内容]" : "";
+      const cmtTag = action.sourceCommitteeId ? `（源自会诊 ${action.sourceCommitteeId}）` : "";
+      return {
+        kind: "launch_plan",
+        summary: `启动 ${action.topology} 并行施工（仓库 ${repoLabel}，${action.legs.length} 路分片：${legSummaryList.join(" / ")}）${cmtTag}${extTag}`,
+        details: {
+          topology: action.topology,
+          repoRef: action.repoRef,
+          resolvedRepoId: action.resolvedRepoId ?? null,
+          threadId: action.threadId ?? null,
+          newTitle: action.newTitle ?? null,
+          sourceCommitteeId: action.sourceCommitteeId ?? null,
+          fromExternalRoute: Boolean(action.fromExternalRoute),
+          planTargetToken: action.planTargetToken ?? null,
+          architectSkills: action.resolvedArchitectSkills ?? [],
+          legs: action.resolvedPlanSummary ?? action.legs.map((l) => ({
+            legId: l.legId,
+            inScope: l.contract?.inScope ?? [],
+            doNotEdit: l.contract?.doNotEdit ?? [],
+            addressesFindings: l.addressesFindings ?? [],
+          })),
         },
       };
     }

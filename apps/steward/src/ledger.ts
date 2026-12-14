@@ -57,6 +57,14 @@ import {
   type ThreadDepRow,
 } from "./ledger-projects.ts";
 import {
+  RoleSkillStoreError,
+  createRoleSkillsStore,
+  type ManagedSkillRow,
+  type ManagedSkillSummaryRow,
+  type RoleBoundSkillRow,
+  type RoleSkillBindingUsageRow,
+} from "./ledger-role-skills.ts";
+import {
   ACTIVE_WORKER_STATES,
   CANDIDATE_CAP,
   EXTERNAL_ACTIVITY_MERGE_MS,
@@ -161,6 +169,7 @@ export {
   ROLE_BUILTIN_TEMPLATES,
   RoleStoreError,
   ProjectStoreError,
+  RoleSkillStoreError,
   resolveRepoForSlugOrId,
   roleCoversRepo,
 };
@@ -220,6 +229,10 @@ export type {
   ProjectSpendSummary,
   ThreadDepRef,
   ThreadDepRow,
+  ManagedSkillRow,
+  ManagedSkillSummaryRow,
+  RoleBoundSkillRow,
+  RoleSkillBindingUsageRow,
 };
 
 export function createLedger(deps: LedgerDeps) {
@@ -1258,6 +1271,93 @@ export function createLedger(deps: LedgerDeps) {
       recomputeThreadState(worker.threadId);
       return true;
     },
+
+    /**
+     * ADR-0027 §3.4 (Solution A): counts active non-committee sibling workers on `threadId`
+     * (advisor consults + readonly probes), excluding members of running `sh_committee_run` rows
+     * so an active committee never starves in-thread advisor second-opinions.
+     */
+    activeAdvisorSiblings(threadId: string): number {
+      const committeeMembers = new Set<string>();
+      // Exclude both `running` and `cancelled` committee members so stopping a 3–4 member committee
+      // never momentarily starves advisor_consult while cancelled members finish shutting down.
+      const threadCommittees = sql<{ memberWorkerIdsJson: string }>`
+        SELECT memberWorkerIdsJson FROM sh_committee_run
+        WHERE threadId = ${threadId} AND status IN ('running', 'cancelled')
+      `;
+      for (const row of threadCommittees) {
+        try {
+          const parsed = JSON.parse(row.memberWorkerIdsJson);
+          if (Array.isArray(parsed)) {
+            for (const wid of parsed) {
+              if (typeof wid === "string") committeeMembers.add(wid);
+            }
+          }
+        } catch {
+          // ignore malformed legacy json
+        }
+      }
+      const rows = sql<{ workerId: string }>`
+        SELECT workerId FROM sh_worker
+        WHERE threadId = ${threadId} AND workerRelation = 'sibling'
+          AND state IN ('queued', 'starting', 'running', 'recovering')
+      `;
+      let count = 0;
+      for (const row of rows) {
+        if (!committeeMembers.has(row.workerId)) count += 1;
+      }
+      return count;
+    },
+
+    /**
+     * ADR-0027 §4.3: counts non-terminal or gate-held workers across all Threads currently
+     * owned by `roleId` (`queued | starting | running | recovering` or gate `pending_review | repairing`).
+     * Excludes internal `sh_gate_review` verifier workers whose builder already holds the logical slot
+     * via `gateStatus IN ('pending_review', 'repairing')` so `maxConcurrentWorkers=1` never deadlocks.
+     */
+    activeCountForRole(roleId: string): number {
+      return sql<{ n: number }>`
+        SELECT COUNT(*) AS n
+        FROM sh_worker w
+        JOIN sh_thread t ON t.threadId = w.threadId
+        WHERE t.ownerRoleId = ${roleId}
+          AND (
+            w.state IN ('queued', 'starting', 'running', 'recovering')
+            OR w.gateStatus IN ('pending_review', 'repairing')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM sh_gate_review gr
+            WHERE gr.verifierWorkerId = w.workerId
+          )
+      `[0]!.n;
+    },
+    /** Returns the managed role skill version refs injected when `workerId` started (M1 / SOL-M5). */
+    appliedSkillRefs(threadId: string, workerId: string): Array<{ slug: string; sha256: string }> {
+      const rows = sql<{ refs: string | null }>`
+        SELECT refs FROM sh_timeline
+        WHERE threadId = ${threadId} AND kind = 'dispatch' AND refs IS NOT NULL
+        ORDER BY id ASC
+      `;
+      for (const row of rows) {
+        if (!row.refs || !row.refs.includes(workerId)) continue;
+        try {
+          const parsed = JSON.parse(row.refs) as { workerId?: unknown; skills?: unknown };
+          if (parsed.workerId !== workerId) continue;
+          // Resume dispatch rows omit `skills`; only the initial startNewSession row records applied skills.
+          if (!Array.isArray(parsed.skills)) continue;
+          return parsed.skills.filter(
+            (s): s is { slug: string; sha256: string } =>
+              s !== null &&
+              typeof s === "object" &&
+              typeof (s as { slug?: unknown }).slug === "string" &&
+              typeof (s as { sha256?: unknown }).sha256 === "string",
+          );
+        } catch {
+          // ignore malformed legacy refs
+        }
+      }
+      return [];
+    },
     recordEventGap(workerId: string, gap: WorkerEventGap): void {
       sql`UPDATE sh_worker SET lastEventGapJson = ${JSON.stringify(gap)}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
     },
@@ -1531,11 +1631,7 @@ export function createLedger(deps: LedgerDeps) {
             `批准跨机只读探针失败（no_readonly_agent）：目标机器 ${machine.name} 的只读代理能力已变化`,
           );
         }
-        const activeThreadSiblings = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM sh_worker
-          WHERE threadId = ${current.threadId} AND workerRelation = 'sibling'
-            AND state IN ('queued', 'starting', 'running', 'recovering')
-        `[0]!.n;
+        const activeThreadSiblings = workers.activeAdvisorSiblings(current.threadId);
         if (activeThreadSiblings >= MAX_IN_FLIGHT_SIBLINGS_PER_THREAD) {
           return rejectLive("quota_exceeded", "批准跨机只读探针失败（quota_exceeded）：当前 Thread 运行中的只读探针已达上限");
         }
@@ -1731,12 +1827,12 @@ export function createLedger(deps: LedgerDeps) {
       if (threadId !== null) sql`UPDATE sh_thread SET lastActivityAt = ${now()} WHERE threadId = ${threadId}`;
     },
     list(threadId: string): TimelineRow[] {
-      return sql<TimelineRow>`SELECT id, threadId, ts, kind, text FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id`;
+      return sql<TimelineRow>`SELECT id, threadId, ts, kind, text, refs FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id`;
     },
     /** The newest `limit` entries, oldest first — the workspace's compact view of a Thread. */
     recent(threadId: string, limit: number): TimelineRow[] {
       return sql<TimelineRow>`
-        SELECT id, threadId, ts, kind, text FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id DESC LIMIT ${limit}
+        SELECT id, threadId, ts, kind, text, refs FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id DESC LIMIT ${limit}
       `.reverse();
     },
   };
@@ -2225,13 +2321,16 @@ export function createLedger(deps: LedgerDeps) {
       surfaceScope: SurfaceScope = "both",
       eventType: "message" | "api" | "sideask" = "message",
       roleId: string | null = null,
+      draftOnly = false,
     ): void {
+      const draftOnlyInt = draftOnly ? 1 : 0;
       sql`
-        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope, roleId)
-        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope}, ${roleId})
+        INSERT INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope, roleId, draftOnly)
+        VALUES (${channel}, ${msgId}, ${msgId}, ${eventType}, ${now()}, 1, ${text}, ${threadId}, ${surfaceScope}, ${roleId}, ${draftOnlyInt})
         ON CONFLICT(channel, msgId) DO UPDATE SET text = COALESCE(sh_inbound.text, excluded.text),
           threadId = COALESCE(sh_inbound.threadId, excluded.threadId),
           roleId = COALESCE(sh_inbound.roleId, excluded.roleId),
+          draftOnly = MAX(sh_inbound.draftOnly, excluded.draftOnly),
           surfaceScope = CASE
             WHEN sh_inbound.surfaceScope IN ('thread', 'role') THEN sh_inbound.surfaceScope
             ELSE excluded.surfaceScope
@@ -2287,16 +2386,17 @@ export function createLedger(deps: LedgerDeps) {
       operationId: string,
       kind: RunRow["kind"],
       text: string,
-      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null; roleId?: string | null; routeRepoId?: string | null } = {},
+      opts: { replyTo?: string; channel?: string; routedThreadId?: string | null; autoHops?: number; piSessionId?: string; relaySource?: string | null; roleId?: string | null; routeRepoId?: string | null; draftOnly?: boolean } = {},
     ): boolean {
       const exists = sql`SELECT 1 AS one FROM sh_run WHERE operationId = ${operationId}`;
       if (exists.length > 0) return false;
       const autoHops = kind === "user" ? 0 : Math.max(0, Math.trunc(opts.autoHops ?? 0));
       const piSessionId = opts.piSessionId ?? "1";
+      const draftOnlyInt = opts.draftOnly ? 1 : 0;
       sql`
-        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, roleId, routeRepoId, text, status, autoHops, createdAt)
+        INSERT INTO sh_run (operationId, kind, replyTo, channel, routedThreadId, piSessionId, relaySource, roleId, routeRepoId, draftOnly, text, status, autoHops, createdAt)
         VALUES (${operationId}, ${kind}, ${opts.replyTo ?? null}, ${opts.channel ?? null}, ${opts.routedThreadId ?? null},
-                ${piSessionId}, ${opts.relaySource ?? null}, ${opts.roleId ?? null}, ${opts.routeRepoId ?? null}, ${text}, 'open', ${autoHops}, ${now()})
+                ${piSessionId}, ${opts.relaySource ?? null}, ${opts.roleId ?? null}, ${opts.routeRepoId ?? null}, ${draftOnlyInt}, ${text}, 'open', ${autoHops}, ${now()})
       `;
       return true;
     },
@@ -2689,6 +2789,7 @@ export function createLedger(deps: LedgerDeps) {
     repos,
     cooldowns,
     profiles: profilesAndArtifacts.profiles,
+    artifacts: profilesAndArtifacts.artifacts,
     workers,
     threads,
     timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs ?? null),
@@ -2704,7 +2805,8 @@ export function createLedger(deps: LedgerDeps) {
     setWinner(groupId: string, winnerWorkerId: string) {
       return tx(() => {
         const before = baseParallelGroups.get(groupId);
-        if (!before || before.winnerWorkerId) return before;
+        if (!before || before.status === "cancelled") return null;
+        if (before.winnerWorkerId) return before;
         const updated = baseParallelGroups.setWinner(groupId, winnerWorkerId);
         if (!updated) return null;
         const winner = workers.get(winnerWorkerId);
@@ -2789,6 +2891,13 @@ export function createLedger(deps: LedgerDeps) {
     timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs ?? null),
   });
 
+  const roleSkills = createRoleSkillsStore({
+    sql,
+    tx,
+    now,
+    getRoleStatus: (roleId) => roles.get(roleId)?.status ?? null,
+  });
+
   return {
     machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound, retention,
     runs, ownerInputs, webRequests, wakes, notes, budget, telemetry, routines, followups, offers, skillOffers, handoff, proposals, cooldowns, inboundSources, skippedEvents, views, applyPendingEvents, recomputeThreadState, debug,
@@ -2804,6 +2913,7 @@ export function createLedger(deps: LedgerDeps) {
     inboundRoutes,
     projects,
     deps: threadDeps,
+    roleSkills,
     tx,
   };
 }

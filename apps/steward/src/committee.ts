@@ -1,16 +1,32 @@
-// Stage 2 (Migration 055): Peer Advisor Second-Opinion (`advisor_consult`) &
-// Competitive Blind Committee Diagnosis (`sh_committee_run`).
+// Stage 2 (Migration 055) + ADR-0027 Stage 1: Peer Advisor Second-Opinion (`advisor_consult`) &
+// Heterogeneous Competitive Blind Committee Diagnosis (`sh_committee_run`).
 import {
+  FANOUT_DIGEST_MAX_BYTES,
   MAX_ADVISOR_CONSULTS_PER_WORKER,
   MAX_IN_FLIGHT_SIBLINGS_PER_THREAD,
   MAX_PROPOSAL_DEPTH,
+  parseFanoutFindings,
+  truncateUtf8,
   ulid,
   wrapPeerAgentMessage,
   type AgentProfile,
+  type FanoutFinding,
   type ProposalRejectCode,
 } from "@isaac2ingrid/protocol";
+import type { StoredArtifact } from "./profiles-artifacts.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
+
+export interface CommitteeMemberMeta {
+  memberId: string;
+  workerId: string;
+  repoId: string;
+  agent: string;
+  machineName: string;
+  profileId?: string;
+  lensSummary: string;
+  skillRefs?: Array<{ slug: string; sha256: string }>;
+}
 
 export interface CommitteeRunRow {
   committeeId: string;
@@ -18,6 +34,8 @@ export interface CommitteeRunRow {
   repoId: string | null;
   topic: string;
   memberWorkerIds: string[];
+  members: CommitteeMemberMeta[];
+  provenance: string | null;
   status: "running" | "completed" | "cancelled";
   createdAt: number;
   completedAt: number | null;
@@ -40,6 +58,43 @@ function parseStringArray(raw: unknown): string[] {
   }
 }
 
+function parseMemberMetaArray(raw: unknown): CommitteeMemberMeta[] {
+  if (typeof raw !== "string" || raw.length === 0) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is CommitteeMemberMeta =>
+        x !== null &&
+        typeof x === "object" &&
+        typeof (x as CommitteeMemberMeta).memberId === "string" &&
+        typeof (x as CommitteeMemberMeta).workerId === "string",
+    );
+  } catch {
+    return [];
+  }
+}
+
+function parseDiagnosisFindings(artifact: StoredArtifact | null): FanoutFinding[] {
+  if (!artifact) return [];
+  try {
+    const parsed = JSON.parse(artifact.content) as { findings?: unknown };
+    if (Array.isArray(parsed?.findings)) {
+      return parsed.findings.filter(
+        (f): f is FanoutFinding =>
+          f !== null &&
+          typeof f === "object" &&
+          typeof (f as FanoutFinding).title === "string" &&
+          typeof (f as FanoutFinding).severity === "string" &&
+          typeof (f as FanoutFinding).detail === "string",
+      );
+    }
+  } catch {
+    // ignore malformed content
+  }
+  return [];
+}
+
 function viewCommitteeRow(r: Record<string, unknown>): CommitteeRunRow {
   const statusRaw = String(r.status ?? "running");
   const status: CommitteeRunRow["status"] =
@@ -50,6 +105,8 @@ function viewCommitteeRow(r: Record<string, unknown>): CommitteeRunRow {
     repoId: typeof r.repoId === "string" && r.repoId.length > 0 ? r.repoId : null,
     topic: String(r.topic),
     memberWorkerIds: parseStringArray(r.memberWorkerIdsJson),
+    members: parseMemberMetaArray(r.membersJson),
+    provenance: typeof r.provenance === "string" && r.provenance.length > 0 ? r.provenance : null,
     status,
     createdAt: Number(r.createdAt),
     completedAt: typeof r.completedAt === "number" ? r.completedAt : null,
@@ -142,6 +199,19 @@ export function createCommitteesAndAdvisor(deps: {
         }
       | { ok: false; reason: string };
   };
+  artifacts: {
+    latestForWorker: (workerId: string, kind?: "blueprint" | "patch" | "diagnosis" | "review_verdict") => StoredArtifact | null;
+    captureDiagnosisFromReport: (args: {
+      threadId: string;
+      workerId: string;
+      committeeId?: string | null;
+      groupId?: string | null;
+      memberId?: string | null;
+      repoId?: string | null;
+      summary: string | null | undefined;
+      answer: string | null | undefined;
+    }) => StoredArtifact;
+  };
   workers: {
     get: (workerId: string) => {
       workerId: string;
@@ -176,6 +246,7 @@ export function createCommitteesAndAdvisor(deps: {
       answer: string | null;
       decisions: string[] | null;
     }>;
+    activeAdvisorSiblings: (threadId: string) => number;
   };
   threads: {
     get: (threadId: string) => { threadId: string; title: string; archived?: boolean; archiving?: boolean } | null;
@@ -184,6 +255,28 @@ export function createCommitteesAndAdvisor(deps: {
 }) {
   const { sql, now } = deps;
 
+  const ensureMemberDiagnosis = (committee: CommitteeRunRow, workerId: string): StoredArtifact | null => {
+    const existing = deps.artifacts.latestForWorker(workerId, "diagnosis");
+    if (existing) return existing;
+    const latestReport = deps.workers.reportsForWorker(workerId).at(-1) ?? null;
+    if (!latestReport) return null;
+    const w = deps.workers.get(workerId);
+    const meta = committee.members.find((m) => m.workerId === workerId);
+    try {
+      return deps.artifacts.captureDiagnosisFromReport({
+        threadId: committee.threadId,
+        workerId,
+        committeeId: committee.committeeId,
+        memberId: meta?.memberId ?? workerId,
+        repoId: meta?.repoId ?? w?.repoId ?? committee.repoId,
+        summary: latestReport.summary,
+        answer: latestReport.answer,
+      });
+    } catch {
+      return null;
+    }
+  };
+
   const committees = {
     create(input: {
       committeeId?: string;
@@ -191,16 +284,21 @@ export function createCommitteesAndAdvisor(deps: {
       repoId?: string | null;
       topic: string;
       memberWorkerIds: string[];
+      members?: CommitteeMemberMeta[];
+      provenance?: string | null;
     }): CommitteeRunRow {
       const committeeId = input.committeeId ?? `cmt_${ulid()}`;
       const ts = now();
       sql`
         INSERT INTO sh_committee_run (
-          committeeId, threadId, repoId, topic, memberWorkerIdsJson, status, createdAt, completedAt
+          committeeId, threadId, repoId, topic, memberWorkerIdsJson, membersJson, provenance, status, createdAt, completedAt
         )
         VALUES (
           ${committeeId}, ${input.threadId}, ${input.repoId ?? null}, ${input.topic},
-          ${JSON.stringify(input.memberWorkerIds)}, 'running', ${ts}, NULL
+          ${JSON.stringify(input.memberWorkerIds)},
+          ${input.members ? JSON.stringify(input.members) : null},
+          ${input.provenance ?? null},
+          'running', ${ts}, NULL
         )
       `;
       return committees.get(committeeId)!;
@@ -219,6 +317,12 @@ export function createCommitteesAndAdvisor(deps: {
       `.map(viewCommitteeRow);
     },
 
+    activeForThread(threadId: string): CommitteeRunRow[] {
+      return sql<Record<string, unknown>>`
+        SELECT * FROM sh_committee_run WHERE threadId = ${threadId} AND status = 'running' ORDER BY createdAt ASC, committeeId ASC
+      `.map(viewCommitteeRow);
+    },
+
     listRunning(): CommitteeRunRow[] {
       return sql<Record<string, unknown>>`
         SELECT * FROM sh_committee_run WHERE status = 'running' ORDER BY createdAt ASC, committeeId ASC
@@ -229,8 +333,22 @@ export function createCommitteesAndAdvisor(deps: {
       return committees.listRunning().find((c) => c.memberWorkerIds.includes(workerId)) ?? null;
     },
 
+    /** CAS cancel by ID (`running` -> `cancelled`). Returns updated row or null if already terminal. */
+    cancel(committeeId: string): CommitteeRunRow | null {
+      const ts = now();
+      sql`
+        UPDATE sh_committee_run
+        SET status = 'cancelled', completedAt = ${ts}
+        WHERE committeeId = ${committeeId} AND status = 'running'
+      `;
+      if (sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes === 0) {
+        return null;
+      }
+      return committees.get(committeeId);
+    },
+
     cancelActiveForThread(threadId: string): string[] {
-      const active = committees.listByThread(threadId).filter((c) => c.status === "running");
+      const active = committees.activeForThread(threadId);
       if (active.length === 0) return [];
       const ts = now();
       sql`
@@ -241,11 +359,16 @@ export function createCommitteesAndAdvisor(deps: {
       return active.map((c) => c.committeeId);
     },
 
-    /** Checks whether `workerId` completes all members of a running committee; if so, marks
-     *  the committee `completed` and builds the single merged `⟦event committee_ready⟧` wake. */
+    /** Checks whether `workerId` completes all members of a running committee; captures member
+     *  diagnosis artifacts immediately on settle, and once all members are terminal marks the
+     *  committee `completed` and builds the bounded (<= 6 KiB) `⟦event committee_ready⟧` wake. */
     onMemberSettled(workerId: string): CommitteeBarrierReady | null {
       const active = committees.activeForWorker(workerId);
       if (!active) return null;
+
+      // Capture structured diagnosis artifact for the settling member immediately (idempotent).
+      ensureMemberDiagnosis(active, workerId);
+
       const memberRows = active.memberWorkerIds.map((id) => deps.workers.get(id));
       const allSettled = memberRows.every(
         (w) => w !== null && (w.state === "idle" || w.state === "broken" || w.state === "lost"),
@@ -263,21 +386,68 @@ export function createCommitteesAndAdvisor(deps: {
       }
 
       const thread = deps.threads.get(active.threadId);
-      const memberBlocks = active.memberWorkerIds.map((id, idx) => {
+      const memberCount = Math.max(1, active.memberWorkerIds.length);
+      // Measure exact wrapPeerAgentMessage(kind="review") envelope overhead so every member's
+      // closing [/PEER_AGENT_REVIEW] fence stays intact strictly within FANOUT_DIGEST_MAX_BYTES.
+      const envelopeOverhead = new TextEncoder().encode(
+        wrapPeerAgentMessage({ kind: "review", body: "" }),
+      ).byteLength;
+      const separatorsBytes = Math.max(0, memberCount - 1) * 2;
+      const perMemberBodyBudget = Math.max(
+        180,
+        Math.floor((FANOUT_DIGEST_MAX_BYTES - separatorsBytes - memberCount * envelopeOverhead) / memberCount),
+      );
+
+      const wrappedDigests = active.memberWorkerIds.map((id, idx) => {
         const w = deps.workers.get(id);
-        const machineName = w ? (deps.machines.get(w.deviceId)?.name ?? w.deviceId) : "unknown";
+        const meta = active.members.find((m) => m.workerId === id);
+        const machineName = meta?.machineName ?? (w ? (deps.machines.get(w.deviceId)?.name ?? w.deviceId) : "unknown");
+        const memberTag = meta?.memberId ?? `member-${idx + 1}`;
+        const repoPart = meta?.repoId ?? w?.repoId ?? "";
+        const profilePart = meta?.profileId ?? w?.profileId ?? "";
+        const fromLabel = `${memberTag} (${id} · ${w?.agent ?? meta?.agent ?? "unknown"}@${machineName}${profilePart ? ` · ${profilePart}` : ""}${repoPart ? ` · ${repoPart}` : ""})`;
+        const identityLine = `成员：${escapeMarkers(fromLabel)}`;
+
         const latestReport = deps.workers.reportsForWorker(id).at(-1) ?? null;
-        const header = `### 成员 ${idx + 1}：${id}（${w?.agent ?? "unknown"}@${machineName}${w?.profileId ? ` · ${w.profileId}` : ""}）`;
         if (!latestReport) {
-          return `${header}\n状态：未产出结构化汇报（${w?.lastOutcome ?? w?.state ?? "unknown"}）`;
+          const outcome = w?.lastOutcome ?? w?.state ?? "timeout";
+          const boundedBody = truncateUtf8(`${identityLine}\n状态：未返回（${outcome}）`, perMemberBodyBudget);
+          return wrapPeerAgentMessage({
+            kind: "review",
+            fromLabel,
+            body: boundedBody,
+          });
         }
-        const ans = latestReport.answer ? `\n详细诊断：\n${escapeMarkers(latestReport.answer.slice(0, 2400))}` : "";
-        const dec =
-          latestReport.decisions && latestReport.decisions.length > 0
-            ? `\n要点：${latestReport.decisions.map((d) => escapeMarkers(d)).join("；")}`
-            : "";
-        return `${header}\n结论（${latestReport.status}）：${escapeMarkers(latestReport.summary)}${dec}${ans}`;
+
+        const diagnosisArtifact = ensureMemberDiagnosis(active, id);
+        const findings = diagnosisArtifact
+          ? parseDiagnosisFindings(diagnosisArtifact)
+          : parseFanoutFindings(latestReport.answer, latestReport.summary).findings;
+
+        const bodyLines: string[] = [
+          identityLine,
+          `结论（${latestReport.status}）：${escapeMarkers(latestReport.summary)}`,
+        ];
+        if (latestReport.decisions && latestReport.decisions.length > 0) {
+          bodyLines.push(`要点：${latestReport.decisions.map((d) => escapeMarkers(d)).join("；")}`);
+        }
+        if (findings.length > 0) {
+          bodyLines.push("发现板：");
+          for (let fi = 0; fi < findings.length; fi++) {
+            const f = findings[fi]!;
+            const refTag = diagnosisArtifact ? ` [${diagnosisArtifact.artifactId}#${fi}]` : "";
+            bodyLines.push(`- (${f.severity})${refTag} ${escapeMarkers(f.title)}：${escapeMarkers(f.detail)}`);
+          }
+        }
+        const boundedBody = truncateUtf8(bodyLines.join("\n"), perMemberBodyBudget);
+        return wrapPeerAgentMessage({
+          kind: "review",
+          fromLabel,
+          body: boundedBody,
+        });
       });
+
+      const boundedDigestSection = wrappedDigests.join("\n\n");
 
       const wakeText = [
         `⟦event committee_ready committeeId=${active.committeeId} threadId=${active.threadId}⟧`,
@@ -285,7 +455,9 @@ export function createCommitteesAndAdvisor(deps: {
         `会诊议题：${escapeMarkers(active.topic)}`,
         `并行只读会诊的 ${active.memberWorkerIds.length} 名成员已全部结束，请对比各方证据与分歧，更新 Thread 摘要并用 notify_user 向用户给出整合结论（或下一步行动建议）：`,
         "",
-        ...memberBlocks,
+        boundedDigestSection,
+        "",
+        `如结论需要改代码，可基于本次发现起草 launch_plan 建议（填写 sourceCommitteeId="${active.committeeId}" 及分片的 addressesFindings 引用）。`,
       ].join("\n");
 
       return {
@@ -310,7 +482,6 @@ export function createCommitteesAndAdvisor(deps: {
       return kind !== "command";
     };
 
-    // Prefer cross-family strong reasoning models first (`codex`, `claude-code`, `pi`, `opencode`)
     const preferredOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
     const crossCandidates = preferredOrder.filter(
       (a) => a !== parentAgent && machine.agents.includes(a) && supportsStrictReadonly(a),
@@ -373,11 +544,7 @@ export function createCommitteesAndAdvisor(deps: {
       recordRejected("depth_exceeded", `拒绝二诊顾问请求（depth_exceeded）：子探针或顾问不可级联摇人`);
       return;
     }
-    const activeThreadSiblings = sql<{ n: number }>`
-      SELECT COUNT(*) AS n FROM sh_worker
-      WHERE threadId = ${worker.threadId} AND workerRelation = 'sibling'
-        AND state IN ('queued', 'starting', 'running', 'recovering')
-    `[0]!.n;
+    const activeThreadSiblings = deps.workers.activeAdvisorSiblings(worker.threadId);
     if (
       existingConsultCount >= MAX_ADVISOR_CONSULTS_PER_WORKER ||
       activeThreadSiblings >= MAX_IN_FLIGHT_SIBLINGS_PER_THREAD
@@ -400,7 +567,6 @@ export function createCommitteesAndAdvisor(deps: {
       return;
     }
 
-    // 1. Prefer an enabled `advisor` profile (especially cross-family) that is online
     let targetDeviceId: string | null = null;
     let targetRepoId: string | null = null;
     let selectedAgent: string | null = null;
@@ -430,7 +596,6 @@ export function createCommitteesAndAdvisor(deps: {
       }
     }
 
-    // 2. Otherwise pick an online machine having `repoRef` (preferring same machine first, then remote) with a cross-family readonly agent
     if (!targetDeviceId || !targetRepoId || !selectedAgent) {
       const repoMatches = deps.repos.machinesHaving(repoRef);
       const orderedMatches = [...repoMatches].sort(

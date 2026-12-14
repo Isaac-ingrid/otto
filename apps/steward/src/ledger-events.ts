@@ -63,6 +63,7 @@ export interface LedgerEventReducerDeps {
     register: (input: NewWorkerInput) => WorkerRow;
     resolveReapPending: () => number;
     recordEventGap: (workerId: string, gap: WorkerEventGap) => void;
+    activeAdvisorSiblings: (threadId: string) => number;
   };
   proposals: {
     byDedupeKey: (dedupeKey: string) => ProposalRow | null;
@@ -190,6 +191,23 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     recordBrokenQuestion,
     recomputeThreadState,
   } = deps;
+
+  const isWorkerInCancelledFanout = (threadId: string, workerId: string): boolean => {
+    if (
+      committeesAndAdvisor.committees
+        .listByThread(threadId)
+        .some((c) => c.status === "cancelled" && c.memberWorkerIds.includes(workerId))
+    ) {
+      return true;
+    }
+    return parallelGroups
+      .listByThread(threadId)
+      .some(
+        (g) =>
+          g.status === "cancelled" &&
+          (g.architectWorkerId === workerId || g.legWorkerIds.includes(workerId)),
+      );
+  };
 
   /**
    * Applies every contiguous, unprocessed event from the protocol layer's inbox to the
@@ -541,15 +559,19 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         `;
         const gateReviewRow = qualityGates.getByVerifier(workerId);
         const freshWorker = workers.get(workerId)!;
+        const inCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
         const holdForGate =
           status === "done" &&
           !isSibling &&
+          !inCancelledFanout &&
           gateReviewRow === null &&
           requiresQualityGateHold(freshWorker, gateReceipt);
-        if (!isSibling && !holdForGate) {
-          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-        } else if (isSibling && status !== "done" && gateReviewRow === null) {
-          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        if (!inCancelledFanout) {
+          if (!isSibling && !holdForGate) {
+            sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          } else if (isSibling && status !== "done" && gateReviewRow === null) {
+            sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          }
         }
         const labelSuffix = storedLabels && storedLabels.length > 0 ? `\n标签：${storedLabels.join(", ")}` : "";
         timeline.add(
@@ -616,7 +638,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           if (freshWorker.gateStatus === "pending_review" || freshWorker.gateStatus === "repairing") {
             sql`UPDATE sh_worker SET gateStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
           }
-          if (gateReviewRow === null) {
+          if (gateReviewRow === null && !inCancelledFanout) {
             questions.insert({
               qid: `q_${workerId}_${seq}`, threadId: worker.threadId, workerId,
               text: str(event.question) ?? str(event.summary) ?? '', kind: 'report',
@@ -630,6 +652,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         if (
           !advisorMeta &&
           !gateReviewRow &&
+          !inCancelledFanout &&
           !(status === "done" && inActiveCommittee) &&
           !(status === "done" && inActiveParallelGroup)
         ) {
@@ -772,32 +795,37 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           const text = settledQuestionText(outcome, effectiveErrorClass, event);
           const qid = `q_${workerId}_${seq}`;
           const unreported = outcome === 'unreported';
-          questions.insert({ qid, threadId: worker.threadId, workerId, text, kind: unreported ? 'unreported' : 'failure' });
+          const settledInCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
           sql`
             UPDATE sh_worker SET state = ${unreported || effectiveErrorClass === 'context' ? 'idle' : 'broken'},
               lastOutcome = ${unreported ? 'unreported' : `error:${effectiveErrorClass ?? outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
-          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-          timeline.add(worker.threadId, "question", text, { workerId, seq, errorClass: effectiveErrorClass });
-          if (!unreported) notifications.queue(`settled:${workerId}:${seq}`, "failure_push", worker.threadId, workerId, qid);
-          // §5.3: failure-class settles wake the steward (it may classify, note, or add
-          // context on top of the deterministic push the user already received).
-          const settledThreadRow = threads.get(worker.threadId);
-          wakes.queue(
-            "event",
-            `settled:${workerId}:${seq}`,
-            eventWakeText({
-              thread: settledThreadRow,
-              worker: workers.get(workerId)!,
-              machine: machines.get(worker.deviceId),
-              report: null,
-              settled: { outcome, errorClass: effectiveErrorClass, text },
-              notified: !unreported,
-              questionId: qid,
-            }),
-            { priority: "high", autoHops: (settledThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
-          );
+          if (!settledInCancelledFanout) {
+            questions.insert({ qid, threadId: worker.threadId, workerId, text, kind: unreported ? 'unreported' : 'failure' });
+            sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+            timeline.add(worker.threadId, "question", text, { workerId, seq, errorClass: effectiveErrorClass });
+            if (!unreported) notifications.queue(`settled:${workerId}:${seq}`, "failure_push", worker.threadId, workerId, qid);
+            // §5.3: failure-class settles wake the steward (it may classify, note, or add
+            // context on top of the deterministic push the user already received).
+            const settledThreadRow = threads.get(worker.threadId);
+            wakes.queue(
+              "event",
+              `settled:${workerId}:${seq}`,
+              eventWakeText({
+                thread: settledThreadRow,
+                worker: workers.get(workerId)!,
+                machine: machines.get(worker.deviceId),
+                report: null,
+                settled: { outcome, errorClass: effectiveErrorClass, text },
+                notified: !unreported,
+                questionId: qid,
+              }),
+              { priority: "high", autoHops: (settledThreadRow?.autoHops ?? 0) + 1, threadId: worker.threadId },
+            );
+          } else {
+            timeline.add(worker.threadId, "settled", `已取消扇出成员结束（${outcome}）`, { workerId, seq, cancelledFanout: true });
+          }
         }
         if (event.usage) {
           sql`UPDATE sh_worker SET lastProgress = ${JSON.stringify({ usage: event.usage })} WHERE workerId = ${workerId}`;
@@ -843,7 +871,9 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           recomputeThreadState(worker.threadId);
           return "gate_verifier_settled";
         }
-        recordBrokenQuestion(worker, `q_${workerId}_${seq}`, str(event.reason) ?? '自动恢复未成功，需要你决定下一步。');
+        if (!isWorkerInCancelledFanout(worker.threadId, workerId)) {
+          recordBrokenQuestion(worker, `q_${workerId}_${seq}`, str(event.reason) ?? '自动恢复未成功，需要你决定下一步。');
+        }
         const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
         if (readyCommittee) {
           const cmtThread = threads.get(readyCommittee.threadId);
@@ -1045,11 +1075,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           recordRejected("depth_exceeded", `拒绝只读探针提案（depth_exceeded）：子探针不可级联发起提案（${safeTarget}）`);
           break;
         }
-        const activeThreadSiblings = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM sh_worker
-          WHERE threadId = ${worker.threadId} AND workerRelation = 'sibling'
-            AND state IN ('queued', 'starting', 'running', 'recovering')
-        `[0]!.n;
+        const activeThreadSiblings = workers.activeAdvisorSiblings(worker.threadId);
         const pendingThreadProposals = sql<{ n: number }>`
           SELECT COUNT(*) AS n FROM sh_proposal
           WHERE threadId = ${worker.threadId} AND status = 'pending_owner' AND expiresAt > ${tsNow}

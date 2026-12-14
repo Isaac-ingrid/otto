@@ -10,6 +10,7 @@ import {
 } from "./dep-ready-target.ts";
 import type { BlockingDepSummary } from "./dispatch-dep-gate.ts";
 import type { StartWorkerInput, StartWorkerOutcome } from "./dispatch.ts";
+import { resolveDispatchSkills, skillVersionRefsEqual } from "./dispatch-skills.ts";
 import type { ProjectRow } from "./ledger-projects.ts";
 import type { ThreadRow } from "./ledger-types.ts";
 import type { Ledger, ResidentRoleRow, RoleSuggestionRow } from "./ledger.ts";
@@ -293,7 +294,7 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
     });
   }
 
-  let storedAct: { prompt?: string; repoRef?: string; profileId?: string } | null = null;
+  let storedAct: { prompt?: string; repoRef?: string; profileId?: string; skillSlugs?: string[]; skillVersions?: Array<{ slug: string; sha256: string }> } | null = null;
   if (suggestion.proposedActionJson) {
     try {
       const p = ProposedRoleActionSchema.safeParse(JSON.parse(suggestion.proposedActionJson));
@@ -304,6 +305,41 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
   }
   if (storedAct?.profileId && !ledger.profiles.get(storedAct.profileId)) {
     throw new WorkspaceError("profile_not_found", 404, { profileId: storedAct.profileId });
+  }
+  const liveSkills = resolveDispatchSkills(ledger, {
+    purpose: "worker",
+    roleId: role.roleId,
+    fromRoleSession: true,
+    explicitSlugs: storedAct?.skillSlugs,
+  });
+  if (storedAct?.skillVersions !== undefined) {
+    if (!liveSkills.ok || !skillVersionRefsEqual(storedAct.skillVersions, liveSkills.resolved.refs)) {
+      throw new WorkspaceError("skill_changed", 409, {
+        reason: liveSkills.ok ? "建议绑定的托管技能版本已发生变化，请刷新并重新确认。" : liveSkills.reason,
+        expected: storedAct.skillVersions,
+        current: liveSkills.ok ? liveSkills.resolved.refs : [],
+      });
+    }
+  } else {
+    // Unpinned dep-ready suggestion (`proposedAction = null`) or legacy row without stamped skillVersions:
+    // fail closed if always_worker skill budget is broken or if any always_worker binding/skill changed after suggestion creation.
+    if (!liveSkills.ok) {
+      throw new WorkspaceError("skill_changed", 409, {
+        reason: liveSkills.reason,
+        expected: [],
+        current: [],
+      });
+    }
+    const mutatedAfterSuggestion = ledger.roleSkills
+      .forRole(role.roleId)
+      .some((b) => b.attachMode === "always_worker" && (b.updatedAt > suggestion.createdAt || b.boundAt > suggestion.createdAt));
+    if (mutatedAfterSuggestion) {
+      throw new WorkspaceError("skill_changed", 409, {
+        reason: "岗位自动附带技能在建议生成后发生变更，请刷新并重新确认。",
+        expected: [],
+        current: liveSkills.resolved.refs,
+      });
+    }
   }
   let resolvedStoredRepoId: string | null = null;
   if (storedAct?.repoRef) {
@@ -345,7 +381,10 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
       requireOnlineNow: true,
       threadId: check.thread.threadId,
       ...(profileId ? { profile: profileId } : {}),
+      ...(storedAct?.skillSlugs ? { skillSlugs: storedAct.skillSlugs } : {}),
+      expectedSkillVersions: storedAct?.skillVersions ?? liveSkills.resolved.refs,
       ownerRoleId: role.roleId,
+      fromRoleSession: true,
       mode: "write",
       provenance: `user:web:${id}`,
       cmdId,
@@ -357,6 +396,9 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
   }
   if (outcome.kind !== "dispatched") {
     ledger.webRequests.abandon(key);
+    if (outcome.kind === "refused" && outcome.error === "skill_changed") {
+      throw new WorkspaceError("skill_changed", 409, { reason: outcome.reason });
+    }
     if (outcome.kind === "asked_offline" || outcome.error === "machine_offline") {
       throw new WorkspaceError("machine_offline", 409, {
         reason: outcome.kind === "refused" ? outcome.reason : "目标机器当前离线，未启动写任务。",

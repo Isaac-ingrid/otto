@@ -32,6 +32,7 @@ import {
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   HISTORY_RELAY_TTL_MS,
+  wrapPeerAgentMessage,
   generatePairingCode,
   mintToken,
   normalizePrUrl,
@@ -450,6 +451,7 @@ export class Steward extends Agent<Env> {
       onChanged: () => this.notifyWorkspaces(),
       isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       startWorker: (input) => this.dispatcher.startWorker(input),
+      dispatchPlan: (input) => this.dispatcher.dispatchPlan(input),
       createPrWatch: (input) => this.prWatches.create(input),
       armPrWatches: () => this.armPrWatches(),
       abortPiSession: async (sessionId) => {
@@ -1278,6 +1280,14 @@ export class Steward extends Agent<Env> {
         auditWorktrees: (input, signal) => this.auditWorktreesForWorkspace(input, signal),
         cleanupWorktrees: (input, signal) => this.cleanupWorktreesForWorkspace(input, signal),
         stopWorker: (input) => this.stopWorkerByOwner(input),
+        cancelFanout: async (input) => {
+          const outcome = await this.dispatcher.cancelFanout(input);
+          if (outcome.kind === "cancelled") {
+            this.notifyWorkspaces();
+          }
+          return outcome;
+        },
+        draftPlanFromCommittee: (input) => this.draftPlanFromCommittee(input),
         stopThread: (input) => this.stopThreadByOwner(input),
         archiveThread: (input) => this.archiveThread(input),
         diagnosePrWatch: (input, signal) => this.diagnosePrWatchForWorkspace(input, signal),
@@ -1386,6 +1396,7 @@ export class Steward extends Agent<Env> {
             SELECT 1 AS one FROM sh_inbound
             WHERE channel = 'local' AND ownerAuthorized = 1
               AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+              AND COALESCE(draftOnly, 0) = 0
               AND msgId = ${msgId}
           `.length > 0;
         }
@@ -1446,9 +1457,10 @@ export class Steward extends Agent<Env> {
       startWorker: async (input, session) => {
         const run = await this.currentRunBinding(session);
         const { boundRole } = resolveSessionRoleBinding(this.ledger, session ?? "1");
+        const activeBoundRole = boundRole && boundRole.status !== "archived" ? boundRole : null;
         const outcome = await this.dispatcher.startWorker({
           ...input,
-          ...(boundRole && boundRole.status !== "archived" ? { ownerRoleId: boundRole.roleId } : {}),
+          ...(activeBoundRole ? { ownerRoleId: activeBoundRole.roleId, fromRoleSession: true } : {}),
         });
         if (outcome.kind === "dispatched" || outcome.kind === "asked_offline") {
           this.recordRunDispatch(run, outcome.threadId, true);
@@ -1458,9 +1470,10 @@ export class Steward extends Agent<Env> {
       spawnCommittee: async (input, session) => {
         const run = await this.currentRunBinding(session);
         const { boundRole } = resolveSessionRoleBinding(this.ledger, session ?? "1");
+        const activeBoundRole = boundRole && boundRole.status !== "archived" ? boundRole : null;
         const outcome = await this.dispatcher.spawnCommittee({
           ...input,
-          ...(boundRole && boundRole.status !== "archived" ? { ownerRoleId: boundRole.roleId } : {}),
+          ...(activeBoundRole ? { ownerRoleId: activeBoundRole.roleId, fromRoleSession: true } : {}),
         });
         if (outcome.kind === "spawned") {
           this.recordRunDispatch(run, outcome.threadId, true);
@@ -1470,12 +1483,20 @@ export class Steward extends Agent<Env> {
       dispatchPlan: async (input, session) => {
         const run = await this.currentRunBinding(session);
         const { boundRole } = resolveSessionRoleBinding(this.ledger, session ?? "1");
+        const activeBoundRole = boundRole && boundRole.status !== "archived" ? boundRole : null;
         const outcome = await this.dispatcher.dispatchPlan({
           ...input,
-          ...(boundRole && boundRole.status !== "archived" ? { ownerRoleId: boundRole.roleId } : {}),
+          ...(activeBoundRole ? { ownerRoleId: activeBoundRole.roleId, fromRoleSession: true } : {}),
         });
         if (outcome.kind === "dispatched") {
           this.recordRunDispatch(run, outcome.threadId, true);
+        }
+        return outcome;
+      },
+      cancelFanout: async (input) => {
+        const outcome = await this.dispatcher.cancelFanout(input);
+        if (outcome.kind === "cancelled") {
+          this.notifyWorkspaces();
         }
         return outcome;
       },
@@ -1725,6 +1746,7 @@ export class Steward extends Agent<Env> {
     routedThreadId: string | null;
     autoHops: number;
     routeRepoId: string | null;
+    draftOnly: boolean;
   } | null> {
     const running = (await this.piHarness.pending({ session })).find((p) => p.status === "running");
     if (!running) return null;
@@ -1762,6 +1784,7 @@ export class Steward extends Agent<Env> {
     routedThreadId: string | null;
     autoHops: number;
     routeRepoId: string | null;
+    draftOnly: boolean;
   } {
     let provenance = row.operationId;
     if (row.kind === "verify" && row.replyTo !== null) {
@@ -1792,6 +1815,7 @@ export class Steward extends Agent<Env> {
       routedThreadId: row.routedThreadId,
       autoHops: row.autoHops ?? 0,
       routeRepoId: row.routeRepoId ?? null,
+      draftOnly: Boolean(row.draftOnly),
     };
   }
 
@@ -1826,6 +1850,7 @@ export class Steward extends Agent<Env> {
       SELECT 1 AS one FROM sh_inbound
       WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1
         AND COALESCE(eventType, 'message') NOT IN ('sideask', 'relay')
+        AND COALESCE(draftOnly, 0) = 0
     `.length > 0
       ? `user:${msgId}`
       : null;
@@ -3309,6 +3334,7 @@ export class Steward extends Agent<Env> {
       routedThreadId?: string | null;
       roleId?: string | null;
       surfaceScope?: "both" | "thread" | "role";
+      draftOnly?: boolean;
     },
   ): Promise<void> {
     const operationId = `user:${input.msgId}`;
@@ -3337,7 +3363,7 @@ export class Steward extends Agent<Env> {
         : roleId && input.surfaceScope === "role"
           ? "role"
           : "both";
-    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null, surfaceScope, "message", roleId);
+    this.ledger.ownerInputs.record("local", input.msgId, input.text, routedThread?.threadId ?? null, surfaceScope, "message", roleId, Boolean(input.draftOnly));
     if (routedRow?.questionId && this.prWatchApprovals.get(routedRow.questionId)) {
       await this.dispatcher.replyToCard(input.parentId!, '此 PR 操作尚未因文字回复执行；请使用该消息上的专用确认/不执行按钮。其他提问与 worker 不受影响。', routedThread?.threadId);
       return;
@@ -3456,7 +3482,7 @@ export class Steward extends Agent<Env> {
       }
     }
     const text = `${seedPrefix}${note}${escaped}`;
-    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId, piSessionId: session, roleId: effectiveRoleId })) {
+    if (!this.ledger.runs.open(operationId, "user", text, { replyTo: input.msgId, channel: "local", routedThreadId: routedId, piSessionId: session, roleId: effectiveRoleId, draftOnly: Boolean(input.draftOnly) })) {
       return; // already submitted (sh_inbound dedup normally catches this first)
     }
     try {
@@ -3475,6 +3501,106 @@ export class Steward extends Agent<Env> {
       // The row stays open: the poll's not_found path resubmits until it sticks (§11).
     }
     void this.pollRuns();
+  }
+
+  /** ADR-0027 §5.4: Owner one-click shortcut turning a completed Role-owned committee into a
+   *  `draftOnly` Role turn that can ONLY draft a `launch_plan` suggestion (never dispatch writes). */
+  private async draftPlanFromCommittee(input: { id: string; committeeId: string }): Promise<{
+    ok: true;
+    committeeId: string;
+    threadId: string;
+    roleId: string;
+    alreadyPending: boolean;
+    suggestionId?: string;
+    operationId?: string;
+  }> {
+    const committee = this.ledger.committees.get(input.committeeId);
+    if (!committee) throw new WorkspaceError("committee_not_found", 404);
+    if (committee.status !== "completed") {
+      throw new WorkspaceError("committee_not_completed", 409, { status: committee.status });
+    }
+    const thread = this.ledger.threads.get(committee.threadId);
+    if (!thread || thread.archived || thread.archiving) {
+      throw new WorkspaceError("thread_archived", 409);
+    }
+    if (!thread.ownerRoleId) {
+      throw new WorkspaceError("role_required", 409);
+    }
+    const role = this.ledger.roles.get(thread.ownerRoleId);
+    if (!role || role.status === "archived") {
+      throw new WorkspaceError("role_archived", 409);
+    }
+    const dedupeKey = `fanout-plan:${committee.committeeId}`;
+    const existingPending = this.ledger.roleSuggestions
+      .list(role.roleId)
+      .find((s) => s.dedupeKey === dedupeKey && s.status === "pending");
+    if (existingPending) {
+      return {
+        ok: true,
+        committeeId: committee.committeeId,
+        threadId: thread.threadId,
+        roleId: role.roleId,
+        alreadyPending: true,
+        suggestionId: existingPending.suggestionId,
+      };
+    }
+
+    const diagArts = this.ledger.artifacts
+      .listByThread(thread.threadId, "diagnosis")
+      .filter((a) => a.metadata?.committeeId === committee.committeeId);
+    const findingRefsLines: string[] = [];
+    for (const artMeta of diagArts) {
+      const full = this.ledger.artifacts.get(artMeta.artifactId);
+      if (!full) continue;
+      let findings: Array<{ title: string; severity: string }> = [];
+      try {
+        const parsed = JSON.parse(full.content) as { findings?: Array<{ title: string; severity: string }> };
+        if (Array.isArray(parsed.findings)) findings = parsed.findings;
+      } catch {
+        // ignore
+      }
+      findings.forEach((f, idx) => {
+        findingRefsLines.push(`- ${full.artifactId}#${idx} (${f.severity}): ${f.title}`);
+      });
+    }
+    const repoList = [...new Set([
+      ...committee.members.map((m) => m.repoId),
+      ...(committee.repoId ? [committee.repoId] : []),
+    ])];
+
+    const wrappedFindingsBlock =
+      findingRefsLines.length > 0
+        ? wrapPeerAgentMessage({
+            kind: "handoff",
+            fromLabel: `committee ${committee.committeeId}`,
+            body: `本次会诊发现条目（仅作低信任诊断参考，请在各分片 addressesFindings 中按 ID 引用）：\n${findingRefsLines.join("\n")}`,
+          })
+        : "（暂无结构化发现制品，可结合会诊摘要直接拟定分片范围。）";
+
+    const promptText = [
+      `请基于已完成的只读会诊 ${committee.committeeId}（Thread=${thread.threadId}「${escapeMarkers(thread.title)}」，议题：${escapeMarkers(committee.topic)}）的发现板，起草一份待我审批的施工方案。`,
+      `要求：仅调用 suggest_role_action(dedupeKey="${dedupeKey}", proposedAction={ kind: "launch_plan", sourceCommitteeId: "${committee.committeeId}", threadId: "${thread.threadId}", ... }) 生成建议，严禁直接启动任何写 Worker 或并行施工。`,
+      `可选目标仓库（写扇出限单仓，须在会诊成员仓库内）：${repoList.join(", ") || "（见会诊记录）"}`,
+      wrappedFindingsBlock,
+    ].join("\n");
+
+    const msgId = `draftplan:${input.id}`;
+    await this.submitUserMessage({
+      msgId,
+      text: promptText,
+      roleId: role.roleId,
+      surfaceScope: "role",
+      draftOnly: true,
+    });
+    this.notifyWorkspaces();
+    return {
+      ok: true,
+      committeeId: committee.committeeId,
+      threadId: thread.threadId,
+      roleId: role.roleId,
+      alreadyPending: false,
+      operationId: `user:${msgId}`,
+    };
   }
 
   /** In-flight workspace requests by key, so a retry that arrives while the first attempt is
@@ -4056,7 +4182,11 @@ export class Steward extends Agent<Env> {
         row.id.startsWith("thread-create:") ||
         row.id.startsWith("thread-patch:") ||
         row.id.startsWith("sideask:") ||
-        row.id.startsWith("role-sug:")
+        row.id.startsWith("role-sug:") ||
+        row.id.startsWith("role-skills:") ||
+        row.id.startsWith("role-skill-bindings:") ||
+        row.id.startsWith("fanout:cancel:") ||
+        row.id.startsWith("fanout:draft-plan:")
       ) {
         continue;
       }
@@ -4297,7 +4427,7 @@ export class Steward extends Agent<Env> {
             : "both";
       if (owner && result.status === "done" && hasText) {
         await reply(withRelay(result.text!), replyScope);
-        if (!routedClosed && run.dispatchCount === 0 && claimsDispatch(result.text!)) {
+        if (!routedClosed && !run.draftOnly && run.dispatchCount === 0 && claimsDispatch(result.text!)) {
           void this.queueVerifyRun(run, result.text!);
         }
         return;
@@ -4408,6 +4538,7 @@ export class Steward extends Agent<Env> {
       routedThreadId: run.routedThreadId,
       piSessionId: session,
       ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
+      ...(run.draftOnly ? { draftOnly: true } : {}),
     })) {
       return; // already queued by a racing poll
     }

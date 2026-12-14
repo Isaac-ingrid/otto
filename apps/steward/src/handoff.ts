@@ -31,6 +31,7 @@ export type NewSessionReason =
   | "mode_switch" // readonly ⇄ write: the session cannot run the task
   | "context_high" // the previous session's context usage ran high
   | "worktree_cleaned" // the previous worker's worktree directory was cleaned up on archive
+  | "skill_changed" // the Role's managed skill set/versions differ from what the previous session received
   | "session_unusable"; // broken session: the connector would refuse to deliver
 
 export type ContinuationDecision =
