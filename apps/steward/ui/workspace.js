@@ -34,7 +34,15 @@ import {
   renderRoleHeaderBar,
   renderRoleSuggestionsStrip,
   renderSidebarRoles,
+  formatSuggestionChange,
 } from './roles-view.js';
+import {
+  cancelFanoutErrorMessage,
+  fanoutStoppedToastText,
+  launchPlanErrorMessage,
+  reconcileDraftRequestedCommittees,
+  renderThreadFanoutCard,
+} from './fanout-view.js';
 import { postWatchPrUntilMerged } from './dep-observer-view.js';
 import { deriveProjectHomeOverview, renderProjectActionPanel, renderProjectContextEmptyTodos } from './project-action-panel.js';
 import {
@@ -120,7 +128,10 @@ const state = {
   liveByScope: new Map(), // 'home' | threadId -> { text, ending }
   sideAskingScopes: new Set(),
   sideAskRetryIds: new Map(), // scope -> { text, id }
+  fanoutBusy: new Set(),
+  draftRequestedCommittees: new Map(), // committeeId -> { roleId, requestedAt, sawBusy }
 };
+let draftGraceTimer = null;
 
 // ---- small pieces ---------------------------------------------------------------------------------
 
@@ -638,24 +649,95 @@ async function decideRoleSuggestion(roleId, suggestionId, action, expectedCreate
       ...(extra.repoId ? { repoId: extra.repoId } : {}),
       ...(extra.targetMode ? { targetMode: extra.targetMode } : {}),
       ...(extra.targetToken ? { targetToken: extra.targetToken } : {}),
+      ...(extra.planTargetToken ? { planTargetToken: extra.planTargetToken } : {}),
     });
     if (status === 200) {
       const toastKey = action === 'accept'
         ? 'roleSugApprovedToast'
         : action === 'snooze'
           ? 'roleSugSnoozedToast'
-          : 'roleSugDismissedToast';
+          : action === 'restamp'
+            ? 'roleSugRestampedToast'
+            : 'roleSugDismissedToast';
       toast(t(toastKey));
       await Promise.all([refresh(), loadRolesDetail()]);
     } else if (status !== 401) {
-      const errKey = depReadyErrorI18nKey(data?.error);
-      toast(errKey ? t(errKey) : (typeof data?.error === 'string' ? data.error : t('roleActionFailed')));
+      const code = typeof data?.error === 'string' ? data.error : '';
+      const errKey = depReadyErrorI18nKey(code);
+      const base = errKey
+        ? t(errKey)
+        : code === 'skill_changed'
+          ? t('cpRoleSkillChangedErr')
+          : launchPlanErrorMessage(code, t('roleActionFailed'));
+      // UX-3: append the first concrete changes (skill sha / machine) so the owner sees WHAT changed.
+      const changeLines = Array.isArray(data?.changes) ? data.changes.slice(0, 2).map(formatSuggestionChange).filter(Boolean) : [];
+      toast(changeLines.length > 0 ? `${base} ${changeLines.join('; ')}` : base);
       if (status === 409) await Promise.all([refresh(), loadRolesDetail()]);
     }
   } catch {
     toast(t('roleActionFailed'));
   } finally {
     state.roleSugBusy = null;
+    if (state.snapshot) renderFeed(false);
+  }
+}
+
+async function cancelFanoutAction(target) {
+  const targetId = target?.committeeId ?? target?.groupId;
+  const busyTag = targetId ? `cancel:${targetId}` : null;
+  if (!busyTag || state.fanoutBusy.has(busyTag)) return;
+  if (target.confirmText && typeof window.confirm === 'function' && !window.confirm(target.confirmText)) return;
+  state.fanoutBusy.add(busyTag);
+  renderFeed(false);
+  try {
+    const { status, data } = await request('/app/api/fanouts/cancel', {
+      id: uuid(),
+      ...(target.committeeId ? { committeeId: target.committeeId } : { groupId: target.groupId }),
+    });
+    if (status === 200 && data?.ok) {
+      toast(fanoutStoppedToastText(data));
+      await refresh();
+    } else if (status !== 401) {
+      toast(cancelFanoutErrorMessage(typeof data?.error === 'string' ? data.error : ''));
+      await refresh();
+    }
+  } catch {
+    toast(t('cpActionFailed'));
+  } finally {
+    state.fanoutBusy.delete(busyTag);
+    if (state.snapshot) renderFeed(false);
+  }
+}
+
+async function draftPlanFromCommitteeAction(committeeId) {
+  const busyTag = committeeId ? `draft:${committeeId}` : null;
+  if (!busyTag || state.fanoutBusy.has(busyTag) || state.draftRequestedCommittees.has(committeeId)) return;
+  state.fanoutBusy.add(busyTag);
+  renderFeed(false);
+  try {
+    const { status, data } = await request('/app/api/fanouts/draft-plan', {
+      id: uuid(),
+      committeeId,
+    });
+    if ((status === 200 || status === 202) && data?.ok) {
+      if (!data.alreadyPending) {
+        state.draftRequestedCommittees.set(committeeId, {
+          roleId: typeof data.roleId === 'string' ? data.roleId : null,
+          requestedAt: Date.now(),
+          sawBusy: false,
+        });
+      }
+      toast(t('fanoutDraftPlanSentToast'));
+      await Promise.all([refresh(), loadRolesDetail()]);
+    } else if (status !== 401) {
+      const code = typeof data?.error === 'string' ? data.error : '';
+      toast(launchPlanErrorMessage(code, t('cpActionFailed')));
+      if (status === 409) await refresh();
+    }
+  } catch {
+    toast(t('cpActionFailed'));
+  } finally {
+    state.fanoutBusy.delete(busyTag);
     if (state.snapshot) renderFeed(false);
   }
 }
@@ -756,6 +838,61 @@ function renderFeed(stick) {
     activeProject.threadCounts, activeProject.cappedRoleIds,
     projectOverview,
   ] : null;
+  // Dedicated fan-out command strip redraw region: isolated from streaming `live?.text`
+  // so member output <details> and keyboard focus are never reset while tokens stream.
+  const fanoutStripEl = $('#fanout-command-strip');
+  if (fanoutStripEl) {
+    if (draftGraceTimer) {
+      clearTimeout(draftGraceTimer);
+      draftGraceTimer = null;
+    }
+    const allCommittees = (snapshot.threads ?? []).flatMap((th) =>
+      Array.isArray(th.fanouts?.committees) ? th.fanouts.committees : [],
+    );
+    const reconcile = reconcileDraftRequestedCommittees(
+      state.draftRequestedCommittees,
+      allCommittees,
+      snapshot.busyScopes,
+      snapshot.runningAutoRoleIds,
+      Date.now(),
+    );
+    if (reconcile.nextDelayMs !== null) {
+      draftGraceTimer = setTimeout(() => {
+        draftGraceTimer = null;
+        if (state.snapshot) renderFeed(false);
+      }, reconcile.nextDelayMs);
+    }
+    redraw('fanout-strip', [getLocale(), state.selected, state.selectedRole, [...state.fanoutBusy], [...state.draftRequestedCommittees.keys()], thread?.fanouts ?? null], () => {
+      if (!thread || activeRole) {
+        fanoutStripEl.hidden = true;
+        fanoutStripEl.replaceChildren();
+        return;
+      }
+      const findingsOpenState = {};
+      for (const d of fanoutStripEl.querySelectorAll('details[data-fanout-findings]')) {
+        findingsOpenState[d.dataset.fanoutFindings] = d.open;
+      }
+      const memberOpenState = {};
+      for (const d of fanoutStripEl.querySelectorAll('details[data-fanout-member-out]')) {
+        memberOpenState[d.dataset.fanoutMemberOut] = d.open;
+      }
+      const fanoutNode = renderThreadFanoutCard({
+        thread,
+        busyKeys: state.fanoutBusy,
+        draftRequested: state.draftRequestedCommittees,
+        findingsOpenState,
+        memberOpenState,
+        onCancelFanout: (target) => void cancelFanoutAction(target),
+        onDraftPlan: (committeeId) => void draftPlanFromCommitteeAction(committeeId),
+        onViewSuggestion: (roleId) => { go({ role: roleId }); },
+      });
+      fanoutStripEl.hidden = !fanoutNode;
+      preservingFocus(fanoutStripEl, () => {
+        fanoutStripEl.replaceChildren(...(fanoutNode ? [fanoutNode] : []));
+      });
+    });
+  }
+
   redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
@@ -841,12 +978,15 @@ function renderFeed(stick) {
           selectedRepos: state.depReadySelections,
           onSelectRepo: (sid, val) => { state.depReadySelections.set(sid, val); renderFeed(false); },
           onDecide: (rid, sid, action, createdAt, extra) => void decideRoleSuggestion(rid, sid, action, createdAt, extra),
+          onRefresh: () => { void Promise.all([refresh(), loadRolesDetail()]); },
           onOpenThread: (tid) => go({ thread: tid }),
           onOpenMachines: () => openDialog('machines'),
           onEditThread: (tid) => { const target = threadById(tid); if (target) openSubtopicDialog('edit', target); },
         });
         sugStrip.hidden = !stripNode;
-        sugStrip.replaceChildren(...(stripNode ? [stripNode] : []));
+        preservingFocus(sugStrip, () => {
+          sugStrip.replaceChildren(...(stripNode ? [stripNode] : []));
+        });
       }
     } else {
       if (sugStrip) {
@@ -1167,7 +1307,12 @@ async function changeComposerModel(input) {
 
 function activityItem(entry) {
   const label = tOr(`kind_${entry.kind}`, entry.kind);
-  const body = h('div', { class: 'activity-item', ...(entry.id != null ? { dataset: { timelineId: String(entry.id) } } : {}) }, h('time', null, ago(entry.at)), h('p', null, h('span', { class: 'timeline-kind' }, label), entry.text));
+  const skillRow = Array.isArray(entry.skills) && entry.skills.length > 0
+    ? h('div', { class: 'skill-pill-row' },
+      entry.skills.map((sk) =>
+        h('code', { class: 'skill-sha-pill' }, `${sk.slug}@${String(sk.sha256 ?? '').slice(0, 7)}`)))
+    : null;
+  const body = h('div', { class: 'activity-item', ...(entry.id != null ? { dataset: { timelineId: String(entry.id) } } : {}) }, h('time', null, ago(entry.at)), h('p', null, h('span', { class: 'timeline-kind' }, label), entry.text), skillRow);
   const thread = entry.threadId ? threadById(entry.threadId) : null;
   return thread ? h('a', { class: 'activity-link', href: urlFor(thread.id, null), dataset: { nav: thread.id } }, body) : body;
 }
@@ -3367,12 +3512,15 @@ function accept(data) {
   } else if (state.selectedRole) {
     const snapRole = roleById(state.selectedRole);
     const cachedRole = state.rolesDetail?.roles?.find((r) => r.roleId === state.selectedRole) ?? null;
+    const hasPendingSuggestions = (snapRole?.pendingSuggestions ?? 0) > 0;
     const roleChanged = !state.rolesDetail
       || !cachedRole
+      || hasPendingSuggestions
       || cachedRole.pendingSuggestions !== snapRole?.pendingSuggestions
       || cachedRole.routeCount !== snapRole?.routeCount
       || cachedRole.routineCount !== snapRole?.routineCount
       || cachedRole.todayTokens !== snapRole?.todayTokens
+      || cachedRole.todayWorkerTokens !== snapRole?.todayWorkerTokens
       || cachedRole.status !== snapRole?.status
       || cachedRole.updatedAt !== snapRole?.updatedAt;
     if (roleChanged) void loadRolesDetail();

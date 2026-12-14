@@ -2,11 +2,13 @@
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
 import { t, tOr } from './i18n.js';
+import { MANAGED_SKILL_INDEX_BUDGET, estimateRoleSkillIndexChars } from './managed-skills-pane.js';
 import { formatCompactTokens } from './telemetry.js';
 
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const ROLE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
 export const MAX_DAILY_TOKEN_CAP = 100_000_000;
+export const MAX_ROLE_CONCURRENT_WORKERS = 64;
 
 export function emptyRoleDraft() {
   return {
@@ -20,6 +22,10 @@ export function emptyRoleDraft() {
     allowedToolPreset: 'triage_readonly',
     workerProfileId: '',
     dailyTokenCap: '',
+    autoFanout: false,
+    maxConcurrentWorkers: '',
+    skillBindings: [],
+    skillsDirty: false,
     error: null,
   };
 }
@@ -36,6 +42,16 @@ export function draftFromRole(r) {
     allowedToolPreset: r.allowedToolPreset === 'observer' ? 'observer' : 'triage_readonly',
     workerProfileId: r.workerProfileId ?? '',
     dailyTokenCap: r.dailyTokenCap !== null && r.dailyTokenCap !== undefined ? String(r.dailyTokenCap) : '',
+    autoFanout: Boolean(r.autoFanout),
+    maxConcurrentWorkers: r.maxConcurrentWorkers !== null && r.maxConcurrentWorkers !== undefined ? String(r.maxConcurrentWorkers) : '',
+    skillBindings: Array.isArray(r.skillBindings)
+      ? r.skillBindings.map((b) => ({
+        skillId: b.skillId,
+        attachMode: b.attachMode || 'on_demand',
+        priority: Number(b.priority ?? 100),
+      }))
+      : [],
+    skillsDirty: false,
     error: null,
   };
 }
@@ -67,6 +83,11 @@ export function validateRoleDraft(ed) {
   if (capNum !== null && (!Number.isInteger(capNum) || capNum < 1 || capNum > MAX_DAILY_TOKEN_CAP)) {
     return { ok: false, errorKey: 'cpRolesInvalidInput' };
   }
+  const rawMaxConc = String(ed?.maxConcurrentWorkers ?? '').trim();
+  const maxConcNum = rawMaxConc === '' ? null : Number(rawMaxConc);
+  if (maxConcNum !== null && (!Number.isInteger(maxConcNum) || maxConcNum < 1 || maxConcNum > MAX_ROLE_CONCURRENT_WORKERS)) {
+    return { ok: false, errorKey: 'cpRolesInvalidInput' };
+  }
   return {
     ok: true,
     payload: {
@@ -80,6 +101,8 @@ export function validateRoleDraft(ed) {
       allowedToolPreset: ed.allowedToolPreset === 'observer' ? 'observer' : 'triage_readonly',
       workerProfileId: ed.workerProfileId || null,
       dailyTokenCap: capNum,
+      autoFanout: Boolean(ed?.autoFanout),
+      maxConcurrentWorkers: maxConcNum,
     },
   };
 }
@@ -107,7 +130,7 @@ export function validateRouteDraft(ed) {
   };
 }
 
-export function renderRoleEditorForm({ ed, repos, busy, onSubmit, onCancel, onTouch }) {
+export function renderRoleEditorForm({ ed, repos, managedSkills = [], busy, onSubmit, onCancel, onTouch }) {
   if (!ed) return null;
   return h('form', { class: 'cp-create-form', onsubmit: onSubmit },
     h('div', { class: 'cp-form-grid' },
@@ -170,7 +193,29 @@ export function renderRoleEditorForm({ ed, repos, busy, onSubmit, onCancel, onTo
           disabled: busy ? true : null,
           dataset: { focus: 'role-ed-cap' },
           oninput: (e) => { ed.dailyTokenCap = e.target.value; },
+        })),
+      h('label', { class: 'subtopic-field' },
+        h('span', null, t('cpRolesMaxConcLabel')),
+        h('input', {
+          type: 'number',
+          min: '1',
+          max: String(MAX_ROLE_CONCURRENT_WORKERS),
+          value: ed.maxConcurrentWorkers ?? '',
+          placeholder: t('cpRolesMaxConcPlaceholder'),
+          disabled: busy ? true : null,
+          dataset: { focus: 'role-ed-maxconc' },
+          oninput: (e) => { ed.maxConcurrentWorkers = e.target.value; },
         }))),
+    h('label', { class: 'cp-check-inline role-autofanout-check' },
+      h('input', {
+        type: 'checkbox',
+        checked: Boolean(ed.autoFanout),
+        disabled: busy ? true : null,
+        dataset: { focus: 'role-ed-autofanout' },
+        onchange: (e) => { ed.autoFanout = e.target.checked; onTouch(); },
+      }),
+      h('span', null, t('cpRolesAutoFanoutLabel')),
+      h('span', { class: 'cp-meta' }, t('cpRolesAutoFanoutHint'))),
     ed.scopeMode === 'selected_repos' && repos.length > 0
       ? h('div', { class: 'role-repo-checks' },
         repos.map((repo) => h('label', { class: 'cp-check-inline' },
@@ -198,9 +243,86 @@ export function renderRoleEditorForm({ ed, repos, busy, onSubmit, onCancel, onTo
         dataset: { focus: 'role-ed-charter' },
         oninput: (e) => { ed.soulText = e.target.value; },
       }, ed.soulText)),
+    (() => {
+      const skillsList = Array.isArray(managedSkills) ? managedSkills : [];
+      const bindings = Array.isArray(ed.skillBindings) ? ed.skillBindings : [];
+      const bySkillId = new Map(bindings.map((b) => [b.skillId, b]));
+      const estChars = estimateRoleSkillIndexChars(bindings, skillsList);
+      const overBudget = estChars > MANAGED_SKILL_INDEX_BUDGET;
+      const atMaxSkills = bindings.length >= 12;
+      return h('div', { class: 'role-skills-bind-box', dataset: { roleSkillsBinder: '1' } },
+        h('div', { class: 'role-skills-bind-head' },
+          h('strong', null, t('cpRoleSkillsTitle')),
+          bindings.length > 0
+            ? h('span', { class: `cp-meta${overBudget ? ' is-warn' : ''}` },
+              overBudget
+                ? t('cpRoleSkillIndexBudgetOver', { used: String(estChars), max: String(MANAGED_SKILL_INDEX_BUDGET) })
+                : t('cpRoleSkillIndexBudgetOk', { used: String(estChars), max: String(MANAGED_SKILL_INDEX_BUDGET) }))
+            : null),
+        atMaxSkills ? h('p', { class: 'cp-meta' }, t('cpRoleSkillsMaxErr')) : null,
+        skillsList.length === 0
+          ? h('p', { class: 'cp-meta' }, t('cpRoleSkillsEmptyLib'))
+          : h('div', { class: 'role-skills-bind-list' },
+            skillsList.map((sk) => {
+              const cur = bySkillId.get(sk.skillId) ?? null;
+              return h('div', { class: 'role-skill-bind-row', dataset: { bindSkillSlug: sk.slug } },
+                h('label', { class: 'cp-check-inline' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(cur),
+                    disabled: busy || (!cur && atMaxSkills) ? true : null,
+                    dataset: { focus: `role-ed-skill:${sk.skillId}` },
+                    onchange: (e) => {
+                      ed.skillsDirty = true;
+                      if (e.target.checked) {
+                        if (bindings.length >= 12) return;
+                        ed.skillBindings = [...bindings, { skillId: sk.skillId, attachMode: 'on_demand', priority: 100, priorityDraft: '100' }];
+                      } else {
+                        ed.skillBindings = bindings.filter((b) => b.skillId !== sk.skillId);
+                      }
+                      onTouch();
+                    },
+                  }),
+                  h('span', null, `${sk.name} (${sk.slug})`)),
+                cur
+                  ? [
+                    h('select', {
+                      class: 'cp-select',
+                      'aria-label': `${sk.name} ${t('cpRoleSkillsTitle')}`,
+                      disabled: busy ? true : null,
+                      dataset: { focus: `role-ed-skill-mode:${sk.skillId}` },
+                      onchange: (e) => {
+                        ed.skillsDirty = true;
+                        cur.attachMode = e.target.value;
+                        onTouch();
+                      },
+                    }, ['always_worker', 'on_demand', 'role_only'].map((m) =>
+                      h('option', { value: m, selected: cur.attachMode === m }, t(`cpRoleSkillMode_${m}`)))),
+                    h('input', {
+                      type: 'number',
+                      class: 'role-skill-prio-input',
+                      min: '0',
+                      max: '10000',
+                      value: cur.priorityDraft !== undefined ? String(cur.priorityDraft) : String(cur.priority ?? 100),
+                      'aria-label': `${sk.name} ${t('cpRoleSkillPriorityLabel')}`,
+                      title: t('cpRoleSkillPriorityLabel'),
+                      disabled: busy ? true : null,
+                      dataset: { focus: `role-ed-skill-prio:${sk.skillId}` },
+                      oninput: (e) => {
+                        ed.skillsDirty = true;
+                        cur.priorityDraft = e.target.value;
+                        if (e.target.value !== '' && Number.isFinite(Number(e.target.value))) {
+                          cur.priority = Number(e.target.value);
+                        }
+                      },
+                    }),
+                  ]
+                  : null);
+            })));
+    })(),
     ed.error ? h('p', { class: 'cp-error', role: 'alert' }, ed.error) : null,
     h('div', { class: 'cp-form-actions' },
-      h('button', { type: 'submit', class: 'cp-primary-btn', disabled: busy ? true : null }, t('cpRolesSaveBtn')),
+      h('button', { type: 'submit', class: 'cp-primary-btn', dataset: { focus: 'role-ed-save' }, disabled: busy ? true : null }, t('cpRolesSaveBtn')),
       h('button', { type: 'button', class: 'cp-mini-btn', disabled: busy ? true : null, onclick: onCancel }, t('cpCancelEdit'))));
 }
 
@@ -269,9 +391,12 @@ export function renderRoleListCard({ role, busy, onOpenRole, onEditRole, onToggl
         h('span', { class: 'cp-badge' }, tOr(`rolePreset_${role.allowedToolPreset}`, role.allowedToolPreset)),
         role.pendingSuggestions > 0 ? h('span', { class: 'cp-badge warn' }, String(role.pendingSuggestions)) : null),
       h('span', { class: 'cp-meta' },
-        role.dailyTokenCap != null
-          ? `${formatCompactTokens(role.todayTokens ?? 0)} / ${formatCompactTokens(role.dailyTokenCap)} tok`
-          : `${formatCompactTokens(role.todayTokens ?? 0)} tok`)),
+        t('cpRolesTokensStewardWorker', {
+          steward: role.dailyTokenCap != null
+            ? `${formatCompactTokens(role.todayTokens ?? 0)} / ${formatCompactTokens(role.dailyTokenCap)}`
+            : formatCompactTokens(role.todayTokens ?? 0),
+          worker: formatCompactTokens(role.todayWorkerTokens ?? 0),
+        }))),
     h('p', { class: 'cp-note-text' }, role.soulText),
     h('div', { class: 'cp-card-actions' },
       h('button', { type: 'button', class: 'cp-action-btn', onclick: () => onOpenRole?.(role.roleId) }, t('cpRolesOpenViewBtn')),

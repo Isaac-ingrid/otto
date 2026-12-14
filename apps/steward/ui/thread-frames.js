@@ -10,7 +10,13 @@
 /** A `sh_timeline` row as the workspace renders it (the shape workspace.ts builds from the same
  *  table, so a pushed row and a fetched one are indistinguishable). */
 export function timelineEntry(event) {
-  return { id: event.id, at: event.ts, kind: event.kind, text: event.text };
+  return {
+    id: event.id,
+    at: event.ts,
+    kind: event.kind,
+    text: event.text,
+    ...(Array.isArray(event.skills) && event.skills.length > 0 ? { skills: event.skills } : {}),
+  };
 }
 
 /** The id to resume from: the newest row already on screen, or undefined for a Thread with none.

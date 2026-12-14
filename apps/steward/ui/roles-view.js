@@ -5,9 +5,22 @@ import { h, icon } from './dom.js';
 import { formatUsd } from './format.js';
 import { t, tOr } from './i18n.js';
 import { renderDepReadyTargetControls } from './projects-view.js';
+import { launchPlanErrorMessage } from './fanout-view.js';
 import { formatCompactTokens } from './telemetry.js';
 
 export const ROLE_VIEW_I18N_KEYS = [
+  'sugChangesTitle',
+  'sugChangeSkillUpdated',
+  'sugChangeSkillAdded',
+  'sugChangeSkillRemoved',
+  'sugChangeTarget_deviceId',
+  'sugChangeTarget_agent',
+  'sugChangeTarget_repoId',
+  'sugChangeTarget_profileId',
+  'sugChangeScopeLeg',
+  'sugChangeScopeArchitect',
+  'sugRestampBtn',
+  'roleSugRestampedToast',
   'rolesHeading',
   'rolesManageBtn',
   'rolesEmptyHint',
@@ -157,6 +170,42 @@ export function renderRoleHeaderBar({ role, busyAction, onTogglePause, onOpenArc
       h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)));
 }
 
+const RESTAMPABLE_PLAN_CODES = new Set(['skill_changed', 'plan_target_changed', 'machine_offline', 'capacity_exceeded']);
+
+/**
+ * UX-3: Localized one-line description of a stamped-vs-live difference. Accepts both launch_plan
+ * changes (`kind: 'skill' | 'target'`) and bare start_worker skill changes (`{ slug, from, to }`).
+ */
+export function formatSuggestionChange(change) {
+  if (!change || typeof change !== 'object') return '';
+  const scope = change.scope === 'architect'
+    ? `${t('sugChangeScopeArchitect')} · `
+    : change.legId
+      ? `${t('sugChangeScopeLeg', { leg: change.legId })} · `
+      : '';
+  const sha = (v) => (v ? String(v).slice(0, 7) : '—');
+  if (change.kind === 'target') {
+    const from = change.fromLabel ?? change.from ?? '—';
+    const to = change.toLabel ?? change.to ?? '—';
+    return `${scope}${tOr(`sugChangeTarget_${change.field}`, change.field)}: ${from} → ${to}`;
+  }
+  if (change.from === null || change.from === undefined) {
+    return `${scope}${t('sugChangeSkillAdded', { slug: change.slug, to: sha(change.to) })}`;
+  }
+  if (change.to === null || change.to === undefined) {
+    return `${scope}${t('sugChangeSkillRemoved', { slug: change.slug })}`;
+  }
+  return `${scope}${t('sugChangeSkillUpdated', { slug: change.slug, from: sha(change.from), to: sha(change.to) })}`;
+}
+
+function renderSuggestionChanges(changes, suggestionId) {
+  const list = Array.isArray(changes) ? changes : [];
+  if (list.length === 0) return null;
+  return h('div', { class: 'sug-change-box', dataset: { sugChanges: suggestionId } },
+    h('strong', { class: 'sug-change-title' }, t('sugChangesTitle')),
+    h('ul', { class: 'sug-change-list' }, list.map((c) => h('li', null, formatSuggestionChange(c)))));
+}
+
 export function renderRoleSuggestionsStrip({
   role,
   suggestions,
@@ -164,6 +213,7 @@ export function renderRoleSuggestionsStrip({
   selectedRepos = null,
   onSelectRepo = null,
   onDecide,
+  onRefresh = null,
   onOpenThread = null,
   onOpenMachines = null,
   onEditThread = null,
@@ -178,6 +228,8 @@ export function renderRoleSuggestionsStrip({
       pending.map((sug) => {
         const cardBusy = busyKey === sug.suggestionId;
         const summary = sug.actionSummary?.summary ?? null;
+        const launchPlan = sug.launchPlan ?? null;
+        const isLaunchPlan = sug.proposedAction?.kind === 'launch_plan' || Boolean(launchPlan);
         const depReadyUi = sug.depReady
           ? renderDepReadyTargetControls({
             key: `sug:${sug.suggestionId}`,
@@ -192,11 +244,106 @@ export function renderRoleSuggestionsStrip({
             onEditThread,
           })
           : null;
-        return h('article', { class: `role-sug-card severity-${sug.severity}`, dataset: { suggestionId: sug.suggestionId } },
+        const planLegs = Array.isArray(launchPlan?.legs) && launchPlan.legs.length > 0
+          ? launchPlan.legs
+          : (Array.isArray(sug.actionSummary?.details?.legs) ? sug.actionSummary.details.legs : []);
+        const planReady = launchPlan ? Boolean(launchPlan.ready) : true;
+        const planToken = launchPlan?.planTargetToken ?? sug.actionSummary?.details?.planTargetToken ?? null;
+        const planSourceCmt = launchPlan?.sourceCommitteeId ?? sug.actionSummary?.details?.sourceCommitteeId ?? null;
+        const planExternal = Boolean(launchPlan?.fromExternalRoute ?? sug.actionSummary?.details?.fromExternalRoute);
+        const skillDrift = !isLaunchPlan ? (sug.skillDrift ?? null) : null;
+        const canRestamp = role.status !== 'archived' && (
+          (isLaunchPlan && !planReady && RESTAMPABLE_PLAN_CODES.has(launchPlan?.code))
+          || Boolean(skillDrift?.restampable)
+        );
+        const restampBtn = canRestamp
+          ? h('button', {
+            type: 'button',
+            class: 'button',
+            disabled: cardBusy ? true : null,
+            dataset: { focus: `sug-restamp:${sug.suggestionId}` },
+            onclick: () => onDecide(role.roleId, sug.suggestionId, 'restamp', sug.createdAt),
+          }, t('sugRestampBtn'))
+          : null;
+        return h('article', {
+          class: `role-sug-card severity-${sug.severity}${isLaunchPlan ? ' is-launch-plan' : ''}`,
+          dataset: { suggestionId: sug.suggestionId, ...(isLaunchPlan ? { launchPlanCard: '1' } : {}) },
+        },
           h('div', { class: 'role-sug-head' },
             h('strong', null, sug.title),
-            h('span', { class: `cp-badge${sug.severity === 'urgent' ? ' warn' : ''}` }, sug.severity)),
+            h('div', { class: 'cp-badges' },
+              planExternal ? h('span', { class: 'cp-badge warn' }, t('launchPlanExternalRouteWarn')) : null,
+              h('span', { class: `cp-badge${sug.severity === 'urgent' ? ' warn' : ''}` }, sug.severity))),
           h('p', { class: 'role-sug-rationale' }, sug.rationale),
+          planSourceCmt
+            ? h('div', { class: 'launch-plan-source-row' },
+              h('span', { class: 'cp-meta' }, t('launchPlanSourceCommittee', { id: planSourceCmt })),
+              sug.threadId && onOpenThread
+                ? h('button', {
+                  type: 'button',
+                  class: 'cp-mini-btn',
+                  'aria-label': t('launchPlanOpenSourceThread'),
+                  title: t('launchPlanOpenSourceThread'),
+                  onclick: () => onOpenThread(sug.threadId),
+                }, '↗')
+                : null)
+            : null,
+          Array.isArray(sug.actionSummary?.details?.skills) && sug.actionSummary.details.skills.length > 0
+            ? h('div', { class: 'skill-pill-row' },
+              sug.actionSummary.details.skills.map((sk) =>
+                h('code', { class: 'skill-sha-pill' }, `${sk.slug}@${String(sk.sha256 ?? '').slice(0, 7)}`)))
+            : null,
+          isLaunchPlan && planLegs.length > 0
+            ? h('div', { class: 'launch-plan-squad', dataset: { launchPlanSquad: sug.suggestionId } },
+              h('div', { class: 'launch-plan-squad-head' },
+                h('strong', null, t('launchPlanSquadTitle')),
+                Array.isArray(launchPlan?.architectSkills) && launchPlan.architectSkills.length > 0
+                  ? h('div', { class: 'skill-pill-row' },
+                    launchPlan.architectSkills.map((sk) =>
+                      h('code', { class: 'skill-sha-pill' }, `${sk.slug}@${String(sk.sha256 ?? '').slice(0, 7)}`)))
+                  : null),
+              h('div', { class: 'ops-table-wrap' },
+                h('table', { class: 'ops-table launch-plan-table' },
+                  h('thead', null,
+                    h('tr', null,
+                      h('th', null, t('launchPlanColLeg')),
+                      h('th', null, t('launchPlanColTarget')),
+                      h('th', null, t('launchPlanColScope')),
+                      h('th', null, t('launchPlanColFindings')))),
+                  h('tbody', null,
+                    planLegs.map((leg) =>
+                      h('tr', { dataset: { planLegId: leg.legId } },
+                        h('td', null, h('strong', null, leg.legId)),
+                        h('td', null,
+                          h('div', null,
+                            h('strong', null, leg.agent && leg.machineName ? `${leg.agent}@${leg.machineName}` : '—'),
+                            leg.mode ? h('span', { class: 'cp-badge' }, ` ${leg.mode}`) : null,
+                            leg.profileId ? h('span', { class: 'cp-badge' }, ` ${leg.profileId}`) : null),
+                          leg.repoId ? h('div', { class: 'cp-meta' }, h('code', { class: 'launch-plan-scope-code' }, leg.repoId)) : null,
+                          Array.isArray(leg.skillRefs) && leg.skillRefs.length > 0
+                            ? h('div', { class: 'skill-pill-row' },
+                              leg.skillRefs.map((sk) =>
+                                h('code', { class: 'skill-sha-pill' }, `${sk.slug}@${String(sk.sha256 ?? '').slice(0, 7)}`)))
+                            : null),
+                        h('td', null,
+                          h('code', { class: 'launch-plan-scope-code' }, Array.isArray(leg.inScope) && leg.inScope.length > 0 ? leg.inScope.join(', ') : '*'),
+                          Array.isArray(leg.doNotEdit) && leg.doNotEdit.length > 0
+                            ? h('div', { class: 'cp-meta' }, t('launchPlanDoNotEdit', { paths: leg.doNotEdit.join(', ') }))
+                            : null),
+                        h('td', null,
+                          Array.isArray(leg.addressesFindings) && leg.addressesFindings.length > 0
+                            ? h('div', { class: 'skill-pill-row' },
+                              leg.addressesFindings.map((ref) => h('code', { class: 'skill-sha-pill' }, ref)))
+                            : h('span', { class: 'cp-meta' }, '—'))))))))
+            : null,
+          isLaunchPlan && !planReady && (launchPlan?.code || launchPlan?.reason)
+            ? h('p', { class: 'cp-error', role: 'alert' }, launchPlanErrorMessage(launchPlan.code, launchPlan.reason))
+            : null,
+          isLaunchPlan && !planReady ? renderSuggestionChanges(launchPlan?.changes, sug.suggestionId) : null,
+          skillDrift
+            ? h('p', { class: 'cp-error', role: 'alert' }, t('cpRoleSkillChangedErr'))
+            : null,
+          skillDrift ? renderSuggestionChanges(skillDrift.changes, sug.suggestionId) : null,
           depReadyUi
             ? depReadyUi.infoNode
             : (summary
@@ -205,15 +352,38 @@ export function renderRoleSuggestionsStrip({
           h('div', { class: 'role-sug-actions' },
             depReadyUi
               ? depReadyUi.actionNodes
-              : (summary
-                ? h('button', {
-                  type: 'button',
-                  class: 'button primary',
-                  disabled: cardBusy || role.status !== 'active' ? true : null,
-                  dataset: { focus: `sug-accept:${sug.suggestionId}` },
-                  onclick: () => onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt),
-                }, t('roleSugApproveBtn'))
-                : null),
+              : isLaunchPlan
+                ? [
+                  h('button', {
+                    type: 'button',
+                    class: 'button primary',
+                    disabled: cardBusy || role.status !== 'active' || !planReady || !planToken ? true : null,
+                    dataset: { focus: `sug-accept:${sug.suggestionId}` },
+                    onclick: () => onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt, { planTargetToken: planToken }),
+                  }, t('roleSugApproveBtn')),
+                  restampBtn,
+                  !planReady && onRefresh
+                    ? h('button', {
+                      type: 'button',
+                      class: 'button quiet',
+                      disabled: cardBusy ? true : null,
+                      dataset: { focus: `sug-refresh:${sug.suggestionId}` },
+                      onclick: () => onRefresh(),
+                    }, t('launchPlanStaleRefreshBtn'))
+                    : null,
+                ]
+                : (summary
+                  ? [
+                    h('button', {
+                      type: 'button',
+                      class: 'button primary',
+                      disabled: cardBusy || role.status !== 'active' || skillDrift ? true : null,
+                      dataset: { focus: `sug-accept:${sug.suggestionId}` },
+                      onclick: () => onDecide(role.roleId, sug.suggestionId, 'accept', sug.createdAt),
+                    }, t('roleSugApproveBtn')),
+                    restampBtn,
+                  ]
+                  : null),
             h('button', {
               type: 'button',
               class: 'button quiet',

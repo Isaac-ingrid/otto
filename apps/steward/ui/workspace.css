@@ -1541,11 +1541,60 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .project-action-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 8px; border-radius: 3px; border: 1px solid var(--line); background: var(--page); flex-wrap: wrap; }
 .project-action-item.is-warn { border-color: rgba(245, 180, 85, 0.36); background: var(--amber-soft); }
 .project-action-main { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; min-width: 0; font-size: 12px; }
+.cp-sub-section { display: flex; flex-direction: column; gap: 10px; padding-bottom: 14px; margin-bottom: 14px; border-bottom: 1px solid var(--line); }
+.cp-sub-section:last-child { border-bottom: none; margin-bottom: 0; padding-bottom: 0; }
+.cp-section-heading { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.cp-section-heading h4 { margin: 0; font-size: 13px; color: var(--ink); }
+.skill-pill-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.skill-sha-pill { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 3px; border: 1px solid var(--line-strong); background: var(--inset); font: 11px var(--mono); color: var(--ink); overflow-wrap: anywhere; max-width: 100%; }
+.role-skills-bind-box { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--page); }
+.role-skills-bind-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+.role-skills-bind-head .is-warn { color: var(--amber); }
+.role-skills-bind-list { display: flex; flex-direction: column; gap: 6px; }
+.role-skill-bind-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.role-skill-prio-input { width: 72px; padding: 4px 6px; border-radius: 3px; border: 1px solid var(--line-strong); background: var(--inset); color: var(--ink); font: 12px var(--mono); }
+.role-autofanout-check { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 4px 0; }
+.fanout-command-strip { padding: 10px 22px; border-bottom: 1px solid var(--line); background: var(--surface); max-height: 36vh; overflow-y: auto; flex-shrink: 0; }
+.fanout-command-box { display: flex; flex-direction: column; gap: 10px; }
+.fanout-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--page); }
+.fanout-card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.fanout-card-title { display: inline-flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; color: var(--ink-strong); }
+.fanout-card-actions { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fanout-members-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 6px; }
+.fanout-member-row { display: flex; flex-direction: column; gap: 4px; padding: 7px 9px; border-radius: 3px; border: 1px solid var(--line); background: var(--inset); font-size: 11.5px; min-width: 0; overflow-wrap: anywhere; }
+.fanout-member-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.fanout-member-id { font-family: var(--mono); color: var(--ink-strong); }
+.fanout-member-state.is-running { color: var(--green); }
+.fanout-member-state.is-failed { color: #ff9b93; }
+.fanout-member-output summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.fanout-member-pre { margin: 4px 0 0; padding: 6px; border-radius: 3px; background: var(--page); font: 10.5px/1.45 var(--mono); color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 140px; overflow-y: auto; }
+.fanout-member-empty { margin: 0; font-size: 11px; }
+.fanout-findings-board { border-top: 1px solid var(--line); padding-top: 7px; }
+.fanout-findings-summary { cursor: pointer; display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 600; color: var(--ink); }
+.fanout-findings-groups { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+.fanout-sev-group { display: flex; flex-direction: column; gap: 4px; }
+.fanout-sev-head { display: inline-flex; align-items: center; gap: 6px; }
+.fanout-sev-badge.sev-blocker { color: #ff9b93; border-color: rgba(235, 87, 87, 0.5); }
+.fanout-sev-badge.sev-high { color: var(--amber); border-color: rgba(245, 180, 85, 0.5); }
+.fanout-findings-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 4px; }
+.fanout-finding-item { font-size: 11.5px; color: var(--ink); }
+.fanout-finding-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.fanout-finding-detail { margin: 2px 0 0; font-size: 11px; color: var(--muted); line-height: 1.45; overflow-wrap: anywhere; }
+.launch-plan-source-row { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; }
+.sug-change-box { display: flex; flex-direction: column; gap: 4px; padding: 6px 8px; border-radius: 3px; border: 1px dashed var(--line); background: var(--page); font-size: 11px; }
+.sug-change-title { font-size: 11px; color: var(--ink); }
+.sug-change-list { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; font: 11px/1.5 var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.launch-plan-squad { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.launch-plan-squad-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 11.5px; }
+.launch-plan-table { width: 100%; font-size: 11px; }
+.launch-plan-table td { vertical-align: top; }
+.launch-plan-scope-code { overflow-wrap: anywhere; word-break: break-word; }
 
 @media (max-width: 650px) {
   .cp-search input,
   .cp-select,
   .cp-textarea,
+  .role-skill-prio-input,
   .subtopic-field input,
   .subtopic-field select,
   .subtopic-field textarea { font-size: 16px; }

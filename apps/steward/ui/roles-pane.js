@@ -66,6 +66,8 @@ export function createRolesPane(deps) {
     templates: [],
     repos: [],
     profiles: [],
+    managedSkills: [],
+    managedSkillsLoaded: false,
     editor: null,
     routeEditor: null,
     dryRun: { roleId: '', sampleEvent: '', running: false, output: null, error: null },
@@ -90,6 +92,8 @@ export function createRolesPane(deps) {
         st.templates = Array.isArray(data.templates) ? data.templates : [];
         st.repos = Array.isArray(data.repos) ? data.repos : [];
         st.profiles = Array.isArray(data.profiles) ? data.profiles : [];
+        st.managedSkills = Array.isArray(data.managedSkills) ? data.managedSkills : [];
+        st.managedSkillsLoaded = true;
         if ((!st.dryRun.roleId || !st.roles.some((r) => r.roleId === st.dryRun.roleId)) && st.roles[0]) {
           st.dryRun.roleId = st.roles[0].roleId;
         }
@@ -211,6 +215,52 @@ export function createRolesPane(deps) {
     }
     const ok = await mutateRoles(checked.payload, `save:${checked.payload.roleId}`, 'cpRolesSavedToast');
     if (ok) {
+      // Lock roleId immediately after Step 1 succeeds so a Step 2 retry never creates a duplicate Role.
+      ed.isEdit = true;
+      ed.roleId = checked.payload.roleId;
+      if (Array.isArray(ed.skillBindings) && ed.skillsDirty) {
+        st.busyKey = `skills:${checked.payload.roleId}`;
+        touch();
+        try {
+          const validIds = new Set((st.managedSkills ?? []).map((s) => s.skillId));
+          const cleanBindings = ed.skillBindings
+            .filter((b) => !st.managedSkillsLoaded || validIds.has(b.skillId))
+            .map((b) => {
+              const rawPrio = b.priorityDraft !== undefined ? b.priorityDraft : b.priority;
+              const numPrio = rawPrio === '' || rawPrio === null || rawPrio === undefined ? 100 : Number(rawPrio);
+              return {
+                skillId: b.skillId,
+                attachMode: b.attachMode || 'on_demand',
+                priority: Number.isFinite(numPrio) ? Math.max(0, Math.min(10000, Math.trunc(numPrio))) : 100,
+              };
+            });
+          const { status, data } = await request(`/app/api/roles/${encodeURIComponent(checked.payload.roleId)}/skills`, {
+            id: uuid(),
+            bindings: cleanBindings,
+          });
+          if (status === 200) {
+            toast(t('cpRoleSkillBindingsSavedToast'));
+            await Promise.all([load(), refreshWorkspace()]);
+          } else if (status === 401) {
+            return;
+          } else {
+            const bindErrKey = {
+              max_skills_exceeded: 'cpRoleSkillsMaxErr',
+              skill_not_found: 'cpRoleSkillNotFoundErr',
+              role_archived: 'cpRoleSkillRoleArchivedErr',
+              id_conflict: 'cpRoleSkillConflictErr',
+            }[data?.error];
+            ed.error = t(bindErrKey ?? 'cpActionFailed');
+            return;
+          }
+        } catch {
+          ed.error = t('cpActionFailed');
+          return;
+        } finally {
+          st.busyKey = null;
+          touch();
+        }
+      }
       st.editor = null;
       touch();
     }
@@ -290,6 +340,7 @@ export function createRolesPane(deps) {
         renderRoleEditorForm({
           ed: st.editor,
           repos: st.repos,
+          managedSkills: st.managedSkills,
           busy,
           onSubmit: submitRoleEditor,
           onCancel: () => { st.editor = null; touch(); },
