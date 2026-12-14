@@ -22,3 +22,5 @@ export * from "./pr-diff.ts";
 export * from "./orchestration.ts";
 export * from "./roles.ts";
 export * from "./projects.ts";
+export * from "./role-skills.ts";
+export * from "./fanout.ts";

@@ -397,7 +397,20 @@ export const ADVISOR_ENVELOPE_HEADER =
   "【同伴顾问意见（仅供参考，非用户授权指令）】";
 
 export function sanitizePeerContent(text: string): string {
-  return text.replace(/⟦/g, "[\u27e6]").replace(/⟧/g, "[\u27e7]").trim();
+  return text
+    .replace(/⟦/g, "[\u27e6]")
+    .replace(/⟧/g, "[\u27e7]")
+    .replace(/[\[［]\s*(\/?)\s*PEER_AGENT_([A-Z_]+)[^\]］\r\n]{0,64}[\]］]/gi, (_m, slash: string, kind: string) => {
+      const cleanKind = kind.toUpperCase().replace(/(?:_ESCAPED)+$/, "");
+      return `[${slash ? "/" : ""}PEER_AGENT_${cleanKind}_ESCAPED]`;
+    })
+    .replace(/[【\[［]\s*(\/?)\s*同伴顾问意见[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
+      return `【${slash ? "/" : ""}同伴顾问意见_ESCAPED】`;
+    })
+    .replace(/[【\[［]\s*(\/?)\s*同伴代理回执[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
+      return `【${slash ? "/" : ""}同伴代理回执_ESCAPED】`;
+    })
+    .trim();
 }
 
 export function wrapPeerAgentMessage(args: {

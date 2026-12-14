@@ -1,8 +1,20 @@
 // Resident Roles (ADR-0024): protocol constants, strict schemas, and deterministic repo/event
 // pattern matching shared across Steward and tests.
 import { z } from "zod";
-import { PROFILE_ID_RE } from "./orchestration.ts";
+import {
+  MAX_PARALLEL_LEGS,
+  OttoBranchNameSchema,
+  PARALLEL_TOPOLOGIES,
+  PROFILE_ID_RE,
+  WorkerContractSchema,
+} from "./orchestration.ts";
 import { DepSatisfyOnSchema, resolveCanonicalPrRef } from "./projects.ts";
+import { MAX_ATTACHED_SKILLS_PER_WORKER, SkillVersionRefSchema, WorkerSkillSlugsSchema } from "./role-skills.ts";
+import {
+  ADDRESSES_FINDING_REF_RE,
+  ROLE_MAX_CONCURRENT_WORKERS_MAX,
+  ROLE_MAX_CONCURRENT_WORKERS_MIN,
+} from "./fanout.ts";
 
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const ROLE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -54,8 +66,17 @@ export const ResidentRoleUpsertSchema = z.strictObject({
   allowedToolPreset: RoleToolPresetSchema.default("triage_readonly"),
   workerProfileId: z.string().trim().regex(PROFILE_ID_RE).nullable().optional(),
   dailyTokenCap: z.number().int().positive().max(100_000_000).nullable().optional(),
+  autoFanout: z.boolean().optional(),
+  maxConcurrentWorkers: z
+    .number()
+    .int()
+    .min(ROLE_MAX_CONCURRENT_WORKERS_MIN)
+    .max(ROLE_MAX_CONCURRENT_WORKERS_MAX)
+    .nullable()
+    .optional(),
 });
 export type ResidentRoleUpsert = z.infer<typeof ResidentRoleUpsertSchema>;
+export type ResidentRoleUpsertInput = z.input<typeof ResidentRoleUpsertSchema>;
 
 export const InboundRouteUpsertSchema = z.strictObject({
   routeId: z.string().trim().regex(ROUTE_ID_RE).optional(),
@@ -78,6 +99,8 @@ export const ProposedStartWorkerActionSchema = z.strictObject({
   prompt: z.string().trim().min(1).max(16_000),
   profileId: z.string().trim().regex(PROFILE_ID_RE).optional(),
   mode: z.enum(["readonly", "write"]),
+  skillSlugs: WorkerSkillSlugsSchema.optional(),
+  skillVersions: z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER).optional(),
 });
 
 export const ProposedCreatePrWatchActionSchema = z.strictObject({
@@ -108,6 +131,61 @@ export const ProposedAddThreadDepActionSchema = z.strictObject({
   satisfyRef: z.string().trim().min(1).max(512).optional(),
 });
 
+export const ProposedLaunchPlanLegSchema = z.strictObject({
+  legId: z.string().trim().min(1).max(64),
+  prompt: z.string().trim().min(1).max(16_000),
+  profile: z.string().trim().regex(PROFILE_ID_RE).optional(),
+  machineHint: z.string().trim().min(1).max(128).optional(),
+  agent: z.string().trim().min(1).max(64).optional(),
+  recipe: z.enum(["solo-fast", "gated-standard", "blueprint-first"]).optional(),
+  contract: WorkerContractSchema.optional(),
+  skillSlugs: WorkerSkillSlugsSchema.optional(),
+  addressesFindings: z.array(z.string().trim().regex(ADDRESSES_FINDING_REF_RE)).max(8).optional(),
+});
+export type ProposedLaunchPlanLeg = z.infer<typeof ProposedLaunchPlanLegSchema>;
+
+export const ResolvedLaunchPlanLegSummarySchema = z.strictObject({
+  legId: z.string().min(1).max(64),
+  repoId: z.string().min(1).max(512),
+  deviceId: z.string().min(1).max(128),
+  machineName: z.string().min(1).max(160),
+  agent: z.string().min(1).max(64),
+  profileId: z.string().min(1).max(64).nullable().optional(),
+  mode: z.literal("write"),
+  inScope: z.array(z.string().max(256)).max(32),
+  doNotEdit: z.array(z.string().max(256)).max(32),
+  skillRefs: z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER),
+  addressesFindings: z.array(z.string().max(64)).max(8),
+});
+export type ResolvedLaunchPlanLegSummary = z.infer<typeof ResolvedLaunchPlanLegSummarySchema>;
+
+export const ProposedLaunchPlanActionSchema = z.strictObject({
+  kind: z.literal("launch_plan"),
+  topology: z.enum(PARALLEL_TOPOLOGIES),
+  repoRef: z.string().trim().min(1).max(512),
+  threadId: z.string().trim().min(1).max(128).optional(),
+  newTitle: z.string().trim().min(1).max(160).optional(),
+  goal: z.string().trim().max(1_000).optional(),
+  architectPrompt: z.string().trim().min(1).max(16_000).optional(),
+  architectProfile: z.string().trim().regex(PROFILE_ID_RE).optional(),
+  architectSkillSlugs: WorkerSkillSlugsSchema.optional(),
+  legs: z.array(ProposedLaunchPlanLegSchema).min(1).max(MAX_PARALLEL_LEGS),
+  verifyCommands: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
+  keepBranchName: OttoBranchNameSchema.optional(),
+  sourceCommitteeId: z.string().trim().min(1).max(128).optional(),
+  // Server-stamped target binding & audit metadata (ADR-0027 §5.2 & §5.4).
+  resolvedRepoId: z.string().trim().min(1).max(512).optional(),
+  resolvedThreadPinnedRepoId: z.string().trim().min(1).max(512).nullable().optional(),
+  resolvedArchitectSkills: z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER).optional(),
+  resolvedLegSkills: z.record(z.string(), z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER)).optional(),
+  resolvedPlanSummary: z.array(ResolvedLaunchPlanLegSummarySchema).max(MAX_PARALLEL_LEGS).optional(),
+  /** Owner-visible pipeline architect machine stamped at suggestion time (sticky on approval, UX-2). */
+  resolvedArchitectDeviceId: z.string().trim().min(1).max(128).nullable().optional(),
+  planTargetToken: z.string().trim().min(8).max(128).optional(),
+  fromExternalRoute: z.boolean().optional(),
+});
+export type ProposedLaunchPlanAction = z.infer<typeof ProposedLaunchPlanActionSchema>;
+
 export const ProposedRoleActionSchema = z
   .discriminatedUnion("kind", [
     ProposedStartWorkerActionSchema,
@@ -115,6 +193,7 @@ export const ProposedRoleActionSchema = z
     ProposedConfirmNoteActionSchema,
     ProposedCreateThreadActionSchema,
     ProposedAddThreadDepActionSchema,
+    ProposedLaunchPlanActionSchema,
   ])
   .superRefine((val, ctx) => {
     if (val.kind !== "add_thread_dep") return;
