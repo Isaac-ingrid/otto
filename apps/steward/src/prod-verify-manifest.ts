@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`075`) shared between
+// Zero-dependency production verification manifest (`050`–`076`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -22,7 +22,7 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–075",
+  migrationRange: "050–076",
   tables: [
     // 050–065
     "event_gap",
@@ -109,6 +109,9 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_thread_dep_down",
     "idx_sh_thread_dep_pr",
     "idx_sh_role_skill_role",
+    // 076: ADR-0028 partial covering indexes on sh_worker
+    "idx_sh_worker_active_slot",
+    "idx_sh_worker_parked_slot",
   ],
 };
 
@@ -122,5 +125,6 @@ export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
   { method: "GET", path: "/app/api/roles", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/projects", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/role-skills", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/machines/dev_probe/accounts", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/nonexistent", expectedStatus: 404, gateDescription: "unregistered route rejected with 404 (no false-positive 401)" },
 ];

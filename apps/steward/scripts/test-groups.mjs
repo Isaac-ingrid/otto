@@ -85,6 +85,10 @@ const COST = {
   "fanout-stage1.test.ts": 12,
   "fanout-stage2-grid.test.ts": 10,
   "fanout-stage3.test.ts": 14,
+  "accounts-stage2.test.ts": 10,
+  "accounts-stage3.test.ts": 8,
+  "accounts-stage4.test.ts": 10,
+  "ops-gates-manifest.test.ts": 8,
 };
 const DEFAULT_COST = 3;
 

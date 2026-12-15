@@ -7,7 +7,7 @@
  *    notification state (`otto notify status`).
  * 2. Local vs. remote `steward-node.mjs` SHA-256 bundle alignment.
  * 3. Remote VPS `/opt/otto/doctor.sh` health check (systemd services, TLS cert window, SQLite backup, outbox).
- * 4. Remote SQLite migrations (`050`–`075` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
+ * 4. Remote SQLite migrations (`050`–`076` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
  * 5. Zero-secret loopback route liveness & auth/HMAC/session gate checks (`PROD_LOOPBACK_PROBES`).
  */
 import { execFileSync } from "node:child_process";
@@ -47,18 +47,24 @@ export function buildRemoteSchemaCheckScript(dbPath = "/var/lib/otto/steward.sql
   for (const [table, cols] of colsByTable.entries()) {
     const colIn = cols.map((c) => `'${c}'`).join(",");
     colQueries.push(
-      `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'COL:${table}.' || name FROM pragma_table_info('${table}') WHERE name IN (${colIn}) ORDER BY name;"`,
+      `SELECT 'COL:${table}.' || name FROM pragma_table_info('${table}') WHERE name IN (${colIn}) ORDER BY name;`,
     );
   }
 
+  const sqlBatch = [
+    `SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${tableInClause}) ORDER BY name;`,
+    ...colQueries,
+    `SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN (${indexInClause}) ORDER BY name;`,
+    "SELECT 'FTS:' || (SELECT COUNT(*) FROM sh_thread_fts) || '/' || (SELECT COUNT(*) FROM sh_thread);",
+    "SELECT 'STORAGE:inbox=' || (SELECT COUNT(*) FROM event_inbox) || '|outbox=' || (SELECT COUNT(*) FROM outbox) || '|outbound=' || (SELECT COUNT(*) FROM sh_outbound);",
+    "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;",
+  ];
+
   return [
     "set -euo pipefail",
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${tableInClause}) ORDER BY name;"`,
-    ...colQueries,
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN (${indexInClause}) ORDER BY name;"`,
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'FTS:' || (SELECT COUNT(*) FROM sh_thread_fts) || '/' || (SELECT COUNT(*) FROM sh_thread);"`,
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'STORAGE:inbox=' || (SELECT COUNT(*) FROM event_inbox) || '|outbox=' || (SELECT COUNT(*) FROM outbox) || '|outbound=' || (SELECT COUNT(*) FROM sh_outbound);"`,
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} "SELECT 'MACHINE:' || name || '|online=' || online || '|agents=' || COALESCE(agents,'[]') || '|probes=' || COALESCE(approvedProbes,'[]') FROM sh_machine;"`,
+    `sudo -u otto sqlite3 -readonly ${quotedDbPath} <<'SQL'`,
+    ...sqlBatch,
+    "SQL",
   ].join("\n");
 }
 
@@ -142,7 +148,7 @@ export function runVerifyProdCli() {
     failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 3. SQLite migrations (050–075) & machine state
+  // 3. SQLite migrations (050–076) & machine state
   section(`3/4 Cloud SQLite Migrations (${PROD_SCHEMA_EXPECTATIONS.migrationRange}) & Machine Snapshot`);
   try {
     const sqlOut = execFileSync("bash", [remoteSh, buildRemoteSchemaCheckScript()], {

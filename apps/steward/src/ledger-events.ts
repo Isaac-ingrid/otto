@@ -17,6 +17,7 @@ import { requiresQualityGateHold, type createQualityGates } from "./quality-gate
 import type { createCommitteesAndAdvisor } from "./committee.ts";
 import type { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
 import type { createParallelGroups } from "./parallel-groups.ts";
+import { toPersistedAccount } from "./account-slots.ts";
 import type { MachineRepoStores } from "./ledger-machines.ts";
 import { escapeMarkers, eventWakeText, externalActivityWakeText, queueReturnedWakeText } from "./wake-text.ts";
 import {
@@ -476,10 +477,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         // branch COALESCEs: a resumed session's started event carries no branch (the hot
         // prompt path, connector-pi.md §6.2) and must not erase the branch the ledger
         // already holds — it is the relay base for the next leg (issue #8).
-        const eventAccount =
-          typeof event.account === "string" && event.account.length > 0 && event.account !== "default"
-            ? event.account
-            : null;
+        const eventAccount = toPersistedAccount(typeof event.account === "string" ? event.account : null);
         sql`
           UPDATE sh_worker SET state = 'running', sessionId = ${str(event.sessionId)},
                               account = COALESCE(account, ${eventAccount}),
@@ -761,13 +759,18 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             UPDATE sh_worker SET state = 'idle', lastOutcome = 'error:rate_limited', lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
-          const alt = cooldowns.alternativesFor(worker.deviceId, scope.scopeKey, nowMs);
-          const altSlots = cooldowns.alternateSlotsFor(worker.deviceId, worker.agent, worker.account, nowMs);
-          const resetIso = new Date(cdRow.limitedUntil).toISOString();
-          const altHint = alt.length > 0 ? `；也可直接切到同机未限流的 ${alt.join("、")} 继续` : "";
-          const noteText = `${scope.label} 额度已达窗口上限，原会话已挂起保留，将于 ${resetIso} 到期后自动恢复${altHint}`;
+          const machine = machines.get(worker.deviceId);
           const bucket = Math.floor(cdRow.limitedUntil / 60_000);
           if (shouldNotify) {
+            const activeKeys = new Set(cooldowns.listActive(worker.deviceId, nowMs).map((c) => c.scopeKey));
+            const alt = cooldowns.alternativesFor(worker.deviceId, scope.scopeKey, nowMs, { machine, activeKeys });
+            const altSlots = cooldowns.alternateSlotsFor(worker.deviceId, worker.agent, worker.account, nowMs, {
+              machine,
+              activeKeys,
+            });
+            const resetIso = new Date(cdRow.limitedUntil).toISOString();
+            const altHint = alt.length > 0 ? `；也可直接切到同机未限流的 ${alt.join("、")} 继续` : "";
+            const noteText = `${scope.label} 额度已达窗口上限，原会话已挂起保留，将于 ${resetIso} 到期后自动恢复${altHint}`;
             timeline.add(worker.threadId, "note", noteText, {
               workerId,
               seq,
@@ -796,7 +799,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               }),
             );
           }
-          const machineName = machines.get(worker.deviceId)?.name ?? worker.deviceId;
+          const machineName = machine?.name ?? worker.deviceId;
           wakes.queue(
             "followup",
             `cooldown_due:${worker.deviceId}:${scope.scopeKey}:${bucket}`,

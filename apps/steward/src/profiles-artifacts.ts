@@ -270,7 +270,7 @@ export function createProfilesAndArtifacts(deps: {
               pickAccountSlot({
                 machine: m,
                 agent,
-                activeSlotCounts: () => new Map(),
+                availabilityOnly: true,
                 scopeFor: (a) => deps.cooldowns.scopeFor(a),
                 activeCooldown: () => null,
               }).ok,
@@ -470,7 +470,7 @@ export function createProfilesAndArtifacts(deps: {
             model: profile.model ?? null,
             requestedAccount: profile.account ?? "auto",
             allowCooldownProbe: args.allowCooldownProbe,
-            activeSlotCounts: () => new Map(),
+            availabilityOnly: true,
             scopeFor: (a) => deps.cooldowns.scopeFor(a),
             activeCooldown: (devId, sk) => deps.cooldowns.activeFor(devId, sk),
           });

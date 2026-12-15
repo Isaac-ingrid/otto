@@ -11,6 +11,7 @@
 // Audit lines record the action, agent and slot only — never URLs, codes or credentials.
 import { AccountOpArgsSchema, type AccountOpArgs, type AccountOpData } from "@isaac2ingrid/protocol";
 import { checkReplay, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
+import { readJson } from "./http-json.ts";
 import type { Ledger } from "./ledger.ts";
 import { WorkspaceError } from "./workspace.ts";
 
@@ -36,8 +37,6 @@ export interface MachineAccountsMutationDeps {
   tx?: <T>(fn: () => T) => T;
   /** Instance-scoped in-flight deduplication table owned by the DO / WebApp. */
   inFlight?: AccountOpInFlightMap;
-  /** Streaming byte-capped JSON body reader (defaults to built-in 4 KiB stream reader). */
-  readBody?: (request: Request, maxBytes: number) => Promise<Record<string, unknown>>;
 }
 
 const MAX_BODY_BYTES = 4 * 1024;
@@ -50,9 +49,7 @@ export async function handleMachineAccountsMutation(
 ): Promise<AccountOpMutationOutcome> {
   if (!session.recent) return { status: 403, body: { error: "reauth_required" } };
 
-  const body = deps.readBody
-    ? await deps.readBody(request, MAX_BODY_BYTES)
-    : await readStreamedBoundedJson(request, MAX_BODY_BYTES);
+  const body = await readJson(request, MAX_BODY_BYTES);
   const id = typeof body.id === "string" ? body.id : "";
   if (!REQUEST_ID.test(id)) throw new WorkspaceError("bad_request", 400);
 
@@ -135,31 +132,3 @@ function awaitEntryWithCallerSignal(
   });
 }
 
-async function readStreamedBoundedJson(request: Request, maxBytes: number): Promise<Record<string, unknown>> {
-  const reader = request.body?.getReader();
-  if (!reader) throw new WorkspaceError("bad_request", 400);
-  const decoder = new TextDecoder();
-  let bytes = 0;
-  let text = "";
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > maxBytes) {
-      await reader.cancel().catch(() => undefined);
-      throw new WorkspaceError("too_large", 413);
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  text += decoder.decode();
-  let value: unknown;
-  try {
-    value = JSON.parse(text);
-  } catch {
-    throw new WorkspaceError("bad_request", 400);
-  }
-  if (value === null || typeof value !== "object" || Array.isArray(value)) {
-    throw new WorkspaceError("bad_request", 400);
-  }
-  return value as Record<string, unknown>;
-}

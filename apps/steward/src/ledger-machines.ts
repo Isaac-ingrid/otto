@@ -13,10 +13,12 @@ import {
   type RepoSkillSummary,
 } from "@isaac2ingrid/protocol";
 import {
+  compareSlotsForSelection,
   effectiveSlotsForAgent,
   isAccountSlotReady,
   normalizeSlotName,
   pickAccountSlot,
+  type AccountSlotMachineLike,
 } from "./account-slots.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
 import type { createMachineStatus } from "./machine-status.ts";
@@ -43,6 +45,16 @@ export interface MachineRepoStoresDeps {
   getWorker: (workerId: string) => WorkerRow | null;
   recordModelObservations: (workerId: string, values: { launchObservedModel?: unknown; lastObservedModel?: unknown }) => void;
   timelineAdd: (threadId: string | null, kind: string, text: string, refs: Record<string, unknown> | null) => void;
+}
+
+function sanitizeAccountSummaries(accounts: readonly unknown[] | undefined): AgentAccountSummary[] {
+  if (!accounts || accounts.length === 0) return [];
+  const valid: AgentAccountSummary[] = [];
+  for (const item of accounts) {
+    const parsed = AgentAccountSummarySchema.safeParse(item);
+    if (parsed.success) valid.push(parsed.data);
+  }
+  return valid;
 }
 
 export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
@@ -105,12 +117,7 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
         ),
       );
       const approvedProbesJson = JSON.stringify(hello.approvedProbes ?? []);
-      const accountsJson = JSON.stringify(
-        (hello.accounts ?? [])
-          .map((item) => AgentAccountSummarySchema.safeParse(item))
-          .filter((p): p is { success: true; data: AgentAccountSummary } => p.success)
-          .map((p) => p.data),
-      );
+      const accountsJson = JSON.stringify(sanitizeAccountSummaries(hello.accounts));
       const agentAuthStatusJson = JSON.stringify(
         Object.fromEntries(hello.agents.filter((a) => a.authStatus).map((a) => [a.kind, a.authStatus!])),
       );
@@ -148,14 +155,53 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       return true;
     },
     setAccounts(deviceId: string, accounts: readonly AgentAccountSummary[]): boolean {
-      const machine = machines.get(deviceId);
-      if (!machine) return false;
-      const valid = accounts
-        .map((item) => AgentAccountSummarySchema.safeParse(item))
-        .filter((p): p is { success: true; data: AgentAccountSummary } => p.success)
-        .map((p) => p.data);
+      const valid = sanitizeAccountSummaries(accounts);
       sql`UPDATE sh_machine SET accountsJson = ${JSON.stringify(valid)} WHERE deviceId = ${deviceId}`;
-      return true;
+      return sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;
+    },
+    /** Batched active + parked slot counts across all machines (or one machine) via partial covering indexes. */
+    slotCountsByMachine(deviceId?: string): {
+      active: Map<string, Map<string, number>>;
+      parked: Map<string, Map<string, number>>;
+    } {
+      const rows = deviceId
+        ? sql<{ deviceId: string; agent: string; slot: string; n: number; isActive: number }>`
+            SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n, 1 AS isActive
+            FROM sh_worker
+            WHERE deviceId = ${deviceId}
+              AND state IN ('starting', 'running', 'recovering', 'queued')
+            GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+            UNION ALL
+            SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n, 0 AS isActive
+            FROM sh_worker
+            WHERE deviceId = ${deviceId}
+              AND (state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited'))
+            GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+          `
+        : sql<{ deviceId: string; agent: string; slot: string; n: number; isActive: number }>`
+            SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n, 1 AS isActive
+            FROM sh_worker
+            WHERE state IN ('starting', 'running', 'recovering', 'queued')
+            GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+            UNION ALL
+            SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n, 0 AS isActive
+            FROM sh_worker
+            WHERE state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited')
+            GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+          `;
+      const active = new Map<string, Map<string, number>>();
+      const parked = new Map<string, Map<string, number>>();
+      for (const r of rows) {
+        const target = Number(r.isActive) === 1 ? active : parked;
+        const key = `${r.deviceId}\0${r.agent}`;
+        let map = target.get(key);
+        if (!map) {
+          map = new Map<string, number>();
+          target.set(key, map);
+        }
+        map.set(String(r.slot), Number(r.n));
+      }
+      return { active, parked };
     },
     /** Active worker count per concrete account slot (`"default"` or named slug) on `(deviceId, agent)`. */
     activeAccountCounts(deviceId: string, agent: string): Map<string, number> {
@@ -525,8 +571,11 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       return sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;
     },
     removeParkedWorker(deviceId: string, workerId: string): number {
+      const pattern = `%"${workerId}"%`;
       const rows = sql<{ scopeKey: string; parkedWorkerIdsJson: string | null }>`
-        SELECT scopeKey, parkedWorkerIdsJson FROM sh_agent_cooldown WHERE deviceId = ${deviceId}
+        SELECT scopeKey, parkedWorkerIdsJson
+        FROM sh_agent_cooldown
+        WHERE deviceId = ${deviceId} AND parkedWorkerIdsJson LIKE ${pattern}
       `;
       let updated = 0;
       const tsNow = now();
@@ -543,38 +592,132 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       }
       return updated;
     },
+    /** Preloads active cooldowns once into an O(1) `(deviceId, scopeKey) => { limitedUntil } | null` lookup. */
+    activeLookup(deviceId?: string, nowMs: number = now()): (devId: string, scopeKey: string) => { limitedUntil: number } | null {
+      const map = new Map<string, { limitedUntil: number }>();
+      for (const c of cooldowns.listActive(deviceId, nowMs)) {
+        map.set(`${c.deviceId}\0${c.scopeKey}`, { limitedUntil: c.limitedUntil });
+      }
+      return (devId, sk) => map.get(`${devId}\0${sk}`) ?? null;
+    },
+    /** Caches machines, active counts, active cooldowns, and `claimedInBatch` across legs inside a single `tx()`. */
+    createBatchPicker(nowMs: number = now()) {
+      const claimedInBatch = new Map<string, number>();
+      const machineCache = new Map<string, MachineRow | null>();
+      const activeCountsCache = new Map<string, ReadonlyMap<string, number>>();
+      const activeCooldown = cooldowns.activeLookup(undefined, nowMs);
+      const getMachine = (devId: string): MachineRow | null => {
+        if (!machineCache.has(devId)) machineCache.set(devId, machines.get(devId));
+        return machineCache.get(devId)!;
+      };
+      const activeSlotCounts = (devId: string, ag: string): ReadonlyMap<string, number> => {
+        const key = `${devId}\0${ag}`;
+        let map = activeCountsCache.get(key);
+        if (!map) {
+          map = machines.activeAccountCounts(devId, ag);
+          activeCountsCache.set(key, map);
+        }
+        return map;
+      };
+      return {
+        getMachine,
+        pick(
+          machine: AccountSlotMachineLike,
+          opts: { agent: string; model?: string | null; requestedAccount?: string | null },
+        ) {
+          return cooldowns.pickSlot(machine, {
+            ...opts,
+            claimedInBatch,
+            activeSlotCounts,
+            activeCooldown,
+            nowMs,
+          });
+        },
+      };
+    },
+    /** Unified ledger-bound `pickAccountSlot` wrapper (supports preloaded counts/cooldowns & batch claims). */
+    pickSlot(
+      machine: AccountSlotMachineLike,
+      opts: {
+        agent: string;
+        model?: string | null;
+        observedModelId?: string | null;
+        requestedAccount?: string | null;
+        allowCooldownProbe?: boolean;
+        claimedInBatch?: Map<string, number>;
+        excludeSlots?: ReadonlySet<string>;
+        availabilityOnly?: boolean;
+        nowMs?: number;
+        activeSlotCounts?: (deviceId: string, agent: string) => ReadonlyMap<string, number>;
+        activeCooldown?: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
+      },
+    ) {
+      const nowMs = opts.nowMs ?? now();
+      return pickAccountSlot({
+        machine,
+        agent: opts.agent,
+        model: opts.model,
+        observedModelId: opts.observedModelId,
+        requestedAccount: opts.requestedAccount,
+        allowCooldownProbe: opts.allowCooldownProbe,
+        claimedInBatch: opts.claimedInBatch,
+        excludeSlots: opts.excludeSlots,
+        availabilityOnly: opts.availabilityOnly,
+        activeSlotCounts: opts.activeSlotCounts ?? ((devId, ag) => machines.activeAccountCounts(devId, ag)),
+        scopeFor: (a) => cooldowns.scopeFor(a),
+        activeCooldown: opts.activeCooldown ?? ((devId, sk) => cooldowns.activeFor(devId, sk, nowMs)),
+      });
+    },
+    /** Fast short-circuit availability check on an already-loaded machine (skips `activeAccountCounts` & sorting). */
+    hasAvailableSlotOnMachine(
+      machine: AccountSlotMachineLike,
+      agent: string,
+      opts?: {
+        model?: string | null;
+        observedModelId?: string | null;
+        requestedAccount?: string | null;
+        allowCooldownProbe?: boolean;
+        excludeSlots?: ReadonlySet<string>;
+        nowMs?: number;
+        activeCooldown?: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
+      },
+    ) {
+      return cooldowns.pickSlot(machine, {
+        ...opts,
+        agent,
+        availabilityOnly: true,
+      });
+    },
     /** Returns ordered healthy, uncooled alternate concrete slots for `(deviceId, agent)` excluding `excludeAccount`. */
     alternateSlotsFor(
       deviceId: string,
       agent: string,
       excludeAccount?: string | null,
       nowMs: number = now(),
+      preloaded?: {
+        machine?: AccountSlotMachineLike | null;
+        activeKeys?: ReadonlySet<string>;
+        activeCounts?: ReadonlyMap<string, number>;
+      },
     ): string[] {
       if (agent === "pi") return [];
-      const machine = machines.get(deviceId);
+      const machine = preloaded && "machine" in preloaded ? preloaded.machine : machines.get(deviceId);
       if (!machine) return [];
       const excluded = normalizeSlotName(excludeAccount);
-      const activeKeys = new Set(cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey));
+      const activeKeys =
+        preloaded?.activeKeys ?? new Set(cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey));
       const { slots, hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault } = effectiveSlotsForAgent(machine, agent);
       const readyCtx = { hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault };
-      const counts = machines.activeAccountCounts(deviceId, agent);
-      return slots
-        .filter((s) => {
-          if (s.slot === excluded) return false;
-          if (!isAccountSlotReady(s, readyCtx)) return false;
-          const sk = cooldowns.scopeFor({ agent, account: s.slot }).scopeKey;
-          return !activeKeys.has(sk);
-        })
-        .sort((a, b) => {
-          const ac = counts.get(a.slot) ?? 0;
-          const bc = counts.get(b.slot) ?? 0;
-          const ai = ac === 0 ? 0 : 1;
-          const bi = bc === 0 ? 0 : 1;
-          if (ai !== bi) return ai - bi;
-          if (ac !== bc) return ac - bc;
-          if (a.priority !== b.priority) return a.priority - b.priority;
-          return a.slot.localeCompare(b.slot);
-        })
+      const usable = slots.filter((s) => {
+        if (s.slot === excluded) return false;
+        if (!isAccountSlotReady(s, readyCtx)) return false;
+        const sk = cooldowns.scopeFor({ agent, account: s.slot }).scopeKey;
+        return !activeKeys.has(sk);
+      });
+      if (usable.length <= 1) return usable.map((s) => s.slot);
+      const counts = preloaded?.activeCounts ?? machines.activeAccountCounts(deviceId, agent);
+      return usable
+        .sort((a, b) => compareSlotsForSelection(a, b, counts.get(a.slot) ?? 0, counts.get(b.slot) ?? 0))
         .map((s) => s.slot);
     },
     /** Checks whether `(deviceId, agent)` has at least one usable & uncooled slot matching `requestedAccount`. */
@@ -587,22 +730,19 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       if (!machine) {
         return { ok: false as const, code: "slot_not_found" as const, reason: `机器 ${deviceId} 未登记。` };
       }
-      const nowMs = opts?.nowMs ?? now();
-      return pickAccountSlot({
-        machine,
-        agent,
-        model: opts?.model,
-        requestedAccount: opts?.requestedAccount,
-        allowCooldownProbe: opts?.allowCooldownProbe,
-        activeSlotCounts: (devId, ag) => machines.activeAccountCounts(devId, ag),
-        scopeFor: (a) => cooldowns.scopeFor(a),
-        activeCooldown: (devId, sk) => cooldowns.activeFor(devId, sk, nowMs),
-      });
+      return cooldowns.hasAvailableSlotOnMachine(machine, agent, opts);
     },
-    alternativesFor(deviceId: string, blockedScopeKey: string, nowMs: number = now()): string[] {
-      const machine = machines.get(deviceId);
+    alternativesFor(
+      deviceId: string,
+      blockedScopeKey: string,
+      nowMs: number = now(),
+      preloaded?: { machine?: MachineRow | null; activeKeys?: ReadonlySet<string> },
+    ): string[] {
+      const machine = preloaded && "machine" in preloaded ? preloaded.machine : machines.get(deviceId);
       if (!machine) return [];
-      const activeKeys = new Set(cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey));
+      const activeKeys = new Set(
+        preloaded?.activeKeys ?? cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey),
+      );
       activeKeys.add(blockedScopeKey);
       const out: string[] = [];
 

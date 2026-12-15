@@ -4,27 +4,26 @@
 // - offline machines fail immediately and nothing ever lands in the outbox / offline dispatch queue;
 // - a dropped connection fails the in-flight op and a reconnect never replays it;
 // - `account_status` frames settle device-code challenges by `loginId` and refresh slot summaries.
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { AgentAccountSummary } from "@isaac2ingrid/protocol";
 import type { Ledger } from "../src/ledger.ts";
 import type { SqlExecutor } from "../src/schema.ts";
 import type { Steward } from "../src/steward.ts";
-import { configureAndBind, connectAndHello, ownerStub, pairDevice, resetLedgerState, webLogin } from "./helpers.ts";
+import {
+  FULL_AGENT_CAPS,
+  configureAndBind,
+  connectAndHello,
+  connectWeb,
+  openBrowserSession,
+  ownerStub,
+  pairDevice,
+  resetLedgerState,
+  waitForCondition,
+} from "./helpers.ts";
 
 const ORIGIN = "https://example.com";
 const PASSWORD = "strong-pass-123456";
-const FULL_CAPS = {
-  steer: true,
-  followUp: true,
-  interrupt: true,
-  resume: true,
-  history: true,
-  images: true,
-  structuredReport: true,
-  readonly: true,
-};
-
 type Json = Record<string, unknown>;
 
 beforeEach(async () => {
@@ -33,33 +32,8 @@ beforeEach(async () => {
 });
 
 async function browser(kind: "password" | "link") {
-  let cookie: string;
-  if (kind === "password") {
-    await ownerStub().configureBrowserPasswordForTests(PASSWORD);
-    const login = await SELF.fetch(`${ORIGIN}/auth/password`, {
-      method: "POST",
-      headers: { "content-type": "application/json", origin: ORIGIN },
-      body: JSON.stringify({ password: PASSWORD }),
-    });
-    expect(login.status).toBe(200);
-    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
-  } else {
-    cookie = await webLogin();
-  }
-  const ws = (await (await SELF.fetch(`${ORIGIN}/app/api/workspace`, { headers: { cookie } })).json()) as { csrf: string };
-  const post = async (path: string, body: unknown): Promise<{ status: number; data: Json }> => {
-    const res = await SELF.fetch(`${ORIGIN}${path}`, {
-      method: "POST",
-      headers: { cookie, origin: ORIGIN, "content-type": "application/json", "x-csrf-token": ws.csrf },
-      body: JSON.stringify(body),
-    });
-    return { status: res.status, data: (await res.json()) as Json };
-  };
-  const get = async (path: string): Promise<{ status: number; data: Json }> => {
-    const res = await SELF.fetch(`${ORIGIN}${path}`, { headers: { cookie } });
-    return { status: res.status, data: (await res.json()) as Json };
-  };
-  return { cookie, post, get };
+  const s = await openBrowserSession({ auth: kind, password: PASSWORD, origin: ORIGIN });
+  return { cookie: s.cookie, post: s.postJson, get: s.getJson };
 }
 
 function summary(slot: string, extra: Partial<AgentAccountSummary> = {}): AgentAccountSummary {
@@ -79,7 +53,7 @@ async function connectBox(deviceId: string, token: string, opts: { accountOps?: 
   return connectAndHello(deviceId, token, opts.epoch ?? 1, {
     machine: { name: "acct-box", memTotalMB: 65536, memFreeMB: 32000 },
     ...(opts.accountOps === false ? {} : { capabilities: { accountOps: true } }),
-    agents: [{ kind: "codex", version: "0.175.0", authStatus: "ready", capabilities: FULL_CAPS }],
+    agents: [{ kind: "codex", version: "0.175.0", authStatus: "ready", capabilities: FULL_AGENT_CAPS }],
     accounts: [summary("default")],
     repos: [{ repoId: "/srv/otto", name: "otto", path: "/srv/otto", defaultBranch: "main", remote: "git@example:otto.git" }],
     limits: { maxWorkers: 4, running: 0 },
@@ -187,6 +161,14 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
     expect(pending.data.logins).toEqual([
       expect.objectContaining({ loginId: "login_plusb_1", slot: "plus-b", status: "pending", userCode: "ABCD-12345" }),
     ]);
+    // Shared WS-snapshot contract: snapshot.machines[i].accountLogins mirrors live challenges.
+    const snapPending = (await owner.get("/app/api/workspace")).data;
+    const snapMachinePending = (snapPending.machines as Array<{ id: string; accountLogins: unknown[] }>).find(
+      (m) => m.id === deviceId,
+    );
+    expect(snapMachinePending?.accountLogins).toEqual([
+      expect.objectContaining({ loginId: "login_plusb_1", slot: "plus-b", status: "pending", userCode: "ABCD-12345" }),
+    ]);
 
     // 4. stale account_status for another loginId is ignored; the matching one settles it
     ws.send(JSON.stringify({
@@ -197,17 +179,21 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
       t: "account_status", loginId: "login_plusb_1", agent: "codex", slot: "plus-b", status: "completed",
       accounts: [summary("default"), summary("plus-b")],
     }));
-    const deadline = Date.now() + 5000;
-    let settled: Json = {};
-    for (;;) {
-      settled = (await owner.get(path)).data;
-      const entry = (settled.logins as Array<{ status: string }>)[0];
-      if (entry?.status === "completed" || Date.now() > deadline) break;
-      await sleep(20);
-    }
+    const settled = await waitForCondition(
+      async () => (await owner.get(path)).data,
+      (d) => ((d.logins as Array<{ status: string }>)[0]?.status) === "completed",
+      "account_status completed",
+    );
     expect(settled.logins).toEqual([expect.objectContaining({ loginId: "login_plusb_1", status: "completed" })]);
     const codex2 = (settled.agents as Array<{ agent: string; slots: Array<{ slot: string; status: string }> }>).find((g) => g.agent === "codex")!;
     expect(codex2.slots.find((s) => s.slot === "plus-b")?.status).toBe("ready");
+    const snapSettled = (await owner.get("/app/api/workspace")).data;
+    const snapMachineSettled = (snapSettled.machines as Array<{ id: string; accountLogins: unknown[] }>).find(
+      (m) => m.id === deviceId,
+    );
+    expect(snapMachineSettled?.accountLogins).toEqual([
+      expect.objectContaining({ loginId: "login_plusb_1", status: "completed" }),
+    ]);
 
     // 5. Connector-side refusals map to HTTP errors with their code
     const removeP = owner.post(path, { id: "req-remove-0001", action: "remove", agent: "codex", slot: "plus-b" });
@@ -256,7 +242,7 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
     old.ws.close();
   });
 
-  it("ignores late account_status after slot removal, isolates concurrent aborting retries, and surfaces parkedWorkers in GET /accounts", async () => {
+  it("ignores late account_status after slot removal, isolates concurrent aborting retries, enforces readJson bounds, and pushes workspace_changed on revoke", async () => {
     const { deviceId, token } = await pairDevice("acct-hardening");
     const { ws, reader } = await connectBox(deviceId, token);
     const owner = await browser("password");
@@ -272,7 +258,8 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
       status: "cancelled",
       accounts: [summary("default")],
     }));
-    await sleep(60);
+    ws.send(JSON.stringify({ t: "ping", id: "ping-ghost-flush" }));
+    await reader.nextWhere((m) => m.t === "pong");
     const afterGhost = (await owner.get(path)).data;
     expect(afterGhost.logins).toEqual([]);
 
@@ -296,11 +283,12 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
     const codexGroup = (detail.agents as Array<{ agent: string; slots: Array<{ slot: string; activeWorkers: number; parkedWorkers: number }> }>).find((g) => g.agent === "codex")!;
     expect(codexGroup.slots.find((s) => s.slot === "default")).toMatchObject({ activeWorkers: 0, parkedWorkers: 1 });
 
-    // 3. MF5: Concurrent same-id retry survives when caller A aborts its AbortSignal, and separate DO inFlight maps stay isolated.
+    // 3. MF5 + shared leaf readJson: concurrent same-id retry survives caller A abort,
+    //    separate DO inFlight maps stay isolated, and >4 KiB / invalid bodies fail cleanly via http-json.ts.
     const { handleMachineAccountsMutation } = await import("../src/account-ops-api.ts");
-    const { AccountOpInFlightMap: _unused } = {} as { AccountOpInFlightMap?: unknown };
-    void _unused;
     let releaseRpc!: () => void;
+    let rpcStarted!: () => void;
+    const rpcStartedP = new Promise<void>((r) => { rpcStarted = r; });
     let rpcCalls = 0;
     let rpcAborted = false;
     await runInDurableObject(ownerStub(), async (raw: Steward) => {
@@ -322,6 +310,7 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
         audit: () => {},
         accountOp: async (input: { deviceId: string; op: { slot: string } }, sig: AbortSignal) => {
           rpcCalls += 1;
+          rpcStarted();
           sig.addEventListener("abort", () => { rpcAborted = true; });
           await new Promise<void>((r) => { releaseRpc = r; });
           return {
@@ -333,9 +322,26 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
         },
       };
 
+      const oversized = new Request(`https://otto.test/app/api/machines/${deviceId}/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ id: "req-big-0001", action: "upsert", agent: "codex", slot: "a".repeat(5000) }),
+      });
+      await expect(
+        handleMachineAccountsMutation(oversized, deviceId, { recent: true }, depsA),
+      ).rejects.toMatchObject({ code: "too_large", status: 413 });
+      const malformed = new Request(`https://otto.test/app/api/machines/${deviceId}/accounts`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{bad",
+      });
+      await expect(
+        handleMachineAccountsMutation(malformed, deviceId, { recent: true }, depsA),
+      ).rejects.toMatchObject({ code: "bad_request", status: 400 });
+
       const call1 = handleMachineAccountsMutation(makeReq("req-dedup-0001", "plus-c", acA.signal), deviceId, { recent: true }, depsA);
       const call2 = handleMachineAccountsMutation(makeReq("req-dedup-0001", "plus-c"), deviceId, { recent: true }, depsA);
-      await sleep(10);
+      await rpcStartedP;
       // Separate DO instance with its own `inFlightB` map does NOT collide with `inFlightA` (no 409 id_conflict).
       const callOtherDo = handleMachineAccountsMutation(
         makeReq("req-dedup-0001", "plus-other"),
@@ -365,7 +371,35 @@ describe("ADR-0028 Stage 4 — remote account slot management over online-only R
       expect(rpcCalls).toBe(1);
     });
 
-    void reader;
+    // 4. Shared WS-snapshot contract: revoking a machine with an active login clears accountLogins and pushes workspace_changed.
+    const webConn = await connectWeb(owner.cookie, { view: "workspace" });
+    const loginP = owner.post(path, { id: "req-rev-login-1", action: "login_start", agent: "codex", slot: "plus-rev" });
+    const loginFrame = await reader.nextWhere((m) => m.t === "account_op");
+    ws.send(JSON.stringify({
+      t: "account_op_result",
+      re: loginFrame.id,
+      ok: true,
+      data: {
+        action: "login_start",
+        loginId: "login_revoke_1",
+        verificationUrl: "https://auth.openai.com/codex/device",
+        userCode: "REV1-2345",
+        expiresAt: Date.now() + 15 * 60_000,
+        accounts: [summary("default"), summary("plus-rev", { needsSignIn: true, authStatus: "unauthenticated", loginActive: true })],
+      },
+    }));
+    expect((await loginP).status).toBe(200);
+    await webConn.reader.nextWhere((m) => m.t === "workspace_changed");
+
+    await ownerStub().revoke(deviceId);
+    await webConn.reader.nextWhere((m) => m.t === "workspace_changed");
+    const snapAfterRevoke = (await owner.get("/app/api/workspace")).data;
+    const revokedMachine = (snapAfterRevoke.machines as Array<{ id: string; revoked: boolean; accountLogins: unknown[] }>).find(
+      (m) => m.id === deviceId,
+    );
+    expect(revokedMachine?.revoked).toBe(true);
+    expect(revokedMachine?.accountLogins).toEqual([]);
+    webConn.ws.close();
     ws.close();
   });
 });

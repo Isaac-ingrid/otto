@@ -234,9 +234,14 @@ export class AccountOpsChannel {
     for (const pending of this.pending.values()) {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }
+    let removedLogin = false;
     for (const [key, entry] of this.logins) {
-      if (entry.deviceId === deviceId) this.logins.delete(key);
+      if (entry.deviceId === deviceId) {
+        this.logins.delete(key);
+        removedLogin = true;
+      }
     }
+    if (removedLogin) this.deps.onChanged();
   }
 
   private applySuccess(deviceId: string, op: AccountOpArgs, data: AccountOpData): void {

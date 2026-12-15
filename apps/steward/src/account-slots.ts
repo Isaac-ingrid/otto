@@ -19,6 +19,51 @@ export function normalizeSlotName(account: string | null | undefined): string {
   return account;
 }
 
+/** Persisted worker/profile account column: `"default"`, `"auto"`, and empty normalize to `null`. */
+export function toPersistedAccount(account: string | null | undefined): string | null {
+  if (!account || account === "default" || account === "auto") return null;
+  return account;
+}
+
+/** Deterministic display ordering: `default` first, then lowest `priority`, then slug. */
+export function compareSlotsForDisplay(
+  a: Pick<AgentAccountSummary, "slot" | "priority">,
+  b: Pick<AgentAccountSummary, "slot" | "priority">,
+): number {
+  const aDef = a.slot === "default" ? 0 : 1;
+  const bDef = b.slot === "default" ? 0 : 1;
+  if (aDef !== bDef) return aDef - bDef;
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  return a.slot.localeCompare(b.slot);
+}
+
+/** Deterministic `auto` selection ordering: idle first, then lowest `activeWorkers`, `priority`, slug. */
+export function compareSlotsForSelection(
+  a: Pick<AgentAccountSummary, "slot" | "priority">,
+  b: Pick<AgentAccountSummary, "slot" | "priority">,
+  activeCountA: number,
+  activeCountB: number,
+): number {
+  const aIdle = activeCountA === 0 ? 0 : 1;
+  const bIdle = activeCountB === 0 ? 0 : 1;
+  if (aIdle !== bIdle) return aIdle - bIdle;
+  if (activeCountA !== activeCountB) return activeCountA - activeCountB;
+  if (a.priority !== b.priority) return a.priority - b.priority;
+  return a.slot.localeCompare(b.slot);
+}
+
+/** Ordered list of agents with account slots on `machine` (installed V1 agents + reported account agents). */
+export function collectSlotAgents(machine: Pick<AccountSlotMachineLike, "agents" | "accounts">): string[] {
+  const agentSet = new Set<string>();
+  for (const ag of machine.agents) {
+    if (MULTI_SLOT_V1_SET.has(ag)) agentSet.add(ag);
+  }
+  for (const acc of machine.accounts ?? []) {
+    agentSet.add(acc.agent);
+  }
+  return [...agentSet];
+}
+
 function fallbackAgentAuth(raw: string | undefined): AgentAccountAuthStatus {
   if (raw === "ready") return "ready";
   if (raw === "unauthenticated") return "unauthenticated";
@@ -105,7 +150,9 @@ export interface PickAccountSlotInput {
   claimedInBatch?: Map<string, number>;
   /** Excludes specific concrete slots (e.g. cold handoff excluding the rate-limited source slot). */
   excludeSlots?: ReadonlySet<string>;
-  activeSlotCounts: (deviceId: string, agent: string) => ReadonlyMap<string, number>;
+  /** Short-circuit availability check: skips `activeSlotCounts` and returns on the first usable slot. */
+  availabilityOnly?: boolean;
+  activeSlotCounts?: (deviceId: string, agent: string) => ReadonlyMap<string, number>;
   scopeFor: (args: {
     agent: string;
     model?: string | null;
@@ -230,8 +277,9 @@ export function pickAccountSlot(input: PickAccountSlotInput): PickAccountSlotRes
 
   // `auto` selection: filter usable & uncooled slots (including `default`), then rank by
   // `(activeCount === 0 ? 0 : 1, activeCount, priority, slot)`.
-  const liveCounts = input.activeSlotCounts(machine.deviceId, agent);
-  const candidates: Array<{ summary: AgentAccountSummary; activeCount: number }> = [];
+  // Availability-only callers short-circuit on the first usable slot, and single-candidate pools
+  // skip `activeSlotCounts` entirely (zero `sh_worker` scan on single-account machines).
+  const passing: AgentAccountSummary[] = [];
   let earliestCooling: { scopeKey: string; scopeLabel: string; limitedUntil: number } | null = null;
 
   for (const s of slots) {
@@ -256,12 +304,13 @@ export function pickAccountSlot(input: PickAccountSlotInput): PickAccountSlotRes
         continue;
       }
     }
-    const batchCount = input.claimedInBatch?.get(slotClaimKey(machine.deviceId, agent, s.slot)) ?? 0;
-    const activeCount = (liveCounts.get(s.slot) ?? 0) + batchCount;
-    candidates.push({ summary: s, activeCount });
+    if (input.availabilityOnly) {
+      return { ok: true, slot: s.slot };
+    }
+    passing.push(s);
   }
 
-  if (candidates.length === 0) {
+  if (passing.length === 0) {
     if (earliestCooling) {
       return {
         ok: false,
@@ -279,16 +328,19 @@ export function pickAccountSlot(input: PickAccountSlotInput): PickAccountSlotRes
     };
   }
 
-  candidates.sort((a, b) => {
-    const aIdleRank = a.activeCount === 0 ? 0 : 1;
-    const bIdleRank = b.activeCount === 0 ? 0 : 1;
-    if (aIdleRank !== bIdleRank) return aIdleRank - bIdleRank;
-    if (a.activeCount !== b.activeCount) return a.activeCount - b.activeCount;
-    if (a.summary.priority !== b.summary.priority) return a.summary.priority - b.summary.priority;
-    return a.summary.slot.localeCompare(b.summary.slot);
-  });
+  let winner: string;
+  if (passing.length === 1) {
+    winner = passing[0]!.slot;
+  } else {
+    const liveCounts = input.activeSlotCounts?.(machine.deviceId, agent) ?? EMPTY_COUNT_MAP;
+    const candidates = passing.map((summary) => {
+      const batchCount = input.claimedInBatch?.get(slotClaimKey(machine.deviceId, agent, summary.slot)) ?? 0;
+      return { summary, activeCount: (liveCounts.get(summary.slot) ?? 0) + batchCount };
+    });
+    candidates.sort((a, b) => compareSlotsForSelection(a.summary, b.summary, a.activeCount, b.activeCount));
+    winner = candidates[0]!.summary.slot;
+  }
 
-  const winner = candidates[0]!.summary.slot;
   if (input.claimedInBatch) {
     const key = slotClaimKey(machine.deviceId, agent, winner);
     input.claimedInBatch.set(key, (input.claimedInBatch.get(key) ?? 0) + 1);
@@ -328,6 +380,7 @@ export interface MachineAgentAccountGroupView {
 }
 
 const MULTI_SLOT_V1_SET: ReadonlySet<string> = new Set<string>(ACCOUNT_V1_AGENTS);
+const EMPTY_COUNT_MAP: ReadonlyMap<string, number> = new Map();
 
 /**
  * Builds read-only, zero-secret per-agent account slot views for Web observability (ADR-0028 Stage 3).
@@ -342,26 +395,12 @@ export function buildMachineAccountGroups(input: {
   activeCooldown: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
 }): MachineAgentAccountGroupView[] {
   const { machine, nowMs } = input;
-  const agentSet = new Set<string>();
-  for (const ag of machine.agents) {
-    if (MULTI_SLOT_V1_SET.has(ag)) agentSet.add(ag);
-  }
-  for (const acc of machine.accounts ?? []) {
-    agentSet.add(acc.agent);
-  }
-
   const groups: MachineAgentAccountGroupView[] = [];
-  for (const agent of agentSet) {
+  for (const agent of collectSlotAgents(machine)) {
     const { slots, hasNamedSlots } = effectiveSlotsForAgent(machine, agent);
     const liveCounts = input.activeSlotCounts(machine.deviceId, agent);
-    const parkedCounts = input.parkedSlotCounts?.(machine.deviceId, agent) ?? new Map<string, number>();
-    const ordered = [...slots].sort((a, b) => {
-      const aDef = a.slot === "default" ? 0 : 1;
-      const bDef = b.slot === "default" ? 0 : 1;
-      if (aDef !== bDef) return aDef - bDef;
-      if (a.priority !== b.priority) return a.priority - b.priority;
-      return a.slot.localeCompare(b.slot);
-    });
+    const parkedCounts = input.parkedSlotCounts?.(machine.deviceId, agent) ?? EMPTY_COUNT_MAP;
+    const ordered = [...slots].sort(compareSlotsForDisplay);
 
     const slotViews: MachineAccountSlotView[] = ordered.map((s) => {
       const scopeKey = input.scopeFor({ agent, account: s.slot }).scopeKey;

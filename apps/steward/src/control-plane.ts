@@ -1,7 +1,7 @@
 // Deterministic owner control plane for three-layer memory, proactive schedules, and PR watches.
 // Zero LLM calls, zero worker dispatches: remains 100% operational when over daily budget or offline.
-import { ACCOUNT_V1_AGENTS, AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
-import { effectiveSlotsForAgent } from "./account-slots.ts";
+import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
+import { collectSlotAgents, compareSlotsForDisplay, effectiveSlotsForAgent } from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import { watchPrUntilMergedForControlPlane } from "./dep-pr-observer.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow } from "./ledger.ts";
@@ -498,7 +498,6 @@ export interface ProfilesControlPlaneView {
 
 export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneView {
   const profiles = ledger.profiles.list();
-  const v1SlotAgents = new Set<string>(ACCOUNT_V1_AGENTS);
   const machines = ledger.machines.list().map((m) => {
     const modelsByAgent: Record<string, Array<{ id: string; name: string }>> = {};
     for (const [agent, catalog] of Object.entries(m.modelCatalogs ?? {})) {
@@ -507,17 +506,10 @@ export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneVi
       }
     }
     const accountsByAgent: ProfilesControlPlaneView["machines"][number]["accountsByAgent"] = {};
-    const slotAgents = new Set<string>(m.agents.filter((ag) => v1SlotAgents.has(ag)));
-    for (const acc of m.accounts ?? []) slotAgents.add(acc.agent);
-    for (const agent of slotAgents) {
+    for (const agent of collectSlotAgents(m)) {
       const { slots } = effectiveSlotsForAgent(m, agent);
       accountsByAgent[agent] = [...slots]
-        .sort(
-          (a, b) =>
-            (a.slot === "default" ? 0 : 1) - (b.slot === "default" ? 0 : 1) ||
-            a.priority - b.priority ||
-            a.slot.localeCompare(b.slot),
-        )
+        .sort(compareSlotsForDisplay)
         .map((s) => ({
           slot: s.slot,
           enabled: s.enabled,

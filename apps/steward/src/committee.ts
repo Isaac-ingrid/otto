@@ -14,7 +14,7 @@ import {
   type FanoutFinding,
   type ProposalRejectCode,
 } from "@isaac2ingrid/protocol";
-import { pickAccountSlot } from "./account-slots.ts";
+import { toPersistedAccount, type AccountSlotMachineLike, type PickAccountSlotResult } from "./account-slots.ts";
 import type { StoredArtifact } from "./profiles-artifacts.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -175,15 +175,22 @@ export function createCommitteesAndAdvisor(deps: {
       maxWorkers: number;
     } | null;
     runningCount: (deviceId: string) => number;
-    activeAccountCounts: (deviceId: string, agent: string) => ReadonlyMap<string, number>;
   };
   repos: {
     get: (repoId: string, deviceId: string) => { repoId: string; name: string } | null;
     machinesHaving: (ref: string) => Array<{ deviceId: string; repoId: string; repoName: string }>;
   };
   cooldowns: {
-    scopeFor: (args: { agent: string; model?: string | null; account?: string | null }) => { scopeKey: string; label: string };
-    activeFor: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
+    activeLookup: (deviceId?: string) => (devId: string, scopeKey: string) => { limitedUntil: number } | null;
+    pickSlot: (
+      machine: AccountSlotMachineLike,
+      opts: { agent: string; requestedAccount?: string | null },
+    ) => PickAccountSlotResult;
+    hasAvailableSlotOnMachine: (
+      machine: AccountSlotMachineLike,
+      agent: string,
+      opts?: { activeCooldown?: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null },
+    ) => PickAccountSlotResult;
   };
   profiles: {
     list: (opts?: { enabledOnly?: boolean; roleKind?: AgentProfile["roleKind"] }) => AgentProfile[];
@@ -474,31 +481,15 @@ export function createCommitteesAndAdvisor(deps: {
     },
   };
 
-  function pickReadonlyAdvisorSlot(
-    machine: NonNullable<ReturnType<typeof deps.machines.get>>,
-    kind: string,
-    requestedAccount?: string | null,
-  ): { ok: boolean; slot: string } {
-    const res = pickAccountSlot({
-      machine,
-      agent: kind,
-      requestedAccount: requestedAccount ?? "auto",
-      activeSlotCounts: (d, a) => deps.machines.activeAccountCounts(d, a),
-      scopeFor: (x) => deps.cooldowns.scopeFor(x),
-      activeCooldown: (d, sk) => deps.cooldowns.activeFor(d, sk),
-    });
-    return res.ok ? { ok: true, slot: res.slot } : { ok: false, slot: "default" };
-  }
-
   function selectCrossFamilyReadonlyAgent(
     machine: NonNullable<ReturnType<typeof deps.machines.get>>,
     parentAgent: string,
   ): string | null {
+    const activeCooldown = deps.cooldowns.activeLookup(machine.deviceId);
     const supportsStrictReadonly = (kind: string): boolean => {
-      if (!pickReadonlyAdvisorSlot(machine, kind).ok) return false;
       const reported = machine.agentCapabilities?.[kind]?.readonly;
-      if (typeof reported === "boolean") return reported;
-      return kind !== "command";
+      if (!(typeof reported === "boolean" ? reported : kind !== "command")) return false;
+      return deps.cooldowns.hasAvailableSlotOnMachine(machine, kind, { activeCooldown }).ok;
     };
 
     const preferredOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
@@ -663,14 +654,17 @@ export function createCommitteesAndAdvisor(deps: {
 
     const advisorMachine = deps.machines.get(targetDeviceId);
     const advisorSlotPick = advisorMachine
-      ? pickReadonlyAdvisorSlot(advisorMachine, selectedAgent, selectedAccountHint)
-      : { ok: false, slot: "default" };
-    if (advisorMachine && !advisorSlotPick.ok) {
+      ? deps.cooldowns.pickSlot(advisorMachine, {
+          agent: selectedAgent,
+          requestedAccount: selectedAccountHint ?? "auto",
+        })
+      : ({ ok: true as const, slot: "default" });
+    if (!advisorSlotPick.ok) {
       recordRejected("no_advisor_agent", `拒绝二诊顾问请求（no_advisor_agent）：目标引擎无可用未限流账号槽位`);
       return;
     }
 
-    const advisorAccount = advisorSlotPick.slot !== "default" ? advisorSlotPick.slot : null;
+    const advisorAccount = toPersistedAccount(advisorSlotPick.slot);
     deps.workers.register({
       workerId: spawnedWorkerId,
       threadId: worker.threadId,
@@ -702,7 +696,7 @@ export function createCommitteesAndAdvisor(deps: {
       )
     `;
 
-    const machineName = deps.machines.get(targetDeviceId)?.name ?? targetDeviceId;
+    const machineName = advisorMachine?.name ?? targetDeviceId;
     deps.timelineAdd(
       worker.threadId,
       "dispatch",

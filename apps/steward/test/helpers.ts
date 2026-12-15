@@ -945,8 +945,9 @@ export async function webLogin(): Promise<string> {
 }
 
 /** Opens a web-role WebSocket (protocol §5.3): the L3 stream's browser connection. */
-export async function connectWeb(cookie: string): Promise<{ ws: WebSocket; reader: MessageReader }> {
-  const res = await SELF.fetch("https://example.com/agents/steward/owner?role=web", {
+export async function connectWeb(cookie: string, opts?: { view?: "workspace" }): Promise<{ ws: WebSocket; reader: MessageReader }> {
+  const query = opts?.view ? `role=web&view=${opts.view}` : "role=web";
+  const res = await SELF.fetch(`https://example.com/agents/steward/owner?${query}`, {
     headers: { Upgrade: "websocket", cookie },
   });
   if (res.status !== 101 || !res.webSocket) throw new Error(`web role connect failed: ${res.status}`);
@@ -966,4 +967,83 @@ export async function waitForWorkerState(state: string, timeoutMs = 8000): Promi
     if (Date.now() > deadline) throw new Error(`worker never reached ${state}: ${JSON.stringify(snap.threads)}`);
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
+}
+
+export const FULL_AGENT_CAPS = {
+  steer: true,
+  followUp: true,
+  interrupt: true,
+  resume: true,
+  history: true,
+  images: true,
+  structuredReport: true,
+  readonly: true,
+} as const;
+
+export function sendWorkerEvents(ws: WebSocket, batch: Array<Record<string, unknown>>): void {
+  ws.send(JSON.stringify({ t: "events", id: `evt-${Math.random()}`, batch }));
+}
+
+export async function waitForCondition<T>(
+  fn: () => Promise<T>,
+  pred: (v: T) => boolean,
+  label: string,
+  timeoutMs = 5000,
+): Promise<T> {
+  const started = Date.now();
+  for (;;) {
+    const val = await fn();
+    if (pred(val)) return val;
+    if (Date.now() - started > timeoutMs) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+export async function openBrowserSession(opts?: {
+  auth?: "link" | "password";
+  password?: string;
+  origin?: string;
+}) {
+  const origin = opts?.origin ?? "https://example.com";
+  let cookie: string;
+  if (opts?.auth === "password") {
+    const password = opts.password ?? "correct horse battery staple";
+    await ownerStub().configureBrowserPasswordForTests(password);
+    const login = await SELF.fetch(`${origin}/auth/password`, {
+      method: "POST",
+      headers: { "content-type": "application/json", origin },
+      body: JSON.stringify({ password }),
+    });
+    expect(login.status).toBe(200);
+    cookie = login.headers.get("set-cookie")!.split(";")[0]!;
+  } else {
+    cookie = await webLogin();
+  }
+  const getJson = async <T = Record<string, unknown>>(path: string): Promise<{ status: number; data: T }> => {
+    const res = await SELF.fetch(`${origin}${path}`, { headers: { cookie } });
+    return { status: res.status, data: (await res.json()) as T };
+  };
+  const { data: ws } = await getJson<{ csrf: string }>("/app/api/workspace");
+  const csrf = ws.csrf;
+  const postJson = async <T = Record<string, unknown>>(
+    path: string,
+    body: unknown,
+    reqOpts?: { csrf?: string; origin?: string | null },
+  ): Promise<{ status: number; data: T }> => {
+    const headers: Record<string, string> = {
+      cookie,
+      "content-type": "application/json",
+      "x-csrf-token": reqOpts?.csrf ?? csrf,
+    };
+    if (reqOpts?.origin !== null) {
+      headers.origin = reqOpts?.origin ?? origin;
+    }
+    const res = await SELF.fetch(`${origin}${path}`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+    return { status: res.status, data: (await res.json()) as T };
+  };
+  return { cookie, csrf, getJson, postJson };
 }

@@ -2,7 +2,7 @@
 // a healthy uncooled alternate slot on the same machine, adopting the existing worktree/branch
 // via `handoffFromWorkerId` rather than starting a fresh checkout.
 import { ulid } from "@isaac2ingrid/protocol";
-import { normalizeSlotName, pickAccountSlot } from "./account-slots.ts";
+import { normalizeSlotName, toPersistedAccount } from "./account-slots.ts";
 import { renderHandoffBrief } from "./handoff.ts";
 import type { Ledger } from "./ledger.ts";
 import { checkThreadWriteBlocked } from "./dispatch-dep-gate.ts";
@@ -139,6 +139,22 @@ export async function executeColdHandoffWorker(
     };
   }
 
+  // Pre-check read-only slot availability BEFORE prompt/brief assembly so refused handoffs
+  // avoid wasted skills/handoff/blueprint/repoContext reads, while keeping prompt assembly
+  // strictly BEFORE the atomic `tx()` that supersedes the source worker.
+  const fromSlot = normalizeSlotName(source.account);
+  const excludeSource = new Set([fromSlot]);
+  const observedModelId = source.lastObservedModel?.id ?? source.launchObservedModel?.id ?? null;
+  const precheck = ledger.cooldowns.hasAvailableSlotOnMachine(machine, source.agent, {
+    model: source.requestedModel ?? null,
+    observedModelId,
+    requestedAccount: input.targetAccount ?? "auto",
+    excludeSlots: excludeSource,
+  });
+  if (!precheck.ok) {
+    return { kind: "refused", code: "no_alternate_slot", reason: precheck.reason };
+  }
+
   const appliedSkills = ledger.workers.appliedSkillRefs(thread.threadId, source.workerId);
   const skillPurpose: RepoContextPurpose = source.groupId ? "leg" : "worker";
   const skillRes = resolveDispatchSkills(ledger, {
@@ -164,101 +180,68 @@ export async function executeColdHandoffWorker(
   });
   const fullPrompt = repoContext ? `${repoContext}\n\n${taskPrompt}` : taskPrompt;
 
+  // Synchronous from initial read above (no `await` in between): pick slot + supersede + clear
+  // parked worker + register replacement atomically in one transaction (ADR-0028 Decision 5).
   const txResult = ledger.tx(() => {
-    const fresh = ledger.workers.get(input.workerId);
-    if (!fresh) {
-      return { ok: false as const, code: "worker_not_found" as const, reason: `worker ${input.workerId} 不存在。` };
-    }
-    if (fresh.lastOutcome === "superseded:account_handoff") {
-      return {
-        ok: false as const,
-        code: "already_superseded" as const,
-        reason: `worker ${input.workerId} 已完成换号冷接力，不可重复触发。`,
-      };
-    }
-    if (fresh.state !== "idle" || fresh.lastOutcome !== "error:rate_limited") {
-      return {
-        ok: false as const,
-        code: "worker_not_rate_limited" as const,
-        reason: `worker ${input.workerId} 当前并非额度限流挂起状态。`,
-      };
-    }
-    const freshMachine = ledger.machines.get(fresh.deviceId);
-    if (!freshMachine || !freshMachine.online) {
-      return {
-        ok: false as const,
-        code: "machine_offline" as const,
-        reason: `机器「${freshMachine?.name ?? fresh.deviceId}」当前离线，无法执行换号冷接力。`,
-      };
-    }
-    const fromSlot = normalizeSlotName(fresh.account);
-    const slotPick = pickAccountSlot({
-      machine: freshMachine,
-      agent: fresh.agent,
-      model: fresh.requestedModel ?? null,
-      observedModelId: fresh.lastObservedModel?.id ?? fresh.launchObservedModel?.id ?? null,
+    const slotPick = ledger.cooldowns.pickSlot(machine, {
+      agent: source.agent,
+      model: source.requestedModel ?? null,
+      observedModelId,
       requestedAccount: input.targetAccount ?? "auto",
-      excludeSlots: new Set([fromSlot]),
-      activeSlotCounts: (d, a) => ledger.machines.activeAccountCounts(d, a),
-      scopeFor: (x) => ledger.cooldowns.scopeFor(x),
-      activeCooldown: (d, sk) => ledger.cooldowns.activeFor(d, sk),
+      excludeSlots: excludeSource,
     });
     if (!slotPick.ok) {
-      return {
-        ok: false as const,
-        code: "no_alternate_slot" as const,
-        reason: slotPick.reason,
-      };
+      return { ok: false as const, code: "no_alternate_slot" as const, reason: slotPick.reason };
     }
-    if (!ledger.workers.supersedeForAccountHandoff(fresh.workerId)) {
+    if (!ledger.workers.supersedeForAccountHandoff(source.workerId)) {
       return {
         ok: false as const,
         code: "worker_not_rate_limited" as const,
         reason: `worker ${input.workerId} 状态已变更，未能执行冷接力替换。`,
       };
     }
-    ledger.cooldowns.removeParkedWorker(fresh.deviceId, fresh.workerId);
+    ledger.cooldowns.removeParkedWorker(source.deviceId, source.workerId);
     const newWorkerId = `w_${ulid()}`;
-    const chosenAccount = slotPick.slot === "default" ? null : slotPick.slot;
-    const mode: "write" | "readonly" = fresh.mode === "readonly" ? "readonly" : "write";
+    const chosenAccount = toPersistedAccount(slotPick.slot);
+    const mode: "write" | "readonly" = source.mode === "readonly" ? "readonly" : "write";
     ledger.workers.register({
       workerId: newWorkerId,
-      threadId: fresh.threadId,
-      deviceId: fresh.deviceId,
-      repoId: fresh.repoId!,
-      agent: fresh.agent,
+      threadId: source.threadId,
+      deviceId: source.deviceId,
+      repoId: source.repoId!,
+      agent: source.agent,
       account: chosenAccount,
-      branch: fresh.branch,
+      branch: source.branch,
       mode,
       cmdId: input.cmdId,
-      hasWorktree: mode === "write" || Boolean(fresh.branch),
-      requestedModel: fresh.requestedModel ?? null,
-      modelSource: fresh.modelSource ?? "agent-default",
-      parentWorker: fresh.workerId,
-      profileId: fresh.profileId ?? null,
-      blueprintArtifactId: fresh.blueprintArtifactId ?? null,
-      recipe: fresh.recipe ?? null,
-      contract: fresh.contract ?? null,
+      hasWorktree: mode === "write" || Boolean(source.branch),
+      requestedModel: source.requestedModel ?? null,
+      modelSource: source.modelSource ?? "agent-default",
+      parentWorker: source.workerId,
+      profileId: source.profileId ?? null,
+      blueprintArtifactId: source.blueprintArtifactId ?? null,
+      recipe: source.recipe ?? null,
+      contract: source.contract ?? null,
       gateStatus: "none",
       repairRound: 0,
-      ...(fresh.groupId ? { groupId: fresh.groupId } : {}),
-      ...(fresh.legRole ? { legRole: fresh.legRole } : {}),
-      ...(fresh.workerRelation ? { workerRelation: fresh.workerRelation } : {}),
-      ...(typeof fresh.proposalDepth === "number" ? { proposalDepth: fresh.proposalDepth } : {}),
+      ...(source.groupId ? { groupId: source.groupId } : {}),
+      ...(source.legRole ? { legRole: source.legRole } : {}),
+      ...(source.workerRelation ? { workerRelation: source.workerRelation } : {}),
+      ...(typeof source.proposalDepth === "number" ? { proposalDepth: source.proposalDepth } : {}),
     });
-    if (fresh.groupId) {
-      ledger.parallelGroups.replaceLegWorker(fresh.groupId, fresh.workerId, newWorkerId);
+    if (source.groupId) {
+      ledger.parallelGroups.replaceLegWorker(source.groupId, source.workerId, newWorkerId);
     }
-    ledger.threads.setLastMachine(fresh.threadId, fresh.deviceId);
-    ledger.recomputeThreadState(fresh.threadId);
+    ledger.threads.setLastMachine(source.threadId, source.deviceId);
+    ledger.recomputeThreadState(source.threadId);
     return {
       ok: true as const,
       newWorkerId,
       fromSlot,
       toSlot: slotPick.slot,
       chosenAccount,
-      fresh,
-      machineName: freshMachine.name,
+      fresh: source,
+      machineName: machine.name,
     };
   });
 

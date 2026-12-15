@@ -1,6 +1,5 @@
 // Shared ledger domain types, constants, and pure row mappers extracted from ledger.ts.
 import {
-  AgentAccountSummarySchema,
   normalizeSquadRecipe,
   RepoSkillBriefSchema,
   type AgentAccountSummary,
@@ -23,6 +22,7 @@ import type { BriefDecision, HandoffBrief } from "./handoff.ts";
 import type { MachineReliability } from "./machine-status.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
 import type { QuietSection } from "./report-template.ts";
+import { toPersistedAccount } from "./account-slots.ts";
 import { escapeMarkers } from "./wake-text.ts";
 
 /** Tagged-template SQL over the DO's SQLite (same shape schema.ts migrations use). */
@@ -720,10 +720,10 @@ export const viewMachine = (r: Record<string, unknown>): MachineRow => ({
   agentAuthStatus: jsonOrNull<Record<string, string>>(r.agentAuthStatus as string | null) ?? {},
   modelCatalogs: jsonOrNull<Record<string, AgentModelCatalog>>(r.modelCatalogs as string | null) ?? {},
   approvedProbes: jsonOrNull<string[]>(r.approvedProbes as string | null) ?? [],
-  accounts: (jsonOrNull<unknown[]>(r.accountsJson as string | null) ?? [])
-    .map((item) => AgentAccountSummarySchema.safeParse(item))
-    .filter((p): p is { success: true; data: AgentAccountSummary } => p.success)
-    .map((p) => p.data),
+  accounts: (() => {
+    const parsed = jsonOrNull<unknown>(r.accountsJson as string | null);
+    return Array.isArray(parsed) ? (parsed as AgentAccountSummary[]) : [];
+  })(),
   maxWorkers: (r.maxWorkers as number | null) ?? 1,
   bootId: (r.bootId as string | null) ?? null,
   reliability: jsonOrNull<MachineReliability>(r.reliability as string | null),
@@ -744,10 +744,7 @@ export const viewWorker = (r: Record<string, unknown>): WorkerRow => ({
   deviceId: r.deviceId as string,
   repoId: (r.repoId as string | null) ?? null,
   agent: r.agent as string,
-  account:
-    typeof r.account === "string" && r.account.length > 0 && r.account !== "default"
-      ? r.account
-      : null,
+  account: toPersistedAccount(typeof r.account === "string" ? r.account : null),
   requestedModel: (r.requestedModel as string | null) ?? null,
   modelSource: (r.modelSource as WorkerRow['modelSource']) ?? 'agent-default',
   launchObservedModel: jsonOrNull<AgentModelObservation>(r.launchObservedModel as string | null),

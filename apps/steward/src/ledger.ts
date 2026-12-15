@@ -33,6 +33,7 @@ import { assembleBrief } from "./handoff.ts";
 import { escapeMarkers, eventWakeText } from "./wake-text.ts";
 import { createMachineStatus } from "./machine-status.ts";
 import type { QuietSection } from "./report-template.ts";
+import { toPersistedAccount } from "./account-slots.ts";
 import { createMachineRepoStores } from "./ledger-machines.ts";
 import { createLedgerEventReducer } from "./ledger-events.ts";
 import { createLedgerViews } from "./ledger-views.ts";
@@ -751,10 +752,7 @@ export function createLedger(deps: LedgerDeps) {
             : input.mode === "readonly"
               ? "none"
               : "active";
-      const normAccount =
-        input.account && input.account !== "default" && input.account !== "auto"
-          ? input.account
-          : null;
+      const normAccount = toPersistedAccount(input.account);
       sql`
         INSERT INTO sh_worker (
           workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,

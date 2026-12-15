@@ -2467,4 +2467,14 @@ export const MIGRATIONS: readonly Migration[] = [
       });
     },
   },
+  {
+    // ADR-0028 perf: partial covering indexes on `sh_worker(deviceId, agent, account)` so active
+    // and rate-limit-parked/lost slot counts scan only live/parked rows instead of full sh_worker.
+    id: "076_agent_account_slot_indexes",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_worker")) return false;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_active_slot ON sh_worker (deviceId, agent, account) WHERE state IN ('starting', 'running', 'recovering', 'queued')`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_parked_slot ON sh_worker (deviceId, agent, account) WHERE state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited')`;
+    },
+  },
 ];

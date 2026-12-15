@@ -7,7 +7,16 @@ import type { Dispatcher } from "../src/dispatch.ts";
 import type { Ledger } from "../src/ledger.ts";
 import { MIGRATIONS, type SqlExecutor } from "../src/schema.ts";
 import type { Steward } from "../src/steward.ts";
-import { configureAndBind, connectAndHello, ownerStub, pairDevice, resetLedgerState } from "./helpers.ts";
+import {
+  FULL_AGENT_CAPS,
+  configureAndBind,
+  connectAndHello,
+  ownerStub,
+  pairDevice,
+  resetLedgerState,
+  sendWorkerEvents as sendEvents,
+  waitForCondition as waitFor,
+} from "./helpers.ts";
 
 interface InternalSteward {
   ledger: Ledger;
@@ -15,17 +24,6 @@ interface InternalSteward {
   drainWakes: () => Promise<void>;
   sql: SqlExecutor;
 }
-
-const FULL_CAPS = {
-  steer: true,
-  followUp: true,
-  interrupt: true,
-  resume: true,
-  history: true,
-  images: true,
-  structuredReport: true,
-  readonly: true,
-};
 
 beforeEach(async () => {
   await resetLedgerState();
@@ -36,11 +34,11 @@ async function connectSlotMachine(opts?: { name?: string; includeNamedSlots?: bo
   const name = opts?.name ?? "workstation";
   const { deviceId, token } = await pairDevice(name);
   const agents: Array<Record<string, unknown>> = [
-    { kind: "pi", version: "1.3.0", capabilities: FULL_CAPS },
-    { kind: "codex", version: "0.170.0", authStatus: "ready", capabilities: FULL_CAPS },
+    { kind: "pi", version: "1.3.0", capabilities: FULL_AGENT_CAPS },
+    { kind: "codex", version: "0.170.0", authStatus: "ready", capabilities: FULL_AGENT_CAPS },
   ];
   if (opts?.includeClaude) {
-    agents.push({ kind: "claude-code", version: "1.0.0", authStatus: "ready", capabilities: FULL_CAPS });
+    agents.push({ kind: "claude-code", version: "1.0.0", authStatus: "ready", capabilities: FULL_AGENT_CAPS });
   }
   const accounts =
     opts?.includeNamedSlots === false
@@ -61,30 +59,47 @@ async function connectSlotMachine(opts?: { name?: string; includeNamedSlots?: bo
   return { deviceId, ...conn };
 }
 
-function sendEvents(ws: WebSocket, batch: Array<Record<string, unknown>>): void {
-  ws.send(JSON.stringify({ t: "events", id: `evt-${Math.random()}`, batch }));
-}
-
-async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, label: string): Promise<T> {
-  const start = Date.now();
-  for (;;) {
-    const v = await fn();
-    if (pred(v)) return v;
-    if (Date.now() - start > 5000) throw new Error(`Timed out waiting for ${label}`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
-}
-
 describe("ADR-0028 Stage 2 — local agent account slots, cooldowns, scheduling & cold handoff", () => {
-  it("applies migration 075 idempotently and preserves single-account machine behavior", async () => {
+  it("applies migrations 075 & 076 idempotently with covering partial indexes and preserves single-account behavior", async () => {
     const { deviceId, ws, reader } = await connectSlotMachine({ name: "single-box", includeNamedSlots: false });
 
     await runInDurableObject(ownerStub(), (raw: Steward) => {
       const s = raw as unknown as InternalSteward;
       const boundSql = s.sql.bind(raw);
       const mig075 = MIGRATIONS.find((m) => m.id === "075_agent_account_slots");
+      const mig076 = MIGRATIONS.find((m) => m.id === "076_agent_account_slot_indexes");
       expect(mig075).toBeDefined();
+      expect(mig076).toBeDefined();
       expect(() => mig075!.up(boundSql)).not.toThrow();
+      expect(() => mig076!.up(boundSql)).not.toThrow();
+      expect(() => mig076!.up(boundSql)).not.toThrow();
+
+      const idxNames = new Set(
+        boundSql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'sh_worker'`.map(
+          (r) => r.name,
+        ),
+      );
+      expect(idxNames.has("idx_sh_worker_active_slot")).toBe(true);
+      expect(idxNames.has("idx_sh_worker_parked_slot")).toBe(true);
+
+      const activePlan = boundSql<{ detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n
+        FROM sh_worker
+        WHERE deviceId = ${deviceId} AND agent = 'codex'
+          AND state IN ('starting', 'running', 'recovering', 'queued')
+        GROUP BY COALESCE(NULLIF(account, ''), 'default')
+      `.map((r) => r.detail).join(" | ");
+      const parkedPlan = boundSql<{ detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n
+        FROM sh_worker
+        WHERE deviceId = ${deviceId} AND agent = 'codex'
+          AND (state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited'))
+        GROUP BY COALESCE(NULLIF(account, ''), 'default')
+      `.map((r) => r.detail).join(" | ");
+      expect(activePlan).toContain("idx_sh_worker_active_slot");
+      expect(parkedPlan).toContain("idx_sh_worker_parked_slot");
       expect(s.ledger.machines.get(deviceId)?.accounts).toEqual([]);
     });
 

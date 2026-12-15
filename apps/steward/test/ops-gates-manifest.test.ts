@@ -1,4 +1,4 @@
-// Focused regression suite for Operational Gates, 050–074 Prod Verification Manifest,
+// Focused regression suite for Operational Gates, 050–076 Prod Verification Manifest,
 // 070–074 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -27,7 +27,7 @@ const UI_API_CALLER_MODULES = [
   "dep-observer-view.js",
   "managed-skills-pane.js",
   "fanout-view.js",
-  "account-slots-view.js",
+  "account-slots-controller.js",
   "profiles.js",
   "roles-view.js",
   "roles-pane.js",
@@ -43,13 +43,13 @@ const UI_API_CALLER_MODULES = [
   "session.js",
 ];
 
-describe("Ops gates, 050–074 verify-prod manifest, 070–074 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
   });
 
-  it("verify-prod manifest (050–074) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("verify-prod manifest (050–076) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
@@ -408,6 +408,7 @@ describe("Ops gates, 050–074 verify-prod manifest, 070–074 retention, and /a
         };
         const quotedScript = verifyProd.buildRemoteSchemaCheckScript("/tmp/otto db's.sqlite");
         expect(quotedScript).toContain("'/tmp/otto db'\\''s.sqlite'");
+        expect(quotedScript.match(/sqlite3 -readonly/g)?.length).toBe(1);
         for (const table of PROD_SCHEMA_EXPECTATIONS.tables) {
           expect(quotedScript, `verify-prod SQL missing table ${table}`).toContain(`'${table}'`);
         }

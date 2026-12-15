@@ -1,7 +1,7 @@
 // PR failure/feedback diagnosis, zero-checkout blind review, ambient repo skill triage,
 // and worktree audit/cleanup helpers extracted from steward.ts.
 import { ulid, type WorktreeCleanupArgs } from "@isaac2ingrid/protocol";
-import { pickAccountSlot } from "./account-slots.ts";
+import { toPersistedAccount } from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import type { ConnectorProtocol } from "./connector-protocol.ts";
 import { triageRepoSkillCandidate } from "./distiller.ts";
@@ -438,17 +438,10 @@ export class StewardPrIntelligenceService {
     }
     const machine = this.deps.ledger.machines.get(deviceId);
     const allAvailableAgents = machine?.agents ?? [];
+    const activeCooldown = machine ? this.deps.ledger.cooldowns.activeLookup(deviceId) : undefined;
     const usableAgents = machine
       ? allAvailableAgents.filter(
-          (ag) =>
-            pickAccountSlot({
-              machine,
-              agent: ag,
-              requestedAccount: "auto",
-              activeSlotCounts: (d, a) => this.deps.ledger.machines.activeAccountCounts(d, a),
-              scopeFor: (x) => this.deps.ledger.cooldowns.scopeFor(x),
-              activeCooldown: (d, sk) => this.deps.ledger.cooldowns.activeFor(d, sk),
-            }).ok,
+          (ag) => this.deps.ledger.cooldowns.hasAvailableSlotOnMachine(machine, ag, { activeCooldown }).ok,
         )
       : [];
     const availableAgents = usableAgents.length > 0 ? usableAgents : allAvailableAgents;
@@ -481,18 +474,14 @@ export class StewardPrIntelligenceService {
         if (!freshMachine) {
           return { ok: false as const, reason: `机器 ${deviceId} 已不存在，无法派发零检出 PR 盲审。` };
         }
-        const slotPick = pickAccountSlot({
-          machine: freshMachine,
+        const slotPick = this.deps.ledger.cooldowns.pickSlot(freshMachine, {
           agent: prepared.reviewer.agent,
           requestedAccount: "auto",
-          activeSlotCounts: (d, a) => this.deps.ledger.machines.activeAccountCounts(d, a),
-          scopeFor: (x) => this.deps.ledger.cooldowns.scopeFor(x),
-          activeCooldown: (d, sk) => this.deps.ledger.cooldowns.activeFor(d, sk),
         });
         if (!slotPick.ok) {
           return { ok: false as const, reason: slotPick.reason };
         }
-        const chosenAccount = slotPick.slot === "default" ? null : slotPick.slot;
+        const chosenAccount = toPersistedAccount(slotPick.slot);
         this.deps.ledger.workers.register({
           workerId: spawnedWorkerId,
           threadId: watch.threadId,

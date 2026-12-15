@@ -6,71 +6,34 @@ import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
 import {
+  FULL_AGENT_CAPS,
   configureAndBind,
   connectAndHello,
+  openBrowserSession,
   ownerStub,
   pairDevice,
   resetLedgerState,
-  webLogin,
+  sendWorkerEvents as sendEvents,
+  waitForCondition as waitFor,
 } from "./helpers.ts";
 
 const ORIGIN = "https://example.com";
-
-const FULL_CAPS = {
-  steer: true,
-  followUp: true,
-  interrupt: true,
-  resume: true,
-  history: true,
-  images: true,
-  structuredReport: true,
-  readonly: true,
-};
 
 beforeEach(async () => {
   await resetLedgerState();
   await configureAndBind("ou_owner");
 });
 
-async function signedInBrowser() {
-  const cookie = await webLogin();
-  const getJson = async <T = Record<string, unknown>>(path: string): Promise<{ status: number; data: T }> => {
-    const res = await SELF.fetch(`${ORIGIN}${path}`, { headers: { cookie } });
-    return { status: res.status, data: (await res.json()) as T };
-  };
-  const { data: ws } = await getJson<{ csrf: string }>("/app/api/workspace");
-  const csrf = ws.csrf;
-  const postJson = async <T = Record<string, unknown>>(
-    path: string,
-    body: unknown,
-    opts?: { csrf?: string; origin?: string | null },
-  ): Promise<{ status: number; data: T }> => {
-    const headers: Record<string, string> = {
-      cookie,
-      "content-type": "application/json",
-      "x-csrf-token": opts?.csrf ?? csrf,
-    };
-    if (opts?.origin !== null) {
-      headers.origin = opts?.origin ?? ORIGIN;
-    }
-    const res = await SELF.fetch(`${ORIGIN}${path}`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-    });
-    return { status: res.status, data: (await res.json()) as T };
-  };
-  return { cookie, csrf, getJson, postJson };
-}
+const signedInBrowser = () => openBrowserSession({ auth: "link", origin: ORIGIN });
 
 async function connectMultiSlotBox(name = "dev-box") {
   const { deviceId, token } = await pairDevice(name);
   const conn = await connectAndHello(deviceId, token, 1, {
     machine: { name, memTotalMB: 65536, memFreeMB: 32000 },
     agents: [
-      { kind: "pi", version: "1.3.0", capabilities: FULL_CAPS },
-      { kind: "codex", version: "0.170.0", authStatus: "ready", capabilities: FULL_CAPS },
-      { kind: "claude-code", version: "1.0.0", authStatus: "unauthenticated", capabilities: FULL_CAPS },
+      { kind: "pi", version: "1.3.0", capabilities: FULL_AGENT_CAPS },
+      { kind: "codex", version: "0.170.0", authStatus: "ready", capabilities: FULL_AGENT_CAPS },
+      { kind: "claude-code", version: "1.0.0", authStatus: "unauthenticated", capabilities: FULL_AGENT_CAPS },
     ],
     accounts: [
       { agent: "codex", slot: "default", managed: false, enabled: true, needsSignIn: false, priority: 0, authStatus: "ready" },
@@ -83,20 +46,6 @@ async function connectMultiSlotBox(name = "dev-box") {
     limits: { maxWorkers: 6, running: 0 },
   });
   return { deviceId, ...conn };
-}
-
-function sendEvents(ws: WebSocket, batch: Array<Record<string, unknown>>): void {
-  ws.send(JSON.stringify({ t: "events", id: `evt-${Math.random()}`, batch }));
-}
-
-async function waitFor<T>(fn: () => Promise<T>, pred: (v: T) => boolean, label: string): Promise<T> {
-  const started = Date.now();
-  for (;;) {
-    const val = await fn();
-    if (pred(val)) return val;
-    if (Date.now() - started > 5000) throw new Error(`Timed out waiting for ${label}`);
-    await new Promise((r) => setTimeout(r, 20));
-  }
 }
 
 describe("ADR-0028 Stage 3 — read-only machine accounts API, profile account selector & cold-handoff endpoint", () => {
@@ -168,9 +117,11 @@ describe("ADR-0028 Stage 3 — read-only machine accounts API, profile account s
     expect(claudeGroup.slots[0]).toMatchObject({ slot: "default", status: "unauthenticated" });
 
     const { data: snap } = await getJson<{
-      machines: Array<{ id: string; accountGroups: unknown[] }>;
+      machines: Array<{ id: string; accountGroups: unknown[]; accountLogins: unknown[] }>;
     }>("/app/api/workspace");
-    expect(snap.machines.find((m) => m.id === deviceId)?.accountGroups).toHaveLength(2);
+    const snapMachine = snap.machines.find((m) => m.id === deviceId);
+    expect(snapMachine?.accountGroups).toHaveLength(2);
+    expect(snapMachine?.accountLogins).toEqual([]);
     ws.close();
   });
 

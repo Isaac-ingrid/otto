@@ -123,6 +123,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
   const views = {
     /** Owner-facing data only: internal wake/run text and worker transcripts stay out. */
     workspace(opts?: { includeArchived?: boolean }) {
+      const machineList = machines.list();
+      const machineNameById = new Map(machineList.map((m) => [m.deviceId, m.name]));
       const activeParallelGroupsByThread = new Map<string, number>();
       for (const row of sql<{ threadId: string; n: number }>`
         SELECT threadId, COUNT(*) AS n
@@ -146,7 +148,8 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         activePrWatches: sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n,
         threads: threads.list(opts).map((thread) => {
           const threadWorkers = workers.listByThread(thread.threadId).map((worker) => ({
-            ...withMachineName(worker),
+            ...worker,
+            machineName: machineNameById.get(worker.deviceId) ?? worker.deviceId,
             report: reports.latestForWorker(worker.workerId),
             consent: prConsent.latestForWorker(worker.workerId),
           }));
@@ -264,7 +267,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           timeline: timeline.recent(thread.threadId, WORKSPACE_TIMELINE),
         };
         }),
-        machines: machines.list().map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
+        machines: machineList.map((machine) => ({ ...machine, running: machines.runningCount(machine.deviceId) })),
         repos: repos.list(),
         inputs: sql<{ id: string; text: string; threadId: string | null; at: number; channel: string; surfaceScope: SurfaceScope }>`
           SELECT i.msgId AS id, i.text, COALESCE(r.routedThreadId, i.threadId) AS threadId, i.receivedAt AS at, i.channel,

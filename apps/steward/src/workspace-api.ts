@@ -109,6 +109,8 @@ import {
 export { isKnownWorkspaceApiRoute } from "./workspace-api-routes.ts";
 import type { AccountLoginChallengeView } from "./account-ops.ts";
 import { handleMachineAccountsMutation, type AccountOpInFlightMap } from "./account-ops-api.ts";
+import { MAX_BODY_BYTES, readJson } from "./http-json.ts";
+export { MAX_BODY_BYTES, readJson };
 
 export interface MachineDirectoryInput {
   id: string;
@@ -327,7 +329,6 @@ export interface ApiSession {
 
 /** A message may be long (pasted logs), but not unbounded: the model sees it verbatim. */
 export const MAX_MESSAGE_CHARS = 16_000;
-export const MAX_BODY_BYTES = 70_000;
 export const REQUEST_ID = /^[\w-]{8,128}$/;
 export const THREAD_ID = /^[\w-]{1,128}$/;
 export const CARD_ID = /^[\w:.-]{1,256}$/;
@@ -341,33 +342,6 @@ function sameSecret(a: string, b: string): boolean {
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
-}
-
-export async function readJson(request: Request, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown>> {
-  const reader = request.body?.getReader();
-  if (!reader) return {};
-  const decoder = new TextDecoder();
-  let text = "";
-  let bytes = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    bytes += value.byteLength;
-    if (bytes > maxBytes) {
-      await reader.cancel();
-      throw new WorkspaceError("too_large", 413);
-    }
-    text += decoder.decode(value, { stream: true });
-  }
-  text += decoder.decode();
-  if (text.trim() === "") return {};
-  try {
-    const body: unknown = JSON.parse(text);
-    if (body === null || typeof body !== "object" || Array.isArray(body)) throw new Error("not an object");
-    return body as Record<string, unknown>;
-  } catch {
-    throw new WorkspaceError("bad_request");
-  }
 }
 
 export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string; threadId?: string; roleId?: string } {
@@ -615,6 +589,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         now: deps.now(),
         includeArchived,
         isDeviceOnline: deps.rolesApi?.isDeviceOnline,
+        accountLogins: deps.accountLogins,
       }),
       csrf: session.csrf,
     });
@@ -1333,7 +1308,6 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         audit: deps.audit,
         tx: deps.controlPlane?.tx,
         inFlight: deps.accountOpInFlight,
-        readBody: (req, maxBytes) => readJson(req, maxBytes),
       });
       return json(out.body, out.status);
     }
