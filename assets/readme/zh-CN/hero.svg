@@ -40,7 +40,7 @@
     <text x="0" y="176" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">在一个网页工作台里，持续调度你</text>
     <text x="0" y="214" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">各台电脑上的 coding agent。</text>
 
-    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跨仓项目、常驻岗位、托管技能与受限扇出 · 代码与密钥留在本机。</text>
+    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跨仓项目、常驻岗位、多账号槽位与受限扇出 · 代码留在本机。</text>
 
     <!-- Compact capability rail -->
     <g transform="translate(0 284)">
@@ -71,7 +71,7 @@
     <!-- Steward Core Card -->
     <rect x="20" y="56" width="416" height="66" rx="4" fill="#0F1A0D" stroke="#2A4225" stroke-width="1.2"/>
     <text x="36" y="83" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="600">统一对话 · SQLite 事项账本</text>
-    <text x="36" y="109" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 常驻岗位 · 托管技能 · 受限扇出</text>
+    <text x="36" y="109" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 常驻岗位 · 多账号槽位 · 受限扇出</text>
 
     <!-- Outbound WebSocket connector indicator -->
     <line x1="64" y1="160" x2="64" y2="134" stroke="#5ECB4A" stroke-width="1.8"/>
@@ -92,7 +92,7 @@
     <rect x="20" y="218" width="416" height="46" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
     <circle cx="38" cy="241" r="5" fill="#5ECB4A"/>
     <text x="54" y="247" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600">linux-box</text>
-    <text x="192" y="247" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">codex · 盲审</text>
+    <text x="192" y="247" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">codex · 双槽位</text>
     <rect x="342" y="227" width="82" height="28" rx="3" fill="#0B0F0C" stroke="#2B362A"/>
     <text x="383" y="246" text-anchor="middle" fill="#7FD268" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">已就绪</text>
 

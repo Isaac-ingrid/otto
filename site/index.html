@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#070a08">
   <title>Otto · 在一个网页里调度你几台电脑上的 coding agent</title>
-  <meta name="description" content="Otto 在你自己的服务器上运行常驻进程（Steward），把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页工作台，支持对话式事项、常驻岗位、跨仓项目与依赖门禁、跨仓托管技能、有界异构会诊与双层质量门禁，代码和会话留在原机器上。">
+  <meta name="description" content="Otto 在你自己的服务器上运行常驻进程（Steward），把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页工作台，支持本地多账号槽位隔离、对话式事项、常驻岗位、跨仓项目与依赖门禁、跨仓托管技能、有界异构会诊与双层质量门禁，代码、凭据和会话留在原机器上。">
   <link rel="canonical" href="https://isaac-ingrid.github.io/otto/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://isaac-ingrid.github.io/otto/">
   <meta property="og:title" content="Otto">
-  <meta property="og:description" content="Self-hosted workspace for local coding agents across your computers — with cross-repo Projects, Resident Roles, Managed Skills, bounded fan-out committees, and two-tier quality gates.">
+  <meta property="og:description" content="Self-hosted workspace for local coding agents across your computers — with isolated local multi-account slots, cross-repo Projects, Resident Roles, Managed Skills, bounded fan-out, and two-tier quality gates.">
   <meta property="og:image" content="./og-card.svg">
   <link rel="icon" type="image/svg+xml" href="./brand/otto.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -55,7 +55,7 @@
           <span data-i18n="heroEyebrow">开源 · 自托管</span>
         </span>
         <h1 data-i18n="heroTitle">在一个网页里，调度你几台电脑上的 coding agent。</h1>
-        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪多台机器上的开发进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护可独立对话的事项（Thread）、常驻岗位（@slug）、跨仓项目与依赖写闸门（#slug）、跨仓托管技能、有界异构会诊及双层质量门禁；读写代码的任务则经纯出站连接派发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库、本地密钥与原始会话始终留在本机。</p>
+        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪多台机器上的开发进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护可独立对话的事项（Thread）、本地多账号槽位与冷交接、常驻岗位（@slug）、跨仓项目与依赖写闸门（#slug）、跨仓托管技能、有界异构会诊及双层质量门禁；读写代码的任务则经纯出站连接派发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库、本地凭据与原始会话始终留在本机。</p>
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="#quickstart" data-i18n="heroCtaStart">安装与运行</a>
@@ -102,7 +102,7 @@
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-pr" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="pr">
             <span class="tab-num">05</span>
-            <span data-i18n="scTabPr">PR 盲审、冷却与探针</span>
+            <span data-i18n="scTabPr">多账号槽位、PR 盲审与探针</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-audit" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="audit">
             <span class="tab-num">06</span>
@@ -205,7 +205,7 @@
             <text x="374" y="48" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">02 · STEWARD</text>
             <text x="374" y="76" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT2Title">云服务器（或 Workers）</text>
             <rect x="374" y="92" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：依赖闸门 / 预合并 / 冷却</text>
+            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：依赖 / 预合并 / 槽位冷却</text>
             <rect x="374" y="134" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
             <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">协调层：常驻岗位 / 技能 / 扇出</text>
             <rect x="374" y="176" width="244" height="36" rx="3" fill="#0B0F0C" stroke="#263824"/>
@@ -218,8 +218,8 @@
             <rect x="726" y="34" width="238" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
             <text x="744" y="64" fill="#F5B455" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">03 · CONNECTORS</text>
             <text x="744" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600">macOS / Linux / Windows</text>
-            <text x="744" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B1">• pi / Claude / Codex / ACP 等</text>
-            <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">• 本地硬门禁、三路预合并与探针</text>
+            <text x="744" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B1">• pi / Claude / Codex（多账号槽位）</text>
+            <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">• 本地凭据隔离、硬门禁与探针</text>
             <text x="744" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B3">• 仓库留本机磁盘 + 系统桌面通知</text>
             <text x="744" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">@isaac2ingrid/otto</text>
           </svg>
@@ -234,7 +234,7 @@
           <article class="info-card">
             <span class="tag" data-i18n="pillarBTag">网络与密钥</span>
             <h3 data-i18n="pillarBTitle">纯出站连接，模型密钥各自独立</h3>
-            <p data-i18n="pillarBBody">家庭或办公电脑只需能访问服务器的 HTTPS 地址即可接入，无需开通入站端口。服务端进程与本地 coding agent 各自读取独立的模型配置，本地密钥不会上传至服务端。</p>
+            <p data-i18n="pillarBBody">家庭或办公电脑只需能访问服务器的 HTTPS 地址即可接入，无需开通入站端口。服务端与本地 coding agent 各自读取独立配置，多账号凭据与会话记录始终留在本机隔离目录，绝不上传服务端。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="pillarCTag">部署方式</span>
@@ -285,9 +285,9 @@
             <p data-i18n="bound4Body">停止当前回复轮次、中断本地 worker、取消 PR 跟进与停止单次扇出（cancel_fanout，写组保留各 worktree 改动）互不牵连；无人值守推进链超过 8 跳（autoHops）强制熔断，运维清理保留静默期防重弹。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound5Tag">限流恢复</span>
-            <h3 data-i18n="bound5Title">双粒度限流冷却挂起，到期自动续跑</h3>
-            <p data-i18n="bound5Body">区分鉴权欠费与窗口配额限流：触发限流时按 (机器, provider/agent) 登记重置时刻并将会话挂起为 idle（保留 worktree 与原会话、释放串行槽位），窗口恢复后无需调用大模型即可自动接续。</p>
+            <span class="tag" data-i18n="bound5Tag">多账号槽位与限流恢复</span>
+            <h3 data-i18n="bound5Title">同机多账号槽位隔离、按槽位冷却与一键冷交接</h3>
+            <p data-i18n="bound5Body">Codex CLI 与 Claude Code 支持在同机隔离多个本地账号槽位（0o700 独立目录 + 纯配置镜像 + 网页端零轮询设备码登录），并行任务自动分摊到空闲槽位；单账号限流仅冷却该槽位，默认零开销到期续跑，也可一键将未提交 worktree 原子冷交接给同机健康槽位。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="bound6Tag">零检出盲审与通知</span>

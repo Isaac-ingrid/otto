@@ -55,7 +55,7 @@
     <!-- Layer A: Deterministic Core -->
     <rect x="20" y="90" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
     <text x="34" y="118" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">确定性核心（零模型开销）</text>
-    <text x="34" y="144" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">依赖闸门 · PR 轮询 · 冷却续跑</text>
+    <text x="34" y="144" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">依赖闸门 · PR 轮询 · 槽位冷却</text>
 
     <!-- Layer B: Steward & Resident Roles -->
     <rect x="20" y="168" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
@@ -82,7 +82,7 @@
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="24" font-weight="700">你的各台电脑</text>
 
     <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• pi · Claude · Codex · ACP</text>
-    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 本机白名单 dsh / zcode</text>
+    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 多账号本地槽位 · 凭据隔离</text>
     <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 隔离树、本地门禁与三路补丁</text>
     <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 零检出 PR 盲审与本地探针</text>
 
@@ -93,5 +93,5 @@
   <!-- Bottom Local Boundary Ribbon -->
   <rect x="36" y="420" width="1128" height="36" rx="4" fill="#0B0F0C" stroke="#1E261D"/>
   <circle cx="56" cy="438" r="4.5" fill="#8DFF62"/>
-  <text x="72" y="444" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">代码仓库、本地 Agent 密钥与完整会话记录始终留在你的电脑上，连接器主动出站无需开放入站端口。</text>
+  <text x="72" y="444" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">代码仓库、本地多账号凭据与完整会话记录始终留在你的电脑上，连接器主动出站无需开放入站端口。</text>
 </svg>

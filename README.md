@@ -8,12 +8,13 @@
   <img src="./assets/readme/en/hero.svg" width="100%" alt="Otto — One web workspace for the coding agents running on all your computers, coordinated by a self-hosted Steward over outbound-only WebSockets.">
 </p>
 
-**Otto is a self-hosted coordinator for the coding agents on your computers.** Talk to one Steward in a browser; it manages cross-repo projects, standing roles, managed role skills, bounded parallel fan-out, and quality gates on your server while routing tasks to local agents on macOS, Linux, and Windows. Your code, API keys, and session records stay on local disk.
+**Otto is a self-hosted coordinator for the coding agents on your computers.** Talk to one Steward in a browser; it routes work across macOS, Linux, and Windows with cross-repo projects, local multi-account slots, standing roles, and quality gates. Your code, credentials, and session records never leave local disk.
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
   <a href="#when-to-use-otto">Fit &amp; Stack</a> ·
-  <a href="#projects-resident-roles--managed-skills">Projects, Roles &amp; Skills</a> ·
+  <a href="#local-multi-account-slots">Account Slots</a> ·
+  <a href="#projects-resident-roles--managed-skills">Projects &amp; Roles</a> ·
   <a href="#bounded-fan-out-orchestration--quality-gates">Fan-out &amp; Gates</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#safety-boundaries--control-plane">Boundaries</a> ·
@@ -41,7 +42,7 @@ pnpm local:up
 
 `pnpm local:up` builds the workspace packages, creates local `.dev.vars`, pairs a local test connector, and prints a sign-in URL.
 
-> **Done when:** the printed `http://127.0.0.1:8787` sign-in URL opens the workspace with your local test connector online in **Machines**.
+> **Done when:** the printed `http://127.0.0.1:8787` URL opens the workspace with your local test connector online under **Machines**.
 
 ### Option B · Deploy Steward to your cloud server (24/7)
 
@@ -54,7 +55,7 @@ mkdir -p apps/steward/dist/ui
 cp -R apps/steward/ui/. apps/steward/dist/ui/
 ```
 
-Follow the [cloud-server runbook](docs/self-hosted.md) to deploy `apps/steward/dist/node/steward-node.mjs`, `dist/ui/`, and the `ws` dependency. Configure a 15+ character `LOGIN_PASSWORD`, `OTTO_PUBLIC_ORIGIN=https://<your-address>`, `OTTO_CONFIG_DIR`, and `OTTO_DB_PATH` in `.dev.vars`, then add Steward's model API key under **Settings**.
+Follow the [cloud-server runbook](docs/self-hosted.md) to deploy `apps/steward/dist/node/steward-node.mjs`, `dist/ui/`, and the `ws` dependency. Set a 15+ character `LOGIN_PASSWORD`, `OTTO_PUBLIC_ORIGIN=https://<your-address>`, `OTTO_CONFIG_DIR`, and `OTTO_DB_PATH` in `.dev.vars`, then configure Steward's model API key under **Settings**.
 
 > **Done when:** your workspace opens over HTTPS and Otto answers a message (you can chat before pairing any computer).
 
@@ -75,31 +76,48 @@ otto status
 ```
 
 - Pairing codes are single-use and expire after 10 minutes; keep them out of chat and logs.
-- `otto connect` registers a user background service (`launchd` on macOS, `systemd --user` on Linux, logon entry + `otto daemon --supervise` on Windows). If service-manager access is unavailable, `connect` reports it *before* redeeming the code so you can run `--foreground` or `otto install` later.
-- Add only the directories you want Otto to access under **Machines**. Common CLI helpers: `otto doctor`, `otto probe`, `otto notify on`, `otto upgrade`, and `otto logs -n 50` ([connector runbook](docs/agent-connect.md)).
+- `otto connect` registers a background user service (`launchd` on macOS, `systemd --user` on Linux, logon entry + `otto daemon --supervise` on Windows). If service-manager access is unavailable, `connect` reports it *before* spending the code so you can run `--foreground` or `otto install` later.
+- Add only the directories you want Otto to access under **Machines**. Common CLI helpers: `otto account`, `otto doctor`, `otto probe`, `otto notify on`, `otto upgrade`, and `otto logs -n 50` ([connector runbook](docs/agent-connect.md)).
 
-> **Done when:** your machine and chosen directories appear online and a small read-only task returns a result.
+> **Done when:** your machine and selected directories appear online and a small read-only task returns a result.
 
 ## When to use Otto
 
-- **Use Otto when:** you work across multiple computers (for example, a desktop workstation, a laptop, and a Linux box) and want one persistent browser workspace that remembers context, gates cross-repo dependencies, and dispatches local coding agents without exposing inbound ports or uploading repos.
-- **Look elsewhere when:** you want a multi-tenant team SaaS (each Otto deployment belongs to a single owner), a cloud-hosted IDE sandbox (Otto runs agents on your own hardware), or an unattended auto-merge bot (write starts on unlocked dependencies and PR watches never merge PRs or bypass confirmation cards).
+- **Use Otto when:** you work across multiple computers (for example, a desktop workstation, a laptop, and a Linux box) and want one persistent browser workspace that remembers context, routes across local multi-account slots, gates cross-repo dependencies, and dispatches local coding agents without inbound ports or cloud code uploads.
+- **Look elsewhere when:** you want a multi-tenant team SaaS (each Otto deployment serves a single owner), a cloud-hosted IDE sandbox (agents run strictly on your own hardware), or an unattended auto-merge bot (write starts on unlocked dependencies and PR watches never merge PRs or bypass confirmation cards).
 
 ### Supported local agents & hosts
 
 | Layer | Supported options | Notes |
 | --- | --- | --- |
-| **Local coding agents** | **pi**, **Claude Code**, **Codex CLI**, ACP v1 (**OpenCode**, **Agentica**), allowlisted **`dsh`** / **`zcode`** / **`command`** | Agents keep their own local config and auth; explicit model picker currently targets `pi` |
+| **Local coding agents** | **pi**, **Claude Code**, **Codex CLI**, ACP v1 (**OpenCode**, **Agentica**), allowlisted **`dsh`** / **`zcode`** / **`command`** | Named multi-account slots supported on **Codex CLI** and **Claude Code**; explicit model picker currently targets `pi` |
 | **Connector machines** | **macOS**, **Linux**, **Windows** (Node.js 22.18+) | Outbound-only WebSocket (`@isaac2ingrid/otto`) with native user service management |
 | **Steward host** | **Linux VPS** (Node.js 24 + SQLite) or **[Cloudflare Workers](docs/design/node-host.md)** (SQLite Durable Object) | Identical Steward logic across both hosts backed by a single SQLite database |
 
+## Local multi-account slots
+
+Run multiple **Codex CLI** or **Claude Code** subscriptions on the same computer (for example, personal and work logins or multiple Plus/Team accounts) without juggling environment variables or freezing the whole agent when one rolling quota window fills up ([ADR-0028](docs/adr/0028-local-agent-account-slots.md)):
+
+```sh
+otto account add codex plus-b --priority 100
+otto account login codex plus-b --device-auth
+otto account list codex
+```
+
+> **Done when:** `codex:plus-b` reports `ready` in `otto account list codex` and appears under **Machines** in the web workspace.
+
+- **Isolated local homes, mirrored user config.** Each named slot lives in its own `0o700` directory under `~/.otto/accounts/<agent>/<slot>/` (or an existing `--dir`), copying non-auth config (`config.toml` with file-backed Codex auth, `settings.json`, shared skills/hooks) while keeping credentials, duplicate-account fingerprints, and session transcripts strictly on local disk.
+- **Browser onboarding without moving secrets.** From **Machines**, create, enable, disable, or remove slots and run Codex device-code sign-in (allowlisted OpenAI URL + one-time code, pushed live over WebSocket with zero HTTP polling). Claude Code slots guide local interactive sign-in.
+- **Automatic parallel spread & slot-scoped cooldowns.** Unpinned profiles spread concurrent work across ready slots (including `default`), preferring idle slots first. When one subscription hits a rate limit, only that slot cools down while healthy slots on the same machine keep accepting new tasks.
+- **Atomic cold handoff across slots.** A rate-limited worker parks safely in `idle` for zero-LLM auto-resume when its quota resets—or you can trigger a one-click cold handoff that hands its uncommitted Git worktree to an uncooled alternate slot on the same machine. Two slots of the same model family still never blind-verify each other.
+
 ## Projects, Resident Roles & Managed Skills
 
-- **Conversable Thread sub-topics ([ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)).** Each Thread can run its own focused `pi` session alongside Home without blocking other scopes. Prefixing a message with `/btw` asks a read-only side question without mutating Thread state or dispatching work.
-- **Resident Roles & verified inbound triage ([ADR-0024](docs/adr/0024-resident-roles.md)).** Define standing Steward responsibilities (`/app/roles/:roleId` or `@slug` from Home) with repository scopes, `role`-layer notes, and read-only presets (`observer` or `triage_readonly`). Signed GitHub and GitLab webhooks route matching events into the Role's owner-reviewed suggestion queue without write-dispatch authority.
-- **Managed Role Skills ([ADR-0026](docs/adr/0026-managed-role-skills.md)).** Store cross-repo Markdown skills in SQLite (`<= 8 KiB`, secret preflight, SHA-256 CAS) and bind up to 12 per Role (`always_worker`, `on_demand`, `role_only`). Roles see an `<= 800`-char index; Workers inject up to `3` skills (`<= 16 KiB`) without touching Git, isolated from blind verifiers. Edits start a `skill_changed` session with a `slug@sha7` timeline diff.
-- **Cross-repo Projects & DAG dependency gates ([ADR-0025](docs/adr/0025-projects-and-thread-dependencies.md)).** Group multi-repo work under `#slug` (`?project=<slug>`) with a shared spec (`otto-project-spec`) and 7-day spend roll-up. Blocking Thread edges (`report_done`, `pr_merged`, `manual`) reject write workers until satisfied, while the Project banner isolates local blockers from `All to-dos`.
-- **Target-bound confirmation & PR observer attribution.** Dependent Thread starts never guess a repo or queue offline writes: confirmations bind to the displayed repository (`targetToken`) and refuse stale pin swaps (`409 pinned_repo_changed`). Blocking `pr_merged` edges surface live GitHub Watch and webhook delivery status per edge.
+- **Conversable Thread sub-topics ([ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)).** Every Thread can run its own focused Steward conversation alongside Home without blocking other scopes. Prefix a message with `/btw` to ask a read-only side question without changing Thread state or dispatching work.
+- **Resident Roles & signed inbound triage ([ADR-0024](docs/adr/0024-resident-roles.md)).** Define standing responsibilities (`@slug` from Home or under **Roles**) with repo scopes, role-level memory notes, and read-only tool presets. Signed GitHub and GitLab webhooks route matching events into the Role's owner-reviewed suggestion queue without background write authority.
+- **Managed Role Skills ([ADR-0026](docs/adr/0026-managed-role-skills.md)).** Maintain shared cross-repo Markdown checklists in SQLite with secret preflight and SHA-256 content hashes (up to 12 bound per Role, up to 3 injected per worker) without touching target Git repos. Skills stay isolated from blind verifiers, and edits record a diff in the timeline.
+- **Cross-repo Projects & DAG dependency gates ([ADR-0025](docs/adr/0025-projects-and-thread-dependencies.md)).** Group multi-repo Threads under `#slug` with a shared project spec and 7-day spend roll-up. Blocking dependency edges (report done, PR merged, or manual) block write workers until satisfied and surface live GitHub Watch and webhook status per PR edge.
+- **Target-bound confirmations.** When dependencies clear, Otto never guesses a repository or queues offline writes: confirmation cards lock onto the displayed target repository and fail closed if the pin changed before you approve.
 
 ## Bounded fan-out, orchestration & quality gates
 
@@ -107,52 +125,52 @@ otto status
   <img src="./assets/readme/en/orchestration.svg" width="100%" alt="Five-stage bounded fan-out and quality-gate pipeline: heterogeneous read-only committee or Architect produces findings and blueprints, managed-skill parallel Builders edit disjoint scopes across machines, fail-closed Local Gate runs checks, cross-engine Blind Verifier reviews while holding builders warm for in-place repair, and Pre-Merge runs a detached 3-way integration trial.">
 </p>
 
-- **Bounded Role fan-out & committee-to-plan ([ADR-0027](docs/adr/0027-bounded-role-fanout.md)).** Run 2–4 heterogeneous read-only reviewers (`spawn_committee`, each with its own lens, repo, and skills; auto turns require opt-in `autoFanout`, max 3). Merged findings (`<= 4 KiB` redacted artifacts, `<= 6 KiB` digest) surface in the Fan-out Command Card with one-click **Draft build plan** (a write-blocked `draftOnly` turn).
-- **Target-bound `launch_plan` approval & two-step re-confirm.** Every write squad card binds its targets, skills, and scopes into `planTargetToken` and sticks to the approved machines across load changes. If a skill edits or an approved machine goes offline, the card lists exact diffs and offers **Re-confirm with latest** (re-stamps server metadata only without dispatching; stale cards fail with `409 suggestion_stale`).
-- **Role profiles, concurrency brakes & quota-cooldown failover.** Configure `architect`, `builder`, `verifier`, `advisor`, and `general` profiles with `fallbackProfiles` chains and an optional per-Role `maxConcurrentWorkers` cap (Worker token usage is telemetry only, never a hard block). Rate-limit windows park workers in `idle` under per-`(machine, provider/agent)` cooldowns and auto-resume at zero LLM cost when quota resets.
-- **Cloud blueprints, cross-machine patch relay & consults.** Steward stores bounded blueprints (`<= 64 KB`) and redacted unified patches (`<= 256 KB`) in SQLite so cross-machine handoffs apply via `git apply --3way` without pushing unfinished branches. Builders can request up to 2 cross-family second opinions (`advisor_consult`), isolated from active committee slots.
+- **Read-only committees to approved build plans ([ADR-0027](docs/adr/0027-bounded-role-fanout.md)).** Launch 2–4 heterogeneous read-only reviewers with independent lenses, repos, and skills (automated Role runs require explicit opt-in and cap at 3). Merged findings appear in a Fan-out Command Card where one click drafts a write-blocked build plan for your review.
+- **Sticky, version-checked squad approvals.** Every parallel build plan binds its target machines, skill versions, and file scopes into an approval card. If a skill changes or an approved machine goes offline before approval, the card shows exact diffs and requires a fresh two-step re-confirmation instead of dispatching stale instructions.
+- **Role profiles, concurrency caps & quota-cooldown recovery.** Configure `architect`, `builder`, `verifier`, `advisor`, and `general` profiles with fallback chains, optional account-slot pinning, and per-Role active-worker caps. Rate-limit windows park workers in `idle` under per `(machine, provider / agent / account slot)` cooldowns and auto-resume at zero LLM cost when quota resets.
+- **Cloud blueprints, 3-way patch relay & second opinions.** Bounded blueprints (`<= 64 KB`) and redacted unified patches (`<= 256 KB`) live in SQLite so cross-machine handoffs apply cleanly via `git apply --3way` without pushing unfinished branches. Builders can request up to 2 cross-family read-only second opinions without competing for committee slots.
 
 | Mechanism | How Otto enforces it |
 | --- | --- |
-| **Tier 1 · Local Gate** | Connector checks `inScope` globs and runs locally allowlisted verify commands with `shell: false` (fail-closed until approved via `otto repo-config <path> --allow-verify "<prefix>"`). |
-| **Tier 2 · Blind Verifier** | Holds the builder warm in `pending_review` while an author-blind cross-engine `verifier` (isolated from Role skills) inspects the diff; findings wake the original worktree for in-place repair within `maxRepairRounds`. |
-| **Parallel Topologies** | `dispatch_plan` and approved `launch_plan` cards support `split` (rejects overlapping `inScope` globs), `pipeline` (read-only blueprint -> parallel builders), and `race` (winner-pick card), verified via `git apply --3way --index` in a hooks-disabled detached worktree ([fan-out plan](docs/plan/bounded-role-fanout.md)). |
+| **Tier 1 · Local Gate** | Connector checks file scope globs and runs locally allowlisted verify commands with `shell: false` (fail-closed until approved via `otto repo-config <path> --allow-verify "<prefix>"`). |
+| **Tier 2 · Blind Verifier** | Holds the builder warm while an author-blind cross-engine verifier (isolated from Role skills and same-family slots) inspects the diff; findings wake the original worktree for in-place repair. |
+| **Parallel Topologies** | Approved plans support `split` (rejects overlapping file scopes), `pipeline` (blueprint first, then parallel builders), and `race` (winner-pick card), verified via `git apply --3way --index` in a hooks-disabled detached worktree ([fan-out plan](docs/plan/bounded-role-fanout.md)). |
 
 ## Architecture
 
 <p align="center">
-  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Otto three-tier architecture: Browser workspace and alert channels connect over HTTPS/WebSocket to the self-hosted Steward on a VPS or Cloudflare Workers, while local Connectors establish outbound-only WebSockets so code and keys remain local.">
+  <img src="./assets/readme/en/architecture.svg" width="100%" alt="Otto three-tier architecture: Browser workspace and alert channels connect over HTTPS/WebSocket to the self-hosted Steward on a VPS or Cloudflare Workers, while local Connectors establish outbound-only WebSockets with local multi-account credential isolation so code and keys remain local.">
 </p>
 
-- **A SQLite ledger carries continuity, not an endless prompt.** Projects, Threads, Resident Roles, worker reports, cloud blueprints/patches, and provenance-tagged notes live in structured SQLite + FTS5 tables. Each turn receives a bounded situation brief instead of relying on chat compaction for memory.
-- **Deterministic code handles certainties; the model handles judgment.** Dependency unlock scans, PR polling, quota-cooldown timers, routine digests, and SHA-256-approved local probes (`~/.otto/probes/`) run at zero LLM tokens. If the model is unreachable or over budget, deterministic cards still surface pending decisions.
+- **A SQLite ledger carries continuity, not an endless prompt.** Projects, Threads, Resident Roles, worker reports, blueprints/patches, and provenance-tagged notes live in structured SQLite + FTS5 tables. Each turn receives a bounded situation brief instead of relying on chat compaction for memory.
+- **Deterministic code handles certainties; the model handles judgment.** Dependency unlock scans, PR polling, slot-cooldown timers, routine digests, and SHA-256-approved local probes (`~/.otto/probes/`) run at zero LLM tokens. If the model is unreachable or over budget, deterministic cards still surface pending decisions.
 - **Durable, serial, stoppable turns.** Turns persist before running, execute serially per session scope, and can be stopped without aborting already-dispatched workers ([ADR-0017](docs/adr/0017-turns-are-serial-and-cancellable.md)). Connectors dial out over WSS, requiring zero inbound firewall ports on your computers.
 
 ## Everyday workflows
 
 Try asking Otto in the workspace:
 
+- **Multi-account quota failover & cold handoff:**
+  > “Add `plus-b` under Codex on `linux-box` and sign in via device code. Keep `builder` on `auto` so parallel write legs spread across slots; if `plus-a` hits its 5-hour quota window mid-task, let me hand off the dirty worktree to `plus-b`.”
 - **Cross-repo Project with PR dependency gate:**
   > “Create project `#auth-v2` across `api` and `web-app`. Start the JWT endpoint in `api` first, and block the `web-app` login UI Thread until `https://github.com/owner/api/pull/42` merges.”
-- **Standing Resident Role with managed skills & committee-to-plan:**
-  > “`@pr-gatekeeper` run a 2-member read-only audit on `api` (security + SQL migration lenses using `sec-audit`), then draft a disjoint `launch_plan` for my approval if blockers appear.”
-- **Isolated local investigation:**
-  > “Inspect the refresh race in `my-app` on `mac-studio` using `pi` in an isolated worktree, and ask before committing a fix.”
-- **Cross-machine gated pipeline:**
-  > “Draft a read-only blueprint for the export API first, then split backend and UI across my two online machines with blind verification.”
-- **Read-only PR watch & zero-checkout blind review:**
-  > “Follow `https://github.com/owner/repo/pull/42` in this Thread — checks and statuses, every 15 minutes until merged. Show a confirmation card first.”
+- **Resident Role committee + managed skills → build plan:**
+  > “`@pr-gatekeeper` run a 2-lens read-only committee on `api` (security lens with `sec-audit` + SQL migration lens), then draft a disjoint parallel build plan for my approval.”
+- **Isolated worktree debugging:**
+  > “Use `pi` on `mac-studio` to investigate the refresh state bug in `my-app` in an isolated worktree, and check with me before committing.”
+- **Read-only PR follow-up & zero-checkout blind review:**
+  > “Follow `https://github.com/owner/repo/pull/42` in this Thread, check CI and reviews every 15 minutes until merged, and send the confirmation card first.”
 
 ## Safety boundaries & Control Plane
 
-| Area | Mechanism & limit |
+| Area | Enforcement & limit |
 | --- | --- |
-| **Explicit confirmation cards** | Target-bound `depready:` starts, `launch_plan` squads (`planTargetToken`, sticky machines, two-step re-confirm), PR watch create/cancel ([ADR-0019](docs/adr/0019-pr-watch-owner-confirmation.md)), zero-checkout blind PR review, cross-machine probes, dirty worktree removal, and `SKILL.md` writes require clicking a dedicated button. |
-| **3-way stop, fan-out stop & loop breaker** | Stopping a reply turn, interrupting a worker (5-state diagnostics), cancelling a PR watch, and stopping a fan-out (`cancel_fanout`: one-click for read-only committees, confirmation preserving worktrees for write groups) are independent actions. Unattended chains trip a breaker after **8 hops** (`autoHops`). |
-| **Zero-checkout PR blind review** | Extracts `git_pr_diff` directly from git objects (`core.hooksPath=/dev/null`, octopus merges refused, dirty local worktrees untouched) for an author-isolated read-only review. PR watches never edit code, re-run CI, or merge PRs. |
-| **Inbound & outbound webhooks** | Inbound `/owner/in/github` and `/owner/in/gitlab` seal secrets (`secretbox`), throttle bad signatures, sanitize wake markers, and replay paused events. SSRF-guarded outbound webhooks (Feishu, DingTalk, WeCom, Slack, Generic HMAC) strip one-time login tokens. |
-| **Bounded web search (optional)** | Disabled until `TAVILY_API_KEY` (basic search, `<= 5` snippets, no raw page fetch) or `BRAVE_SEARCH_API_KEY` is configured. Capped at 1 query per owner turn and isolated from action tools in the same turn ([search setup](docs/self-hosted.md#optional-web-search)). |
-| **9-tab Control Plane** | **Memory** (provenance + confirm/supersede), **Roles** (`autoFanout`, `maxConcurrentWorkers`, Steward + Worker spend), **Projects** (DAG + PR observers), **Profiles**, **Schedules** (routines & zero-token probes), **Budget & Telemetry** (dual-ledger spend), **Skills** (Managed Role Skills + Repo `SKILL.md`), **Worktree Audit**, and **Ops** (reauth-gated FTS/retention/circuit-breaker maintenance). |
+| **Explicit confirmation cards** | Unlocked dependency writes, parallel squad launches, starting/cancelling PR watches ([ADR-0019](docs/adr/0019-pr-watch-owner-confirmation.md)), zero-checkout PR blind reviews, cross-machine read-only probes, cleaning dirty worktrees, and editing repo `SKILL.md` all require clicking an explicit confirmation button. |
+| **Independent stops & circuit breaker** | Stopping a Steward turn, interrupting a worker (with 5-state diagnostics), cancelling a PR watch, and stopping a fan-out (one-click for read-only committees; confirmed with worktree preservation for write squads) act independently. Autonomous chains trip after **8 hops**. |
+| **Local credentials & zero-checkout PR review** | Account tokens, duplicate fingerprints, and full transcripts never leave the Connector; PR blind reviews read bare Git objects with hooks disabled (rejecting octopus merges and never touching local dirty trees). PR watches never edit code, re-run CI, or merge PRs. |
+| **Inbound & outbound webhooks** | GitHub and GitLab webhook secrets are encrypted at rest with rate-limited bad-signature defense and replay queues; SSRF-guarded outbound webhooks (Feishu, DingTalk, WeCom, Slack, generic HMAC) strip one-time login tokens automatically. |
+| **Bounded web search (optional)** | Off by default; enabled via `TAVILY_API_KEY` (basic depth, `<= 5` snippets, no full-page scrape) or `BRAVE_SEARCH_API_KEY`. Capped at 1 query per owner turn and isolated from action tools ([search setup](docs/self-hosted.md#optional-web-search)). |
+| **9-tab Control Plane** | **Memory**, **Roles** (fan-out caps & spend), **Projects** (DAG & PR observers), **Profiles** (including slot pinning), **Schedules** (routines & zero-token probes), **Budget & Telemetry** (dual-ledger spend), **Skills** (Managed Role Skills + repo `SKILL.md`), **Worktree Audit**, and **Ops** (reauth-gated FTS, retention & circuit-breaker maintenance). |
 
 ## Operations & design notes
 
@@ -188,7 +206,7 @@ Back up live SQLite databases with SQLite's online `.backup` rather than plain f
 
 Otto adopts targeted execution mechanisms while keeping ledger state and approval boundaries explicit ([Super Agent follow-ups](docs/plan/self-hosted.md#p4--product-follow-ups-from-the-super-agent-comparison) · [agent-autoloop adoptions](docs/plan/agent-autoloop-adoptions.md)):
 
-- **Watchdog re-planning (`WATCHDOG_LLM`):** off by default; optional model pass can re-plan a stalled worker without delaying deterministic stall verdicts.
+- **Watchdog re-planning (`WATCHDOG_LLM`):** off by default; an optional model pass can re-plan a stalled worker without delaying deterministic stall verdicts.
 - **Live Thread streaming:** workspace subscribes to Thread events over WebSocket with a timeline cursor rather than polling alone.
 - **No speculative parallel turns:** serial, durable, cancellable turns per session scope prevent dropped context or duplicate dispatches.
 - **Zero-token local probes:** scheduled scripts under `~/.otto/probes/` (SHA-256 approved locally) only wake the LLM when triggered.
@@ -201,10 +219,10 @@ Otto adopts targeted execution mechanisms while keeping ledger state and approva
 | --- | --- |
 | [Project showcase site](https://isaac-ingrid.github.io/otto/) | Interactive workflow walkthrough, architecture overview, and quickstart commands |
 | [Cloud-server runbook](docs/self-hosted.md) | systemd service, HTTPS/WS reverse proxy, TLS, optional search/Push, upgrades, and backups |
-| [Connector runbook](docs/agent-connect.md) | Pairing, directories, repo write policies, local probes, desktop notifications, proxies, and diagnostics |
+| [Connector runbook](docs/agent-connect.md) | Pairing, directories, multi-account CLI, repo write policies, probes, desktop notifications, and diagnostics |
 | [Usage & Owner API](docs/usage.md) | Owner API, inbound/outbound webhooks, local agent models, passkey re-auth, and session streaming |
 | [PR follow-up](docs/pr-watches.md) | Confirmation cards, CI/review/conflict triage, stuck alerts, zero-checkout blind review, and evidence scopes |
-| [Projects, Roles, Skills & Fan-out ADRs](docs/adr/0027-bounded-role-fanout.md) | [Bounded Role Fan-out (ADR-0027)](docs/adr/0027-bounded-role-fanout.md) · [Fan-out plan](docs/plan/bounded-role-fanout.md) · [Managed Role Skills (ADR-0026)](docs/adr/0026-managed-role-skills.md) · [Skills plan](docs/plan/managed-role-skills.md) · [Projects & dependencies (ADR-0025)](docs/adr/0025-projects-and-thread-dependencies.md) · [Resident Roles (ADR-0024)](docs/adr/0024-resident-roles.md) · [Conversable Threads (ADR-0023)](docs/adr/0023-conversable-thread-subtopics.md) |
+| [Account Slots, Projects, Roles, Skills & Fan-out ADRs](docs/adr/0028-local-agent-account-slots.md) | [Local Account Slots (ADR-0028)](docs/adr/0028-local-agent-account-slots.md) · [Account Slots plan](docs/plan/local-agent-account-slots.md) · [Bounded Fan-out (ADR-0027)](docs/adr/0027-bounded-role-fanout.md) · [Fan-out plan](docs/plan/bounded-role-fanout.md) · [Managed Role Skills (ADR-0026)](docs/adr/0026-managed-role-skills.md) · [Skills plan](docs/plan/managed-role-skills.md) · [Projects & DAG (ADR-0025)](docs/adr/0025-projects-and-thread-dependencies.md) · [Resident Roles (ADR-0024)](docs/adr/0024-resident-roles.md) · [Conversable Threads (ADR-0023)](docs/adr/0023-conversable-thread-subtopics.md) |
 | [Multi-agent orchestration & gates](docs/plan/multi-agent-orchestration-and-gates.md) | Role profiles, cloud blueprints/patches, advisor/committee consults, two-tier gates, warm repair, and pre-merge trials |
 | Contributor references | [Architecture](docs/design/steward.md) · [Node & Workers host](docs/design/node-host.md) · [Product spec](docs/spec.md) · [Supervised improvement](docs/design/otto-improvement.md) · [Routing eval](docs/routing-eval.md) · [Memory eval](docs/memory-eval.md) |
 
