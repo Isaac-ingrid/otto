@@ -23,7 +23,7 @@ import {
   type HistoryPage,
 } from "@isaac2ingrid/protocol";
 import { AdapterError } from "./agent.ts";
-import { waitForAccountCredentialReady } from "./accounts.ts";
+import { ensureManagedAccountReady } from "./accounts.ts";
 import { adjudicate, REWRITE_REPORT_PROMPT, type Adjudication, type RunWindow } from "./adjudication.ts";
 import { codexSessionPath } from "./full-session-history.ts";
 import { installClaudeAssets, WORKER_SYSTEM_PROMPT } from "./install.ts";
@@ -462,15 +462,7 @@ export class CodexAdapter implements AgentAdapter {
     }
     const launch = this.launchResolution;
     if (launch.error) throw new AdapterError("launch_unresolved", launch.error);
-    if (spec.accountDir && spec.managedAccount) {
-      const ready = await waitForAccountCredentialReady("codex", spec.accountDir);
-      if (!ready) {
-        throw new AdapterError(
-          "account_missing",
-          `Credentials in managed Codex slot '${spec.account ?? "managed"}' are missing or not ready`,
-        );
-      }
-    }
+    await ensureManagedAccountReady("codex", spec);
     const assets = installClaudeAssets(this.options.stateDir);
     if (this.workerLogsDir) mkdirSync(this.workerLogsDir, { recursive: true });
     const mcp = this.prepareMcpFiles(spec.workerId, assets.serverPath);

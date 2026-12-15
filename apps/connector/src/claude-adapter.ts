@@ -29,7 +29,7 @@ import {
   type HistoryPage,
 } from "@isaac2ingrid/protocol";
 import { AdapterError } from "./agent.ts";
-import { waitForAccountCredentialReady } from "./accounts.ts";
+import { ensureManagedAccountReady } from "./accounts.ts";
 import { adjudicate, REWRITE_REPORT_PROMPT, type Adjudication, type RunWindow } from "./adjudication.ts";
 import { claudeSessionPath } from "./full-session-history.ts";
 import { childEnv, extractTarget, normalizeProposal, normalizeReport, RESUME_PROMPT } from "./pi-adapter.ts";
@@ -406,15 +406,7 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     const launch = this.launchResolution;
     if (launch.error) throw new AdapterError("launch_unresolved", launch.error);
-    if (spec.accountDir && spec.managedAccount) {
-      const ready = await waitForAccountCredentialReady("claude-code", spec.accountDir);
-      if (!ready) {
-        throw new AdapterError(
-          "account_missing",
-          `Credentials in managed Claude Code slot '${spec.account ?? "managed"}' are missing or not ready`,
-        );
-      }
-    }
+    await ensureManagedAccountReady("claude-code", spec);
     const assets = installClaudeAssets(this.options.stateDir);
     const serverPath = assets.serverPath;
     if (this.workerLogsDir) mkdirSync(this.workerLogsDir, { recursive: true });

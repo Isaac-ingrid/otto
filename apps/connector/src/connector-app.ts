@@ -231,10 +231,18 @@ export class ConnectorApp {
       onExpectMarker: (cmdId, meta) => this.commandLog.expectMarker(cmdId, meta),
     });
 
+    const codexAdapter = adapters.find((a): a is CodexAdapter => a.kind === "codex");
+    let cachedCodexCommand: string[] | undefined = options.codexCommand;
     this.loginManager = new AccountLoginManager({
       store: options.store,
       stateDir: options.stateDir,
-      codexCommand: () => options.codexCommand ?? resolveDefaultCodexCommand(),
+      codexCommand: () => {
+        if (options.codexCommand) return options.codexCommand;
+        if (codexAdapter && "launchResolution" in codexAdapter && !codexAdapter.launchResolution.error && codexAdapter.launchResolution.argv.length > 0) {
+          return codexAdapter.launchResolution.argv;
+        }
+        return (cachedCodexCommand ??= resolveDefaultCodexCommand());
+      },
       onSettled: (settlement) => {
         this.log?.("account_login_settled", {
           loginId: settlement.loginId,
@@ -469,75 +477,27 @@ export class ConnectorApp {
         const existing = this.store.getAccountRow(op.agent, op.slot);
         let created = false;
         if (op.slot !== "default" && (!existing || existing.removed)) {
-          const added = addAccountSlot({
-            store: this.store,
-            stateDir: this.stateDir,
-            agent: op.agent,
-            slot: op.slot,
-            priority: op.priority,
-          });
-          created = added.created;
-          if (op.enabled === false) {
-            setAccountSlotEnabled({
-              store: this.store,
-              agent: op.agent,
-              slot: op.slot,
-              enabled: false,
-              force: op.force,
-            });
-          }
+          created = addAccountSlot({
+            store: this.store, stateDir: this.stateDir, agent: op.agent, slot: op.slot,
+            priority: op.priority, enabled: op.enabled, force: op.force,
+          }).created;
         } else {
           setAccountSlotEnabled({
-            store: this.store,
-            agent: op.agent,
-            slot: op.slot,
-            enabled: op.enabled ?? (existing ? existing.enabled : true),
-            priority: op.priority,
-            force: op.force,
+            store: this.store, agent: op.agent, slot: op.slot,
+            enabled: op.enabled ?? (existing ? existing.enabled : true), priority: op.priority, force: op.force,
           });
         }
         const accounts = this.accountsSnapshot();
         const account = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
-        if (!account) {
-          return { ok: false, code: "not_found", message: `Account slot '${op.agent}:${op.slot}' was not found after upsert` };
-        }
-        return {
-          ok: true,
-          data: {
-            action: "upsert",
-            created,
-            account,
-            accounts,
-            ...(created ? { autoSelectionNotice: true } : {}),
-          },
-        };
+        if (!account) return { ok: false, code: "not_found", message: `Account slot '${op.agent}:${op.slot}' was not found after upsert` };
+        return { ok: true, data: { action: "upsert", created, account, accounts, ...(created ? { autoSelectionNotice: true } : {}) } };
       }
       if (op.action === "remove") {
-        // Validate removability first so a rejected `slot_in_use` remove never kills an active login,
-        // then cancel & await any in-flight device-code process BEFORE deleting auth files so it
-        // cannot resurrect credentials into the tombstoned directory.
-        assertAccountSlotRemovable({
-          store: this.store,
-          agent: op.agent,
-          slot: op.slot,
-          force: op.force,
-        });
+        // Validate removability before cancelling active login, then re-validate inside removeAccountSlot after await.
+        assertAccountSlotRemovable({ store: this.store, agent: op.agent, slot: op.slot, force: op.force });
         await this.loginManager.cancelAndWait(op.agent, op.slot, { removed: true, silent: true });
-        removeAccountSlot({
-          store: this.store,
-          stateDir: this.stateDir,
-          agent: op.agent,
-          slot: op.slot,
-          force: op.force,
-        });
-        return {
-          ok: true,
-          data: {
-            action: "remove",
-            removed: true,
-            accounts: this.accountsSnapshot(),
-          },
-        };
+        await removeAccountSlot({ store: this.store, stateDir: this.stateDir, agent: op.agent, slot: op.slot, force: op.force });
+        return { ok: true, data: { action: "remove", removed: true, accounts: this.accountsSnapshot() } };
       }
       if (op.action === "login_start") {
         const { challenge } = await this.loginManager.startCodexDeviceLogin(op.slot);

@@ -51,6 +51,7 @@ import {
 import type { LocalStore, RegisteredRepo, WorkerRow } from "./store.ts";
 import {
   AccountError,
+  normalizeAccountSlot,
   resolveWorkerAccountHistoryDir,
   resolveWorkerAccountLaunch,
 } from "./accounts.ts";
@@ -505,24 +506,19 @@ export class WorkerManager {
   private resolveAccountSpec(
     agentKind: string,
     account: string | null | undefined,
+    opts?: { skipMirror?: boolean },
   ): Pick<StartSpec, "account" | "accountDir" | "managedAccount"> {
     try {
       const resolved = resolveWorkerAccountLaunch({
-        store: this.store,
-        stateDir: this.stateDir,
-        agent: agentKind,
-        account,
+        store: this.store, stateDir: this.stateDir, agent: agentKind, account,
+        ...(opts?.skipMirror ? { skipMirror: true } : {}),
       });
       return {
         ...(resolved.account ? { account: resolved.account } : {}),
-        ...(resolved.accountDir
-          ? { accountDir: resolved.accountDir, managedAccount: resolved.managed }
-          : {}),
+        ...(resolved.accountDir ? { accountDir: resolved.accountDir, managedAccount: resolved.managed } : {}),
       };
     } catch (err) {
-      if (err instanceof AccountError) {
-        throw new CommandError(err.code, err.message, false);
-      }
+      if (err instanceof AccountError) throw new CommandError(err.code, err.message, false);
       throw err;
     }
   }
@@ -577,14 +573,14 @@ export class WorkerManager {
     if (existingRow && (existingRow.requestedModel ?? null) !== (args.model ?? null)) {
       throw new CommandError('model_mismatch', 'A worker keeps its original model request; start a new session to change it');
     }
-    const requestedAccount = args.account && args.account !== "default" ? args.account : null;
+    const requestedAccount = normalizeAccountSlot(args.account);
     if (existingRow && (existingRow.account ?? null) !== requestedAccount) {
       throw new CommandError(
         "account_mismatch",
         `worker ${args.workerId} is pinned to account '${existingRow.account ?? "default"}'; start a new session to change accounts`,
       );
     }
-    this.resolveAccountSpec(agentKind, requestedAccount);
+    const accountSpec = this.resolveAccountSpec(agentKind, requestedAccount);
 
     // --- Repository whitelist (§8.1): a start_worker for an unregistered repo is rejected.
     const repo = this.store.getRepo(args.repoId);
@@ -621,7 +617,7 @@ export class WorkerManager {
       }
     }
 
-    return this.launchWorker(commandId, args, repo);
+    return this.launchWorker(commandId, args, repo, accountSpec);
   }
 
   /** Everything after validation: lock, workspace resolution (§8.2), the `starting` row,
@@ -634,12 +630,17 @@ export class WorkerManager {
    * never both see an empty slot (review finding 1 — commands run concurrently in the
    * client, only the single JS turn serializes them). The same claim closes the stop-vs-pump
    * window (finding 3): a stop landing after the claim sees `starting`, not `queued`. */
-  private async launchWorker(commandId: string, args: StartWorkerArgs, repo: RegisteredRepo): Promise<StartWorkerResult> {
+  private async launchWorker(
+    commandId: string,
+    args: StartWorkerArgs,
+    repo: RegisteredRepo,
+    preResolvedAccountSpec?: Pick<StartSpec, "account" | "accountDir" | "managedAccount">,
+  ): Promise<StartWorkerResult> {
     const agentKind = args.agent ?? "pi";
     const adapter = this.adapterFor(agentKind); // unknown agents never reach a lock or a row
     this.validateRequestedModel(adapter, args.model);
-    const pinnedAccount = args.account && args.account !== "default" ? args.account : null;
-    const accountSpec = this.resolveAccountSpec(agentKind, pinnedAccount);
+    const pinnedAccount = normalizeAccountSlot(args.account);
+    const accountSpec = preResolvedAccountSpec ?? this.resolveAccountSpec(agentKind, pinnedAccount);
     // --- One process per session (§4.3): lock file, `lock_held` when alive, stale removed.
     const lock = acquireLock(this.stateDir, args.workerId);
     if (!lock.ok) {
@@ -890,34 +891,25 @@ export class WorkerManager {
       this.active.delete(args.workerId);
       // The launch failed (or was aborted by a stop): the original prompt is void either way.
       this.runPrompts.delete(args.workerId);
+      const rollbackWorktree = async (processRan: boolean) => {
+        if (adoptedWorktree && !processRan) {
+          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
+            worktree: adoptedWorktree.worktree, branch: adoptedWorktree.branch, base: adoptedWorktree.base,
+          });
+        } else {
+          await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, processRan);
+        }
+      };
       if (err instanceof CommandError && err.code === "aborted") {
         // A stop settled this worker (idle + settled:aborted) while the launch was in
         // flight; the launch must not overwrite that with broken/running state or events.
         this.stopRequested.delete(args.workerId);
-        if (adoptedWorktree && handle === undefined) {
-          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
-            worktree: adoptedWorktree.worktree,
-            branch: adoptedWorktree.branch,
-            base: adoptedWorktree.base,
-          });
-        } else {
-          await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, handle !== undefined);
-        }
+        await rollbackWorktree(handle !== undefined);
         throw err;
       }
       // Stage 2 (Plan B): if launch failed before the coding agent ever started (e.g.
       // `setup_hook_failed`), roll back the freshly allocated empty worktree on the spot.
-      if (handle === undefined && worktree !== undefined) {
-        if (adoptedWorktree) {
-          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
-            worktree: adoptedWorktree.worktree,
-            branch: adoptedWorktree.branch,
-            base: adoptedWorktree.base,
-          });
-        } else {
-          await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, false);
-        }
-      }
+      if (handle === undefined && worktree !== undefined) await rollbackWorktree(false);
       const code = (err as { code?: string }).code ?? "startup_failed";
       this.store.setWorkerState(args.workerId, "broken", code === "setup_hook_failed" ? "setup_hook_failed" : undefined);
       const message = err instanceof Error ? err.message : String(err);
@@ -1576,9 +1568,10 @@ export class WorkerManager {
 
   private async requireWorkerAccountForContinuation(
     worker: WorkerRow,
+    opts?: { skipMirror?: boolean },
   ): Promise<Pick<StartSpec, "account" | "accountDir" | "managedAccount">> {
     try {
-      return this.resolveAccountSpec(worker.agent ?? "pi", worker.account);
+      return this.resolveAccountSpec(worker.agent ?? "pi", worker.account, opts);
     } catch (err) {
       if (err instanceof CommandError && err.code === "account_missing") {
         await this.adapterOfWorkerOrNull(worker)?.stopProcess(worker.workerId).catch(() => undefined);
@@ -1598,7 +1591,7 @@ export class WorkerManager {
     input: { text: string; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
-    await this.requireWorkerAccountForContinuation(worker);
+    await this.requireWorkerAccountForContinuation(worker, { skipMirror: true });
     this.store.setWorkerState(workerId, "running");
     this.expectCommandMarker(commandId, workerId);
     try {
@@ -2002,25 +1995,26 @@ export class WorkerManager {
    * come from `get_entries{since}` over RPC; otherwise the session JSONL is parsed directly
    * along the current branch. Normalized, truncated, capped at maxBytes, cursor-addressed.
    */
+  private resolveAccountHistoryDir(worker: WorkerRow, agent: "claude-code" | "codex"): string | undefined | null {
+    const accountDir = resolveWorkerAccountHistoryDir(this.store, agent, worker.account);
+    return normalizeAccountSlot(worker.account) && !accountDir ? null : accountDir;
+  }
+
   private resolveClaudeTranscriptPath(worker: WorkerRow): string | null {
     if (!worker.sessionId) return null;
+    const accountDir = this.resolveAccountHistoryDir(worker, "claude-code");
+    if (accountDir === null) return null;
     const cwd = worker.worktree ?? this.store.getRepo(worker.repoId)?.path;
-    const accountDir = resolveWorkerAccountHistoryDir(this.store, "claude-code", worker.account);
-    if (worker.account && worker.account !== "default" && !accountDir) return null;
     const claudeAdapter = this.adapters.get("claude-code") as ClaudeAdapter | undefined;
-    return claudeAdapter
-      ? claudeAdapter.resolveSessionPath(cwd, worker.sessionId, accountDir)
-      : claudeSessionPath(cwd, worker.sessionId, accountDir);
+    return claudeAdapter ? claudeAdapter.resolveSessionPath(cwd, worker.sessionId, accountDir) : claudeSessionPath(cwd, worker.sessionId, accountDir);
   }
 
   private resolveCodexTranscriptPath(worker: WorkerRow): string | null {
     if (!worker.sessionId) return null;
-    const accountDir = resolveWorkerAccountHistoryDir(this.store, "codex", worker.account);
-    if (worker.account && worker.account !== "default" && !accountDir) return null;
+    const accountDir = this.resolveAccountHistoryDir(worker, "codex");
+    if (accountDir === null) return null;
     const codexAdapter = this.adapters.get("codex") as CodexAdapter | undefined;
-    return codexAdapter
-      ? codexAdapter.resolveSessionPath(worker.sessionId, accountDir)
-      : codexSessionPath(worker.sessionId, accountDir);
+    return codexAdapter ? codexAdapter.resolveSessionPath(worker.sessionId, accountDir) : codexSessionPath(worker.sessionId, accountDir);
   }
 
   async history(workerId: string, since: string | undefined, maxBytes: number, format?: "full"): Promise<HistoryPage> {
@@ -2252,7 +2246,7 @@ export class WorkerManager {
       await adapter.resume(workerId, reason, commandId ? { commandId } : undefined);
       this.recordSessionTail(workerId);
       this.store.setWorkerState(workerId, "running");
-      await this.emitEvent(workerId, "resumed", { ...this.modelEventFields(workerId), reason, count });
+      await this.emitEvent(workerId, "resumed", { ...this.modelEventFields(workerId), ...(worker.account ? { account: worker.account } : {}), reason, count });
       return;
     }
     const repo = this.store.getRepo(worker.repoId);
@@ -2558,7 +2552,7 @@ export class WorkerManager {
       });
       this.startSnapshotLoop();
       this.watchdog.start();
-      await this.emitEvent(workerId, "resumed", { ...this.modelEventFields(workerId), reason: "stall", count: 1 });
+      await this.emitEvent(workerId, "resumed", { ...this.modelEventFields(workerId), ...(worker.account ? { account: worker.account } : {}), reason: "stall", count: 1 });
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);

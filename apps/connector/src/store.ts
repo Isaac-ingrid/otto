@@ -118,6 +118,12 @@ export class LocalStore {
     this.addColumnIfMissing("worker", "contractJson", "TEXT");
     this.addColumnIfMissing("worker", "localGateAttempts", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("worker", "account", "TEXT");
+    this.db.exec(
+      `CREATE INDEX IF NOT EXISTS worker_live_parked_slot
+       ON worker (agent, account)
+       WHERE state IN ('starting', 'running', 'recovering', 'queued', 'lost')
+          OR (state = 'idle' AND lastOutcome = 'error:rate_limited')`,
+    );
     this.db.exec(`CREATE TABLE IF NOT EXISTS agent_account (
       agent TEXT NOT NULL,
       slot TEXT NOT NULL,
@@ -670,6 +676,21 @@ export class LocalStore {
       .all() as unknown as WorkerRow[];
   }
 
+  /** Indexed O(log N + K) lookup of live or rate-limit-parked workerIds bound to an account slot. */
+  listLiveOrParkedWorkerIdsOnSlot(agent: string, slot: string): string[] {
+    const isDefault = !slot || slot === "default";
+    const slotPredicate = isDefault ? "(account IS NULL OR account = '' OR account = 'default')" : "account = ?";
+    const sql = `SELECT workerId FROM worker
+       WHERE agent = ? AND ${slotPredicate}
+         AND (state IN ('starting', 'running', 'recovering', 'queued', 'lost')
+           OR (state = 'idle' AND lastOutcome = 'error:rate_limited'))
+       ORDER BY createdAt, workerId`;
+    const rows = (isDefault ? this.db.prepare(sql).all(agent) : this.db.prepare(sql).all(agent, slot)) as Array<{
+      workerId: string;
+    }>;
+    return rows.map((r) => r.workerId);
+  }
+
   // --- Agent account slots (ADR-0028) ---------------------------------------------------
 
   private toAgentAccountRow(raw: Record<string, unknown>): AgentAccountRow {
@@ -697,22 +718,18 @@ export class LocalStore {
   }
 
   listAccountRows(agent?: string, opts?: { includeRemoved?: boolean }): AgentAccountRow[] {
-    const includeRemoved = opts?.includeRemoved === true;
-    const rows = agent
-      ? (this.db
-          .prepare(
-            includeRemoved
-              ? "SELECT * FROM agent_account WHERE agent = ? ORDER BY priority ASC, slot ASC"
-              : "SELECT * FROM agent_account WHERE agent = ? AND removed = 0 ORDER BY priority ASC, slot ASC",
-          )
-          .all(agent) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
-            includeRemoved
-              ? "SELECT * FROM agent_account ORDER BY agent ASC, priority ASC, slot ASC"
-              : "SELECT * FROM agent_account WHERE removed = 0 ORDER BY agent ASC, priority ASC, slot ASC",
-          )
-          .all() as Array<Record<string, unknown>>);
+    const where: string[] = [];
+    const params: string[] = [];
+    if (agent) {
+      where.push("agent = ?");
+      params.push(agent);
+    }
+    if (opts?.includeRemoved !== true) where.push("removed = 0");
+    const clause = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+    const order = agent ? "priority ASC, slot ASC" : "agent ASC, priority ASC, slot ASC";
+    const rows = this.db
+      .prepare(`SELECT * FROM agent_account${clause} ORDER BY ${order}`)
+      .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.toAgentAccountRow(r));
   }
 
@@ -729,7 +746,7 @@ export class LocalStore {
     identityHash: string | null;
   }): AgentAccountRow {
     const ts = Date.now();
-    this.db
+    const row = this.db
       .prepare(
         `INSERT INTO agent_account (agent, slot, dirPath, managed, enabled, removed, needsSignIn, priority, authMode, identityHash, createdAt, updatedAt)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -742,9 +759,10 @@ export class LocalStore {
            priority = excluded.priority,
            authMode = excluded.authMode,
            identityHash = excluded.identityHash,
-           updatedAt = excluded.updatedAt`,
+           updatedAt = excluded.updatedAt
+         RETURNING *`,
       )
-      .run(
+      .get(
         input.agent,
         input.slot,
         input.dirPath,
@@ -757,8 +775,8 @@ export class LocalStore {
         input.identityHash,
         ts,
         ts,
-      );
-    return this.getAccountRow(input.agent, input.slot)!;
+      ) as Record<string, unknown>;
+    return this.toAgentAccountRow(row);
   }
 
   updateAccountAuthState(
@@ -772,27 +790,21 @@ export class LocalStore {
       authMode?: string | null;
       identityHash?: string | null;
     },
-  ): boolean {
-    const existing = this.getAccountRow(agent, slot);
-    if (!existing) return false;
-    this.db
-      .prepare(
-        `UPDATE agent_account
-         SET enabled = ?, removed = ?, needsSignIn = ?, priority = ?, authMode = ?, identityHash = ?, updatedAt = ?
-         WHERE agent = ? AND slot = ?`,
-      )
-      .run(
-        (patch.enabled ?? existing.enabled) ? 1 : 0,
-        (patch.removed ?? existing.removed) ? 1 : 0,
-        (patch.needsSignIn ?? existing.needsSignIn) ? 1 : 0,
-        patch.priority ?? existing.priority,
-        patch.authMode !== undefined ? patch.authMode : existing.authMode,
-        patch.identityHash !== undefined ? patch.identityHash : existing.identityHash,
-        Date.now(),
-        agent,
-        slot,
-      );
-    return true;
+  ): AgentAccountRow | null {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    if (patch.enabled !== undefined) { sets.push("enabled = ?"); params.push(patch.enabled ? 1 : 0); }
+    if (patch.removed !== undefined) { sets.push("removed = ?"); params.push(patch.removed ? 1 : 0); }
+    if (patch.needsSignIn !== undefined) { sets.push("needsSignIn = ?"); params.push(patch.needsSignIn ? 1 : 0); }
+    if (patch.priority !== undefined) { sets.push("priority = ?"); params.push(patch.priority); }
+    if (patch.authMode !== undefined) { sets.push("authMode = ?"); params.push(patch.authMode); }
+    if (patch.identityHash !== undefined) { sets.push("identityHash = ?"); params.push(patch.identityHash); }
+    sets.push("updatedAt = ?");
+    params.push(Date.now(), agent, slot);
+    const row = this.db
+      .prepare(`UPDATE agent_account SET ${sets.join(", ")} WHERE agent = ? AND slot = ? RETURNING *`)
+      .get(...params) as Record<string, unknown> | undefined;
+    return row ? this.toAgentAccountRow(row) : null;
   }
 
   /** Drops the worktree/branch columns after cleanup_worktree removed the directory. */

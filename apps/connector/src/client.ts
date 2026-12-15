@@ -13,7 +13,6 @@ import {
   AgentModelCatalogSchema,
   type AccountOpArgs,
   type AccountOpResult,
-  type AccountOpResultMessage,
   type AccountStatusMessage,
   type AgentAccountSummary,
   type AgentModelCatalog,
@@ -32,32 +31,23 @@ import {
   WorktreeCleanupMessageSchema,
   type CmdMessage,
   type DirectoryListingMessage,
-  type ExportWorkerPatchResultMessage,
   type GitPrDiffArgs,
   type GitPrDiffResult,
-  type GitPrDiffResultMessage,
   type PremergeVerifyMessage,
   type PremergeVerifyOutcome,
-  type PremergeVerifyResultMessage,
   type ProbeResult,
-  type ProbeResultMessage,
   type RepoSkillOpArgs,
   type RepoSkillResult,
-  type RepoSkillResultMessage,
   type RunProbeArgs,
   type WelcomeMessage,
   type WorkerCheckpointArgs,
   type WorkerCheckpointResult,
-  type WorkerCheckpointResultMessage,
   type WorkerDiffArgs,
   type WorkerDiffResult,
-  type WorkerDiffResultMessage,
   type WorktreeAuditArgs,
   type WorktreeAuditResult,
-  type WorktreeAuditResultMessage,
   type WorktreeCleanupArgs,
   type WorktreeCleanupResult,
-  type WorktreeCleanupResultMessage,
 } from "@isaac2ingrid/protocol";
 import type { ExportWorkerPatchResult } from "./patch-relay.ts";
 import { CommandLog, type CommandResult } from "./commands.ts";
@@ -152,15 +142,7 @@ export class ConnectorClient {
   private sendQueue: StoredEvent[] = [];
   private flushTimer?: NodeJS.Timeout;
   private directoryReads = 0;
-  private diffReads = 0;
-  private checkpointReads = 0;
-  private repoSkillOps = 0;
-  private worktreeAuditOps = 0;
-  private probeRuns = 0;
-  private prDiffReads = 0;
-  private patchExportOps = 0;
-  private premergeOps = 0;
-  private accountOps = 0;
+  private readonly rpcInFlight = new Map<string, number>();
   private discoveringModels = false;
   private maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES;
   /** §6.6 history streams for the current connection; reset whenever the socket dies. */
@@ -396,211 +378,26 @@ export class ConnectorClient {
         }).finally(() => { this.directoryReads--; });
         return;
       }
-      case "worker_diff": {
-        const parsed = WorkerDiffMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.diffWorker) {
-          this.send(ws, { t: "worker_diff_result", re: request.id, ok: false, code: "unsupported" } satisfies WorkerDiffResultMessage);
-          return;
-        }
-        if (this.diffReads >= 4) {
-          this.send(ws, { t: "worker_diff_result", re: request.id, ok: false, code: "busy" } satisfies WorkerDiffResultMessage);
-          return;
-        }
-        this.diffReads++;
-        void this.options.diffWorker({ workerId: request.workerId, filePath: request.filePath, contextLines: request.contextLines }).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "worker_diff_result", re: request.id, ...result } satisfies WorkerDiffResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "worker_diff_result", re: request.id, ok: false, code: "diff_failed" } satisfies WorkerDiffResultMessage);
-        }).finally(() => { this.diffReads--; });
-        return;
-      }
-      case "worker_checkpoint": {
-        const parsed = WorkerCheckpointMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.checkpointWorker) {
-          this.send(ws, { t: "worker_checkpoint_result", re: request.id, ok: false, code: "unsupported" } satisfies WorkerCheckpointResultMessage);
-          return;
-        }
-        if (this.checkpointReads >= 4) {
-          this.send(ws, { t: "worker_checkpoint_result", re: request.id, ok: false, code: "busy" } satisfies WorkerCheckpointResultMessage);
-          return;
-        }
-        this.checkpointReads++;
-        void this.options.checkpointWorker({ workerId: request.workerId }).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "worker_checkpoint_result", re: request.id, ...result } satisfies WorkerCheckpointResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "worker_checkpoint_result", re: request.id, ok: false, code: "read_failed" } satisfies WorkerCheckpointResultMessage);
-        }).finally(() => { this.checkpointReads--; });
-        return;
-      }
-      case "repo_skill_op": {
-        const parsed = RepoSkillOpMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.repoSkillOp) {
-          this.send(ws, { t: "repo_skill_result", re: request.id, ok: false, code: "unsupported" } satisfies RepoSkillResultMessage);
-          return;
-        }
-        if (this.repoSkillOps >= 4) {
-          this.send(ws, { t: "repo_skill_result", re: request.id, ok: false, code: "busy" } satisfies RepoSkillResultMessage);
-          return;
-        }
-        this.repoSkillOps++;
-        void this.options.repoSkillOp(request.op).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "repo_skill_result", re: request.id, ...result } satisfies RepoSkillResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "repo_skill_result", re: request.id, ok: false, code: "io_failed" } satisfies RepoSkillResultMessage);
-        }).finally(() => { this.repoSkillOps--; });
-        return;
-      }
-      case "worktree_audit": {
-        const parsed = WorktreeAuditMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.auditWorktrees) {
-          this.send(ws, { t: "worktree_audit_result", re: request.id, ok: false, code: "unsupported" } satisfies WorktreeAuditResultMessage);
-          return;
-        }
-        if (this.worktreeAuditOps >= 2) {
-          this.send(ws, { t: "worktree_audit_result", re: request.id, ok: false, code: "busy" } satisfies WorktreeAuditResultMessage);
-          return;
-        }
-        this.worktreeAuditOps++;
-        void this.options.auditWorktrees({ ...(request.repoId !== undefined ? { repoId: request.repoId } : {}) }).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "worktree_audit_result", re: request.id, ...result } satisfies WorktreeAuditResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "worktree_audit_result", re: request.id, ok: false, code: "audit_failed" } satisfies WorktreeAuditResultMessage);
-        }).finally(() => { this.worktreeAuditOps--; });
-        return;
-      }
-      case "worktree_cleanup": {
-        const parsed = WorktreeCleanupMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.cleanupWorktrees) {
-          this.send(ws, { t: "worktree_cleanup_result", re: request.id, ok: false, code: "unsupported" } satisfies WorktreeCleanupResultMessage);
-          return;
-        }
-        if (this.worktreeAuditOps >= 2) {
-          this.send(ws, { t: "worktree_cleanup_result", re: request.id, ok: false, code: "busy" } satisfies WorktreeCleanupResultMessage);
-          return;
-        }
-        this.worktreeAuditOps++;
-        void this.options.cleanupWorktrees(request.op).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "worktree_cleanup_result", re: request.id, ...result } satisfies WorktreeCleanupResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "worktree_cleanup_result", re: request.id, ok: false, code: "cleanup_failed" } satisfies WorktreeCleanupResultMessage);
-        }).finally(() => { this.worktreeAuditOps--; });
-        return;
-      }
-      case "run_probe": {
-        const parsed = RunProbeMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.runProbe) {
-          this.send(ws, { t: "probe_result", re: request.id, ok: false, code: "unsupported" } satisfies ProbeResultMessage);
-          return;
-        }
-        if (this.probeRuns >= 4) {
-          this.send(ws, { t: "probe_result", re: request.id, ok: false, code: "busy" } satisfies ProbeResultMessage);
-          return;
-        }
-        this.probeRuns++;
-        void this.options.runProbe({ probeName: request.probeName, ...(request.repoId !== undefined ? { repoId: request.repoId } : {}) }).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "probe_result", re: request.id, ...result } satisfies ProbeResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "probe_result", re: request.id, ok: false, code: "probe_failed" } satisfies ProbeResultMessage);
-        }).finally(() => { this.probeRuns--; });
-        return;
-      }
-      case "git_pr_diff": {
-        const parsed = GitPrDiffMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.gitPrDiff) {
-          this.send(ws, { t: "git_pr_diff_result", re: request.id, ok: false, code: "unsupported" } satisfies GitPrDiffResultMessage);
-          return;
-        }
-        if (this.prDiffReads >= 4) {
-          this.send(ws, { t: "git_pr_diff_result", re: request.id, ok: false, code: "busy" } satisfies GitPrDiffResultMessage);
-          return;
-        }
-        this.prDiffReads++;
-        const { t: _t, id: _id, ...args } = request;
-        void this.options.gitPrDiff(args).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "git_pr_diff_result", re: request.id, ...result } satisfies GitPrDiffResultMessage);
-        }).catch(() => {
-          if (this.ws === ws) this.send(ws, { t: "git_pr_diff_result", re: request.id, ok: false, code: "diff_failed" } satisfies GitPrDiffResultMessage);
-        }).finally(() => { this.prDiffReads--; });
-        return;
-      }
-      case "export_worker_patch": {
-        const parsed = ExportWorkerPatchMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.exportWorkerPatch) {
-          this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "unsupported" } satisfies ExportWorkerPatchResultMessage);
-          return;
-        }
-        if (this.patchExportOps >= 4) {
-          this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "busy" } satisfies ExportWorkerPatchResultMessage);
-          return;
-        }
-        this.patchExportOps++;
-        void this.options.exportWorkerPatch({ workerId: request.workerId, ...(request.maxBytes !== undefined ? { maxBytes: request.maxBytes } : {}) }).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "export_worker_patch_result", re: request.id, ...result } satisfies ExportWorkerPatchResultMessage);
-        }).catch((err) => {
-          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
-          if (this.ws === ws) this.send(ws, { t: "export_worker_patch_result", re: request.id, ok: false, code: "diff_failed", ...(msg ? { message: msg } : {}) } satisfies ExportWorkerPatchResultMessage);
-        }).finally(() => { this.patchExportOps--; });
-        return;
-      }
-      case "premerge_verify": {
-        const parsed = PremergeVerifyMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.premergeVerify) {
-          this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "unsupported" } satisfies PremergeVerifyResultMessage);
-          return;
-        }
-        if (this.premergeOps >= 2) {
-          this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "busy" } satisfies PremergeVerifyResultMessage);
-          return;
-        }
-        this.premergeOps++;
-        const { t: _t, id: _id, ...args } = request;
-        void this.options.premergeVerify(args).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "premerge_verify_result", re: request.id, ...result } satisfies PremergeVerifyResultMessage);
-        }).catch((err) => {
-          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
-          if (this.ws === ws) this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "premerge_failed", ...(msg ? { message: msg } : {}) } satisfies PremergeVerifyResultMessage);
-        }).finally(() => { this.premergeOps--; });
-        return;
-      }
-      case "account_op": {
-        const parsed = AccountOpMessageSchema.safeParse(message);
-        if (!parsed.success) return;
-        const request = parsed.data;
-        if (!this.options.accountOp) {
-          this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "unsupported" } satisfies AccountOpResultMessage);
-          return;
-        }
-        if (this.accountOps >= 2) {
-          this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "busy" } satisfies AccountOpResultMessage);
-          return;
-        }
-        this.accountOps++;
-        void this.options.accountOp(request.op).then((result) => {
-          if (this.ws === ws) this.send(ws, { t: "account_op_result", re: request.id, ...result } satisfies AccountOpResultMessage);
-        }).catch((err) => {
-          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
-          if (this.ws === ws) this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "io_failed", ...(msg ? { message: msg } : {}) } satisfies AccountOpResultMessage);
-        }).finally(() => { this.accountOps--; });
-        return;
-      }
+      case "worker_diff":
+        return this.dispatchBoundedRpc(ws, message, WorkerDiffMessageSchema, this.options.diffWorker, (r) => ({ workerId: r.workerId, filePath: r.filePath, contextLines: r.contextLines }), "worker_diff_result", "diff", 4, "diff_failed");
+      case "worker_checkpoint":
+        return this.dispatchBoundedRpc(ws, message, WorkerCheckpointMessageSchema, this.options.checkpointWorker, (r) => ({ workerId: r.workerId }), "worker_checkpoint_result", "checkpoint", 4, "read_failed");
+      case "repo_skill_op":
+        return this.dispatchBoundedRpc(ws, message, RepoSkillOpMessageSchema, this.options.repoSkillOp, (r) => r.op, "repo_skill_result", "repo_skill", 4, "io_failed");
+      case "worktree_audit":
+        return this.dispatchBoundedRpc(ws, message, WorktreeAuditMessageSchema, this.options.auditWorktrees, (r) => ({ ...(r.repoId !== undefined ? { repoId: r.repoId } : {}) }), "worktree_audit_result", "worktree", 2, "audit_failed");
+      case "worktree_cleanup":
+        return this.dispatchBoundedRpc(ws, message, WorktreeCleanupMessageSchema, this.options.cleanupWorktrees, (r) => r.op, "worktree_cleanup_result", "worktree", 2, "cleanup_failed");
+      case "run_probe":
+        return this.dispatchBoundedRpc(ws, message, RunProbeMessageSchema, this.options.runProbe, (r) => ({ probeName: r.probeName, ...(r.repoId !== undefined ? { repoId: r.repoId } : {}) }), "probe_result", "probe", 4, "probe_failed");
+      case "git_pr_diff":
+        return this.dispatchBoundedRpc(ws, message, GitPrDiffMessageSchema, this.options.gitPrDiff, ({ t: _t, id: _id, ...args }) => args, "git_pr_diff_result", "pr_diff", 4, "diff_failed");
+      case "export_worker_patch":
+        return this.dispatchBoundedRpc(ws, message, ExportWorkerPatchMessageSchema, this.options.exportWorkerPatch, (r) => ({ workerId: r.workerId, ...(r.maxBytes !== undefined ? { maxBytes: r.maxBytes } : {}) }), "export_worker_patch_result", "patch_export", 4, "diff_failed", true);
+      case "premerge_verify":
+        return this.dispatchBoundedRpc(ws, message, PremergeVerifyMessageSchema, this.options.premergeVerify, ({ t: _t, id: _id, ...args }) => args, "premerge_verify_result", "premerge", 2, "premerge_failed", true);
+      case "account_op":
+        return this.dispatchBoundedRpc(ws, message, AccountOpMessageSchema, this.options.accountOp, (r) => r.op, "account_op_result", "account", 2, "io_failed", true);
       case "history_req": {
         // §6.6: same wire as cmd but deliberately outside the outbox/command log — a fresh
         // request per browser view, deduped by nothing, re-sent by nobody.
@@ -637,6 +434,46 @@ export class ConnectorClient {
       default:
         return;
     }
+  }
+
+  private dispatchBoundedRpc<TReq extends { id: string }, TArgs, TRes extends Record<string, unknown>>(
+    ws: WebSocket,
+    message: Record<string, unknown>,
+    schema: { safeParse: (input: unknown) => { success: true; data: TReq } | { success: false } },
+    handler: ((args: TArgs) => Promise<TRes>) | undefined,
+    extractArgs: (req: TReq) => TArgs,
+    resultType: string,
+    slotKey: string,
+    maxInFlight: number,
+    fallbackCode: string,
+    includeErrorMessage = false,
+  ): void {
+    const parsed = schema.safeParse(message);
+    if (!parsed.success) return;
+    const req = parsed.data;
+    if (!handler) {
+      this.send(ws, { t: resultType, re: req.id, ok: false, code: "unsupported" });
+      return;
+    }
+    const current = this.rpcInFlight.get(slotKey) ?? 0;
+    if (current >= maxInFlight) {
+      this.send(ws, { t: resultType, re: req.id, ok: false, code: "busy" });
+      return;
+    }
+    this.rpcInFlight.set(slotKey, current + 1);
+    void handler(extractArgs(req))
+      .then((result) => {
+        if (this.ws === ws) this.send(ws, { t: resultType, re: req.id, ...result });
+      })
+      .catch((err) => {
+        const msg = includeErrorMessage && err instanceof Error ? err.message.slice(0, 300) : undefined;
+        if (this.ws === ws) this.send(ws, { t: resultType, re: req.id, ok: false, code: fallbackCode, ...(msg ? { message: msg } : {}) });
+      })
+      .finally(() => {
+        const next = (this.rpcInFlight.get(slotKey) ?? 1) - 1;
+        if (next <= 0) this.rpcInFlight.delete(slotKey);
+        else this.rpcInFlight.set(slotKey, next);
+      });
   }
 
   private handleCmd(ws: WebSocket, cmd: CmdMessage): void {
