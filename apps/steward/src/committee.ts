@@ -9,10 +9,12 @@ import {
   truncateUtf8,
   ulid,
   wrapPeerAgentMessage,
+  type AgentAccountSummary,
   type AgentProfile,
   type FanoutFinding,
   type ProposalRejectCode,
 } from "@isaac2ingrid/protocol";
+import { pickAccountSlot } from "./account-slots.ts";
 import type { StoredArtifact } from "./profiles-artifacts.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -169,16 +171,18 @@ export function createCommitteesAndAdvisor(deps: {
       agents: string[];
       agentCapabilities?: Record<string, Record<string, boolean>>;
       agentAuthStatus?: Record<string, string>;
+      accounts?: AgentAccountSummary[];
       maxWorkers: number;
     } | null;
     runningCount: (deviceId: string) => number;
+    activeAccountCounts: (deviceId: string, agent: string) => ReadonlyMap<string, number>;
   };
   repos: {
     get: (repoId: string, deviceId: string) => { repoId: string; name: string } | null;
     machinesHaving: (ref: string) => Array<{ deviceId: string; repoId: string; repoName: string }>;
   };
   cooldowns: {
-    scopeFor: (args: { agent: string; model?: string | null }) => { scopeKey: string };
+    scopeFor: (args: { agent: string; model?: string | null; account?: string | null }) => { scopeKey: string; label: string };
     activeFor: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
   };
   profiles: {
@@ -232,6 +236,7 @@ export function createCommitteesAndAdvisor(deps: {
       deviceId: string;
       repoId?: string;
       agent: string;
+      account?: string | null;
       mode: string;
       cmdId?: string;
       parentWorker?: string;
@@ -469,14 +474,28 @@ export function createCommitteesAndAdvisor(deps: {
     },
   };
 
+  function pickReadonlyAdvisorSlot(
+    machine: NonNullable<ReturnType<typeof deps.machines.get>>,
+    kind: string,
+    requestedAccount?: string | null,
+  ): { ok: boolean; slot: string } {
+    const res = pickAccountSlot({
+      machine,
+      agent: kind,
+      requestedAccount: requestedAccount ?? "auto",
+      activeSlotCounts: (d, a) => deps.machines.activeAccountCounts(d, a),
+      scopeFor: (x) => deps.cooldowns.scopeFor(x),
+      activeCooldown: (d, sk) => deps.cooldowns.activeFor(d, sk),
+    });
+    return res.ok ? { ok: true, slot: res.slot } : { ok: false, slot: "default" };
+  }
+
   function selectCrossFamilyReadonlyAgent(
     machine: NonNullable<ReturnType<typeof deps.machines.get>>,
     parentAgent: string,
   ): string | null {
     const supportsStrictReadonly = (kind: string): boolean => {
-      if (machine.agentAuthStatus?.[kind] === "unauthenticated") return false;
-      const cdScope = deps.cooldowns.scopeFor({ agent: kind, model: null });
-      if (deps.cooldowns.activeFor(machine.deviceId, cdScope.scopeKey)) return false;
+      if (!pickReadonlyAdvisorSlot(machine, kind).ok) return false;
       const reported = machine.agentCapabilities?.[kind]?.readonly;
       if (typeof reported === "boolean") return reported;
       return kind !== "command";
@@ -571,6 +590,7 @@ export function createCommitteesAndAdvisor(deps: {
     let targetRepoId: string | null = null;
     let selectedAgent: string | null = null;
     let selectedProfileId: string | null = null;
+    let selectedAccountHint: string | null = null;
 
     const advisorProfiles = deps.profiles.list({ enabledOnly: true, roleKind: "advisor" });
     const sortedAdvisorProfiles = [...advisorProfiles].sort(
@@ -591,6 +611,7 @@ export function createCommitteesAndAdvisor(deps: {
           targetRepoId = res.repoId;
           selectedAgent = res.agent;
           selectedProfileId = res.profile.profileId;
+          selectedAccountHint = res.profile.account ?? null;
           break;
         }
       }
@@ -640,12 +661,23 @@ export function createCommitteesAndAdvisor(deps: {
       relevantFiles: args.relevantFiles,
     });
 
+    const advisorMachine = deps.machines.get(targetDeviceId);
+    const advisorSlotPick = advisorMachine
+      ? pickReadonlyAdvisorSlot(advisorMachine, selectedAgent, selectedAccountHint)
+      : { ok: false, slot: "default" };
+    if (advisorMachine && !advisorSlotPick.ok) {
+      recordRejected("no_advisor_agent", `拒绝二诊顾问请求（no_advisor_agent）：目标引擎无可用未限流账号槽位`);
+      return;
+    }
+
+    const advisorAccount = advisorSlotPick.slot !== "default" ? advisorSlotPick.slot : null;
     deps.workers.register({
       workerId: spawnedWorkerId,
       threadId: worker.threadId,
       deviceId: targetDeviceId,
       repoId: targetRepoId,
       agent: selectedAgent,
+      account: advisorAccount,
       mode: "readonly",
       cmdId,
       parentWorker: args.workerId,

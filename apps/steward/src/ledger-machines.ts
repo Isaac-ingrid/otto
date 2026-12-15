@@ -1,15 +1,23 @@
 // Machine, repository, offline-dispatch, cooldown, and inbound-source ledger stores.
 import {
+  AgentAccountSummarySchema,
   ulid,
   capabilityOf,
   normalizeRemoteSlug,
   REPO_SKILL_HELLO_MAX_ITEMS,
   RepoSkillBriefSchema,
+  type AgentAccountSummary,
   type AgentModelCatalog,
   type HelloMessage,
   type RepoSkillBrief,
   type RepoSkillSummary,
 } from "@isaac2ingrid/protocol";
+import {
+  effectiveSlotsForAgent,
+  isAccountSlotReady,
+  normalizeSlotName,
+  pickAccountSlot,
+} from "./account-slots.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
 import type { createMachineStatus } from "./machine-status.ts";
 import {
@@ -97,21 +105,32 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
         ),
       );
       const approvedProbesJson = JSON.stringify(hello.approvedProbes ?? []);
+      const accountsJson = JSON.stringify(
+        (hello.accounts ?? [])
+          .map((item) => AgentAccountSummarySchema.safeParse(item))
+          .filter((p): p is { success: true; data: AgentAccountSummary } => p.success)
+          .map((p) => p.data),
+      );
       const agentAuthStatusJson = JSON.stringify(
         Object.fromEntries(hello.agents.filter((a) => a.authStatus).map((a) => [a.kind, a.authStatus!])),
       );
       sql`
-        INSERT INTO sh_machine (deviceId, name, online, lastSeen, agents, agentCapabilities, agentAuthStatus, maxWorkers, bootId, modelCatalogs, approvedProbes, lastDiagnosticJson)
-        VALUES (${hello.deviceId}, ${hello.machine.name}, 1, ${ts}, ${JSON.stringify(hello.agents.map((a) => a.kind))}, ${agentCapabilities}, ${agentAuthStatusJson}, ${hello.limits.maxWorkers}, ${hello.bootId}, ${JSON.stringify(Object.fromEntries(hello.agents.filter(a => a.modelCatalog).map(a => [a.kind, a.modelCatalog])))}, ${approvedProbesJson}, NULL)
+        INSERT INTO sh_machine (deviceId, name, online, lastSeen, agents, agentCapabilities, agentAuthStatus, maxWorkers, bootId, modelCatalogs, approvedProbes, accountsJson, lastDiagnosticJson)
+        VALUES (${hello.deviceId}, ${hello.machine.name}, 1, ${ts}, ${JSON.stringify(hello.agents.map((a) => a.kind))}, ${agentCapabilities}, ${agentAuthStatusJson}, ${hello.limits.maxWorkers}, ${hello.bootId}, ${JSON.stringify(Object.fromEntries(hello.agents.filter(a => a.modelCatalog).map(a => [a.kind, a.modelCatalog])))}, ${approvedProbesJson}, ${accountsJson}, NULL)
         ON CONFLICT (deviceId) DO UPDATE SET
           name = excluded.name, online = 1, lastSeen = excluded.lastSeen,
           agents = excluded.agents, agentCapabilities = excluded.agentCapabilities,
           agentAuthStatus = excluded.agentAuthStatus,
           maxWorkers = excluded.maxWorkers, bootId = excluded.bootId, modelCatalogs = excluded.modelCatalogs,
-          approvedProbes = excluded.approvedProbes, lastDiagnosticJson = NULL
+          approvedProbes = excluded.approvedProbes, accountsJson = excluded.accountsJson, lastDiagnosticJson = NULL
       `;
       for (const snapshot of hello.workers) {
-        if (getWorker(snapshot.workerId)?.deviceId === hello.deviceId) recordModelObservations(snapshot.workerId, snapshot);
+        if (getWorker(snapshot.workerId)?.deviceId === hello.deviceId) {
+          recordModelObservations(snapshot.workerId, snapshot);
+          if (snapshot.account && snapshot.account !== "default") {
+            sql`UPDATE sh_worker SET account = COALESCE(account, ${snapshot.account}) WHERE workerId = ${snapshot.workerId} AND deviceId = ${hello.deviceId}`;
+          }
+        }
       }
       // Slots occupied by sessions outside this ledger also count; tracked sessions are
       // counted live so a subsequent dispatch/settle immediately changes the free slots.
@@ -127,6 +146,40 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       if (!machine || !machine.agents.includes(agent)) return false;
       sql`UPDATE sh_machine SET modelCatalogs = ${JSON.stringify({ ...machine.modelCatalogs, [agent]: catalog })} WHERE deviceId = ${deviceId}`;
       return true;
+    },
+    setAccounts(deviceId: string, accounts: readonly AgentAccountSummary[]): boolean {
+      const machine = machines.get(deviceId);
+      if (!machine) return false;
+      const valid = accounts
+        .map((item) => AgentAccountSummarySchema.safeParse(item))
+        .filter((p): p is { success: true; data: AgentAccountSummary } => p.success)
+        .map((p) => p.data);
+      sql`UPDATE sh_machine SET accountsJson = ${JSON.stringify(valid)} WHERE deviceId = ${deviceId}`;
+      return true;
+    },
+    /** Active worker count per concrete account slot (`"default"` or named slug) on `(deviceId, agent)`. */
+    activeAccountCounts(deviceId: string, agent: string): Map<string, number> {
+      const rows = sql<{ slot: string; n: number }>`
+        SELECT COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n
+        FROM sh_worker
+        WHERE deviceId = ${deviceId}
+          AND agent = ${agent}
+          AND state IN ('starting', 'running', 'recovering', 'queued')
+        GROUP BY COALESCE(NULLIF(account, ''), 'default')
+      `;
+      return new Map(rows.map((r) => [String(r.slot), Number(r.n)]));
+    },
+    /** Rate-limit-parked or lost worker count per slot (mirrors Connector `listLiveOrParkedWorkersOnSlot` non-running guards). */
+    parkedAccountCounts(deviceId: string, agent: string): Map<string, number> {
+      const rows = sql<{ slot: string; n: number }>`
+        SELECT COALESCE(NULLIF(account, ''), 'default') AS slot, COUNT(*) AS n
+        FROM sh_worker
+        WHERE deviceId = ${deviceId}
+          AND agent = ${agent}
+          AND (state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited'))
+        GROUP BY COALESCE(NULLIF(account, ''), 'default')
+      `;
+      return new Map(rows.map((r) => [String(r.slot), Number(r.n)]));
     },
     /** Feature F4: persist latest handshake/protocol diagnostic so the Machines UI explains why a machine failed to connect. */
     recordDiagnostic(deviceId: string, diag: MachineDiagnostic): void {
@@ -323,9 +376,15 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
   };
 
   const cooldowns = {
-    scopeFor(input: { agent: string; model?: string | null; observedModelId?: string | null }): {
+    scopeFor(input: {
+      agent: string;
+      model?: string | null;
+      observedModelId?: string | null;
+      account?: string | null;
+    }): {
       scopeKey: string;
       provider: string | null;
+      account: string | null;
       label: string;
     } {
       if (input.agent === "pi") {
@@ -335,13 +394,24 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
         return {
           scopeKey: `pi:${provider}`,
           provider,
+          account: null,
           label: provider === "default" ? "pi" : `pi (${provider})`,
         };
       }
+      const normAccount = normalizeSlotName(input.account);
+      if (normAccount === "default") {
+        return {
+          scopeKey: `agent:${input.agent}`,
+          provider: null,
+          account: null,
+          label: input.agent,
+        };
+      }
       return {
-        scopeKey: `agent:${input.agent}`,
+        scopeKey: `agent:${input.agent}:${normAccount}`,
         provider: null,
-        label: input.agent,
+        account: normAccount,
+        label: `${input.agent} (${normAccount})`,
       };
     },
     activeFor(deviceId: string, scopeKey: string, nowMs: number = now()) {
@@ -454,12 +524,104 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       sql`DELETE FROM sh_agent_cooldown WHERE deviceId = ${deviceId} AND scopeKey = ${scopeKey}`;
       return sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;
     },
+    removeParkedWorker(deviceId: string, workerId: string): number {
+      const rows = sql<{ scopeKey: string; parkedWorkerIdsJson: string | null }>`
+        SELECT scopeKey, parkedWorkerIdsJson FROM sh_agent_cooldown WHERE deviceId = ${deviceId}
+      `;
+      let updated = 0;
+      const tsNow = now();
+      for (const row of rows) {
+        const current = jsonOrNull<string[]>(row.parkedWorkerIdsJson) ?? [];
+        if (!current.includes(workerId)) continue;
+        const next = current.filter((id) => id !== workerId);
+        sql`
+          UPDATE sh_agent_cooldown
+          SET parkedWorkerIdsJson = ${JSON.stringify(next)}, updatedAt = ${tsNow}
+          WHERE deviceId = ${deviceId} AND scopeKey = ${row.scopeKey}
+        `;
+        updated += 1;
+      }
+      return updated;
+    },
+    /** Returns ordered healthy, uncooled alternate concrete slots for `(deviceId, agent)` excluding `excludeAccount`. */
+    alternateSlotsFor(
+      deviceId: string,
+      agent: string,
+      excludeAccount?: string | null,
+      nowMs: number = now(),
+    ): string[] {
+      if (agent === "pi") return [];
+      const machine = machines.get(deviceId);
+      if (!machine) return [];
+      const excluded = normalizeSlotName(excludeAccount);
+      const activeKeys = new Set(cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey));
+      const { slots, hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault } = effectiveSlotsForAgent(machine, agent);
+      const readyCtx = { hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault };
+      const counts = machines.activeAccountCounts(deviceId, agent);
+      return slots
+        .filter((s) => {
+          if (s.slot === excluded) return false;
+          if (!isAccountSlotReady(s, readyCtx)) return false;
+          const sk = cooldowns.scopeFor({ agent, account: s.slot }).scopeKey;
+          return !activeKeys.has(sk);
+        })
+        .sort((a, b) => {
+          const ac = counts.get(a.slot) ?? 0;
+          const bc = counts.get(b.slot) ?? 0;
+          const ai = ac === 0 ? 0 : 1;
+          const bi = bc === 0 ? 0 : 1;
+          if (ai !== bi) return ai - bi;
+          if (ac !== bc) return ac - bc;
+          if (a.priority !== b.priority) return a.priority - b.priority;
+          return a.slot.localeCompare(b.slot);
+        })
+        .map((s) => s.slot);
+    },
+    /** Checks whether `(deviceId, agent)` has at least one usable & uncooled slot matching `requestedAccount`. */
+    hasAvailableSlot(
+      deviceId: string,
+      agent: string,
+      opts?: { model?: string | null; requestedAccount?: string | null; allowCooldownProbe?: boolean; nowMs?: number },
+    ) {
+      const machine = machines.get(deviceId);
+      if (!machine) {
+        return { ok: false as const, code: "slot_not_found" as const, reason: `机器 ${deviceId} 未登记。` };
+      }
+      const nowMs = opts?.nowMs ?? now();
+      return pickAccountSlot({
+        machine,
+        agent,
+        model: opts?.model,
+        requestedAccount: opts?.requestedAccount,
+        allowCooldownProbe: opts?.allowCooldownProbe,
+        activeSlotCounts: (devId, ag) => machines.activeAccountCounts(devId, ag),
+        scopeFor: (a) => cooldowns.scopeFor(a),
+        activeCooldown: (devId, sk) => cooldowns.activeFor(devId, sk, nowMs),
+      });
+    },
     alternativesFor(deviceId: string, blockedScopeKey: string, nowMs: number = now()): string[] {
       const machine = machines.get(deviceId);
       if (!machine) return [];
       const activeKeys = new Set(cooldowns.listActive(deviceId, nowMs).map((c) => c.scopeKey));
       activeKeys.add(blockedScopeKey);
       const out: string[] = [];
+
+      // 1. Same-agent healthy uncooled alternate slots first (e.g. `codex:plus-b`, `codex:default`).
+      const blockedAgentMatch = /^agent:([^:]+)(?::(.+))?$/.exec(blockedScopeKey);
+      const blockedAgent = blockedAgentMatch?.[1] ?? null;
+      if (blockedAgent && machine.agents.includes(blockedAgent)) {
+        const { slots, hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault } = effectiveSlotsForAgent(machine, blockedAgent);
+        const readyCtx = { hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault };
+        for (const s of slots) {
+          if (!isAccountSlotReady(s, readyCtx)) continue;
+          const sk = cooldowns.scopeFor({ agent: blockedAgent, account: s.slot }).scopeKey;
+          if (!activeKeys.has(sk)) {
+            out.push(`${blockedAgent}:${s.slot}`);
+          }
+        }
+      }
+
+      // 2. `pi` providers
       if (machine.agents.includes("pi")) {
         const piCatalog = machine.modelCatalogs?.pi;
         const providers = new Set<string>();
@@ -475,10 +637,28 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
           out.push("pi");
         }
       }
+
+      // 3. Other installed agents (accounting for multi-slot configurations)
       for (const agent of machine.agents) {
-        if (agent === "pi") continue;
-        const key = `agent:${agent}`;
-        if (!activeKeys.has(key)) out.push(agent);
+        if (agent === "pi" || agent === blockedAgent) continue;
+        const { slots, hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault } = effectiveSlotsForAgent(machine, agent);
+        const readyCtx = { hasNamedSlots, hasReadyNamedSlot, hasExplicitDefault };
+        if (!hasNamedSlots) {
+          const def = slots[0];
+          const key = `agent:${agent}`;
+          if (def && isAccountSlotReady(def, readyCtx) && !activeKeys.has(key)) {
+            out.push(agent);
+          }
+        } else {
+          for (const s of slots) {
+            if (!isAccountSlotReady(s, readyCtx)) continue;
+            const sk = cooldowns.scopeFor({ agent, account: s.slot }).scopeKey;
+            if (!activeKeys.has(sk)) {
+              out.push(s.slot === "default" ? agent : `${agent}:${s.slot}`);
+              break;
+            }
+          }
+        }
       }
       return out.slice(0, 6);
     },
@@ -513,7 +693,13 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
             const w = getWorker(wId);
             if (w && w.state === "idle" && w.lastOutcome === "error:rate_limited" && w.sessionId) {
               resumableWorkerIds.push(wId);
-              timelineAdd(w.threadId, "note", `额度冷却窗口已到期（${provider ? `pi (${provider})` : agent}），可继续原会话`, {
+              const slotPrefix = `agent:${agent}:`;
+              const scopeLabel = provider
+                ? `pi (${provider})`
+                : scopeKey.startsWith(slotPrefix)
+                  ? `${agent} (${scopeKey.slice(slotPrefix.length)})`
+                  : agent;
+              timelineAdd(w.threadId, "note", `额度冷却窗口已到期（${scopeLabel}），可继续原会话`, {
                 workerId: wId,
                 scopeKey,
               });

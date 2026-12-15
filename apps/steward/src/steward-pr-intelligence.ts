@@ -1,6 +1,7 @@
 // PR failure/feedback diagnosis, zero-checkout blind review, ambient repo skill triage,
 // and worktree audit/cleanup helpers extracted from steward.ts.
 import { ulid, type WorktreeCleanupArgs } from "@isaac2ingrid/protocol";
+import { pickAccountSlot } from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import type { ConnectorProtocol } from "./connector-protocol.ts";
 import { triageRepoSkillCandidate } from "./distiller.ts";
@@ -436,7 +437,21 @@ export class StewardPrIntelligenceService {
       return { ok: false, code: "git_failed", message: "该 Thread 未关联本地机器仓库，无法执行零检出盲审。" };
     }
     const machine = this.deps.ledger.machines.get(deviceId);
-    const availableAgents = machine?.agents ?? [];
+    const allAvailableAgents = machine?.agents ?? [];
+    const usableAgents = machine
+      ? allAvailableAgents.filter(
+          (ag) =>
+            pickAccountSlot({
+              machine,
+              agent: ag,
+              requestedAccount: "auto",
+              activeSlotCounts: (d, a) => this.deps.ledger.machines.activeAccountCounts(d, a),
+              scopeFor: (x) => this.deps.ledger.cooldowns.scopeFor(x),
+              activeCooldown: (d, sk) => this.deps.ledger.cooldowns.activeFor(d, sk),
+            }).ok,
+        )
+      : [];
+    const availableAgents = usableAgents.length > 0 ? usableAgents : allAvailableAgents;
     const fb = this.deps.prWatches.getFeedback(watchId);
 
     const prepared = await prepareZeroCheckoutBlindReview({
@@ -461,19 +476,42 @@ export class StewardPrIntelligenceService {
         return { ...prepared, dispatchedWorkerId: existingWorker.workerId };
       }
       const spawnedWorkerId = `w_${ulid()}`;
-      this.deps.ledger.workers.register({
-        workerId: spawnedWorkerId,
-        threadId: watch.threadId,
-        deviceId,
-        repoId,
-        agent: prepared.reviewer.agent,
-        mode: "readonly",
-        hasWorktree: false,
-        workerRelation: "sibling",
-        proposalDepth: 1,
-        parentWorker: latestWorker?.workerId,
+      const regTx = this.deps.ledger.tx(() => {
+        const freshMachine = this.deps.ledger.machines.get(deviceId);
+        if (!freshMachine) {
+          return { ok: false as const, reason: `机器 ${deviceId} 已不存在，无法派发零检出 PR 盲审。` };
+        }
+        const slotPick = pickAccountSlot({
+          machine: freshMachine,
+          agent: prepared.reviewer.agent,
+          requestedAccount: "auto",
+          activeSlotCounts: (d, a) => this.deps.ledger.machines.activeAccountCounts(d, a),
+          scopeFor: (x) => this.deps.ledger.cooldowns.scopeFor(x),
+          activeCooldown: (d, sk) => this.deps.ledger.cooldowns.activeFor(d, sk),
+        });
+        if (!slotPick.ok) {
+          return { ok: false as const, reason: slotPick.reason };
+        }
+        const chosenAccount = slotPick.slot === "default" ? null : slotPick.slot;
+        this.deps.ledger.workers.register({
+          workerId: spawnedWorkerId,
+          threadId: watch.threadId,
+          deviceId,
+          repoId,
+          agent: prepared.reviewer.agent,
+          account: chosenAccount,
+          mode: "readonly",
+          hasWorktree: false,
+          workerRelation: "sibling",
+          proposalDepth: 1,
+          parentWorker: latestWorker?.workerId,
+        });
+        this.deps.ledger.workers.setCmdId(spawnedWorkerId, cmdId);
+        return { ok: true as const, chosenSlot: slotPick.slot, chosenAccount };
       });
-      this.deps.ledger.workers.setCmdId(spawnedWorkerId, cmdId);
+      if (!regTx.ok) {
+        return { ok: false, code: "git_failed", message: regTx.reason };
+      }
       await this.deps.enqueue(
         deviceId,
         "start_worker",
@@ -484,6 +522,7 @@ export class StewardPrIntelligenceService {
           mode: "readonly",
           prompt: prepared.prompt,
           ...(prepared.reviewer.agent !== "pi" ? { agent: prepared.reviewer.agent } : {}),
+          ...(regTx.chosenAccount ? { account: regTx.chosenAccount } : {}),
         },
         {
           workerId: spawnedWorkerId,
@@ -493,11 +532,12 @@ export class StewardPrIntelligenceService {
       this.deps.ledger.timeline.add(
         watch.threadId,
         "dispatch",
-        `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`}）`,
+        `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`} @ ${regTx.chosenSlot}）`,
         {
           workerId: spawnedWorkerId,
           cmdId,
           watchId,
+          account: regTx.chosenSlot,
           head: prepared.diff.headSha,
           provenance: `user:${opts.provenanceMsgId}`,
           blindReview: true,

@@ -24,6 +24,13 @@ import {
   reconcileDraftRequestedCommittees,
   stopWriteGroupConfirmText,
 } from "../ui/fanout-view.js";
+import {
+  ACCOUNT_SLOTS_I18N_KEYS,
+  computeCoolingMinutes,
+  formatWorkerAgentSlotLabel,
+  isAllowedDeviceAuthUrl,
+  slotStatusTone,
+} from "../ui/account-slots-view.js";
 import { ROLE_SKILLS_INDEX_SECTION, renderRoleSkillsIndexSection } from "../src/llm/role-skill-tools.ts";
 import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
 import { ROLE_VIEW_I18N_KEYS, formatSuggestionChange, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
@@ -56,7 +63,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -168,7 +175,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -180,7 +187,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...ACCOUNT_SLOTS_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1126,14 +1133,53 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
       label: "主架构师",
       roleKind: "architect",
       agent: "codex",
+      account: null,
       defaultMode: "readonly",
       reasoningEffort: "xhigh",
       fallbackProfiles: ["builder-fast"],
       notes: "负责复杂方案蓝图",
     });
+    expect(
+      normalizeProfileDraft({
+        profileId: "builder-plus",
+        label: "Codex Plus-A",
+        roleKind: "builder",
+        agent: "codex",
+        account: "Plus-A",
+        notes: "Pinned slot",
+      }).account,
+    ).toBe("plus-a");
+    expect(
+      normalizeProfileDraft({
+        profileId: "pi-builder",
+        label: "Pi",
+        roleKind: "builder",
+        agent: "pi",
+        account: "plus-a",
+        notes: "Pi ignores named slot",
+      }).account,
+    ).toBeNull();
+    expect(ACCOUNT_SLOTS_I18N_KEYS.length).toBeGreaterThan(15);
+    expect(computeCoolingMinutes(1_000 + 125_000, 1_000)).toBe(3);
+    expect(computeCoolingMinutes(1_000, 2_000)).toBeNull();
+    expect(slotStatusTone("ready")).toBe("ok");
+    expect(slotStatusTone("cooling")).toBe("warn");
+    expect(slotStatusTone("disabled")).toBe("muted");
+    expect(formatWorkerAgentSlotLabel("Codex", "plus-b")).toBe("Codex @ plus-b");
+    expect(formatWorkerAgentSlotLabel("Codex", "default")).toBe("Codex");
+    expect(formatWorkerAgentSlotLabel("Codex", null)).toBe("Codex");
+    expect(isAllowedDeviceAuthUrl("https://auth.openai.com/codex/device")).toBe(true);
+    expect(isAllowedDeviceAuthUrl("https://chatgpt.com/codex/device")).toBe(true);
+    expect(isAllowedDeviceAuthUrl("https://evil.example/codex/device")).toBe(false);
+    expect(isAllowedDeviceAuthUrl("http://auth.openai.com/codex/device")).toBe(false);
   });
 
   it("wires ARIA tabpanel/aria-controls in control-plane & search-palette and viewport resize on model-picker", async () => {
+    const acctViewSource = await asset("account-slots-view.js");
+    expect(acctViewSource).toContain("acct-prereq-hint");
+    expect(acctViewSource).toContain("duplicate_account");
+    expect(acctViewSource).toContain("account-disable-ask");
+    expect(acctViewSource).toContain("parkedWorkers");
     const cpSource = await asset("control-plane.js");
     expect(cpSource).toContain("role: 'tabpanel'");
     expect(cpSource).toContain("'aria-controls': `cp-panel-${id}`");

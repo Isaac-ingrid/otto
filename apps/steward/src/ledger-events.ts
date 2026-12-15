@@ -476,8 +476,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         // branch COALESCEs: a resumed session's started event carries no branch (the hot
         // prompt path, connector-pi.md §6.2) and must not erase the branch the ledger
         // already holds — it is the relay base for the next leg (issue #8).
+        const eventAccount =
+          typeof event.account === "string" && event.account.length > 0 && event.account !== "default"
+            ? event.account
+            : null;
         sql`
           UPDATE sh_worker SET state = 'running', sessionId = ${str(event.sessionId)},
+                              account = COALESCE(account, ${eventAccount}),
                               branch = COALESCE(${str(event.branch)}, branch),
                               worktreeStatus = CASE WHEN ${str(event.branch)} IS NOT NULL AND worktreeStatus = 'none' THEN 'active' ELSE worktreeStatus END,
                               lastOutcome = CASE WHEN lastOutcome IN ('reaped', 'error:rate_limited') THEN NULL ELSE lastOutcome END,
@@ -489,14 +494,19 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           agent: refreshedStarted.agent,
           model: refreshedStarted.requestedModel,
           observedModelId: refreshedStarted.lastObservedModel?.id ?? refreshedStarted.launchObservedModel?.id,
+          account: refreshedStarted.account,
         });
         cooldowns.clear(refreshedStarted.deviceId, startedScope.scopeKey);
         if (refreshedStarted.agent === "pi" && startedScope.provider !== "default") {
           cooldowns.clear(refreshedStarted.deviceId, "pi:default");
         }
-        timeline.add(worker.threadId, "started", `worker 开始运行${event.branch ? `（分支 ${String(event.branch)}）` : ""}`, {
+        const startedSlotLabel = refreshedStarted.account
+          ? `（${refreshedStarted.agent} @ ${refreshedStarted.account}）`
+          : "";
+        timeline.add(worker.threadId, "started", `worker 开始运行${startedSlotLabel}${event.branch ? `（分支 ${String(event.branch)}）` : ""}`, {
           workerId,
           seq,
+          ...(refreshedStarted.account ? { account: refreshedStarted.account } : {}),
         });
         break;
       }
@@ -718,6 +728,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               agent: worker.agent,
               model: worker.requestedModel,
               observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+              account: worker.account,
             });
             cooldowns.clear(worker.deviceId, repScope.scopeKey);
           }
@@ -735,6 +746,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             agent: worker.agent,
             model: worker.requestedModel,
             observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+            account: worker.account,
           });
           const { row: cdRow, shouldNotify } = cooldowns.record({
             deviceId: worker.deviceId,
@@ -750,6 +762,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             WHERE workerId = ${workerId}
           `;
           const alt = cooldowns.alternativesFor(worker.deviceId, scope.scopeKey, nowMs);
+          const altSlots = cooldowns.alternateSlotsFor(worker.deviceId, worker.agent, worker.account, nowMs);
           const resetIso = new Date(cdRow.limitedUntil).toISOString();
           const altHint = alt.length > 0 ? `；也可直接切到同机未限流的 ${alt.join("、")} 继续` : "";
           const noteText = `${scope.label} 额度已达窗口上限，原会话已挂起保留，将于 ${resetIso} 到期后自动恢复${altHint}`;
@@ -760,8 +773,10 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               seq,
               errorClass: "rate_limited",
               scopeKey: scope.scopeKey,
+              ...(worker.account ? { account: worker.account } : {}),
               limitedUntil: cdRow.limitedUntil,
               alternatives: alt,
+              ...(altSlots.length > 0 ? { alternateSlots: altSlots } : {}),
             });
             sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
             notifications.queue(
@@ -772,9 +787,11 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               null,
               JSON.stringify({
                 scopeLabel: scope.label,
+                ...(worker.account ? { account: worker.account } : {}),
                 limitedUntil: cdRow.limitedUntil,
                 resetIso,
                 alternatives: alt,
+                ...(altSlots.length > 0 ? { alternateSlots: altSlots } : {}),
                 detail: str(event.errorMessage) ?? "",
               }),
             );
@@ -792,13 +809,16 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           );
         } else {
           const effectiveErrorClass = errorClass === "rate_limited" ? "unknown" : errorClass;
-          const text = settledQuestionText(outcome, effectiveErrorClass, event);
+          const isAccountMissing = event.code === "account_missing";
+          const text = isAccountMissing
+            ? `会话绑定的本地账号槽位（${worker.agent} @ ${worker.account ?? "default"}）缺失或已停用，已拒绝回落至 default：${str(event.errorMessage) ?? str(event.lastText) ?? "account_missing"}`
+            : settledQuestionText(outcome, effectiveErrorClass, event);
           const qid = `q_${workerId}_${seq}`;
           const unreported = outcome === 'unreported';
           const settledInCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
           sql`
             UPDATE sh_worker SET state = ${unreported || effectiveErrorClass === 'context' ? 'idle' : 'broken'},
-              lastOutcome = ${unreported ? 'unreported' : `error:${effectiveErrorClass ?? outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
+              lastOutcome = ${isAccountMissing ? 'account_missing' : unreported ? 'unreported' : `error:${effectiveErrorClass ?? outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
           if (!settledInCancelledFanout) {

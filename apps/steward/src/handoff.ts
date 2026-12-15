@@ -25,6 +25,7 @@ export const HIGH_CONTEXT_USAGE = 0.8;
 export type NewSessionReason =
   | "fresh_review" // the user asked for a fresh, unbiased look
   | "model_switch" // an explicitly requested model needs a new session
+  | "account_switch" // an explicitly pinned account slot differs from the previous session's slot
   | "agent_switch" // a different agent takes over
   | "machine_switch" // a different machine takes over
   | "repo_switch" // the continuation targets a different repository
@@ -41,7 +42,14 @@ export type ContinuationDecision =
 /** The facts `decideContinuation` needs; `previous` is the Thread's latest worker. */
 export interface ContinuationInput {
   previous: WorkerRow | null;
-  next: { agent: string; deviceId: string; repoId: string | null; mode: string; model?: string };
+  next: {
+    agent: string;
+    deviceId: string;
+    repoId: string | null;
+    mode: string;
+    model?: string;
+    account?: string | null;
+  };
   /** The user asked for a fresh perspective (independent review) — always a new session. */
   freshReview: boolean;
 }
@@ -62,6 +70,14 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (input.freshReview) return { action: "new_session", from: previous, reason: "fresh_review" };
   if (previous.agent !== input.next.agent) return { action: "new_session", from: previous, reason: "agent_switch" };
   if (previous.deviceId !== input.next.deviceId) return { action: "new_session", from: previous, reason: "machine_switch" };
+  if (
+    input.next.account !== undefined &&
+    input.next.account !== null &&
+    input.next.account !== "auto" &&
+    (previous.account ?? "default") !== input.next.account
+  ) {
+    return { action: "new_session", from: previous, reason: "account_switch" };
+  }
   if (!resumableSession(previous)) return { action: "new_session", from: previous, reason: "session_unusable" };
   if (previous.worktreeStatus === "cleaned" || previous.worktreeStatus === "cleaning") {
     return { action: "new_session", from: previous, reason: "worktree_cleaned" };
@@ -91,7 +107,13 @@ function resumableSession(previous: WorkerRow): boolean {
   if (previous.state === "broken") return false;
   if (previous.sessionId === null || previous.sessionId.length === 0) return false;
   const outcome = previous.lastOutcome ?? "";
-  return !outcome.startsWith("cancelled") && !outcome.startsWith("start_failed") && !outcome.startsWith("error:context");
+  return (
+    !outcome.startsWith("cancelled") &&
+    !outcome.startsWith("start_failed") &&
+    !outcome.startsWith("error:context") &&
+    !outcome.startsWith("superseded:") &&
+    outcome !== "account_missing"
+  );
 }
 
 /** One deduped decision, attributed to the worker that first reported it. */

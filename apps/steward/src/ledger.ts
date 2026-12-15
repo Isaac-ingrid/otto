@@ -751,16 +751,20 @@ export function createLedger(deps: LedgerDeps) {
             : input.mode === "readonly"
               ? "none"
               : "active";
+      const normAccount =
+        input.account && input.account !== "default" && input.account !== "auto"
+          ? input.account
+          : null;
       sql`
         INSERT INTO sh_worker (
-          workerId, threadId, deviceId, repoId, agent, mode, state, worktreeStatus, cmdId, parentWorker,
+          workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,
           profileId, blueprintArtifactId, gateStatus, repairRound, contractJson, recipe,
           groupId, legRole,
           workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource
         )
         VALUES (
           ${input.workerId}, ${input.threadId}, ${input.deviceId}, ${input.repoId ?? null},
-          ${input.agent}, ${input.mode}, 'starting', ${initialWorktreeStatus}, ${input.cmdId ?? null}, ${input.parentWorker ?? null},
+          ${input.agent}, ${normAccount}, ${input.branch ?? null}, ${input.mode}, 'starting', ${initialWorktreeStatus}, ${input.cmdId ?? null}, ${input.parentWorker ?? null},
           ${input.profileId ?? null}, ${input.blueprintArtifactId ?? null},
           ${input.gateStatus ?? 'none'}, ${input.repairRound ?? 0},
           ${input.contract ? JSON.stringify(input.contract) : null}, ${input.recipe ?? null},
@@ -853,6 +857,19 @@ export function createLedger(deps: LedgerDeps) {
     hasSurvivingBranch,
     markOutcome(workerId: string, outcome: string): void {
       sql`UPDATE sh_worker SET lastOutcome = ${outcome}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+    },
+    /** Atomically marks a rate-limit-parked worker superseded during cold account handoff (ADR-0028 Decision 5). */
+    supersedeForAccountHandoff(workerId: string): boolean {
+      sql`
+        UPDATE sh_worker
+        SET lastOutcome = 'superseded:account_handoff',
+            worktreeStatus = 'none',
+            updatedAt = ${now()}
+        WHERE workerId = ${workerId}
+          AND state = 'idle'
+          AND lastOutcome = 'error:rate_limited'
+      `;
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
     setWorktreeStatus(workerId: string, status: WorktreeStatus): boolean {
       sql`UPDATE sh_worker SET worktreeStatus = ${status}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
@@ -1082,6 +1099,25 @@ export function createLedger(deps: LedgerDeps) {
     markResumeFailed(workerId: string, cmdId: string, reason: string): boolean {
       const worker = workers.get(workerId);
       if (!worker || worker.cmdId !== cmdId) return false;
+      if (reason.includes("account_missing")) {
+        if (worker.state !== "starting" && worker.state !== "running" && worker.state !== "recovering") {
+          return false;
+        }
+        sql`
+          UPDATE sh_worker SET state = 'broken', lastOutcome = 'account_missing', updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        timeline.add(
+          worker.threadId,
+          "note",
+          `接续原会话被拒绝（绑定账号槽位缺失或已停用，未回落至 default）：${reason}`,
+          { workerId, cmdId, code: "account_missing" },
+        );
+        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+        notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
+        recomputeThreadState(worker.threadId);
+        return true;
+      }
       if (worker.state === "starting") {
         sql`
           UPDATE sh_worker SET state = 'idle', lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()}
@@ -2801,6 +2837,13 @@ export function createLedger(deps: LedgerDeps) {
     ...baseParallelGroups,
     setLegWorkerIds(groupId: string, legWorkerIds: string[]): void {
       sql`UPDATE sh_parallel_group SET legWorkerIdsJson = ${JSON.stringify(legWorkerIds)} WHERE groupId = ${groupId}`;
+    },
+    replaceLegWorker(groupId: string, oldWorkerId: string, newWorkerId: string): boolean {
+      const g = baseParallelGroups.get(groupId);
+      if (!g || !g.legWorkerIds.includes(oldWorkerId)) return false;
+      const next = g.legWorkerIds.map((id) => (id === oldWorkerId ? newWorkerId : id));
+      sql`UPDATE sh_parallel_group SET legWorkerIdsJson = ${JSON.stringify(next)} WHERE groupId = ${groupId}`;
+      return true;
     },
     setWinner(groupId: string, winnerWorkerId: string) {
       return tx(() => {

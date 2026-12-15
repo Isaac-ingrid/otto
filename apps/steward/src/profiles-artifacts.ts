@@ -19,6 +19,7 @@ import {
   READONLY_LOCKED_ROLE_KINDS,
   truncateUtf8,
   ulid,
+  type AgentAccountSummary,
   type AgentModelCatalog,
   type AgentProfile,
   type AgentProfileRoleKind,
@@ -28,6 +29,7 @@ import {
   type FanoutFinding,
   type ReasoningEffort,
 } from "@isaac2ingrid/protocol";
+import { pickAccountSlot, type AccountSlotMachineLike } from "./account-slots.ts";
 import type { SqlExecutor } from "./schema.ts";
 
 export interface ProfileMachineView {
@@ -36,6 +38,7 @@ export interface ProfileMachineView {
   online: boolean;
   agents: string[];
   agentAuthStatus?: Record<string, string>;
+  accounts?: AgentAccountSummary[];
   modelCatalogs?: Record<string, AgentModelCatalog>;
   maxWorkers: number;
 }
@@ -62,6 +65,7 @@ export type ProfileResolution =
       repoId: string;
       online: boolean;
       agent: string;
+      account: string | null;
       model: string | null;
       reasoningEffort: ReasoningEffort | null;
       mode: "write" | "readonly";
@@ -135,6 +139,7 @@ function viewProfileRow(r: Record<string, unknown>): AgentProfile {
     notes: String(r.notes),
     deviceHint: typeof r.deviceHint === "string" && r.deviceHint.length > 0 ? r.deviceHint : null,
     agent: String(r.agent),
+    ...(typeof r.account === "string" && r.account.length > 0 ? { account: r.account } : {}),
     model: typeof r.model === "string" && r.model.length > 0 ? r.model : null,
     reasoningEffort:
       r.reasoningEffort === "low" || r.reasoningEffort === "medium" || r.reasoningEffort === "high" || r.reasoningEffort === "xhigh"
@@ -182,7 +187,12 @@ export function createProfilesAndArtifacts(deps: {
     machinesHaving: (repoRef: string, opts?: { exactRepoId?: boolean }) => ProfileRepoView[];
   };
   cooldowns: {
-    scopeFor: (args: { agent: string; model?: string | null; observedModelId?: string | null }) => { scopeKey: string; label: string };
+    scopeFor: (args: {
+      agent: string;
+      model?: string | null;
+      observedModelId?: string | null;
+      account?: string | null;
+    }) => { scopeKey: string; label: string };
     activeFor: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
   };
 }) {
@@ -198,12 +208,12 @@ export function createProfilesAndArtifacts(deps: {
       const fallbacks = [...new Set(parsed.fallbackProfiles.filter((id) => id !== parsed.profileId))].slice(0, 6);
       sql`
         INSERT INTO sh_agent_profile (
-          profileId, label, roleKind, notes, deviceHint, agent, model, reasoningEffort,
+          profileId, label, roleKind, notes, deviceHint, agent, account, model, reasoningEffort,
           defaultMode, fallbackProfilesJson, enabled, updatedAt
         )
         VALUES (
           ${parsed.profileId}, ${parsed.label}, ${parsed.roleKind}, ${parsed.notes},
-          ${parsed.deviceHint ?? null}, ${parsed.agent}, ${parsed.model ?? null}, ${parsed.reasoningEffort ?? null},
+          ${parsed.deviceHint ?? null}, ${parsed.agent}, ${parsed.account ?? null}, ${parsed.model ?? null}, ${parsed.reasoningEffort ?? null},
           ${effectiveMode}, ${JSON.stringify(fallbacks)}, ${parsed.enabled ? 1 : 0}, ${ts}
         )
         ON CONFLICT (profileId) DO UPDATE SET
@@ -212,6 +222,7 @@ export function createProfilesAndArtifacts(deps: {
           notes = excluded.notes,
           deviceHint = excluded.deviceHint,
           agent = excluded.agent,
+          account = excluded.account,
           model = excluded.model,
           reasoningEffort = excluded.reasoningEffort,
           defaultMode = excluded.defaultMode,
@@ -254,7 +265,15 @@ export function createProfilesAndArtifacts(deps: {
       const findMachineWith = (preferredAgents: string[]): { machine: ProfileMachineView; agent: string } | null => {
         for (const agent of preferredAgents) {
           const hit = sortedMachines.find(
-            (m) => m.agents.includes(agent) && m.agentAuthStatus?.[agent] !== "unauthenticated",
+            (m) =>
+              m.agents.includes(agent) &&
+              pickAccountSlot({
+                machine: m,
+                agent,
+                activeSlotCounts: () => new Map(),
+                scopeFor: (a) => deps.cooldowns.scopeFor(a),
+                activeCooldown: () => null,
+              }).ok,
           );
           if (hit) return { machine: hit, agent };
         }
@@ -441,21 +460,23 @@ export function createProfilesAndArtifacts(deps: {
             machineFailureNotes.push(`${machine.name} 未安装 ${profile.agent}`);
             continue;
           }
-          if (machine.agentAuthStatus?.[profile.agent] === "unauthenticated") {
-            machineFailureNotes.push(`${machine.name}/${profile.agent} 未登录`);
-            continue;
-          }
           if (!acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, profile.agent), profile.model ?? null)) {
             machineFailureNotes.push(`${machine.name}/${profile.agent} 不支持模型 ${profile.model}`);
             continue;
           }
-          if (!args.allowCooldownProbe) {
-            const scope = deps.cooldowns.scopeFor({ agent: profile.agent, model: profile.model ?? null });
-            const cd = deps.cooldowns.activeFor(machine.deviceId, scope.scopeKey);
-            if (cd) {
-              machineFailureNotes.push(`${machine.name}/${scope.label} 额度冷却至 ${new Date(cd.limitedUntil).toISOString()}`);
-              continue;
-            }
+          const slotCheck = pickAccountSlot({
+            machine: machine as AccountSlotMachineLike,
+            agent: profile.agent,
+            model: profile.model ?? null,
+            requestedAccount: profile.account ?? "auto",
+            allowCooldownProbe: args.allowCooldownProbe,
+            activeSlotCounts: () => new Map(),
+            scopeFor: (a) => deps.cooldowns.scopeFor(a),
+            activeCooldown: (devId, sk) => deps.cooldowns.activeFor(devId, sk),
+          });
+          if (!slotCheck.ok) {
+            machineFailureNotes.push(slotCheck.reason);
+            continue;
           }
           if (machine.online) {
             const freeSlots = Math.max(0, machine.maxWorkers - deps.machines.runningCount(machine.deviceId));
@@ -482,6 +503,7 @@ export function createProfilesAndArtifacts(deps: {
             repoId: picked.repoId,
             online: true,
             agent: profile.agent,
+            account: profile.account ?? null,
             model: profile.model ?? null,
             reasoningEffort: profile.reasoningEffort ?? null,
             mode: effectiveMode,
@@ -522,6 +544,7 @@ export function createProfilesAndArtifacts(deps: {
           repoId: firstOfflineCandidate.repoId,
           online: false,
           agent: firstOfflineCandidate.profile.agent,
+          account: firstOfflineCandidate.profile.account ?? null,
           model: firstOfflineCandidate.profile.model ?? null,
           reasoningEffort: firstOfflineCandidate.profile.reasoningEffort ?? null,
           mode: firstOfflineCandidate.mode,

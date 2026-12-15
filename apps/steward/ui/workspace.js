@@ -43,6 +43,8 @@ import {
   reconcileDraftRequestedCommittees,
   renderThreadFanoutCard,
 } from './fanout-view.js';
+import { formatWorkerAgentSlotLabel } from './account-slots-view.js';
+import { createAccountSlotsController } from './account-slots-controller.js';
 import { postWatchPrUntilMerged } from './dep-observer-view.js';
 import { deriveProjectHomeOverview, renderProjectActionPanel, renderProjectContextEmptyTodos } from './project-action-panel.js';
 import {
@@ -1929,7 +1931,7 @@ function workerNode(thread, worker) {
   const needsReconcile = Boolean(worker.unreachable || worker.lastEventGap);
   return h('div', { class: 'worker-card', dataset: { workerCard: worker.id } },
     h('div', { class: 'worker-title' },
-      h('span', null, h('span', { class: 'agent-icon' }, worker.agent === 'pi' ? 'π' : worker.agent.startsWith('claude') ? '✳' : worker.agent === 'codex' ? '⌘' : worker.agent.slice(0, 1).toUpperCase()), agentName(worker.agent)),
+      h('span', null, h('span', { class: 'agent-icon' }, worker.agent === 'pi' ? 'π' : worker.agent.startsWith('claude') ? '✳' : worker.agent === 'codex' ? '⌘' : worker.agent.slice(0, 1).toUpperCase()), formatWorkerAgentSlotLabel(agentName(worker.agent), worker.account)),
       h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${active ? 'green' : 'gray'}` }), tOr(`worker${cap(worker.state)}`, worker.state))),
     h('div', { class: 'worker-meta' }, [worker.machine, worker.unreachable ? t('unreachable') : null].filter(Boolean).join(' · ')),
     worker.lastEventGap
@@ -1939,7 +1941,8 @@ function workerNode(thread, worker) {
     h('div', { class: 'worker-facts' }, t('agentModelObserved', { model: worker.lastObservedModel?.id ?? t('agentModelUnknown') }),
       worker.lastObservedModel ? h('small', { title: new Date(worker.lastObservedModel.observedAt).toISOString() }, ` · ${worker.lastObservedModel.source} · ${ago(worker.lastObservedModel.observedAt)}`) : null),
     worker.launchObservedModel && worker.launchObservedModel.id !== worker.lastObservedModel?.id ? h('div', { class: 'worker-facts' }, t('agentModelLaunch', { model: worker.launchObservedModel.id })) : null,
-    (worker.branch || worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
+    (worker.account || worker.branch || worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
+      worker.account ? h('code', { class: 'worker-account-badge' }, `@${worker.account}`) : null,
       worker.profileId ? h('code', null, worker.profileId) : null,
       worker.branch ? h('code', null, worker.branch) : null,
       GATE_STATUS_KEYS[worker.gateStatus] ? h('span', { class: `worktree-badge ${worker.gateStatus === 'passed' ? 'active' : 'cleanup_blocked'}` }, t(GATE_STATUS_KEYS[worker.gateStatus])) : null,
@@ -1947,6 +1950,7 @@ function workerNode(thread, worker) {
       worktreeKey ? h('span', { class: `worktree-badge ${worker.worktreeStatus}` }, t(worktreeKey)) : null) : null,
     workerContextNode(thread, worker, hasCheckpoint),
     progress ? h('div', { class: 'worker-facts' }, t('progress', { what: progress })) : null,
+    accountSlots.renderCooldownHold(worker),
     outcome ? h('div', { class: 'worker-facts' }, outcome) : null,
     facts.length ? h('div', { class: 'worker-facts' }, facts.join(' · ')) : null,
     pr?.url ? h('p', { class: 'worker-pr' }, `${t('prCreated')}: `, safeUrl(pr.url) ? h('a', { href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer' }, pr.url) : pr.url)
@@ -1976,8 +1980,8 @@ function renderContext() {
   const thread = state.selected ? threadById(state.selected) : null;
   const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
   const activeProject = activeProjectLens();
-  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans],
-    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.state])]),
+  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
+    thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
     const top = panel.scrollTop;
@@ -2284,6 +2288,7 @@ function machineCard(machine) {
       h('div', null, h('dt', null, t('agents')), h('dd', null, machine.agents.join(', ') || t('noneListed'))),
       h('div', null, h('dt', null, t('repositories')), h('dd', null, machine.repos.join(', ') || t('noneListed'))),
       work.length ? h('div', null, h('dt', null, t('running')), h('dd', null, work.map((entry) => entry.title).join(' · '))) : null),
+    machine.revoked ? null : accountSlots.renderMachineSection(machine),
     machine.revoked ? null : agentModelSection(machine.id),
     machine.revoked ? null : directoryForm(machine),
     machine.revoked ? null : confirming
@@ -3028,6 +3033,20 @@ const controlPlane = createControlPlane({
   serverNow,
 });
 
+const accountSlots = createAccountSlotsController({
+  request: (path, body, method, signal) => request(path, body, method, signal),
+  uuid,
+  toast,
+  bumpDialog: () => bumpDialog(),
+  renderContext: () => {
+    drawn.delete('context');
+    renderContext();
+  },
+  refresh: () => refresh(),
+  serverNow: () => serverNow(),
+  isMachinesDialogOpen: () => state.dialog?.type === 'machines',
+});
+
 const checkpointModal = createCheckpointModal({
   request: (path, body) => request(path, body),
   uuid,
@@ -3172,7 +3191,7 @@ function renderDialog() {
   const { type, rev = 0, pairing = null, confirm = null } = state.dialog;
   const snapshot = state.snapshot;
   const signature = [type, rev, getLocale(), pairing, confirm,
-    type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
+    type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, accountSlots.dialogSignature(), snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
     type === 'directory' ? snapshot.machines : null,
     type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
@@ -3230,8 +3249,15 @@ function openDialog(type) {
   if (type === 'account' || type === 'machines') void loadSettings();
   if (type === 'control-plane') controlPlane.open();
   renderDialog();
-  if (type === 'machines') for (const [deviceId, form] of state.directoryForms) {
-    if (form.state === 'pending') void runDirectoryRegistration(deviceId, form);
+  if (type === 'machines') {
+    for (const m of state.snapshot?.machines ?? []) {
+      if (!m.revoked && Array.isArray(m.accountGroups) && m.accountGroups.length > 0) {
+        void accountSlots.loadMachineAccounts(m.id, { silent: true });
+      }
+    }
+    for (const [deviceId, form] of state.directoryForms) {
+      if (form.state === 'pending') void runDirectoryRegistration(deviceId, form);
+    }
   }
 }
 
@@ -3318,6 +3344,7 @@ function closeDialog(options = {}) {
     if (typeof window.confirm === 'function' && !window.confirm(t('unsavedChangesConfirm'))) return false;
   }
   if (state.dialog?.type === 'search') searchPalette.abort();
+  if (state.dialog?.type === 'machines') accountSlots.onDialogClose();
   if (state.dialog?.type === 'directory' && state.directoryForms.get(state.dialog.deviceId)?.state === 'editing') state.directoryForms.delete(state.dialog.deviceId);
   if (confirmDirty) discardDialogDrafts();
   const returnTo = state.dialog?.returnTo;
@@ -4970,6 +4997,19 @@ document.addEventListener('click', (event) => {
     case 'copy-pairing': return void copyPairing();
     case 'copy-upgrade-cmd': return void copyUpgradeCommand();
     case 'reconcile-worker': return void reconcileWorker(dataset.worker);
+    case 'refresh-machine-accounts': return void accountSlots.loadMachineAccounts(dataset.machine);
+    case 'cold-handoff-worker': return void accountSlots.coldHandoffWorkerInline(dataset.worker);
+    case 'account-add': return void accountSlots.addAccountSlot(dataset.machine, dataset.agent);
+    case 'account-login': return void accountSlots.startAccountLogin(dataset.machine, dataset.agent, dataset.slot);
+    case 'account-login-cancel': return void accountSlots.cancelAccountLogin(dataset.machine, dataset.agent, dataset.slot, dataset.login);
+    case 'account-toggle': return void accountSlots.toggleAccountSlot(dataset.machine, dataset.agent, dataset.slot, dataset.enable === 'true');
+    case 'account-disable-ask': return accountSlots.askDisable(dataset.machine, dataset.agent, dataset.slot);
+    case 'account-disable-no': return accountSlots.cancelDisable();
+    case 'account-disable-yes': return void accountSlots.toggleAccountSlot(dataset.machine, dataset.agent, dataset.slot, false, true);
+    case 'account-remove-ask': return accountSlots.askRemove(dataset.machine, dataset.agent, dataset.slot);
+    case 'account-remove-no': return accountSlots.cancelRemove();
+    case 'account-remove-yes': return void accountSlots.removeAccountSlot(dataset.machine, dataset.agent, dataset.slot, dataset.force === 'true');
+    case 'account-copy': return void accountSlots.copyAccountText(dataset.text);
     case 'agent-model-refresh': return void refreshAgentModels(button);
     case 'directory-open': return openDirectoryPicker(dataset.machine);
     case 'directory-navigate': return void browseDirectory(dataset.path);

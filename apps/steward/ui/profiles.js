@@ -10,6 +10,8 @@ export const PROFILE_REASONING_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh'];
 export const READONLY_LOCKED_ROLES = new Set(['architect', 'verifier', 'advisor']);
 const COMMON_AGENTS = ['pi', 'codex', 'claude-code', 'opencode', 'dsh', 'zcode'];
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+const ACCOUNT_SLOT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+const MULTI_SLOT_AGENTS = new Set(['codex', 'claude-code']);
 
 export const PROFILES_I18N_KEYS = [
   'cpTabProfiles',
@@ -44,6 +46,11 @@ export const PROFILES_I18N_KEYS = [
   'cpProfRoleLabel',
   'cpProfMachineLabel',
   'cpProfAgentLabel',
+  'cpProfAccountLabel',
+  'cpProfAccount_auto',
+  'cpProfAccount_default',
+  'cpProfAccountUnreported',
+  'cpProfAccountBadge',
   'cpProfModelLabel',
   'cpProfModelPlaceholder',
   'cpProfEffortLabel',
@@ -70,6 +77,14 @@ export function normalizeProfileDraft(draft) {
   const label = String(draft.label ?? '').trim();
   const roleKind = PROFILE_ROLES.includes(draft.roleKind) ? draft.roleKind : 'builder';
   const agent = String(draft.agent ?? '').trim().toLowerCase();
+  const rawAccount = String(draft.account ?? '').trim().toLowerCase();
+  const account =
+    !rawAccount ||
+    rawAccount === 'auto' ||
+    !ACCOUNT_SLOT_RE.test(rawAccount) ||
+    (agent === 'pi' && rawAccount !== 'default')
+      ? null
+      : rawAccount;
   const notes = String(draft.notes ?? '').trim();
   const deviceHint = String(draft.deviceHint ?? '').trim() || null;
   const model = String(draft.model ?? '').trim() || null;
@@ -99,6 +114,7 @@ export function normalizeProfileDraft(draft) {
     notes,
     deviceHint,
     agent,
+    account,
     model,
     reasoningEffort,
     defaultMode,
@@ -116,6 +132,7 @@ function emptyDraft(defaultAgent = 'pi') {
     notes: '',
     deviceHint: '',
     agent: defaultAgent,
+    account: 'auto',
     model: '',
     reasoningEffort: '',
     defaultMode: 'write',
@@ -134,6 +151,7 @@ function draftFromProfile(p) {
     notes: p.notes ?? '',
     deviceHint: p.deviceHint ?? '',
     agent: p.agent,
+    account: p.account || 'auto',
     model: p.model ?? '',
     reasoningEffort: p.reasoningEffort ?? '',
     defaultMode: isReadonlyLockedRole(p.roleKind) ? 'readonly' : p.defaultMode,
@@ -187,6 +205,61 @@ export function createProfilesPane(deps) {
           out.push(entry);
         }
       }
+    }
+    return out;
+  }
+
+  function availableAccountOptions(deviceHint, agent, currentAccount) {
+    const base = [
+      { value: 'auto', label: t('cpProfAccount_auto') },
+      { value: 'default', label: t('cpProfAccount_default') },
+    ];
+    if (!agent || agent === 'pi') return base;
+    const matchedMachine = deviceHint
+      ? state.machines.find((m) => m.name === deviceHint || m.deviceId === deviceHint)
+      : null;
+    const onlineMachines = state.machines.filter((m) => m.online);
+    const sourceMachines = matchedMachine
+      ? [matchedMachine]
+      : onlineMachines.length > 0
+        ? onlineMachines
+        : state.machines;
+    const slots = new Map();
+    for (const m of sourceMachines) {
+      for (const entry of m.accountsByAgent?.[agent] ?? []) {
+        if (!entry?.slot || entry.slot === 'default' || entry.slot === 'auto') continue;
+        const prev = slots.get(entry.slot);
+        if (!prev || (entry.enabled && !entry.needsSignIn)) {
+          slots.set(entry.slot, entry);
+        }
+      }
+    }
+    if (!MULTI_SLOT_AGENTS.has(agent) && slots.size === 0 && (!currentAccount || currentAccount === 'auto' || currentAccount === 'default')) {
+      return base;
+    }
+    const named = [...slots.values()].sort(
+      (a, b) => (a.priority ?? 100) - (b.priority ?? 100) || a.slot.localeCompare(b.slot),
+    );
+    const out = [
+      ...base,
+      ...named.map((s) => ({
+        value: s.slot,
+        label: !s.enabled
+          ? `${s.slot} (${t('acctStatus_disabled')})`
+          : s.needsSignIn
+            ? `${s.slot} (${t('acctStatus_needsSignIn')})`
+            : s.authStatus === 'unauthenticated'
+              ? `${s.slot} (${t('acctStatus_unauthenticated')})`
+              : s.slot,
+      })),
+    ];
+    if (
+      currentAccount &&
+      currentAccount !== 'auto' &&
+      currentAccount !== 'default' &&
+      !slots.has(currentAccount)
+    ) {
+      out.push({ value: currentAccount, label: `${currentAccount} (${t('cpProfAccountUnreported')})` });
     }
     return out;
   }
@@ -280,6 +353,7 @@ export function createProfilesPane(deps) {
     const busy = Boolean(state.busyKey);
     const lockedReadonly = isReadonlyLockedRole(ed.roleKind);
     const agents = availableAgents(ed.deviceHint);
+    const accountOptions = availableAccountOptions(ed.deviceHint, ed.agent, ed.account);
     const models = suggestedModels(ed.deviceHint, ed.agent);
     const datalistId = 'cp-profile-models-datalist';
 
@@ -333,8 +407,22 @@ export function createProfilesPane(deps) {
           class: 'cp-select',
           disabled: busy,
           'aria-label': t('cpProfAgentLabel'),
-          onchange: (e) => { ed.agent = e.target.value; touch(); },
+          onchange: (e) => {
+            ed.agent = e.target.value;
+            if (ed.agent === 'pi' && ed.account !== 'auto' && ed.account !== 'default') {
+              ed.account = 'auto';
+            }
+            touch();
+          },
         }, agents.map((ag) => h('option', { value: ag, selected: ed.agent === ag }, ag))),
+        h('select', {
+          class: 'cp-select',
+          disabled: busy,
+          'aria-label': t('cpProfAccountLabel'),
+          dataset: { focus: 'cp-prof-account' },
+          onchange: (e) => { ed.account = e.target.value; touch(); },
+        }, accountOptions.map((opt) =>
+          h('option', { value: opt.value, selected: (ed.account || 'auto') === opt.value }, opt.label))),
         h('input', {
           type: 'text',
           class: 'cp-input',
@@ -405,8 +493,9 @@ export function createProfilesPane(deps) {
     const lockedReadonly = isReadonlyLockedRole(p.roleKind);
     const effectiveMode = lockedReadonly ? 'readonly' : p.defaultMode;
     const confirmingDelete = state.confirmDeleteId === p.profileId;
+    const pinnedAccount = p.account && p.account !== 'auto' ? p.account : null;
     const engineSummary = [
-      p.agent,
+      pinnedAccount ? `${p.agent}@${pinnedAccount}` : p.agent,
       p.model ? p.model : null,
       p.reasoningEffort ? `effort:${p.reasoningEffort}` : null,
     ].filter(Boolean).join(' · ');
@@ -416,6 +505,7 @@ export function createProfilesPane(deps) {
         h('div', { class: 'cp-badges' },
           h('code', { class: 'cp-skill-path' }, p.profileId),
           h('span', { class: 'cp-badge accent' }, tOr(`cpProfRole_${p.roleKind}`, p.roleKind)),
+          pinnedAccount ? h('span', { class: 'cp-badge' }, t('cpProfAccountBadge', { slot: pinnedAccount })) : null,
           h('span', { class: `cp-badge${lockedReadonly ? ' ok' : ''}` },
             lockedReadonly ? t('cpProfReadonlyLockBadge') : tOr(`cpProfMode_${effectiveMode}`, effectiveMode)),
           p.enabled === false ? h('span', { class: 'cp-badge warn' }, t('cpProfDisabledBadge')) : null),

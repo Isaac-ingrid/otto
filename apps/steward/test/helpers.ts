@@ -471,6 +471,7 @@ export class FakeConnector {
   /** Every `error` frame received so far (e.g. §5.3 role-fence refusals). */
   readonly errors: Array<Record<string, unknown>> = [];
   private readonly seqs = new Map<string, number>();
+  private readonly eventsAckUpTo = new Map<string, number>();
   private readonly connEpochs = new Map<string, number>();
   private readonly runs: FakeWorkerRun[] = [];
   private readonly autorun: boolean;
@@ -639,6 +640,14 @@ export class FakeConnector {
       }
       if (message.t === "error") {
         this.errors.push(message);
+        continue;
+      }
+      if (message.t === "events_ack") {
+        const wid = typeof message.workerId === "string" ? message.workerId : "";
+        const upTo = Number(message.upTo);
+        if (wid && Number.isFinite(upTo)) {
+          this.eventsAckUpTo.set(wid, Math.max(this.eventsAckUpTo.get(wid) ?? 0, upTo));
+        }
         continue;
       }
       if (message.t === "history_ack") {
@@ -863,6 +872,20 @@ export class FakeConnector {
     const seq = (this.seqs.get(workerId) ?? 0) + 1;
     this.seqs.set(workerId, seq);
     this.send({ t: "events", id: `evt-${workerId}-${seq}`, batch: [{ workerId, seq, ts: Date.now(), type: kind, ...fields }] });
+  }
+
+  /** Waits until Steward acknowledges events for `workerId` up to `minSeq` (default: latest emitted seq). */
+  async waitForEventsAck(workerId: string, minSeq?: number, timeoutMs = 5000): Promise<number> {
+    const target = minSeq ?? this.seqs.get(workerId) ?? 1;
+    const startedAt = Date.now();
+    for (;;) {
+      const acked = this.eventsAckUpTo.get(workerId) ?? 0;
+      if (acked >= target) return acked;
+      if (Date.now() - startedAt > timeoutMs) {
+        throw new Error(`worker ${workerId} events_ack only reached ${acked}/${target}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
   }
 
   send(message: Record<string, unknown>): void {

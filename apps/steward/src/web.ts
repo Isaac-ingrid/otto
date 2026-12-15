@@ -15,7 +15,8 @@ import type { Ledger } from "./ledger.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { linkConfirmPage, loginPage } from "./login-page.ts";
 import { verifyAssertionResponse, verifyRegistrationResponse, WebauthnVerifyError } from "./webauthn.ts";
-import { handleWorkspaceApi, type WorkspaceApiDeps } from "./workspace-api.ts";
+import { handleWorkspaceApi, isKnownWorkspaceApiRoute, type WorkspaceApiDeps } from "./workspace-api.ts";
+import type { AccountOpInFlightMap } from "./account-ops-api.ts";
 import { WorkspaceError } from "./workspace.ts";
 
 export const LINK_TTL_MS = 15 * 60_000;
@@ -288,9 +289,12 @@ export interface WebDeps {
     | "distillWorker"
     | "reconcileWorker"
     | "repoSkillOp"
+    | "accountOp"
+    | "accountLogins"
     | "auditWorktrees"
     | "cleanupWorktrees"
     | "stopWorker"
+    | "coldHandoffWorker"
     | "stopThread"
     | "cancelFanout"
     | "draftPlanFromCommittee"
@@ -348,6 +352,7 @@ function loginPromptPage(message: string, status: number): Response {
 
 export class WebApp {
   readonly #deps: WebDeps;
+  readonly #accountOpInFlight: AccountOpInFlightMap = new Map();
   constructor(deps: WebDeps) {
     const policy = deps.loginLinkPolicy;
     if (policy && (!Number.isSafeInteger(policy.ttlMs) || policy.ttlMs < 1)) {
@@ -745,6 +750,9 @@ export class WebApp {
     const session = await this.#sessionFromRequest(request);
     if (!session) {
       if (api) {
+        if (!isKnownWorkspaceApiRoute(request.method, url.pathname)) {
+          return new Response("not found", { status: 404 });
+        }
         return Response.json({ error: "auth_required" }, { status: 401, headers: { "cache-control": "no-store" } });
       }
       if (asset) return new Response("unauthorized", { status: 401 });
@@ -761,6 +769,7 @@ export class WebApp {
         revokeSession: (publicId, currentSid) => this.revokeSessionByPublicId(publicId, currentSid),
         revokeOtherSessions: (currentSid) => this.revokeOtherSessions(currentSid),
         audit: (reason, detail) => this.#deps.audit(reason, detail),
+        accountOpInFlight: this.#accountOpInFlight,
         ...this.#deps.workspace,
       });
     }

@@ -326,6 +326,7 @@ export class ConnectorProtocol {
       patchRelay: hello.capabilities?.patchRelay === true,
       qualityGates: hello.capabilities?.qualityGates === true,
       premergeVerify: hello.capabilities?.premergeVerify === true,
+      accountOps: hello.capabilities?.accountOps === true,
     } satisfies ConnState);
     // hello is the machine/repo snapshot's source of truth (protocol §6.1, steward.md §2.2):
     // name, agents, limits, and the full repo list — removals included — land in the ledger.

@@ -12,12 +12,15 @@ import {
   DirectoryBrowseArgsSchema,
   isSafeRelativeGitPath,
   isValidSkillSlug,
+  ProfileAccountSelectorSchema,
   REPO_SKILL_MAX_BYTES,
   ROLE_ID_RE,
   RegisterRepoArgsSchema,
   RepoSkillOpArgsSchema,
   WorkerDiffArgsSchema,
   WorktreeCleanupArgsSchema,
+  type AccountOpArgs,
+  type AccountOpData,
   type DirectoryBrowseArgs,
   type DirectoryListing,
   type RegisterRepoResult,
@@ -28,7 +31,12 @@ import {
   type WorkerDiffPayload,
   type WorktreeCleanupArgs,
 } from "@isaac2ingrid/protocol";
-import type { CancelFanoutOutcome, CancelFanoutRequest } from "./dispatch.ts";
+import type {
+  CancelFanoutOutcome,
+  CancelFanoutRequest,
+  ColdHandoffWorkerInput,
+  ColdHandoffWorkerOutcome,
+} from "./dispatch.ts";
 import { checkReplay, saveReplay } from "./control-plane-replay.ts";
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
@@ -59,6 +67,7 @@ import {
   type WorkspaceSearchResponse,
 } from "./search.ts";
 import {
+  readMachineAccountsView,
   WorkspaceError,
   workspaceMessagesAround,
   workspaceSnapshot,
@@ -97,6 +106,9 @@ import {
   readRoleSkillsControlPlane,
   type RoleSkillsApiDeps,
 } from "./role-skills-api.ts";
+export { isKnownWorkspaceApiRoute } from "./workspace-api-routes.ts";
+import type { AccountLoginChallengeView } from "./account-ops.ts";
+import { handleMachineAccountsMutation, type AccountOpInFlightMap } from "./account-ops-api.ts";
 
 export interface MachineDirectoryInput {
   id: string;
@@ -268,9 +280,16 @@ export interface WorkspaceApiDeps {
     applied?: number;
   };
   repoSkillOp?(input: { deviceId: string; op: RepoSkillOpArgs }, signal: AbortSignal): Promise<RepoSkillData>;
+  /** ADR-0028 Stage 4: online-only account operation on a connected machine (never queued). */
+  accountOp?(input: { deviceId: string; op: AccountOpArgs }, signal: AbortSignal): Promise<AccountOpData>;
+  /** ADR-0028 Stage 4: device-code challenges for one machine (public URL + one-time code only). */
+  accountLogins?(deviceId: string): AccountLoginChallengeView[];
+  /** Per-DO-instance in-flight dedup table for `POST /app/api/machines/:id/accounts`. */
+  accountOpInFlight?: AccountOpInFlightMap;
   auditWorktrees?(input: { deviceId: string; staleDays: number; repoId?: string }, signal: AbortSignal): Promise<MachineWorktreeAuditResponse>;
   cleanupWorktrees?(input: { id: string; deviceId: string; op: WorktreeCleanupArgs }, signal: AbortSignal): Promise<ReconciledWorktreeCleanupResponse>;
   stopWorker?(input: WorkerStopInput): Promise<WorkerStopResult>;
+  coldHandoffWorker?(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome>;
   stopThread?(input: ThreadStopInput): Promise<ThreadStopResult>;
   cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
   draftPlanFromCommittee?(input: { id: string; committeeId: string }): Promise<Record<string, unknown>>;
@@ -793,6 +812,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       throw error;
     }
   }
+  const machineAccountsMatch = /^\/app\/api\/machines\/([\w-]{1,128})\/accounts$/.exec(url.pathname);
+  if (machineAccountsMatch && request.method !== "POST") {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    try {
+      const view = readMachineAccountsView(
+        deps.ledger,
+        deps.devices(),
+        machineAccountsMatch[1]!,
+        deps.now(),
+        deps.rolesApi?.isDeviceOnline,
+      );
+      return json({ ...view, logins: view.revoked ? [] : (deps.accountLogins?.(view.deviceId) ?? []) });
+    } catch (error) {
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      throw error;
+    }
+  }
   if (request.method !== "POST" && request.method !== "PATCH") return json({ error: "not_found" }, 404);
 
   const origin = request.headers.get("origin");
@@ -817,6 +853,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname === "/app/api/settings/agent-model/refresh" ||
     url.pathname.startsWith("/app/api/machines/directories") ||
     /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/cleanup$/.test(url.pathname) ||
+    /^\/app\/api\/machines\/[\w-]{1,128}\/accounts$/.test(url.pathname) ||
     url.pathname.startsWith("/app/api/repos/skills/") ||
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
@@ -1065,6 +1102,54 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       }
       return json(await deps.stopWorker({ id, workerId: workerStopMatch[1]! }));
     }
+    const coldHandoffMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/cold-handoff$/.exec(url.pathname);
+    if (coldHandoffMatch && deps.coldHandoffWorker) {
+      const body = await readJson(request);
+      const id = typeof body.id === "string" ? body.id : "";
+      if (!REQUEST_ID.test(id)) {
+        throw new WorkspaceError("bad_request", 400);
+      }
+      let targetAccount: string | undefined;
+      if (body.targetAccount !== undefined && body.targetAccount !== null && body.targetAccount !== "") {
+        const parsedSlot = ProfileAccountSelectorSchema.safeParse(body.targetAccount);
+        if (!parsedSlot.success) {
+          throw new WorkspaceError("invalid_account", 400);
+        }
+        if (parsedSlot.data !== "auto") {
+          targetAccount = parsedSlot.data;
+        }
+      }
+      const workerId = coldHandoffMatch[1]!;
+      const reqKey = `worker:cold-handoff:${id}`;
+      const fingerprint = JSON.stringify({ workerId, ...(targetAccount ? { targetAccount } : {}) });
+      return await runIdempotentFanoutRequest(deps, reqKey, fingerprint, async () => {
+        const outcome = await deps.coldHandoffWorker!({
+          workerId,
+          ...(targetAccount ? { targetAccount } : {}),
+          provenance: `user:web:${id}`,
+          cmdId: `web:cold-handoff:${id}`,
+        });
+        if (outcome.kind === "refused") {
+          const status =
+            outcome.code === "worker_not_found"
+              ? 404
+              : outcome.code === "already_superseded" ||
+                  outcome.code === "worker_not_rate_limited" ||
+                  outcome.code === "machine_offline" ||
+                  outcome.code === "no_alternate_slot" ||
+                  outcome.code === "thread_unavailable"
+                ? 409
+                : 400;
+          return { status, body: { ok: false, error: outcome.code, message: outcome.reason } };
+        }
+        deps.audit(
+          "web_worker_cold_handoff",
+          `${outcome.deviceId}:${outcome.agent}:${outcome.supersededWorkerId}:${outcome.fromAccount}->${outcome.toAccount}:${outcome.workerId}`,
+        );
+        deps.controlPlane?.onChanged?.();
+        return { status: 200, body: { ok: true, id, ...outcome } };
+      });
+    }
     const workerReconcileMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/reconcile$/.exec(url.pathname);
     if (workerReconcileMatch && deps.reconcileWorker) {
       return json(deps.reconcileWorker(workerReconcileMatch[1]!));
@@ -1240,6 +1325,17 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
           request.signal,
         ),
       );
+    }
+    if (machineAccountsMatch && deps.accountOp) {
+      const out = await handleMachineAccountsMutation(request, machineAccountsMatch[1]!, session, {
+        ledger: deps.ledger,
+        accountOp: deps.accountOp,
+        audit: deps.audit,
+        tx: deps.controlPlane?.tx,
+        inFlight: deps.accountOpInFlight,
+        readBody: (req, maxBytes) => readJson(req, maxBytes),
+      });
+      return json(out.body, out.status);
     }
     const worktreeCleanupMatch = /^\/app\/api\/machines\/([\w-]{1,128})\/worktrees\/cleanup$/.exec(url.pathname);
     if (worktreeCleanupMatch && deps.cleanupWorktrees) {

@@ -14,6 +14,7 @@ import { WORKTREE_AUDIT_I18N_KEYS, createWorktreeAuditPane } from './worktree-au
 import { OPS_I18N_KEYS, createOpsPane } from './ops.js';
 import { MANAGED_SKILLS_I18N_KEYS, createManagedSkillsPane } from './managed-skills-pane.js';
 import { FANOUT_VIEW_I18N_KEYS } from './fanout-view.js';
+import { ACCOUNT_SLOTS_I18N_KEYS } from './account-slots-view.js';
 
 export const CONTROL_PLANE_TABS = ['memory', 'roles', 'projects', 'profiles', 'schedules', 'telemetry', 'skills', 'worktrees', 'ops'];
 
@@ -64,6 +65,7 @@ export const CONTROL_PLANE_I18N_KEYS = [
   ...OPS_I18N_KEYS,
   ...MANAGED_SKILLS_I18N_KEYS,
   ...FANOUT_VIEW_I18N_KEYS,
+  ...ACCOUNT_SLOTS_I18N_KEYS,
 ];
 
 const LAYERS = ['active', 'resident', 'project', 'role', 'archive'];

@@ -1,6 +1,7 @@
 // Deterministic owner control plane for three-layer memory, proactive schedules, and PR watches.
 // Zero LLM calls, zero worker dispatches: remains 100% operational when over daily budget or offline.
-import { AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
+import { ACCOUNT_V1_AGENTS, AgentProfileSchema, type AgentProfile } from "@isaac2ingrid/protocol";
+import { effectiveSlotsForAgent } from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import { watchPrUntilMergedForControlPlane } from "./dep-pr-observer.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow } from "./ledger.ts";
@@ -482,17 +483,48 @@ export interface ProfilesControlPlaneView {
     agents: string[];
     agentAuthStatus: Record<string, string>;
     modelsByAgent: Record<string, Array<{ id: string; name: string }>>;
+    accountsByAgent: Record<
+      string,
+      Array<{
+        slot: string;
+        enabled: boolean;
+        needsSignIn: boolean;
+        priority: number;
+        authStatus: string;
+      }>
+    >;
   }>;
 }
 
 export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneView {
   const profiles = ledger.profiles.list();
+  const v1SlotAgents = new Set<string>(ACCOUNT_V1_AGENTS);
   const machines = ledger.machines.list().map((m) => {
     const modelsByAgent: Record<string, Array<{ id: string; name: string }>> = {};
     for (const [agent, catalog] of Object.entries(m.modelCatalogs ?? {})) {
       if (catalog && Array.isArray(catalog.models) && catalog.models.length > 0) {
         modelsByAgent[agent] = catalog.models.map((entry) => ({ id: entry.id, name: entry.name }));
       }
+    }
+    const accountsByAgent: ProfilesControlPlaneView["machines"][number]["accountsByAgent"] = {};
+    const slotAgents = new Set<string>(m.agents.filter((ag) => v1SlotAgents.has(ag)));
+    for (const acc of m.accounts ?? []) slotAgents.add(acc.agent);
+    for (const agent of slotAgents) {
+      const { slots } = effectiveSlotsForAgent(m, agent);
+      accountsByAgent[agent] = [...slots]
+        .sort(
+          (a, b) =>
+            (a.slot === "default" ? 0 : 1) - (b.slot === "default" ? 0 : 1) ||
+            a.priority - b.priority ||
+            a.slot.localeCompare(b.slot),
+        )
+        .map((s) => ({
+          slot: s.slot,
+          enabled: s.enabled,
+          needsSignIn: s.needsSignIn,
+          priority: s.priority,
+          authStatus: s.authStatus,
+        }));
     }
     return {
       deviceId: m.deviceId,
@@ -501,6 +533,7 @@ export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneVi
       agents: m.agents,
       agentAuthStatus: m.agentAuthStatus ?? {},
       modelsByAgent,
+      accountsByAgent,
     };
   });
   return { profiles, machines };

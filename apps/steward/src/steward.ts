@@ -155,6 +155,7 @@ import { ModelConfigStore } from "./model-config.ts";
 import { AgentModelConfig } from './agent-model-config.ts';
 import { HistorySubscriptions, type ConnState } from "./history-subscriptions.ts";
 import { ConnectorProtocol } from "./connector-protocol.ts";
+import { AccountOpsChannel } from "./account-ops.ts";
 import { isPremergeInFlight } from "./parallel-groups.ts";
 import { isWarmGateActive } from "./quality-gates.ts";
 import {
@@ -379,6 +380,26 @@ export class Steward extends Agent<Env> {
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
     }));
+  }
+
+  // ADR-0028 Stage 4: online-only account RPC (never the outbox) + async device-code status.
+  private accountOps_?: AccountOpsChannel;
+  private get accountOps(): AccountOpsChannel {
+    return (this.accountOps_ ??= new AccountOpsChannel({
+      ledger: this.ledger,
+      deviceRevoked: (deviceId) => {
+        const row = this.sql<{ revoked: number }>`SELECT revoked FROM device WHERE deviceId = ${deviceId}`[0];
+        return row ? Boolean(row.revoked) : null;
+      },
+      connFor: (deviceId) => this.connFor(deviceId),
+      now: () => Date.now(),
+      onChanged: () => this.notifyWorkspaces(),
+    }));
+  }
+
+  /** Test hook: shorten the account RPC timeouts. */
+  setAccountOpTimeoutsForTest(ms: number): void {
+    this.accountOps.setTimeoutsForTest(ms);
   }
 
 
@@ -1277,9 +1298,18 @@ export class Steward extends Agent<Env> {
         distillWorker: (input, signal) => this.distillWorker(input, signal),
         reconcileWorker: (workerId) => this.connectorProto.reconcileWorker(workerId),
         repoSkillOp: ({ deviceId, op }, signal) => this.connectorProto.repoSkillOp(deviceId, op, signal),
+        accountOp: ({ deviceId, op }, signal) => this.accountOps.request(deviceId, op, signal),
+        accountLogins: (deviceId) => this.accountOps.loginsFor(deviceId),
         auditWorktrees: (input, signal) => this.auditWorktreesForWorkspace(input, signal),
         cleanupWorktrees: (input, signal) => this.cleanupWorktreesForWorkspace(input, signal),
         stopWorker: (input) => this.stopWorkerByOwner(input),
+        coldHandoffWorker: async (input) => {
+          const outcome = await this.dispatcher.coldHandoffWorker(input);
+          if (outcome.kind === "dispatched") {
+            this.notifyWorkspaces();
+          }
+          return outcome;
+        },
         cancelFanout: async (input) => {
           const outcome = await this.dispatcher.cancelFanout(input);
           if (outcome.kind === "cancelled") {
@@ -2121,6 +2151,7 @@ export class Steward extends Agent<Env> {
     }
     if (!state.deviceId) return;
     this.connectorProto.cancelReadsForConnection(connection.id, { ok: false, code: "machine_offline" });
+    this.accountOps.cancelForConnection(connection.id);
     // A superseded old connection closes after its replacement is live: only the last
     // connection for the device takes the machine offline.
     const remaining = [...this.getConnections<ConnState>(`dev:${state.deviceId}`)].filter((c) => c.id !== connection.id);
@@ -2261,6 +2292,12 @@ export class Steward extends Agent<Env> {
         return;
       case "repo_skill_result":
         this.connectorProto.handleRepoSkillResult(connection, message);
+        return;
+      case "account_op_result":
+        this.accountOps.handleResult(connection, message);
+        return;
+      case "account_status":
+        this.accountOps.handleStatus(connection, message);
         return;
       case "worktree_audit_result":
         this.connectorProto.handleWorktreeAuditResult(connection, message);
@@ -2432,6 +2469,7 @@ export class Steward extends Agent<Env> {
   async revoke(deviceId: string): Promise<void> {
     this.sql`UPDATE device SET epoch = epoch + 1, revoked = 1 WHERE deviceId = ${deviceId}`;
     this.connectorProto.cancelReadsForDevice(deviceId, { ok: false, code: "not_found" });
+    this.accountOps.cancelForDevice(deviceId);
     for (const connection of this.getConnections<ConnState>(`dev:${deviceId}`)) {
       connection.close(CloseCode.REVOKED, "revoked");
     }

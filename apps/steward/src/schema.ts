@@ -2444,4 +2444,27 @@ export const MIGRATIONS: readonly Migration[] = [
       });
     },
   },
+  {
+    // ADR-0028 Stage 2: named local agent account slots (`sh_machine.accountsJson`,
+    // `sh_worker.account`, and `sh_agent_profile.account`).
+    id: "075_agent_account_slots",
+    up: (sql) => {
+      if (
+        !hasTable(sql, "sh_machine") ||
+        !hasTable(sql, "sh_worker") ||
+        !hasTable(sql, "sh_agent_profile")
+      ) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_machine ADD COLUMN accountsJson TEXT NOT NULL DEFAULT '[]'`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_worker ADD COLUMN account TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_agent_profile ADD COLUMN account TEXT`;
+      });
+    },
+  },
 ];

@@ -3,6 +3,12 @@
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
 // ledger keeps private (run text, wake text, worker transcripts, command ids) is exposed.
 import type { SurfaceScope, ThreadDepStatus } from "@isaac2ingrid/protocol";
+import {
+  buildMachineAccountGroups,
+  normalizeSlotName,
+  type MachineAccountSlotView,
+  type MachineAgentAccountGroupView,
+} from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import { buildControlPlaneSummary } from "./control-plane.ts";
 import {
@@ -658,6 +664,55 @@ export function workspaceMessagesAround(input: {
   };
 }
 
+export interface MachineAccountsResponse {
+  deviceId: string;
+  name: string;
+  online: boolean;
+  revoked: boolean;
+  now: number;
+  agents: MachineAgentAccountGroupView[];
+  accounts: MachineAccountSlotView[];
+}
+
+export function readMachineAccountsView(
+  ledger: Ledger,
+  devices: WorkspaceDevice[],
+  deviceId: string,
+  now: number,
+  isDeviceOnline?: (deviceId: string) => boolean,
+): MachineAccountsResponse {
+  const device = devices.find((d) => d.deviceId === deviceId);
+  const machine = ledger.machines.get(deviceId);
+  if (!device && !machine) {
+    throw new WorkspaceError("not_found", 404);
+  }
+  const revoked = device?.revoked ?? false;
+  const online =
+    !revoked &&
+    Boolean(machine?.online) &&
+    (isDeviceOnline ? isDeviceOnline(deviceId) : true);
+  const groups =
+    revoked || !machine
+      ? []
+      : buildMachineAccountGroups({
+          machine,
+          nowMs: now,
+          activeSlotCounts: (d, a) => ledger.machines.activeAccountCounts(d, a),
+          parkedSlotCounts: (d, a) => ledger.machines.parkedAccountCounts(d, a),
+          scopeFor: (x) => ledger.cooldowns.scopeFor(x),
+          activeCooldown: (d, sk) => ledger.cooldowns.activeFor(d, sk, now),
+        });
+  return {
+    deviceId,
+    name: machine?.name ?? device?.name ?? deviceId,
+    online,
+    revoked,
+    now,
+    agents: groups,
+    accounts: groups.flatMap((g) => g.slots),
+  };
+}
+
 export function workspaceSnapshot(input: {
   ledger: Ledger;
   budget: BudgetState;
@@ -908,9 +963,40 @@ export function workspaceSnapshot(input: {
       repos: thread.repoIds.map((repoId) => repoName.get(repoId) ?? repoId),
       workers: thread.workers.map((worker) => {
         const git = worker.report?.git ?? null;
+        const isRateLimitedHold = worker.state === "idle" && worker.lastOutcome === "error:rate_limited";
+        const cooldownHold = isRateLimitedHold
+          ? (() => {
+              const cdScope = ledger.cooldowns.scopeFor({
+                agent: worker.agent,
+                model: worker.requestedModel,
+                observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+                account: worker.account,
+              });
+              const activeCd = ledger.cooldowns.activeFor(worker.deviceId, cdScope.scopeKey, now);
+              const machineOnline =
+                Boolean(ledgerMachines.get(worker.deviceId)?.online) &&
+                (input.isDeviceOnline ? input.isDeviceOnline(worker.deviceId) : true);
+              const alternateSlots =
+                !thread.archived && !thread.archiving && machineOnline
+                  ? ledger.cooldowns.alternateSlotsFor(worker.deviceId, worker.agent, worker.account, now)
+                  : [];
+              return {
+                scopeKey: cdScope.scopeKey,
+                scopeLabel: cdScope.label,
+                fromSlot: normalizeSlotName(worker.account),
+                limitedUntil: activeCd?.limitedUntil ?? null,
+                coolingRemainingMs: activeCd ? Math.max(0, activeCd.limitedUntil - now) : null,
+                machineOnline,
+                alternateSlots,
+              };
+            })()
+          : null;
         return {
           id: worker.workerId,
+          deviceId: worker.deviceId,
           agent: worker.agent,
+          account: worker.account ?? null,
+          cooldownHold,
           requestedModel: worker.requestedModel ?? null,
           modelSource: worker.modelSource ?? 'agent-default',
           launchObservedModel: worker.launchObservedModel ?? null,
@@ -1030,6 +1116,7 @@ export function workspaceSnapshot(input: {
                   repoId,
                   repoName: repoId ? (repoName.get(repoId) ?? repoId) : null,
                   agent: w?.agent ?? meta?.agent ?? "pi",
+                  account: w?.account ?? null,
                   machineName: w?.machineName ?? meta?.machineName ?? "unknown",
                   profileId: w?.profileId ?? meta?.profileId ?? null,
                   state: w?.state ?? "idle",
@@ -1074,6 +1161,7 @@ export function workspaceSnapshot(input: {
                   repoId,
                   repoName: repoId ? (repoName.get(repoId) ?? repoId) : grp.repoRef,
                   agent: w?.agent ?? "pi",
+                  account: w?.account ?? null,
                   machineName: w?.machineName ?? "unknown",
                   profileId: w?.profileId ?? null,
                   state: w?.state ?? "idle",
@@ -1126,6 +1214,17 @@ export function workspaceSnapshot(input: {
     }),
     machines: devices.map((device) => {
       const machine = ledgerMachines.get(device.deviceId);
+      const accountGroups =
+        device.revoked || !machine
+          ? []
+          : buildMachineAccountGroups({
+              machine,
+              nowMs: now,
+              activeSlotCounts: (d, a) => ledger.machines.activeAccountCounts(d, a),
+              parkedSlotCounts: (d, a) => ledger.machines.parkedAccountCounts(d, a),
+              scopeFor: (x) => ledger.cooldowns.scopeFor(x),
+              activeCooldown: (d, sk) => ledger.cooldowns.activeFor(d, sk, now),
+            });
       return {
         id: device.deviceId,
         name: machine?.name ?? device.name,
@@ -1133,6 +1232,7 @@ export function workspaceSnapshot(input: {
         revoked: device.revoked,
         lastSeen: machine?.lastSeen ?? null,
         agents: machine?.agents ?? [],
+        accountGroups,
         slots: machine ? { running: machine.running, max: machine.maxWorkers } : null,
         repos: repoNamesByMachine.get(device.deviceId) ?? [],
         repoPolicies: repoPoliciesByMachine.get(device.deviceId) ?? [],

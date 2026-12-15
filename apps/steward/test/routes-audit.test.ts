@@ -54,11 +54,24 @@ const PROBE_PATHS = [
   "/app/api/repos/skills/delete",
   "/app/api/machines/dev_probe/worktrees/audit",
   "/app/api/machines/dev_probe/worktrees/cleanup",
+  "/app/api/machines/dev_probe/accounts",
   "/app/api/workers/w_probe/checkpoint",
   "/app/api/workers/w_probe/distill",
   "/app/api/workers/w_probe/stop",
+  "/app/api/workers/w_probe/cold-handoff",
   "/app/api/threads/t_probe/stop",
   "/app/api/pr-watches/watch_probe/diagnosis",
+  "/app/api/roles",
+  "/app/api/projects",
+  "/app/api/role-skills",
+  "/app/api/inbound-routes",
+  "/app/api/thread-deps",
+  "/app/api/fanouts/cancel",
+  "/app/api/fanouts/draft-plan",
+  "/app/api/ops",
+  "/app/api/runs",
+  "/app/api/artifacts",
+  "/app/api/nonexistent",
   "/app/unknown", // unknown app pages are not a login-gated route index
   "/setup", // removed with the Feishu channel (ADR-0003) — stays a 404 forever
   "/channels/feishu/events", // removed with the Feishu channel (ADR-0003) — stays a 404 forever
@@ -170,5 +183,48 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
       expect(await head.text()).toBe("");
     }
     expect((await ownerStub().channelLogEntries(1)).length).toBe(0);
+  });
+
+  it("returns 404 (never false-positive 401) for unauthenticated unknown /app/api/* routes or unsupported verbs, and 401 for registered routes", async () => {
+    for (const [method, path] of [
+      ["GET", "/app/api/nonexistent"],
+      ["POST", "/app/api/nonexistent"],
+      ["PATCH", "/app/api/roles"],
+      ["DELETE", "/app/api/roles"],
+      ["GET", "/app/api/side-ask"],
+      ["GET", "/app/api/fanouts/cancel"],
+    ] as const) {
+      const res = await request(path, {
+        method,
+        ...(method === "POST" || method === "PATCH"
+          ? { headers: { "content-type": "application/json" }, body: "{}" }
+          : {}),
+      });
+      expect(res.status, `${method} ${path}`).toBe(404);
+    }
+
+    for (const [method, path] of [
+      ["GET", "/app/api/workspace"],
+      ["GET", "/app/api/roles"],
+      ["POST", "/app/api/roles"],
+      ["GET", "/app/api/projects"],
+      ["POST", "/app/api/projects"],
+      ["GET", "/app/api/role-skills"],
+      ["GET", "/app/api/role-skills/skl_probe"],
+      ["POST", "/app/api/roles/role_probe/skills"],
+      ["POST", "/app/api/fanouts/cancel"],
+      ["POST", "/app/api/fanouts/draft-plan"],
+      ["PATCH", "/app/api/threads/t_probe"],
+      ["POST", "/app/api/threads/t_probe/read"],
+    ] as const) {
+      const res = await request(path, {
+        method,
+        ...(method === "POST" || method === "PATCH"
+          ? { headers: { "content-type": "application/json" }, body: "{}" }
+          : {}),
+      });
+      expect(res.status, `${method} ${path}`).toBe(401);
+      expect(await res.json()).toEqual({ error: "auth_required" });
+    }
   });
 });
