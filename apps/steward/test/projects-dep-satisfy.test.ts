@@ -53,6 +53,7 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
       return ledger.deps.add({ threadId: down.threadId, dependsOnThreadId: outcome.threadId, createdBy: "user:m1" });
     });
     await mac.emit("report", outcome.workerId, { ts: edge.createdAt - 1, status: "done", summary: "Previous milestone" });
+    await mac.waitForEventsAck(outcome.workerId);
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       ledger.applyPendingEvents();
@@ -60,6 +61,7 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
       expect(ledger.deps.get(edge.edgeId)?.status).toBe("blocking");
     });
     await mac.emit("report", outcome.workerId, { ts: edge.createdAt + 1, status: "done", summary: "New milestone" });
+    await mac.waitForEventsAck(outcome.workerId);
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       ledger.applyPendingEvents();
@@ -118,7 +120,7 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
       git: { branch: "otto/gated-up", base: "abc1234", commit: "2222222", dirty: 0 },
       gateReceipt: { passed: true, summary: "1/1 passed", commands: [{ command: "pnpm test", exitCode: 0, durationMs: 10 }] },
     });
-    await new Promise((r) => setTimeout(r, 40));
+    await mac.waitForEventsAck(gatedWid);
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       ledger.applyPendingEvents();
@@ -185,7 +187,9 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
       await mac.emit("started", wid, { sessionId: `s_${wid}`, branch: `otto/${wid}` });
       await mac.emit("report", wid, { status: "done", summary: "Leg done", git: { branch: `otto/${wid}`, base: "a".repeat(40), commit: "b".repeat(40), dirty: 0 } });
     }
-    await new Promise((r) => setTimeout(r, 40));
+    for (const wid of splitLegs) {
+      await mac.waitForEventsAck(wid);
+    }
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       ledger.applyPendingEvents();
@@ -194,8 +198,19 @@ describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satis
     for (const wid of splitLegs) {
       await mac.emit("settled", wid, { outcome: "reported" });
     }
-    await new Promise((r) => setTimeout(r, 120));
-    await ownerStub().drainWakes();
+    for (const wid of splitLegs) {
+      await mac.waitForEventsAck(wid);
+    }
+    const splitDeadline = Date.now() + 5000;
+    for (;;) {
+      await ownerStub().drainWakes();
+      const status = await runInDurableObject(ownerStub(), (instance: Steward) => {
+        const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
+        return ledger.deps.get(splitEdgeId)?.status;
+      });
+      if (status === "satisfied" || Date.now() >= splitDeadline) break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
       const edge = ledger.deps.get(splitEdgeId)!;

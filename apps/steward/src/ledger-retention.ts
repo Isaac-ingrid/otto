@@ -42,13 +42,84 @@ export interface RetentionPruneResult {
   inbound: number;
   outbound: number;
   webRequests: number;
+  roleSuggestions: number;
+  skippedEvents: number;
+  archivedDiagnosisArtifacts: number;
   dryRun: boolean;
   includeConversationHistory: boolean;
+}
+
+type SqlParam = string | number | boolean | null;
+
+type PrunableTable =
+  | "event_inbox"
+  | "outbox"
+  | "sh_channel_log"
+  | "sh_inbound"
+  | "sh_outbound"
+  | "sh_web_request"
+  | "sh_role_suggestion"
+  | "sh_skipped_event"
+  | "sh_artifact";
+
+interface WhereFragment {
+  readonly parts: readonly string[];
+  readonly values: readonly SqlParam[];
+}
+
+const where = (strings: TemplateStringsArray, ...values: SqlParam[]): WhereFragment => ({
+  parts: [...strings],
+  values,
+});
+
+function joinAnd(fragments: readonly (WhereFragment | false)[]): WhereFragment {
+  const active = fragments.filter((f): f is WhereFragment => Boolean(f));
+  if (active.length === 0) return where`1 = 1`;
+  const parts: string[] = [];
+  const values: SqlParam[] = [];
+  active.forEach((frag, idx) => {
+    if (idx === 0) {
+      parts.push(`(${frag.parts[0]!}`);
+    } else {
+      parts[parts.length - 1] += `) AND (${frag.parts[0]!}`;
+    }
+    for (let i = 1; i < frag.parts.length; i += 1) {
+      parts.push(frag.parts[i]!);
+    }
+    values.push(...frag.values);
+  });
+  parts[parts.length - 1] += ")";
+  return { parts, values };
+}
+
+function makeTemplateStrings(parts: readonly string[]): TemplateStringsArray {
+  return Object.assign([...parts], { raw: [...parts] }) as TemplateStringsArray;
 }
 
 export function createRetentionStore(deps: RetentionStoreDeps) {
   const { sql, tx, now } = deps;
   const DAY_MS = 86_400_000;
+
+  const hasTable = (name: string): boolean => {
+    try {
+      return (
+        (sql<{ n: number }>`SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name = ${name}`[0]?.n ??
+          0) > 0
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const countOrDelete = (isDry: boolean, table: PrunableTable, clause: WhereFragment): number => {
+    const prefix = isDry ? `SELECT COUNT(*) AS n FROM ${table} WHERE ` : `DELETE FROM ${table} WHERE `;
+    const tpl = makeTemplateStrings([prefix + clause.parts[0]!, ...clause.parts.slice(1)]);
+    if (isDry) {
+      return Number(sql<{ n: number }>(tpl, ...clause.values)[0]?.n ?? 0);
+    }
+    sql(tpl, ...clause.values);
+    return Number(sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0);
+  };
 
   const retention = {
     /**
@@ -63,102 +134,115 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
       const includeConversationHistory = opts.includeConversationHistory === true;
       const dryRun = opts.dryRun === true;
       const inboxCutoff = nowMs - 14 * DAY_MS;
-      const outboxCutoff = nowMs - 30 * DAY_MS;
-      const logCutoff = nowMs - 30 * DAY_MS;
+      const cutoff30d = nowMs - 30 * DAY_MS;
       const msgCutoff = nowMs - 90 * DAY_MS;
       const webReqCutoff = nowMs - 14 * DAY_MS;
 
-      if (dryRun) {
-        const eventInbox = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM event_inbox
-          WHERE receivedAt < ${inboxCutoff}
-            AND seq <= COALESCE((SELECT wa.processedUpTo FROM worker_ack wa WHERE wa.workerId = event_inbox.workerId), 0)
-        `[0]!.n;
-        const outbox = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM outbox
-          WHERE createdAt < ${outboxCutoff}
-            AND state IN ('acked', 'done', 'failed', 'cancelled', 'expired', 'ambiguous')
-        `[0]!.n;
-        const channelLog = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM sh_channel_log WHERE ts < ${logCutoff}
-        `[0]!.n;
-        const inbound = includeConversationHistory
-          ? sql<{ n: number }>`
-              SELECT COUNT(*) AS n FROM sh_inbound
-              WHERE receivedAt < ${msgCutoff}
-                AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
-            `[0]!.n
-          : 0;
-        const outbound = includeConversationHistory
-          ? sql<{ n: number }>`
-              SELECT COUNT(*) AS n FROM sh_outbound
-              WHERE createdAt < ${msgCutoff}
-                AND status IN ('sent', 'failed')
-                AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
-            `[0]!.n
-          : 0;
-        const webRequests = sql<{ n: number }>`
-          SELECT COUNT(*) AS n FROM sh_web_request
-          WHERE createdAt < ${webReqCutoff}
-            AND status = 'done'
-        `[0]!.n;
-        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests, dryRun: true, includeConversationHistory };
-      }
+      const hasEventGap = hasTable("event_gap");
+      const hasRoleSuggestions = hasTable("sh_role_suggestion");
+      const hasSkippedEvents = hasTable("sh_skipped_event");
+      const hasArtifact = hasTable("sh_artifact");
+      const hasThread = hasTable("sh_thread");
+      const hasProject = hasTable("sh_project");
 
-      return tx(() => {
-        sql`
-          DELETE FROM event_inbox
-          WHERE receivedAt < ${inboxCutoff}
-            AND seq <= COALESCE((SELECT wa.processedUpTo FROM worker_ack wa WHERE wa.workerId = event_inbox.workerId), 0)
-        `;
-        const eventInbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
-
-        sql`
-          DELETE FROM event_gap
-          WHERE EXISTS (
-            SELECT 1 FROM worker_ack wa
-            WHERE wa.workerId = event_gap.workerId AND event_gap.toSeq <= wa.processedUpTo
-          )
-        `;
-
-        sql`
-          DELETE FROM outbox
-          WHERE createdAt < ${outboxCutoff}
-            AND state IN ('acked', 'done', 'failed', 'cancelled', 'expired', 'ambiguous')
-        `;
-        const outbox = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
-
-        sql`DELETE FROM sh_channel_log WHERE ts < ${logCutoff}`;
-        const channelLog = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
-
-        let inbound = 0;
-        let outbound = 0;
-        if (includeConversationHistory) {
+      const executePass = (isDry: boolean): RetentionPruneResult => {
+        const eventInbox = countOrDelete(
+          isDry,
+          "event_inbox",
+          where`receivedAt < ${inboxCutoff} AND seq <= COALESCE((SELECT wa.processedUpTo FROM worker_ack wa WHERE wa.workerId = event_inbox.workerId), 0)`,
+        );
+        if (!isDry && hasEventGap) {
           sql`
-            DELETE FROM sh_inbound
-            WHERE receivedAt < ${msgCutoff}
-              AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)
+            DELETE FROM event_gap
+            WHERE EXISTS (
+              SELECT 1 FROM worker_ack wa
+              WHERE wa.workerId = event_gap.workerId AND event_gap.toSeq <= wa.processedUpTo
+            )
           `;
-          inbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
-
-          sql`
-            DELETE FROM sh_outbound
-            WHERE createdAt < ${msgCutoff}
-              AND status IN ('sent', 'failed')
-              AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))
-          `;
-          outbound = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
         }
 
-        sql`
-          DELETE FROM sh_web_request
-          WHERE createdAt < ${webReqCutoff}
-            AND status = 'done'
-        `;
-        const webRequests = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+        const outbox = countOrDelete(
+          isDry,
+          "outbox",
+          where`createdAt < ${cutoff30d} AND state IN ('acked', 'done', 'failed', 'cancelled', 'expired', 'ambiguous')`,
+        );
+        const channelLog = countOrDelete(isDry, "sh_channel_log", where`ts < ${cutoff30d}`);
 
-        return { eventInbox, outbox, channelLog, inbound, outbound, webRequests, dryRun: false, includeConversationHistory };
-      });
+        const inbound = includeConversationHistory
+          ? countOrDelete(
+              isDry,
+              "sh_inbound",
+              where`receivedAt < ${msgCutoff} AND msgId NOT IN (SELECT replyTo FROM sh_run WHERE status = 'open' AND replyTo IS NOT NULL)`,
+            )
+          : 0;
+        const outbound = includeConversationHistory
+          ? countOrDelete(
+              isDry,
+              "sh_outbound",
+              where`createdAt < ${msgCutoff} AND status IN ('sent', 'failed') AND (questionId IS NULL OR questionId NOT IN (SELECT qid FROM sh_question WHERE status = 'open'))`,
+            )
+          : 0;
+
+        const webRequests = countOrDelete(
+          isDry,
+          "sh_web_request",
+          where`createdAt < ${webReqCutoff} AND status = 'done'`,
+        );
+
+        const roleSuggestions = hasRoleSuggestions
+          ? countOrDelete(
+              isDry,
+              "sh_role_suggestion",
+              where`status IN ('accepted', 'dismissed', 'failed') AND COALESCE(decidedAt, createdAt) < ${cutoff30d} AND (quietUntil IS NULL OR quietUntil <= ${nowMs})`,
+            )
+          : 0;
+
+        const skippedEvents = hasSkippedEvents
+          ? countOrDelete(
+              isDry,
+              "sh_skipped_event",
+              where`replayedAt IS NOT NULL AND replayedAt < ${cutoff30d}`,
+            )
+          : 0;
+
+        const archivedDiagnosisArtifacts =
+          hasArtifact && hasThread
+            ? countOrDelete(
+                isDry,
+                "sh_artifact",
+                joinAnd([
+                  where`kind = 'diagnosis' AND createdAt < ${cutoff30d} AND threadId IN (SELECT threadId FROM sh_thread WHERE archived = 1)`,
+                  hasProject &&
+                    where`artifactId NOT IN (SELECT blueprintArtifactId FROM sh_project WHERE blueprintArtifactId IS NOT NULL)`,
+                  hasRoleSuggestions &&
+                    where`NOT EXISTS (
+                      SELECT 1 FROM sh_role_suggestion s
+                      WHERE s.status IN ('pending', 'snoozed')
+                        AND (
+                          s.threadId = sh_artifact.threadId
+                          OR instr(COALESCE(s.proposedActionJson, ''), sh_artifact.artifactId) > 0
+                        )
+                    )`,
+                ]),
+              )
+            : 0;
+
+        return {
+          eventInbox,
+          outbox,
+          channelLog,
+          inbound,
+          outbound,
+          webRequests,
+          roleSuggestions,
+          skippedEvents,
+          archivedDiagnosisArtifacts,
+          dryRun: isDry,
+          includeConversationHistory,
+        };
+      };
+
+      return dryRun ? executePass(true) : tx(() => executePass(false));
     },
 
     /** Row counts and estimated payload byte sizes for core operational tables (Feature F3). */
@@ -211,6 +295,44 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         `[0]!),
         stat("sh_web_request", () => sql<{ n: number; b: number }>`
           SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(COALESCE(payload,''))), 0) AS b FROM sh_web_request
+        `[0]!),
+        stat("sh_usage_event", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(day) + LENGTH(category) + LENGTH(kind) +
+            LENGTH(COALESCE(operationId,'')) + LENGTH(COALESCE(threadId,'')) +
+            LENGTH(COALESCE(repoId,'')) + LENGTH(COALESCE(provider,'')) + LENGTH(COALESCE(modelId,''))
+          ), 0) AS b FROM sh_usage_event
+        `[0]!),
+        stat("sh_role_suggestion", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(title) + LENGTH(rationale) + LENGTH(dedupeKey) + LENGTH(COALESCE(proposedActionJson,''))
+          ), 0) AS b FROM sh_role_suggestion
+        `[0]!),
+        stat("sh_skipped_event", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(eventKey) + LENGTH(summary) + LENGTH(payloadJson)
+          ), 0) AS b FROM sh_skipped_event
+        `[0]!),
+        stat("sh_resident_role", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(slug) + LENGTH(name) + LENGTH(soulText) + LENGTH(COALESCE(scopedRepoIdsJson,''))
+          ), 0) AS b FROM sh_resident_role
+        `[0]!),
+        stat("sh_project", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(slug) + LENGTH(name) + LENGTH(COALESCE(goal,'')) + LENGTH(specText) + LENGTH(COALESCE(repoIdsJson,''))
+          ), 0) AS b FROM sh_project
+        `[0]!),
+        stat("sh_managed_skill", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(slug) + LENGTH(name) + LENGTH(description) + LENGTH(markdown) + LENGTH(sha256)
+          ), 0) AS b FROM sh_managed_skill
+        `[0]!),
+        stat("sh_thread_dep", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(threadId) + LENGTH(dependsOnThreadId) + LENGTH(satisfyOn) +
+            LENGTH(COALESCE(satisfyRef,'')) + LENGTH(COALESCE(satisfiedReason,''))
+          ), 0) AS b FROM sh_thread_dep
         `[0]!),
       ];
 

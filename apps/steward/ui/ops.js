@@ -81,7 +81,16 @@ export function createOpsPane(deps) {
         if (data.ops) st.data = data.ops;
         if (action === 'prune_retention') {
           const p = data.pruned ?? {};
-          const total = (p.eventInbox ?? 0) + (p.outbox ?? 0) + (p.channelLog ?? 0) + (p.inbound ?? 0) + (p.outbound ?? 0) + (p.webRequests ?? 0);
+          const total =
+            (p.eventInbox ?? 0) +
+            (p.outbox ?? 0) +
+            (p.channelLog ?? 0) +
+            (p.inbound ?? 0) +
+            (p.outbound ?? 0) +
+            (p.webRequests ?? 0) +
+            (p.roleSuggestions ?? 0) +
+            (p.skippedEvents ?? 0) +
+            (p.archivedDiagnosisArtifacts ?? 0);
           toast(t('opsPrunedToast', { count: total }));
         } else if (action === 'check_fts') {
           const errDetail = data.fts?.error || 'FTS';
