@@ -3,6 +3,7 @@
 import { h, icon } from './dom.js';
 import { t, tOr } from './i18n.js';
 import { nextRovingItem } from './model.js';
+import { ACCOUNT_SLOT_INPUT_RE, MULTI_SLOT_AGENTS, slotSummaryStatusKey } from './account-slots-view.js';
 
 export const PROFILE_FILTER_ROLES = ['all', 'architect', 'builder', 'verifier', 'advisor', 'general'];
 export const PROFILE_ROLES = ['architect', 'builder', 'verifier', 'advisor', 'general'];
@@ -10,8 +11,7 @@ export const PROFILE_REASONING_EFFORTS = ['', 'low', 'medium', 'high', 'xhigh'];
 export const READONLY_LOCKED_ROLES = new Set(['architect', 'verifier', 'advisor']);
 const COMMON_AGENTS = ['pi', 'codex', 'claude-code', 'opencode', 'dsh', 'zcode'];
 const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
-const ACCOUNT_SLOT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-const MULTI_SLOT_AGENTS = new Set(['codex', 'claude-code']);
+const isNamedSlot = (value) => Boolean(value && value !== 'auto' && value !== 'default');
 
 export const PROFILES_I18N_KEYS = [
   'cpTabProfiles',
@@ -81,7 +81,7 @@ export function normalizeProfileDraft(draft) {
   const account =
     !rawAccount ||
     rawAccount === 'auto' ||
-    !ACCOUNT_SLOT_RE.test(rawAccount) ||
+    !ACCOUNT_SLOT_INPUT_RE.test(rawAccount) ||
     (agent === 'pi' && rawAccount !== 'default')
       ? null
       : rawAccount;
@@ -175,15 +175,21 @@ export function createProfilesPane(deps) {
     busyKey: null,
   };
 
+  function machinesForHint(deviceHint, preferOnline = false) {
+    if (deviceHint) {
+      const matched = state.machines.find((m) => m.name === deviceHint || m.deviceId === deviceHint);
+      if (matched) return [matched];
+    }
+    if (preferOnline) {
+      const online = state.machines.filter((m) => m.online);
+      if (online.length > 0) return online;
+    }
+    return state.machines;
+  }
+
   function availableAgents(deviceHint) {
     const set = new Set();
-    const matchedMachine = deviceHint
-      ? state.machines.find((m) => m.name === deviceHint || m.deviceId === deviceHint)
-      : null;
-    const sourceMachines = matchedMachine ? [matchedMachine] : state.machines;
-    for (const m of sourceMachines) {
-      for (const ag of m.agents ?? []) set.add(ag);
-    }
+    for (const m of machinesForHint(deviceHint)) for (const ag of m.agents ?? []) set.add(ag);
     for (const ag of COMMON_AGENTS) set.add(ag);
     if (state.editor?.agent) set.add(state.editor.agent);
     return [...set];
@@ -193,13 +199,8 @@ export function createProfilesPane(deps) {
     if (!agent) return [];
     const seen = new Set();
     const out = [];
-    const matchedMachine = deviceHint
-      ? state.machines.find((m) => m.name === deviceHint || m.deviceId === deviceHint)
-      : null;
-    const sourceMachines = matchedMachine ? [matchedMachine] : state.machines;
-    for (const m of sourceMachines) {
-      const entries = m.modelsByAgent?.[agent] ?? [];
-      for (const entry of entries) {
+    for (const m of machinesForHint(deviceHint)) {
+      for (const entry of m.modelsByAgent?.[agent] ?? []) {
         if (!seen.has(entry.id)) {
           seen.add(entry.id);
           out.push(entry);
@@ -215,50 +216,26 @@ export function createProfilesPane(deps) {
       { value: 'default', label: t('cpProfAccount_default') },
     ];
     if (!agent || agent === 'pi') return base;
-    const matchedMachine = deviceHint
-      ? state.machines.find((m) => m.name === deviceHint || m.deviceId === deviceHint)
-      : null;
-    const onlineMachines = state.machines.filter((m) => m.online);
-    const sourceMachines = matchedMachine
-      ? [matchedMachine]
-      : onlineMachines.length > 0
-        ? onlineMachines
-        : state.machines;
     const slots = new Map();
-    for (const m of sourceMachines) {
+    for (const m of machinesForHint(deviceHint, true)) {
       for (const entry of m.accountsByAgent?.[agent] ?? []) {
-        if (!entry?.slot || entry.slot === 'default' || entry.slot === 'auto') continue;
+        if (!isNamedSlot(entry?.slot)) continue;
         const prev = slots.get(entry.slot);
-        if (!prev || (entry.enabled && !entry.needsSignIn)) {
-          slots.set(entry.slot, entry);
-        }
+        if (!prev || (entry.enabled && !entry.needsSignIn)) slots.set(entry.slot, entry);
       }
     }
-    if (!MULTI_SLOT_AGENTS.has(agent) && slots.size === 0 && (!currentAccount || currentAccount === 'auto' || currentAccount === 'default')) {
-      return base;
-    }
+    if (!MULTI_SLOT_AGENTS.has(agent) && slots.size === 0 && !isNamedSlot(currentAccount)) return base;
     const named = [...slots.values()].sort(
       (a, b) => (a.priority ?? 100) - (b.priority ?? 100) || a.slot.localeCompare(b.slot),
     );
     const out = [
       ...base,
-      ...named.map((s) => ({
-        value: s.slot,
-        label: !s.enabled
-          ? `${s.slot} (${t('acctStatus_disabled')})`
-          : s.needsSignIn
-            ? `${s.slot} (${t('acctStatus_needsSignIn')})`
-            : s.authStatus === 'unauthenticated'
-              ? `${s.slot} (${t('acctStatus_unauthenticated')})`
-              : s.slot,
-      })),
+      ...named.map((s) => {
+        const statusKey = slotSummaryStatusKey(s);
+        return { value: s.slot, label: statusKey ? `${s.slot} (${t(statusKey)})` : s.slot };
+      }),
     ];
-    if (
-      currentAccount &&
-      currentAccount !== 'auto' &&
-      currentAccount !== 'default' &&
-      !slots.has(currentAccount)
-    ) {
+    if (isNamedSlot(currentAccount) && !slots.has(currentAccount)) {
       out.push({ value: currentAccount, label: `${currentAccount} (${t('cpProfAccountUnreported')})` });
     }
     return out;
@@ -409,7 +386,7 @@ export function createProfilesPane(deps) {
           'aria-label': t('cpProfAgentLabel'),
           onchange: (e) => {
             ed.agent = e.target.value;
-            if (ed.agent === 'pi' && ed.account !== 'auto' && ed.account !== 'default') {
+            if (ed.agent === 'pi' && isNamedSlot(ed.account)) {
               ed.account = 'auto';
             }
             touch();

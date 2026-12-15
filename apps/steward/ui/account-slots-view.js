@@ -13,72 +13,32 @@ export const SLOT_STATUS_I18N_KEYS = {
   unknown: 'acctStatus_unknown',
 };
 
+export const ACCOUNT_OP_ERROR_KEYS = {
+  machine_offline: 'acctOpOffline',
+  unsupported: 'acctOpUnsupported',
+  slot_in_use: 'acctOpSlotInUse',
+  duplicate_account: 'acctOpDuplicate',
+  login_already_active: 'acctOpLoginActive',
+  invalid_slot: 'acctSlotInvalid',
+  invalid_account_op: 'acctSlotInvalid',
+};
+
+// Dynamic & table-driven i18n keys (static t('...') literals are scanned directly by ui-modules.test.ts).
 export const ACCOUNT_SLOTS_I18N_KEYS = [
   ...Object.values(SLOT_STATUS_I18N_KEYS),
-  'acctStatus_cooling_min',
-  'acctMachineSectionTitle',
-  'acctMachineRefreshBtn',
-  'acctMachineRefreshingBtn',
-  'acctMachineRefreshFailed',
-  'acctSlotActiveCount',
-  'acctSlotParkedCount',
-  'acctHoldTitle',
-  'acctHoldRemaining',
-  'acctHoldPaused',
-  'acctHoldNoAlternateHint',
-  'acctHoldOfflineHint',
-  'acctHandoffTargetLabel',
-  'acctHandoffAutoOption',
-  'acctColdHandoffBtn',
-  'acctColdHandoffBusyBtn',
-  'acctColdHandoffSuccessToast',
-  'acctColdHandoffFailedToast',
+  ...new Set(Object.values(ACCOUNT_OP_ERROR_KEYS)),
+  'acctOpFailed',
   'outcome_error:rate_limited',
   'outcome_superseded:account_handoff',
   'outcome_account_missing',
-  'acctAddSlotLabel',
-  'acctAddSlotPlaceholder',
-  'acctAddSlotHelp',
-  'acctAddCodexBtn',
-  'acctAddClaudeBtn',
-  'acctAddingBtn',
-  'acctSlotInvalid',
-  'acctSignInBtn',
-  'acctReSignInBtn',
-  'acctEnableBtn',
-  'acctDisableBtn',
-  'acctRemoveBtn',
-  'acctRemoveConfirm',
-  'acctRemoveConfirmForce',
-  'acctRemoveYes',
-  'acctRemoveNo',
-  'acctDisableConfirmForce',
-  'acctDisableYes',
-  'acctClaudeLocalHint',
-  'acctCopyCommandBtn',
-  'acctCopied',
-  'acctLoginTitle',
-  'acctLoginPrereq',
-  'acctLoginOpenLink',
-  'acctLoginCodeLabel',
-  'acctLoginCopyCode',
-  'acctLoginExpires',
-  'acctLoginCancel',
   'acctLoginStatus_completed',
   'acctLoginStatus_failed',
   'acctLoginStatus_cancelled',
   'acctLoginStatus_timed_out',
-  'acctOpFailed',
-  'acctOpOffline',
-  'acctOpUnsupported',
-  'acctOpSlotInUse',
-  'acctOpDuplicate',
-  'acctOpLoginActive',
-  'acctOpDone',
-  'acctAutoSelectionNotice',
 ];
 
 export const ACCOUNT_SLOT_INPUT_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const MULTI_SLOT_AGENTS = new Set(['codex', 'claude-code']);
 export const ALLOWED_DEVICE_AUTH_HOSTS = new Set(['auth.openai.com', 'chatgpt.com']);
 
 /** Defense-in-depth browser check mirroring protocol `isAllowedDeviceAuthUrl`. */
@@ -101,26 +61,13 @@ export function normalizeNewSlotName(raw) {
 
 /** Maps a failed account operation (`error` from the API) to a toast key. */
 export function accountOpErrorKey(code) {
-  return {
-    machine_offline: 'acctOpOffline',
-    unsupported: 'acctOpUnsupported',
-    slot_in_use: 'acctOpSlotInUse',
-    duplicate_account: 'acctOpDuplicate',
-    login_already_active: 'acctOpLoginActive',
-    invalid_slot: 'acctSlotInvalid',
-    invalid_account_op: 'acctSlotInvalid',
-  }[code] ?? 'acctOpFailed';
+  return ACCOUNT_OP_ERROR_KEYS[code] ?? 'acctOpFailed';
 }
 
 export function accountLoginMinutesLeft(expiresAt, nowMs) {
   if (typeof expiresAt !== 'number' || !Number.isFinite(expiresAt)) return null;
   const ms = expiresAt - nowMs;
-  if (ms <= 0) return 0;
-  return Math.max(1, Math.ceil(ms / 60_000));
-}
-
-export function claudeLocalLoginCommand(slot) {
-  return `otto account login claude-code ${slot}`;
+  return ms <= 0 ? 0 : Math.max(1, Math.ceil(ms / 60_000));
 }
 
 export function computeCoolingMinutes(limitedUntil, nowMs, coolingRemainingMs = null) {
@@ -130,8 +77,7 @@ export function computeCoolingMinutes(limitedUntil, nowMs, coolingRemainingMs = 
       : typeof coolingRemainingMs === 'number' && Number.isFinite(coolingRemainingMs)
         ? coolingRemainingMs
         : null;
-  if (rawMs === null || rawMs <= 0) return null;
-  return Math.max(1, Math.ceil(rawMs / 60_000));
+  return rawMs === null || rawMs <= 0 ? null : Math.max(1, Math.ceil(rawMs / 60_000));
 }
 
 export function slotStatusTone(status) {
@@ -140,46 +86,47 @@ export function slotStatusTone(status) {
   return 'muted';
 }
 
+/** Maps a non-ready profile account summary to its status i18n key (or null when ready). */
+export function slotSummaryStatusKey(slot) {
+  if (!slot.enabled) return SLOT_STATUS_I18N_KEYS.disabled;
+  if (slot.needsSignIn) return SLOT_STATUS_I18N_KEYS.needsSignIn;
+  if (slot.authStatus === 'unauthenticated') return SLOT_STATUS_I18N_KEYS.unauthenticated;
+  return null;
+}
+
 export function formatAccountSlotStatusText(slot, nowMs) {
   const status = slot?.status ?? 'unknown';
   if (status === 'cooling') {
     const minutes = computeCoolingMinutes(slot?.limitedUntil, nowMs, slot?.coolingRemainingMs);
-    return minutes !== null
-      ? t('acctStatus_cooling_min', { minutes })
-      : t('acctStatus_cooling');
+    return minutes !== null ? t('acctStatus_cooling_min', { minutes }) : t('acctStatus_cooling');
   }
-  const key = SLOT_STATUS_I18N_KEYS[status] ?? 'acctStatus_unknown';
-  return t(key);
+  return t(SLOT_STATUS_I18N_KEYS[status] ?? 'acctStatus_unknown');
 }
 
 export function formatWorkerAgentSlotLabel(agentDisplayName, account) {
-  if (typeof account === 'string' && account.length > 0 && account !== 'default') {
-    return `${agentDisplayName} @ ${account}`;
-  }
-  return agentDisplayName;
+  return typeof account === 'string' && account.length > 0 && account !== 'default'
+    ? `${agentDisplayName} @ ${account}`
+    : agentDisplayName;
 }
 
 export function renderMachineAccountSlotsSection({
   machine,
-  detail = null,
   loading = false,
   nowMs = Date.now(),
   drafts = null,
   busyKeys = null,
-  confirmRemoveKey = null,
-  confirmDisableKey = null,
+  confirmState = null,
   forceConfirmKeys = null,
   onDraftChange = null,
 }) {
-  const groups = Array.isArray(detail?.agents)
-    ? detail.agents
-    : Array.isArray(machine?.accountGroups)
-      ? machine.accountGroups
-      : [];
+  const groups = Array.isArray(machine?.accountGroups) ? machine.accountGroups : [];
   if (groups.length === 0) return null;
-  const online = detail ? detail.online !== false : machine?.online !== false;
-  const logins = Array.isArray(detail?.logins) ? detail.logins : [];
-  const isBusy = (key) => Boolean(busyKeys && typeof busyKeys.has === 'function' && busyKeys.has(key));
+  const online = machine?.online !== false;
+  const logins = Array.isArray(machine?.accountLogins) ? machine.accountLogins : [];
+  // Reverse before Map construction so newest entry (first in logins) wins per agent:slot.
+  const loginBySlot = logins.length > 0
+    ? new Map([...logins].reverse().map((e) => [`${e.agent}:${e.slot}`, e]))
+    : null;
 
   return h('div', { class: 'machine-accounts-section', dataset: { machineAccounts: machine.id } },
     h('div', { class: 'machine-accounts-head' },
@@ -188,11 +135,7 @@ export function renderMachineAccountSlotsSection({
         type: 'button',
         class: 'cp-mini-btn',
         disabled: loading ? true : null,
-        dataset: {
-          action: 'refresh-machine-accounts',
-          machine: machine.id,
-          focus: `refresh-accounts:${machine.id}`,
-        },
+        dataset: { action: 'refresh-machine-accounts', machine: machine.id, focus: `refresh-accounts:${machine.id}` },
       }, icon('repeat'), t(loading ? 'acctMachineRefreshingBtn' : 'acctMachineRefreshBtn'))),
     h('div', { class: 'machine-accounts-groups' },
       groups.map((group) =>
@@ -200,8 +143,6 @@ export function renderMachineAccountSlotsSection({
           h('span', { class: 'machine-accounts-agent' }, group.agent),
           h('div', { class: 'machine-accounts-badges' },
             (group.slots ?? []).map((slot) => {
-              const tone = slotStatusTone(slot.status);
-              const statusText = formatAccountSlotStatusText(slot, nowMs);
               const countParts = [];
               if (typeof slot.activeWorkers === 'number' && slot.activeWorkers > 0) {
                 countParts.push(t('acctSlotActiveCount', { count: slot.activeWorkers }));
@@ -209,51 +150,51 @@ export function renderMachineAccountSlotsSection({
               if (typeof slot.parkedWorkers === 'number' && slot.parkedWorkers > 0) {
                 countParts.push(t('acctSlotParkedCount', { count: slot.parkedWorkers }));
               }
-              const countSuffix = countParts.length > 0 ? ` · ${countParts.join(' · ')}` : '';
+              const suffix = countParts.length > 0 ? ` · ${countParts.join(' · ')}` : '';
               return h('span', {
-                class: `cp-badge acct-slot-badge is-${tone}`,
+                class: `cp-badge acct-slot-badge is-${slotStatusTone(slot.status)}`,
                 dataset: { slotAgent: group.agent, slotName: slot.slot, slotStatus: slot.status },
               },
               h('code', { class: 'acct-slot-code' }, slot.slot),
-              h('span', null, `${statusText}${countSuffix}`));
+              h('span', null, `${formatAccountSlotStatusText(slot, nowMs)}${suffix}`));
             })),
-          detail && online
-            ? renderSlotActionRows({
-              machineId: machine.id,
-              group,
-              logins,
-              nowMs,
-              isBusy,
-              confirmRemoveKey,
-              confirmDisableKey,
-              forceConfirmKeys,
-            })
+          online
+            ? renderSlotActionRows({ machineId: machine.id, group, loginBySlot, nowMs, busyKeys, confirmState, forceConfirmKeys })
             : null,
-          detail && online
+          online
             ? renderAddSlotForm({
               machineId: machine.id,
               agent: group.agent,
-              draft: drafts && typeof drafts.get === 'function' ? drafts.get(`${machine.id}:${group.agent}`) ?? '' : '',
-              busy: isBusy(`add:${machine.id}:${group.agent}`),
+              draft: drafts?.get(`${machine.id}:${group.agent}`) ?? '',
+              busy: Boolean(busyKeys?.has(`add:${machine.id}:${group.agent}`)),
               onDraftChange,
             })
             : null))));
 }
 
-function renderSlotActionRows({ machineId, group, logins, nowMs, isBusy, confirmRemoveKey, confirmDisableKey, forceConfirmKeys }) {
+function renderInlineConfirm({ message, yesLabel, yesDataset, busy }) {
+  return h('div', { class: 'acct-remove-confirm', role: 'alert' },
+    h('p', null, message),
+    h('div', { class: 'dialog-actions' },
+      h('button', { type: 'button', class: 'button danger', disabled: busy ? true : null, dataset: yesDataset }, yesLabel),
+      h('button', { type: 'button', class: 'button', dataset: { action: 'account-confirm-no' } }, t('actionKeep'))));
+}
+
+function renderSlotActionRows({ machineId, group, loginBySlot, nowMs, busyKeys, confirmState, forceConfirmKeys }) {
   const named = group.slots ?? [];
   if (named.length === 0) return null;
   return h('div', { class: 'acct-slot-rows' },
     named.map((slot) => {
       const key = `${machineId}:${group.agent}:${slot.slot}`;
-      const busy = isBusy(`op:${key}`);
-      const login = logins.find((entry) => entry.agent === group.agent && entry.slot === slot.slot) ?? null;
+      const busy = Boolean(busyKeys?.has(`op:${key}`));
+      const login = loginBySlot?.get(`${group.agent}:${slot.slot}`) ?? null;
       const canSignIn = group.agent === 'codex' && slot.slot !== 'default' && slot.managed;
       const canRemove = slot.slot !== 'default';
       const blockingWorkers = (slot.activeWorkers ?? 0) + (slot.parkedWorkers ?? 0);
-      const needsForce = blockingWorkers > 0 || Boolean(forceConfirmKeys && typeof forceConfirmKeys.has === 'function' && forceConfirmKeys.has(key));
-      const confirmingRemove = confirmRemoveKey === key;
-      const confirmingDisable = confirmDisableKey === key;
+      const needsForce = blockingWorkers > 0 || Boolean(forceConfirmKeys?.has(key));
+      const confirmMode = confirmState?.key === key ? confirmState.mode : null;
+      const confirmingDisable = confirmMode === 'disable';
+      const confirmingRemove = confirmMode === 'remove';
       const toggleAction = slot.enabled && needsForce ? 'account-disable-ask' : 'account-toggle';
       return h('div', { class: 'acct-slot-row', dataset: { slotRow: key } },
         h('div', { class: 'acct-slot-row-head' },
@@ -280,7 +221,7 @@ function renderSlotActionRows({ machineId, group, logins, nowMs, isBusy, confirm
                   enable: slot.enabled ? 'false' : 'true',
                   focus: `acct-toggle:${key}`,
                 },
-              }, t(slot.enabled ? 'acctDisableBtn' : 'acctEnableBtn'))
+              }, t(slot.enabled ? 'cpProfDisableBtn' : 'cpProfEnableBtn'))
               : null,
             canRemove && !confirmingRemove
               ? h('button', {
@@ -288,44 +229,23 @@ function renderSlotActionRows({ machineId, group, logins, nowMs, isBusy, confirm
                 class: 'cp-mini-btn danger',
                 disabled: busy ? true : null,
                 dataset: { action: 'account-remove-ask', machine: machineId, agent: group.agent, slot: slot.slot, focus: `acct-remove:${key}` },
-              }, t('acctRemoveBtn'))
+              }, t('cpProjectsDagRemoveBtn'))
               : null)),
         confirmingDisable
-          ? h('div', { class: 'acct-remove-confirm', role: 'alert' },
-            h('p', null, t('acctDisableConfirmForce', { slot: slot.slot, count: Math.max(1, blockingWorkers) })),
-            h('div', { class: 'dialog-actions' },
-              h('button', {
-                type: 'button',
-                class: 'button danger',
-                disabled: busy ? true : null,
-                dataset: {
-                  action: 'account-disable-yes',
-                  machine: machineId,
-                  agent: group.agent,
-                  slot: slot.slot,
-                  focus: `acct-disable-yes:${key}`,
-                },
-              }, t('acctDisableYes')),
-              h('button', { type: 'button', class: 'button', dataset: { action: 'account-disable-no' } }, t('acctRemoveNo'))))
+          ? renderInlineConfirm({
+            message: t('acctDisableConfirmForce', { slot: slot.slot, count: Math.max(1, blockingWorkers) }),
+            yesLabel: t('acctDisableYes'),
+            yesDataset: { action: 'account-disable-yes', machine: machineId, agent: group.agent, slot: slot.slot, focus: `acct-disable-yes:${key}` },
+            busy,
+          })
           : null,
         confirmingRemove
-          ? h('div', { class: 'acct-remove-confirm', role: 'alert' },
-            h('p', null, t(needsForce ? 'acctRemoveConfirmForce' : 'acctRemoveConfirm', { slot: slot.slot, count: Math.max(1, blockingWorkers) })),
-            h('div', { class: 'dialog-actions' },
-              h('button', {
-                type: 'button',
-                class: 'button danger',
-                disabled: busy ? true : null,
-                dataset: {
-                  action: 'account-remove-yes',
-                  machine: machineId,
-                  agent: group.agent,
-                  slot: slot.slot,
-                  force: needsForce ? 'true' : 'false',
-                  focus: `acct-remove-yes:${key}`,
-                },
-              }, t('acctRemoveYes')),
-              h('button', { type: 'button', class: 'button', dataset: { action: 'account-remove-no' } }, t('acctRemoveNo'))))
+          ? renderInlineConfirm({
+            message: t(needsForce ? 'acctRemoveConfirmForce' : 'acctRemoveConfirm', { slot: slot.slot, count: Math.max(1, blockingWorkers) }),
+            yesLabel: t('acctRemoveYes'),
+            yesDataset: { action: 'account-remove-yes', machine: machineId, agent: group.agent, slot: slot.slot, force: needsForce ? 'true' : 'false', focus: `acct-remove-yes:${key}` },
+            busy,
+          })
           : null,
         group.agent === 'claude-code' && slot.slot !== 'default' && slot.needsSignIn
           ? renderClaudeLocalHint(slot.slot)
@@ -335,11 +255,11 @@ function renderSlotActionRows({ machineId, group, logins, nowMs, isBusy, confirm
 }
 
 function renderClaudeLocalHint(slot) {
-  const command = claudeLocalLoginCommand(slot);
+  const command = `otto account login claude-code ${slot}`;
   return h('div', { class: 'acct-local-hint' },
     h('p', { class: 'dialog-hint' }, t('acctClaudeLocalHint')),
     h('code', { class: 'pairing-command', tabindex: '0' }, command),
-    h('button', { type: 'button', class: 'cp-mini-btn', dataset: { action: 'account-copy', text: command } }, icon('check'), t('acctCopyCommandBtn')));
+    h('button', { type: 'button', class: 'cp-mini-btn', dataset: { action: 'account-copy', text: command } }, icon('check'), t('pairingCopy')));
 }
 
 export function renderAccountLoginCard({ machineId, login, nowMs = Date.now(), busy = false }) {
@@ -383,9 +303,9 @@ export function renderAccountLoginCard({ machineId, login, nowMs = Date.now(), b
 }
 
 function renderAddSlotForm({ machineId, agent, draft, busy, onDraftChange }) {
-  if (agent !== 'codex' && agent !== 'claude-code') return null;
+  if (!MULTI_SLOT_AGENTS.has(agent)) return null;
+  const isCodex = agent === 'codex';
   const inputId = `acct-new-${machineId}-${agent}`;
-  const addLabelKey = agent === 'codex' ? 'acctAddCodexBtn' : 'acctAddClaudeBtn';
   return h('div', { class: 'acct-add-form' },
     h('label', { for: inputId }, t('acctAddSlotLabel')),
     h('input', {
@@ -404,13 +324,13 @@ function renderAddSlotForm({ machineId, agent, draft, busy, onDraftChange }) {
       },
     }),
     h('p', { id: `${inputId}-help`, class: 'dialog-hint' }, t('acctAddSlotHelp')),
-    agent === 'codex' ? h('p', { class: 'dialog-hint acct-prereq-hint' }, t('acctLoginPrereq')) : null,
+    isCodex ? h('p', { class: 'dialog-hint acct-prereq-hint' }, t('acctLoginPrereq')) : null,
     h('button', {
       type: 'button',
       class: 'cp-mini-btn primary',
       disabled: busy ? true : null,
       dataset: { action: 'account-add', machine: machineId, agent, focus: `acct-add:${machineId}:${agent}` },
-    }, icon('plus'), t(busy ? 'acctAddingBtn' : addLabelKey)));
+    }, icon('plus'), t(busy ? 'acctAddingBtn' : (isCodex ? 'acctAddCodexBtn' : 'acctAddClaudeBtn'))));
 }
 
 export function renderWorkerCooldownHoldBox({
@@ -425,8 +345,7 @@ export function renderWorkerCooldownHoldBox({
   const alts = Array.isArray(hold.alternateSlots) ? hold.alternateSlots : [];
   const minutes = computeCoolingMinutes(hold.limitedUntil, nowMs, hold.coolingRemainingMs);
   const scopeLabel = hold.scopeLabel || (worker.account ? `${worker.agent} (${worker.account})` : worker.agent);
-  const effectiveSelected =
-    selectedSlot === 'auto' || alts.includes(selectedSlot) ? selectedSlot : 'auto';
+  const effectiveSelected = selectedSlot === 'auto' || alts.includes(selectedSlot) ? selectedSlot : 'auto';
 
   return h('div', { class: 'worker-cooldown-box', role: 'status', dataset: { cooldownHold: worker.id } },
     h('div', { class: 'worker-cooldown-head' },
@@ -455,11 +374,7 @@ export function renderWorkerCooldownHoldBox({
           type: 'button',
           class: 'cp-action-btn primary',
           disabled: busy ? true : null,
-          dataset: {
-            action: 'cold-handoff-worker',
-            worker: worker.id,
-            focus: `cold-handoff:${worker.id}`,
-          },
+          dataset: { action: 'cold-handoff-worker', worker: worker.id, focus: `cold-handoff:${worker.id}` },
         }, icon('repeat'), t(busy ? 'acctColdHandoffBusyBtn' : 'acctColdHandoffBtn')))
       : h('p', { class: 'worker-cooldown-hint' },
         t(hold.machineOnline === false ? 'acctHoldOfflineHint' : 'acctHoldNoAlternateHint')));

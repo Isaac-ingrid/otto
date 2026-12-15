@@ -14,6 +14,7 @@ let context: BrowserContext;
 let page: Page;
 let server: BrowserTestServer;
 let blockedBrowserRequests: string[] = [];
+let accountGetRequests: string[] = [];
 
 const FULL_CAPS = {
   steer: true,
@@ -34,7 +35,12 @@ test.beforeAll(async () => {
   context = await browser.newContext();
   await context.route("**/*", async (route) => {
     const url = new URL(route.request().url());
-    if (url.origin === server?.baseUrl) return route.continue();
+    if (url.origin === server?.baseUrl) {
+      if (route.request().method() === "GET" && /^\/app\/api\/machines\/[^/]+\/accounts$/.test(url.pathname)) {
+        accountGetRequests.push(url.pathname);
+      }
+      return route.continue();
+    }
     blockedBrowserRequests.push(`${url.origin}${url.pathname}`);
     await route.abort("blockedbyclient");
   });
@@ -54,6 +60,7 @@ test.afterAll(async () => {
 
 test.beforeEach(async () => {
   blockedBrowserRequests = [];
+  accountGetRequests = [];
   server = await startBrowserTestServer();
   await context.clearCookies();
 });
@@ -109,6 +116,11 @@ async function pairAccountSlotsConnector(srv: BrowserTestServer) {
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${paired.token}` } });
 
   const snapshotAccounts = (): AgentAccountSummary[] => accounts.map((a) => ({ ...a }));
+  const send = (frame: Record<string, unknown>) => ws.send(JSON.stringify(frame));
+  const replyOk = (re: string, data: Record<string, unknown>) =>
+    send({ t: "account_op_result", re, ok: true, data: { ...data, accounts: snapshotAccounts() } });
+  const replyErr = (re: string, code: string, message?: string) =>
+    send({ t: "account_op_result", re, ok: false, code, ...(message ? { message } : {}) });
 
   await new Promise<void>((resolve, reject) => {
     ws.on("error", reject);
@@ -119,119 +131,50 @@ async function pairAccountSlotsConnector(srv: BrowserTestServer) {
         cmds.push(frame as unknown as StartWorkerCmdFrame);
         return;
       }
-      if (frame.t === "account_op") {
-        const id = String(frame.id);
-        const op = frame.op as AccountOpArgs;
-        ops.push(op);
+      if (frame.t !== "account_op") return;
+      const id = String(frame.id);
+      const op = frame.op as AccountOpArgs;
+      ops.push(op);
 
-        if (op.action === "upsert") {
-          const idx = accounts.findIndex((a) => a.agent === op.agent && a.slot === op.slot);
-          let created = false;
-          let target: AgentAccountSummary;
-          if (idx === -1) {
-            created = true;
-            target = {
-              agent: op.agent,
-              slot: op.slot,
-              managed: true,
-              enabled: op.enabled ?? true,
-              needsSignIn: true,
-              priority: op.priority ?? 100,
-              authStatus: "unauthenticated",
-            };
-            accounts.push(target);
-          } else {
-            if (op.agent === "claude-code" && op.slot === "work" && op.enabled === false && !op.force) {
-              ws.send(JSON.stringify({
-                t: "account_op_result",
-                re: id,
-                ok: false,
-                code: "slot_in_use",
-                message: "1 parked worker on claude-code:work; pass --force",
-              }));
-              return;
-            }
-            target = {
-              ...accounts[idx]!,
-              ...(op.enabled !== undefined ? { enabled: op.enabled } : {}),
-              ...(op.priority !== undefined ? { priority: op.priority } : {}),
-            };
-            accounts[idx] = target;
+      if (op.action === "upsert") {
+        const idx = accounts.findIndex((a) => a.agent === op.agent && a.slot === op.slot);
+        let created = false;
+        let target: AgentAccountSummary;
+        if (idx === -1) {
+          created = true;
+          target = { agent: op.agent, slot: op.slot, managed: true, enabled: op.enabled ?? true, needsSignIn: true, priority: op.priority ?? 100, authStatus: "unauthenticated" };
+          accounts.push(target);
+        } else {
+          if (op.agent === "claude-code" && op.slot === "work" && op.enabled === false && !op.force) {
+            return replyErr(id, "slot_in_use", "1 parked worker on claude-code:work; pass --force");
           }
-          ws.send(JSON.stringify({
-            t: "account_op_result",
-            re: id,
-            ok: true,
-            data: {
-              action: "upsert",
-              created,
-              account: { ...target },
-              accounts: snapshotAccounts(),
-              ...(created ? { autoSelectionNotice: true } : {}),
-            },
-          }));
-          return;
+          target = { ...accounts[idx]!, ...(op.enabled !== undefined ? { enabled: op.enabled } : {}), ...(op.priority !== undefined ? { priority: op.priority } : {}) };
+          accounts[idx] = target;
         }
-
-        if (op.action === "login_start") {
-          const target = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
-          if (!target) {
-            ws.send(JSON.stringify({ t: "account_op_result", re: id, ok: false, code: "not_found" }));
-            return;
-          }
-          loginSeq += 1;
-          const loginId = `login-e2e-${loginSeq}`;
-          target.loginActive = true;
-          ws.send(JSON.stringify({
-            t: "account_op_result",
-            re: id,
-            ok: true,
-            data: {
-              action: "login_start",
-              loginId,
-              verificationUrl: "https://auth.openai.com/codex/device",
-              userCode: "ABCD-12345",
-              expiresAt: Date.now() + 15 * 60_000,
-              accounts: snapshotAccounts(),
-            },
-          }));
-          return;
-        }
-
-        if (op.action === "login_cancel") {
-          const target = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
-          if (target) delete target.loginActive;
-          ws.send(JSON.stringify({
-            t: "account_op_result",
-            re: id,
-            ok: true,
-            data: {
-              action: "login_cancel",
-              cancelled: true,
-              accounts: snapshotAccounts(),
-            },
-          }));
-          return;
-        }
-
-        if (op.action === "remove") {
-          const idx = accounts.findIndex((a) => a.agent === op.agent && a.slot === op.slot);
-          if (idx === -1) {
-            ws.send(JSON.stringify({ t: "account_op_result", re: id, ok: false, code: "not_found" }));
-            return;
-          }
-          accounts.splice(idx, 1);
-          ws.send(JSON.stringify({
-            t: "account_op_result",
-            re: id,
-            ok: true,
-            data: {
-              action: "remove",
-              removed: true,
-              accounts: snapshotAccounts(),
-            },
-          }));
-        }
+        return replyOk(id, { action: "upsert", created, account: { ...target }, ...(created ? { autoSelectionNotice: true } : {}) });
+      }
+      if (op.action === "login_start") {
+        const target = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
+        if (!target) return replyErr(id, "not_found");
+        target.loginActive = true;
+        return replyOk(id, {
+          action: "login_start",
+          loginId: `login-e2e-${++loginSeq}`,
+          verificationUrl: "https://auth.openai.com/codex/device",
+          userCode: "ABCD-12345",
+          expiresAt: Date.now() + 15 * 60_000,
+        });
+      }
+      if (op.action === "login_cancel") {
+        const target = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
+        if (target) delete target.loginActive;
+        return replyOk(id, { action: "login_cancel", cancelled: true });
+      }
+      if (op.action === "remove") {
+        const idx = accounts.findIndex((a) => a.agent === op.agent && a.slot === op.slot);
+        if (idx === -1) return replyErr(id, "not_found");
+        accounts.splice(idx, 1);
+        return replyOk(id, { action: "remove", removed: true });
       }
     });
     ws.on("open", () => {
@@ -339,10 +282,11 @@ test.describe("ADR-0028 Stage 4: Local Agent Account Slots browser E2E", () => {
       const outboxCount = server.db.prepare("SELECT COUNT(*) AS n FROM outbox").get() as { n: number };
       expect(outboxCount.n).toBe(0);
 
-      // 3. Emit async `account_status` (completed) from Connector -> badge flips to ready via poller.
+      // 3. Emit async `account_status` (completed) from Connector -> badge & login card settle via WS push (0 HTTP polls).
       connector.completeCodexLogin("plus-b", "login-e2e-1");
-      await expect(plusBadge).toHaveAttribute("data-slot-status", "ready", { timeout: 10_000 });
+      await expect(plusBadge).toHaveAttribute("data-slot-status", "ready", { timeout: 5_000 });
       await expect(acctSection.locator(".acct-login-card.is-ok")).toBeVisible();
+      expect(accountGetRequests).toEqual([]);
 
       // 4. Add Claude Code slot `work`: never starts remote login, renders copyable local CLI hint.
       const claudeInput = acctSection.locator(`#acct-new-${connector.deviceId}-claude-code`);
@@ -369,6 +313,8 @@ test.describe("ADR-0028 Stage 4: Local Agent Account Slots browser E2E", () => {
 
       await dialog.locator('button[data-action="close-dialog"]').click();
       await expect(dialog).toBeHidden();
+      // Opening Machines, adding slots, Codex device-code login, async settlement, disable & remove emit 0 GET /accounts polls.
+      expect(accountGetRequests).toEqual([]);
 
       // 6. Open Control Plane -> Profiles tab -> create Codex profile bound to `plus-b`.
       await page.locator('button[data-action="roles"]').first().click();

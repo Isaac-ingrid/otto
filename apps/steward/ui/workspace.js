@@ -3038,13 +3038,9 @@ const accountSlots = createAccountSlotsController({
   uuid,
   toast,
   bumpDialog: () => bumpDialog(),
-  renderContext: () => {
-    drawn.delete('context');
-    renderContext();
-  },
+  renderContext: () => renderContext(),
   refresh: () => refresh(),
   serverNow: () => serverNow(),
-  isMachinesDialogOpen: () => state.dialog?.type === 'machines',
 });
 
 const checkpointModal = createCheckpointModal({
@@ -3250,11 +3246,6 @@ function openDialog(type) {
   if (type === 'control-plane') controlPlane.open();
   renderDialog();
   if (type === 'machines') {
-    for (const m of state.snapshot?.machines ?? []) {
-      if (!m.revoked && Array.isArray(m.accountGroups) && m.accountGroups.length > 0) {
-        void accountSlots.loadMachineAccounts(m.id, { silent: true });
-      }
-    }
     for (const [deviceId, form] of state.directoryForms) {
       if (form.state === 'pending') void runDirectoryRegistration(deviceId, form);
     }
@@ -3272,6 +3263,7 @@ function isDialogBusy() {
     || state.refreshingAgentModels
     || (state.dialog.type === 'archive-confirm' && state.archivingThreads.has(state.dialog.threadId))
     || (state.dialog.type === 'role-archive' && Boolean(state.roleArchiveDraft?.saving))
+    || (state.dialog.type === 'machines' && accountSlots.isBusy())
     || (state.dialog.type === 'control-plane' && controlPlane.isBusy())
     || (state.dialog.type === 'checkpoint' && checkpointModal.isBusy())
     || [...state.directoryForms.values()].some((form) => form.state === 'pending'),
@@ -3291,7 +3283,8 @@ function hasUnsavedDialogDraft() {
       return Boolean(form?.path?.trim()) && form.path !== (state.dialog.initialManualPath ?? '');
     }
     case 'machines':
-      return [...state.directoryForms.values()].some((form) => (form.state === 'editing' || form.state === 'failed') && Boolean(form.path?.trim()));
+      return accountSlots.hasUnsavedDrafts()
+        || [...state.directoryForms.values()].some((form) => (form.state === 'editing' || form.state === 'failed') && Boolean(form.path?.trim()));
     case 'control-plane':
       return controlPlane.hasUnsavedChanges();
     case 'checkpoint':
@@ -3305,6 +3298,7 @@ function discardDialogDrafts() {
   if (!state.dialog) return;
   if (state.dialog.type === 'account') state.passkeyLabelDraft = '';
   if (state.dialog.type === 'machines') {
+    accountSlots.discardDrafts();
     for (const [deviceId, form] of state.directoryForms) {
       if (form.state === 'editing' || form.state === 'failed') state.directoryForms.delete(deviceId);
     }
@@ -3509,6 +3503,7 @@ async function refresh() {
       retryDelay = 2000;
       accept(data);
     } while (refreshAgain);
+    return true;
   } catch {
     // Unreachable: say so (once there is nothing else to show) and keep trying, gently.
     if (!state.snapshot && !state.fatal) state.fatal = 'unreachable';
@@ -3516,6 +3511,7 @@ async function refresh() {
     renderAll();
     setTimeout(refresh, retryDelay);
     retryDelay = Math.min(retryDelay * 2, 20_000);
+    return false;
   } finally {
     refreshing = false;
   }
@@ -4753,6 +4749,7 @@ let backdropPointerDownOutside = false;
 $('#dialog').addEventListener('close', () => {
   if (!$('#dialog').open) {
     searchPalette.abort();
+    accountSlots.onDialogClose();
     discardDialogDrafts();
     state.dialog = null;
     state.modelDraft = null;
@@ -4997,19 +4994,6 @@ document.addEventListener('click', (event) => {
     case 'copy-pairing': return void copyPairing();
     case 'copy-upgrade-cmd': return void copyUpgradeCommand();
     case 'reconcile-worker': return void reconcileWorker(dataset.worker);
-    case 'refresh-machine-accounts': return void accountSlots.loadMachineAccounts(dataset.machine);
-    case 'cold-handoff-worker': return void accountSlots.coldHandoffWorkerInline(dataset.worker);
-    case 'account-add': return void accountSlots.addAccountSlot(dataset.machine, dataset.agent);
-    case 'account-login': return void accountSlots.startAccountLogin(dataset.machine, dataset.agent, dataset.slot);
-    case 'account-login-cancel': return void accountSlots.cancelAccountLogin(dataset.machine, dataset.agent, dataset.slot, dataset.login);
-    case 'account-toggle': return void accountSlots.toggleAccountSlot(dataset.machine, dataset.agent, dataset.slot, dataset.enable === 'true');
-    case 'account-disable-ask': return accountSlots.askDisable(dataset.machine, dataset.agent, dataset.slot);
-    case 'account-disable-no': return accountSlots.cancelDisable();
-    case 'account-disable-yes': return void accountSlots.toggleAccountSlot(dataset.machine, dataset.agent, dataset.slot, false, true);
-    case 'account-remove-ask': return accountSlots.askRemove(dataset.machine, dataset.agent, dataset.slot);
-    case 'account-remove-no': return accountSlots.cancelRemove();
-    case 'account-remove-yes': return void accountSlots.removeAccountSlot(dataset.machine, dataset.agent, dataset.slot, dataset.force === 'true');
-    case 'account-copy': return void accountSlots.copyAccountText(dataset.text);
     case 'agent-model-refresh': return void refreshAgentModels(button);
     case 'directory-open': return openDirectoryPicker(dataset.machine);
     case 'directory-navigate': return void browseDirectory(dataset.path);
@@ -5097,6 +5081,7 @@ document.addEventListener('click', (event) => {
     case 'unarchive-thread': return void archiveThread(dataset.thread, false);
     case 'archive-confirm-keep': return void archiveThread(dataset.thread, true, 'keep');
     case 'archive-confirm-force': return void archiveThread(dataset.thread, true, 'force');
+    default: if (dataset.action) accountSlots.handleAction(dataset.action, dataset);
   }
 });
 
