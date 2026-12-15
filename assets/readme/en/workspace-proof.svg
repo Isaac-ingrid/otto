@@ -2,7 +2,7 @@
      width="1200" height="580" viewBox="0 0 1200 580"
      role="img" aria-labelledby="ws-title ws-desc">
   <title id="ws-title">Otto Dark Instrument Panel Workspace</title>
-  <desc id="ws-desc">Specimen of Otto's three-pane web workspace showing Project and Resident Role filters on the left, a dependency-unlocked Thread with an explicit target-repository confirmation card in the center, and isolated Git worktree telemetry and PR observer status on the right.</desc>
+  <desc id="ws-desc">Specimen of Otto's three-pane web workspace showing Project and Resident Role filters on the left, a dependency-unlocked Thread with a target-repository confirmation card and managed role skill badge in the center, and isolated Git worktree telemetry and managed skills and fan-out summary on the right.</desc>
 
   <!-- Outer dark canvas -->
   <rect width="1200" height="580" rx="10" fill="#070A08"/>
@@ -110,7 +110,7 @@
       <rect x="26" y="258" width="538" height="198" rx="4" fill="#19130A" stroke="#4D3918" stroke-width="1.5"/>
       <text x="46" y="289" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="700">NEEDS YOU · TARGET REPO BOUND</text>
       <text x="46" y="322" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="20" font-weight="600">Target: web-app (repo-web) · mac-studio</text>
-      <text x="46" y="352" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Refuses silent repo swaps or offline queueing.</text>
+      <text x="46" y="352" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Skill: sec-audit@a1b2c3d · sticky machine · no silent swaps.</text>
       <text x="46" y="380" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Launches isolated write worktree on confirmation.</text>
 
       <!-- Decision Buttons -->
@@ -137,11 +137,11 @@
       <rect x="34" y="156" width="52" height="8" rx="4" fill="#8DFF62"/>
       <text x="34" y="190" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Context 182k / 1M</text>
 
-      <!-- Card 2: Dependency & PR Observer -->
+      <!-- Card 2: Managed Skills & Fan-out -->
       <rect x="18" y="222" width="250" height="114" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
-      <text x="34" y="252" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">PR &amp; Dep Observers</text>
-      <text x="34" y="282" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Live Watch + webhook</text>
-      <text x="34" y="308" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">attribution per edge.</text>
+      <text x="34" y="252" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">Role Skills &amp; Fan-out</text>
+      <text x="34" y="282" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Up to 3 skills/worker ·</text>
+      <text x="34" y="308" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">draft-only build plans.</text>
 
       <!-- Card 3: Local Disk Boundary -->
       <rect x="18" y="352" width="250" height="102" rx="4" fill="#0F1A0D" stroke="#243820" stroke-width="1.2"/>

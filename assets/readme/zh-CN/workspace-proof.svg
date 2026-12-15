@@ -2,7 +2,7 @@
      width="1200" height="580" viewBox="0 0 1200 580"
      role="img" aria-labelledby="ws-zh-title ws-zh-desc">
   <title id="ws-zh-title">Otto 暗色仪表盘网页工作台示例</title>
-  <desc id="ws-zh-desc">展示 Otto 三栏暗色仪表盘工作台：左侧为项目透镜、常驻岗位、事项列表与机器在线状态，中间为前置依赖解锁后的显式目标仓库确认卡，右侧为独立 Git worktree 遥测、PR 观察来源与本地磁盘边界。</desc>
+  <desc id="ws-zh-desc">展示 Otto 三栏暗色仪表盘工作台：左侧为项目透镜、常驻岗位、事项列表与机器在线状态，中间为带托管技能徽章的显式目标仓库确认卡，右侧为独立 Git worktree 遥测、托管技能与受限扇出以及本地磁盘边界。</desc>
 
   <!-- Outer dark canvas -->
   <rect width="1200" height="580" rx="10" fill="#070A08"/>
@@ -110,7 +110,7 @@
       <rect x="26" y="258" width="538" height="198" rx="4" fill="#19130A" stroke="#4D3918" stroke-width="1.5"/>
       <text x="46" y="289" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700">待你拍板 · 目标仓库强绑定</text>
       <text x="46" y="322" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="600">目标仓库：web-app (repo-web) · mac-studio</text>
-      <text x="46" y="352" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">拒绝未刷新换仓或离线静默排队；</text>
+      <text x="46" y="352" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">技能：sec-audit@a1b2c3d · 粘性选机 · 拒绝暗中换仓；</text>
       <text x="46" y="380" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">点击确认后在目标机器拉独立 worktree 启动。</text>
 
       <!-- Decision Buttons -->
@@ -137,11 +137,11 @@
       <rect x="34" y="156" width="52" height="8" rx="4" fill="#8DFF62"/>
       <text x="34" y="190" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">上下文 182k / 1M</text>
 
-      <!-- Card 2: Dependency & PR Observer -->
+      <!-- Card 2: Managed Skills & Fan-out -->
       <rect x="18" y="222" width="250" height="114" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
-      <text x="34" y="252" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">PR 与依赖观察归因</text>
-      <text x="34" y="282" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">逐边展示 Watch 轮询与</text>
-      <text x="34" y="308" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">Webhook 真实投递状态。</text>
+      <text x="34" y="252" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">托管技能与受限扇出</text>
+      <text x="34" y="282" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">单次最多 3 份技能 ·</text>
+      <text x="34" y="308" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">会诊一键起草施工方案。</text>
 
       <!-- Card 3: Local Disk Boundary -->
       <rect x="18" y="352" width="250" height="102" rx="4" fill="#0F1A0D" stroke="#243820" stroke-width="1.2"/>

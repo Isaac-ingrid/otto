@@ -28,7 +28,7 @@
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="24" font-weight="700">Browser &amp; Channels</text>
 
     <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• 9-tab Control Plane UI</text>
-    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Projects &amp; @role views</text>
+    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Projects, @roles &amp; fan-out</text>
     <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 search</text>
     <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19">• Webhooks &amp; Owner API</text>
 
@@ -60,12 +60,12 @@
     <!-- Layer B: Steward & Resident Roles -->
     <rect x="20" y="168" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
     <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">Steward &amp; Resident Roles</text>
-    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Subtopic Threads · 8-Hop Cap</text>
+    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Skills · Fan-out · 8-Hop Cap</text>
 
     <!-- Layer C: SQLite Ledger -->
     <rect x="20" y="246" width="312" height="66" rx="4" fill="#0B0F0C" stroke="#3D2E14" stroke-width="1.2"/>
     <text x="34" y="274" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="19" font-weight="600">SQLite + FTS5 Ledger</text>
-    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Projects · Blueprints · Patches</text>
+    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Projects · Skills · Patches</text>
   </g>
 
   <!-- Connector Arrow 2: Outbound ONLY (Points Left) -->

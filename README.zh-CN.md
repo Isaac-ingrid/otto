@@ -8,20 +8,20 @@
   <img src="./assets/readme/zh-CN/hero.svg" width="100%" alt="Otto — 在一个网页工作台里，持续调度你各台电脑上的 coding agent；服务端自托管，连接器纯出站，代码与密钥留在本机。">
 </p>
 
-**Otto 是协调你各台电脑上 coding agent 的自托管个人中枢。** 你只需在一个浏览器工作台里对话；Steward 在你自己的服务器上管理跨仓项目、常驻岗位、排期与质量门禁，把任务派发给 macOS、Linux、Windows 上的本地 agent。代码仓库、本地密钥与完整会话记录留在原机磁盘。
+**Otto 是协调你各台电脑上 coding agent 的自托管个人中枢。** 你只需在一个浏览器工作台里对话；Steward 在你自己的服务器上管理跨仓项目、常驻岗位、托管技能、受限并行扇出与质量门禁，把任务派发给 macOS、Linux、Windows 上的本地 agent。代码仓库、本地密钥与完整会话记录留在原机磁盘。
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#适用场景与运行环境">适用边界</a> ·
-  <a href="#跨仓项目常驻岗位与独立事项会话">项目与岗位</a> ·
-  <a href="#多智能体编排与双层质量门禁">多机编排与门禁</a> ·
+  <a href="#跨仓项目常驻岗位与托管技能">项目、岗位与技能</a> ·
+  <a href="#受限扇出多机编排与双层门禁">扇出与门禁</a> ·
   <a href="#系统架构">系统架构</a> ·
   <a href="#安全边界与控制面">安全边界</a> ·
   <a href="#文档">文档</a>
 </p>
 
 <p align="center">
-  <img src="./assets/readme/zh-CN/workspace-proof.svg" width="100%" alt="Otto 三栏暗色仪表盘工作台界面：左侧展示项目透镜、常驻岗位、事项列表与机器状态，中间为前置依赖解锁后的显式目标仓库确认卡，右侧为独立 Git worktree 遥测与本地代码边界。">
+  <img src="./assets/readme/zh-CN/workspace-proof.svg" width="100%" alt="Otto 三栏暗色仪表盘工作台界面：左侧展示项目透镜、常驻岗位、事项列表与机器状态，中间为带托管技能徽章的显式目标仓库确认卡，右侧为独立 Git worktree 遥测、PR 观察归因与本地代码边界。">
 </p>
 
 <p align="center">
@@ -93,28 +93,30 @@ otto status
 | **连接器电脑** | **macOS**、**Linux**、**Windows**（Node.js 22.18+） | 纯出站 WebSocket（`@isaac2ingrid/otto`），安装当前用户后台服务 |
 | **Steward 服务端** | **Linux 云服务器**（Node.js 24 + SQLite）或 **[Cloudflare Workers](docs/design/node-host.md)**（SQLite Durable Object） | 两端运行同一套协调逻辑，单文件 SQLite 持久化 |
 
-## 跨仓项目、常驻岗位与独立事项会话
+## 跨仓项目、常驻岗位与托管技能
 
 - **独立可对话事项子会话（[ADR-0023](docs/adr/0023-conversable-thread-subtopics.md)）。** 每个事项（Thread）可拥有独立的 `pi` 工作会话，与主对话互不阻塞；输入 `/btw` 可发起只读旁路快问，不改动事项状态也不触发派工。
-- **常驻岗位与入站只读分诊（[ADR-0024](docs/adr/0024-resident-roles.md)）。** 可按职责配置常驻岗位（`/app/roles/:roleId` 或主对话 `@slug`），绑定仓库范围、岗位层备注与只读工具预设（`observer` / `triage_readonly`）。经签名校验的 GitHub / GitLab Webhook 事件可路由给对应岗位生成待审建议，不授予后台自动写派发权限。
+- **常驻岗位与入站只读分诊（[ADR-0024](docs/adr/0024-resident-roles.md)）。** 按职责配置常驻岗位（`/app/roles/:roleId` 或主对话 `@slug`），绑定仓库范围、岗位层备注与只读工具预设（`observer` / `triage_readonly`）。经签名校验的 GitHub / GitLab Webhook 事件可路由给对应岗位生成待审建议，不授予后台自动写派发权限。
+- **托管岗位技能（[ADR-0026](docs/adr/0026-managed-role-skills.md)）。** 在 SQLite 集中维护跨仓 Markdown 技能（`<= 8 KiB`、密钥预检、SHA-256 CAS），每岗位最多绑定 12 份（`always_worker` / `on_demand` / `role_only`）。岗位仅见 `<= 800` 字索引，派工最多注入 3 份（`<= 16 KiB`）且与盲审隔离；改动后自动开启 `skill_changed` 新会话并记录 `slug@sha7` 时间线变更。
 - **跨仓项目与 DAG 依赖写闸门（[ADR-0025](docs/adr/0025-projects-and-thread-dependencies.md)）。** 用无独立会话的 `#slug` 项目（`?project=<slug>`）归组跨仓库事项，注入共享规范（`otto-project-spec`）并汇总 7 日开销。含未满足前置边（`report_done`、`pr_merged`、`manual`）的事项会拦截新写任务；项目首屏将「待确认启动」「需人工处理的阻塞」与全局「全部待办 N」清晰隔离。
-- **目标仓库强绑定确认与 PR 观察归因。** 依赖解锁后绝不静默猜仓或离线排队：确认请求绑定展示给你的目标仓库令牌（`targetToken`），固定仓变更后未刷新即确认会返回 `409 pinned_repo_changed`。未满足的 `pr_merged` 边逐条展示 GitHub Watch 轮询与 GitHub/GitLab Webhook 真实归因状态，不拿平台密钥配置冒充仓库已接通。
+- **目标仓库强绑定确认与 PR 观察归因。** 依赖满足后绝不静默猜仓或离线排队：确认请求绑定展示给你的目标仓库令牌（`targetToken`），固定仓变更后未刷新即确认会返回 `409 pinned_repo_changed`。未满足的 `pr_merged` 边逐条展示 GitHub Watch 轮询与 GitHub/GitLab Webhook 真实归因状态，不拿平台密钥配置冒充仓库已接通。
 
-## 多智能体编排与双层质量门禁
+## 受限扇出、多机编排与双层门禁
 
 <p align="center">
-  <img src="./assets/readme/zh-CN/orchestration.svg" width="100%" alt="多智能体五阶段编排与双层质量门禁流水线：只读架构调研产出云端蓝图、多机并行隔离施工、连接器本地硬校验、异构只读盲审触发温备返修，最后在临时分离工作树完成三路预合并试跑。">
+  <img src="./assets/readme/zh-CN/orchestration.svg" width="100%" alt="受限扇出与双层质量门禁五阶段流水线：异构只读会诊或架构调研产出发现与蓝图、附带托管技能的多机并行施工、连接器本地硬校验、异构只读盲审触发温备返修，最后在临时分离工作树完成三路预合并试跑。">
 </p>
 
-- **角色画像选路与额度冷却续跑。** 支持 `architect`、`builder`、`verifier`、`advisor`、`general` 画像与 `fallbackProfiles` 回退链。遇到套餐配额限流时，会话挂起为 `idle` 并登记 `(机器, provider/agent)` 冷却窗口，重置后零模型开销自动续跑。
-- **云端蓝图与跨机三路补丁中继。** 调研蓝图（`<= 64 KB`）与脱敏统一补丁（`<= 256 KB`）存入云端 SQLite，跨电脑接力时直接执行 `git apply --3way` 续接改动，无需把半成品分支推上远端。
-- **跨引擎二诊与双盲委员会。** 施工遇阻可发起最多 2 次跨引擎只读二诊（`advisor_consult`），Steward 也可并发启动 2–3 路双盲只读会诊（`spawn_committee`）辅助关键方案拍板。
+- **受限扇出与会诊转施工（[ADR-0027](docs/adr/0027-bounded-role-fanout.md)）。** 并行启动 2–4 名异构只读成员（`spawn_committee`，独立视角、仓库与技能；自动回合需开启 `autoFanout` 且上限 3 名）。脱敏发现（`<= 4 KiB`）与摘要（`<= 6 KiB`）呈现在扇出指挥卡，一键**起草施工方案**（`draftOnly` 禁写回合）生成待审 `launch_plan`。
+- **目标强绑定 `launch_plan` 审批与两步重新确认。** 施工方案卡将目标机器、技能版本与写范围钉入 `planTargetToken`，批准时粘性沿用卡片上展示的机器、不受他机负载波动打回。若技能变更或原机器离线，卡片直接列出逐条差异并提供**按最新版本重新确认**（仅重盖服务端字段、绝不直接派发，旧页批准返回 `409 suggestion_stale`）。
+- **角色画像、岗位并发上限与冷却续跑。** 支持 `architect`、`builder`、`verifier`、`advisor`、`general` 画像与 `fallbackProfiles` 回退链，以及可选的岗位 `maxConcurrentWorkers` 并发刹车（Worker token 仅作展示遥测，不设硬阻断）。遇限流时会话挂起为 `idle` 并按 `(机器, provider/agent)` 冷却，额度重置后零模型开销自动续跑。
+- **云端蓝图、跨机三路补丁与跨引擎二诊。** 蓝图（`<= 64 KB`）与脱敏统一补丁（`<= 256 KB`）存入云端 SQLite，跨机接力直接 `git apply --3way` 续接改动，无需推送半成品分支；施工遇阻可发起最多 2 次跨引擎只读二诊（`advisor_consult`），与在跑会诊互不挤占名额。
 
 | 门禁与编排层 | 执行机制 |
 | --- | --- |
 | **一层 · 本地硬门禁** | 连接器以 `shell: false` 校验 `inScope` 路径范围并执行本机白名单测试命令（默认 fail-closed，需本机 `otto repo-config <path> --allow-verify "<prefix>"` 授权）。 |
-| **二层 · 异构只读盲审** | 施工会话保持在 `pending_review` 温备态，剥离原作者推理交由异构只读 `verifier` 审查；发现问题直接在原 worktree 唤醒温备会话按 `maxRepairRounds` 返修。 |
-| **并行拆单与预合并** | `dispatch_plan` 支持 `split`（前置拦截路径重叠）、`pipeline`（蓝图先行扇出）与 `race`（多路赛马择优），完成后在禁钩子的临时分离头工作树执行 `git apply --3way --index` 试跑（[编排方案](docs/plan/multi-agent-orchestration-and-gates.md)）。 |
+| **二层 · 异构只读盲审** | 施工会话保持在 `pending_review` 温备态，剥离原作者推理与岗位技能交由异构只读 `verifier` 审查；发现问题直接在原 worktree 唤醒温备会话按 `maxRepairRounds` 返修。 |
+| **并行拆单与预合并** | `dispatch_plan` 与已批准的 `launch_plan` 支持 `split`（前置拦截路径重叠）、`pipeline`（蓝图先行扇出）与 `race`（多路赛马择优），完成后在禁钩子的临时分离头工作树执行 `git apply --3way --index` 试跑（[受限扇出方案](docs/plan/bounded-role-fanout.md)）。 |
 
 ## 系统架构
 
@@ -132,8 +134,8 @@ otto status
 
 - **跨仓项目与 PR 合并依赖门禁：**
   > 「创建 `#auth-v2` 项目关联 `api` 和 `web-app`。先在 `api` 实现 JWT 接口，并把 `web-app` 登录页事项设为等待 `https://github.com/owner/api/pull/42` 合并后再提醒我确认启动。」
-- **常驻岗位只读巡检：**
-  > 「`@pr-gatekeeper` 检查 `api` 仓库当前打开的 PR 是否有数据库迁移风险，缺少回滚测试的生成待审建议。」
+- **常驻岗位托管技能 + 异构会诊转施工：**
+  > 「`@pr-gatekeeper` 对 `api` 发起 2 路只读会诊（安全视角附带 `sec-audit` + SQL 迁移视角），发现阻断问题后起草目录互不重叠的 `launch_plan` 交我审批。」
 - **独立 worktree 本地排障：**
   > 「在 `mac-studio` 上用 `pi` 排查 `my-app` 的刷新状态丢失，拉独立 worktree 运行，提交修改前先问我。」
 - **跨机蓝图拆单与盲审：**
@@ -145,12 +147,12 @@ otto status
 
 | 维度 | 机制与边界 |
 | --- | --- |
-| **显式确认卡** | 绑定目标仓库的 `depready:` 写任务启动、开启/取消 PR 跟进（[ADR-0019](docs/adr/0019-pr-watch-owner-confirmation.md)）、零检出 PR 盲审、跨机只读探针、清理含未合并改动的 worktree 及写入 `SKILL.md` 均须点击专用确认按钮。 |
-| **三路独立停止与熔断** | 停止当前回复轮次、停止/中断 worker（含 5 态停止诊断）、取消 PR 跟进三路完全独立；事件与回看组成的无人值守推进链超过 **8 跳**（`autoHops`）自动熔断。 |
+| **显式确认卡** | 绑定目标仓库的 `depready:` 写任务启动、`launch_plan` 编队施工（`planTargetToken`、粘性选机与两步重新确认）、开启/取消 PR 跟进（[ADR-0019](docs/adr/0019-pr-watch-owner-confirmation.md)）、零检出 PR 盲审、跨机只读探针、清理含未合并改动的 worktree 及写入 `SKILL.md` 均须点击专用确认按钮。 |
+| **三路停止、扇出停止与熔断** | 停止回复轮次、中断 worker（5 态停止诊断）、取消 PR 跟进与停止扇出（`cancel_fanout`：只读会诊一键停止，写入施工组先弹确认并保留各 worktree 改动）相互独立；无人值守推进链超过 **8 跳**（`autoHops`）自动熔断。 |
 | **零检出 PR 盲审** | 直接从裸 Git 对象提取 `git_pr_diff`（禁用 `core.hooksPath`、拒绝章鱼合并、不触碰本地脏工作树）交由异构只读引擎审查。PR 跟进不改代码、不重跑 CI、不合并 PR。 |
 | **入站与出站 Webhook** | 入站 `/owner/in/github` 与 `/owner/in/gitlab` 密钥加密落盘（`secretbox`）、限流坏签名、清洗唤醒标记并支持暂停重放；带 SSRF 防护的出站 Webhook（飞书、钉钉、企微、Slack、通用 HMAC）自动剥离一次性登录令牌。 |
 | **受限网页搜索（可选）** | 默认关闭；配置 `TAVILY_API_KEY`（固定 basic、`<= 5` 条摘要、不抓全文）或 `BRAVE_SEARCH_API_KEY` 后启用。每轮主动提问最多查询 1 次且与行动工具隔离（[搜索配置](docs/self-hosted.md#optional-web-search)）。 |
-| **9 页签控制面** | **记忆**（来源追踪与确认/取代）、**常驻岗位**、**项目**（依赖 DAG 与 PR 观察器）、**角色画像**、**排期**（例行任务与零 Token 探针）、**预算与遥测**（双账本核算）、**仓库技能**、**Worktree 体检**与**运维**（二次强认证保护的 FTS/清理/熔断复位）。 |
+| **9 页签控制面** | **记忆**（来源追踪与确认/取代）、**常驻岗位**（`autoFanout`、并发上限、Steward + Worker 开销）、**项目**（依赖 DAG 与 PR 观察器）、**角色画像**、**排期**（例行任务与零 Token 探针）、**预算与遥测**（双账本核算）、**技能**（跨仓托管岗位技能 + 仓库 `SKILL.md`）、**Worktree 体检**与**运维**（二次强认证保护的 FTS/清理/熔断复位）。 |
 
 ## 进阶运维与设计取舍
 
@@ -202,7 +204,7 @@ Otto 保持清晰的账本与审批边界，有选择地吸收具体工程机制
 | [连接器操作文档](docs/agent-connect.md) | 配对、授权目录、仓库写入策略、本地探针、桌面通知、代理与排错 |
 | [使用说明与 Owner API](docs/usage.md) | Owner API、入站/出站 Webhook、本地 agent 模型配置、二次强认证与会话流 |
 | [PR 跟进说明](docs/pr-watches.md) | 确认卡、CI/评审/冲突分诊、停滞提醒、零检出交叉盲审与证据范围 |
-| [项目、常驻岗位与子会话 ADR](docs/adr/0025-projects-and-thread-dependencies.md) | [跨仓项目与依赖门禁 (ADR-0025)](docs/adr/0025-projects-and-thread-dependencies.md) · [Owner 确认补充方案](docs/plan/projects-and-thread-dependencies-owner-workflow.md) · [常驻岗位 (ADR-0024)](docs/adr/0024-resident-roles.md) · [可对话事项子话题 (ADR-0023)](docs/adr/0023-conversable-thread-subtopics.md) |
+| [项目、岗位、技能与扇出 ADR](docs/adr/0027-bounded-role-fanout.md) | [常驻岗位受限扇出 (ADR-0027)](docs/adr/0027-bounded-role-fanout.md) · [扇出实施计划](docs/plan/bounded-role-fanout.md) · [托管岗位技能 (ADR-0026)](docs/adr/0026-managed-role-skills.md) · [技能实施计划](docs/plan/managed-role-skills.md) · [跨仓项目与依赖门禁 (ADR-0025)](docs/adr/0025-projects-and-thread-dependencies.md) · [常驻岗位 (ADR-0024)](docs/adr/0024-resident-roles.md) · [可对话事项子话题 (ADR-0023)](docs/adr/0023-conversable-thread-subtopics.md) |
 | [多智能体编排与质量门禁方案](docs/plan/multi-agent-orchestration-and-gates.md) | 角色画像选路、云端蓝图与补丁中继、二诊/会诊、双层门禁温备返修与跨机预合并试跑 |
 | 贡献者参考 | [架构设计](docs/design/steward.md) · [Node 与 Workers 适配](docs/design/node-host.md) · [产品规格](docs/spec.md) · [人工监督改进流程](docs/design/otto-improvement.md) · [路由评测](docs/routing-eval.md) · [记忆评测](docs/memory-eval.md) |
 

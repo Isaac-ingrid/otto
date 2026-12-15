@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="370" viewBox="0 0 1200 370"
      role="img" aria-labelledby="orch-title orch-desc">
-  <title id="orch-title">Multi-Agent Orchestration and Two-Tier Quality Gates</title>
-  <desc id="orch-desc">Five-stage execution strip showing read-only Architect blueprint creation, parallel cross-machine Builders in isolated worktrees, fail-closed Local Gate checks, author-blind cross-engine Verifier with warm in-place repair, and detached-HEAD 3-way Pre-Merge integration.</desc>
+  <title id="orch-title">Bounded Fan-out, Orchestration and Two-Tier Quality Gates</title>
+  <desc id="orch-desc">Five-stage execution strip showing heterogeneous read-only committee or Architect blueprint creation, parallel cross-machine Builders with managed role skills in isolated worktrees, fail-closed Local Gate checks, author-blind cross-engine Verifier isolated from Role skills with warm in-place repair, and detached-HEAD 3-way Pre-Merge integration.</desc>
 
   <defs>
     <marker id="step-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -17,17 +17,17 @@
   <rect x="0.75" y="0.75" width="1198.5" height="368.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="36" y="46" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600" letter-spacing="0.8">ORCHESTRATION &amp; TWO-TIER QUALITY GATES</text>
-  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SPLIT · PIPELINE · RACE</text>
+  <text x="36" y="46" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600" letter-spacing="0.8">BOUNDED FAN-OUT &amp; TWO-TIER QUALITY GATES</text>
+  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">COMMITTEE · SPLIT · PIPELINE · RACE</text>
   <line x1="36" y1="64" x2="1164" y2="64" stroke="#1E261D" stroke-width="1.2"/>
 
   <!-- Stage 01: Architect -->
   <g id="stage-1" transform="translate(36 86)">
     <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
     <text x="16" y="30" fill="#7AB8D4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">01 · READ-ONLY</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Architect</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Inspects repo</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Writes blueprint</text>
+    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Committee / Plan</text>
+    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">2–4 lenses + skills</text>
+    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Draft build plan</text>
     <text x="16" y="168" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SQLite &lt;= 64 KB</text>
   </g>
 
@@ -38,7 +38,7 @@
     <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
     <text x="16" y="30" fill="#5ECB4A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · WORKTREE</text>
     <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Builders</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Parallel legs</text>
+    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Managed skills in</text>
     <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Across machines</text>
     <text x="16" y="168" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Disjoint scopes</text>
   </g>
@@ -64,7 +64,7 @@
     <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Blind Verifier</text>
     <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Cross-engine pass</text>
     <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Builder held warm</text>
-    <text x="16" y="168" fill="#EA9B8B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Author-blind diff</text>
+    <text x="16" y="168" fill="#EA9B8B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">No Role-skill bias</text>
   </g>
 
   <line x1="934" y1="184" x2="952" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr)"/>

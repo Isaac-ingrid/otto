@@ -9,7 +9,7 @@ const COPY = {
     'Otto · Coordinate local coding agents from one workspace',
     'Otto · 在一个网页里调度你几台电脑上的 coding agent',
   ],
-  navPreview: ['Examples', '界面示例'],
+  navPreview: ['Workflows', '界面示例'],
   navArch: ['Architecture', '系统结构'],
   navBoundaries: ['Design notes', '设计取舍'],
   navQuickstart: ['Setup', '安装运行'],
@@ -20,8 +20,8 @@ const COPY = {
     '在一个网页里，调度你几台电脑上的 coding agent。',
   ],
   heroLead: [
-    'When working across a laptop, a desktop, and a phone, it is hard to track what each local agent is doing. Otto runs a persistent Steward process on your server to maintain conversations, role profiles, cloud blueprints/patches, two-tier quality gates, and quota-cooldown recovery, while dispatching code work to pi, Claude Code, Codex CLI, or OpenCode on your own computers. Repositories and full session logs remain on local disk.',
-    '在笔记本、台式机和手机之间切换工作时，往往很难集中追踪各台机器上的任务进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护对话、角色画像、云端蓝图与补丁产物、双层质量门禁和限流冷却恢复；涉及读写代码的任务则分发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库与完整会话日志始终留在本地。',
+    'When working across a laptop, a desktop, and a phone, tracking agents across machines gets fragmented. Otto runs a persistent Steward on your server to coordinate conversable Threads, Resident Roles (@slug), cross-repo Projects with DAG dependency gates (#slug), Managed Role Skills, bounded heterogeneous committees, and two-tier quality gates — while dispatching code edits over outbound-only WebSockets to pi, Claude Code, Codex CLI, or OpenCode on your own hardware. Code, API keys, and raw session logs stay on local disk.',
+    '在笔记本、台式机和手机之间切换工作时，往往很难集中追踪多台机器上的开发进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护可独立对话的事项（Thread）、常驻岗位（@slug）、跨仓项目与依赖写闸门（#slug）、跨仓托管技能、有界异构会诊及双层质量门禁；读写代码的任务则经纯出站连接派发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库、本地密钥与原始会话始终留在本机。',
   ],
   heroCtaStart: ['Setup guide', '安装与运行'],
   heroCtaPreview: ['See workflows', '查看典型场景'],
@@ -32,12 +32,12 @@ const COPY = {
     '本地适配器：pi · Claude Code · Codex CLI · OpenCode / Agentica（ACP）· dsh / zcode',
   ],
   factOS: [
-    'Connectors: macOS · Linux · Windows (outbound WS, local gate checks, 3-way pre-merge, probes & desktop alerts)',
-    '连接器运行环境：macOS · Linux · Windows（出站连接，含本地硬门禁、三路预合并、探针与桌面通知）',
+    'Connectors: macOS · Linux · Windows (outbound WSS, local gate checks, 3-way pre-merge, blind PR diff & probes)',
+    '连接器环境：macOS · Linux · Windows（纯出站 WSS，含本地硬门禁、三路预合并、零检出盲审与探针）',
   ],
   factHost: [
-    'Steward host: Linux VPS (Node.js + SQLite) or Cloudflare Workers',
-    '服务端运行环境：Linux VPS（Node.js + SQLite）或 Cloudflare Workers',
+    'Steward host: Linux VPS (Node.js 24 + SQLite) or Cloudflare Workers (Projects · Roles · Managed Skills · Fan-out)',
+    '服务端编排：Linux VPS（Node.js 24 + SQLite）或 Cloudflare Workers（项目 · 岗位 · 托管技能 · 有界扇出）',
   ],
   previewKicker: ['WORKFLOWS', '界面示例'],
   previewTitle: [
@@ -48,13 +48,13 @@ const COPY = {
     'Select a tab below (or press Left / Right arrow keys) to switch between workflows.',
     '点击下方标签（或按键盘 ← / → 方向键）切换不同工作流。',
   ],
-  scTabDispatch: ['Run a local task', '派发本地任务'],
-  scTabOrchestrate: ['Multi-agent & gates', '多引擎编排与门禁'],
-  scTabPr: ['PR watch & blind review', 'PR 跟进与盲审'],
-  scTabAutoloop: ['Quota hold & probes', '限流挂起与探针'],
-  scTabMemory: ['Notes & repo skills', '项目记忆与技能'],
-  scTabAudit: ['Spend & worktrees', '费用与目录清理'],
-  mockThreadsLabel: ['Threads', '事项列表'],
+  scTabThreads: ['Conversable Threads & /btw', '对话式事项与 /btw'],
+  scTabRoles: ['Roles & Managed Skills', '常驻岗位与托管技能'],
+  scTabProjects: ['Projects & DAG Gates', '跨仓项目与依赖门禁'],
+  scTabFanout: ['Fan-out & Quality Gates', '异构会诊与质量门禁'],
+  scTabPr: ['Blind PR, Cooldowns & Probes', 'PR 盲审、冷却与探针'],
+  scTabAudit: ['Dual-Ledger Spend & Ops', '双账本费用与运维清理'],
+  mockThreadsLabel: ['Threads & Projects', '事项与项目'],
   mockMachinesLabel: ['Connected Machines', '已连接的电脑'],
   mockContextLabel: ['Current State', '当前状态'],
   archKicker: ['ARCHITECTURE', '系统结构'],
@@ -63,28 +63,28 @@ const COPY = {
     '整体架构与职责划分',
   ],
   archSub: [
-    'The server persists threads, role profiles, cloud blueprints/patches, and gate reviews in SQLite; your computers connect via outbound WebSockets with no public IP or port forwarding.',
-    '服务端使用单个 SQLite 文件持久化事项、画像、蓝图补丁与门禁状态；本地电脑通过出站 WebSocket 接入，无需公网 IP 或端口映射。',
+    'One SQLite ledger persists Projects, Resident Roles, cross-repo Managed Skills, cloud blueprints/patches, and gate states; your computers connect via outbound-only WebSockets with zero inbound ports.',
+    '服务端用单个 SQLite 账本持久化项目、常驻岗位、跨仓托管技能、云端蓝图补丁与门禁状态；各台电脑经纯出站 WebSocket 接入，免开任何入站端口。',
   ],
   svgT1Title: ['Browsers & Channels', '浏览器与外部通知'],
-  svgT1B1: ['• 7-tab Control Plane + artifacts', '• 7 页签控制面 + 蓝图补丁预览'],
-  svgT1B2: ['• Cmd/Ctrl+K hybrid search', '• Cmd/Ctrl+K 全文混合检索'],
-  svgT1B3: ['• Passkey, Push & Feishu cards', '• Passkey、Push 与飞书签名卡'],
+  svgT1B1: ['• 9-tab Control Plane + @roles', '• 9 页签控制面 + 项目与岗位视图'],
+  svgT1B2: ['• Cmd/Ctrl+K hybrid FTS5 search', '• Cmd/Ctrl+K 全文混合检索'],
+  svgT1B3: ['• Passkey, Push & signed Webhooks', '• Passkey、Push 与多端签名卡'],
   svgLink1: ['Live sync', '实时同步'],
   svgT2Title: ['Linux VPS (or Workers)', '云服务器（或 Workers）'],
-  svgT2B1: ['Barriers: gates / premerge / hold', '确定逻辑：门禁 / 预合并 / 冷却'],
-  svgT2B2: ['Model: profile routing & plans', '模型协调：画像选路 / 并行编排'],
-  svgT2B3: ['SQLite (artifacts/FTS5) + Webhooks', 'SQLite（蓝图/补丁/FTS5）+ Webhook'],
+  svgT2B1: ['Gates: DAG / premerge / hold', '确定逻辑：依赖闸门 / 预合并 / 冷却'],
+  svgT2B2: ['Model: Roles, Skills, Fan-out', '协调层：常驻岗位 / 技能 / 扇出'],
+  svgT2B3: ['SQLite (Projects/Skills/FTS5)', 'SQLite（项目/技能/产物/FTS5）'],
   svgLink2Top: ['Outbound WS', '出站连接'],
   svgLink2Bot: ['No inbound port', '免开入站端口'],
   svgT3B1: ['• pi / Claude / Codex / ACP', '• pi / Claude / Codex / ACP 等'],
   svgT3B2: ['• Local gates, pre-merge & probes', '• 本地硬门禁、三路预合并与探针'],
   svgT3B3: ['• Local repos + desktop notify', '• 仓库留本机磁盘 + 系统桌面通知'],
   pillarATag: ['Offline-Tolerant', '离线可用'],
-  pillarATitle: ['Queue tasks and notes while local machines sleep', '本地设备休眠时仍可记录与排期'],
+  pillarATitle: ['Plan projects and review role suggestions while machines sleep', '本地设备休眠时仍可规划项目与审阅建议'],
   pillarABody: [
-    'While your laptop is asleep, the web workspace stays available for chatting, recording notes, and inspecting cloud blueprints or PR status. Tasks wait in the queue or follow fallbackProfiles until an online machine is ready.',
-    '笔记本休眠期间，网页端依然可以发起对话、记录备忘、查看历史事项与云端蓝图。需要读写代码的任务会先进入队列或顺延回退画像，待目标机器在线后下发。',
+    'While your laptop sleeps, the workspace stays ready to edit #slug project specs, review inbound Resident Role triage cards, curate Managed Skills, or inspect cloud blueprints. Unlocked write tasks dispatch only when the target machine is online and you confirm the repository.',
+    '笔记本休眠期间，网页工作台依然可编辑 #slug 跨仓项目规范、审阅常驻岗位的入站分诊建议、管理托管技能或查看云端蓝图；依赖解锁后的写任务只在目标机器在线且经你确认目标仓后才下发。',
   ],
   pillarBTag: ['Networking & Keys', '网络与密钥'],
   pillarBTitle: ['Outbound-only connections, separate model keys', '纯出站连接，模型密钥各自独立'],
@@ -104,44 +104,44 @@ const COPY = {
     '关键工程取舍',
   ],
   boundSub: [
-    'Concrete implementation rules aimed at preventing lost context, quota failures, self-review blind spots, merge collisions, and runaway loops across machines.',
-    '针对长周期与多机并行开发中常见的上下文遗忘、配额限流、自审盲区、合并冲突与死循环问题，系统在实现上做了以下约束。',
+    'Hard architectural boundaries against lost context, wrong-repo writes, skill drift, self-review blind spots, quota stalls, and runaway loops across repositories and machines.',
+    '针对跨仓多机开发中常见的上下文冲刷、目标错派、技能漂移、自审盲区、配额限流与无人值守死循环问题，系统在实现上做了以下硬边界。',
   ],
-  bound1Tag: ['State Storage', '状态存储'],
-  bound1Title: ['Task progress and project notes stored in SQLite', '事项进度与项目备注独立存入 SQLite'],
+  bound1Tag: ['Structured Ledger & Scopes', '结构化账本与作用域'],
+  bound1Title: ['Project specs, Thread sub-sessions, and notes live in SQLite', '项目规范、独立子会话与备注均落入 SQLite'],
   bound1Body: [
-    'Thread status, worker reports, and project conventions live in structured tables, and each turn receives a concise snapshot. Compaction on long chats never drops earlier agreements.',
-    '事项状态、worker 汇报和项目约定都保存在结构化表里，每轮对话仅向模型注入当前状态摘要，避免长对话压缩历史记录时丢失早期约定。',
+    'Shared Project specs (otto-project-spec), independent Thread sub-sessions, Role notes, and worker reports persist in structured SQLite tables. Focused Thread turns run in parallel without blocking Home or losing early constraints to compaction.',
+    '跨仓项目的共享规范（otto-project-spec）、事项独立子会话、常驻岗位记忆与 worker 汇报全部持久化在 SQLite 结构化表中；各事项子会话并行不互锁，避免长对话压缩冲掉早期约束。',
   ],
-  bound2Tag: ['Less Model Reliance', '减少模型依赖'],
-  bound2Title: ['Routine workflows and local probes run directly in code', '固定流程与本地探针直接走常规代码'],
+  bound2Tag: ['Deterministic Code First', '确定性代码优先'],
+  bound2Title: ['Dependency unlocks, PR observers, and probes use 0 LLM tokens', '依赖解锁、PR 观察与本地探针零模型开销'],
   bound2Body: [
-    'Timeout checks, PR polling, and SHA-256-approved local scripts under ~/.otto/probes/ run in deterministic code (consuming 0 tokens when untriggered). Clean runs missing a report execute at most one read-only salvage pass.',
-    '超时检测、PR 轮询与 ~/.otto/probes/ 下经 SHA-256 审批的本地巡检脚本均由确定性代码驱动（未触发时消耗 0 Token）；worker 漏调 report 时也仅做最多一次只读补报。',
+    'DAG edge satisfaction (report_done / pr_merged / manual), PR polling, and SHA-256-approved scripts under ~/.otto/probes/ execute in deterministic code (0 tokens when untriggered). Clean runs missing a report run at most one read-only salvage pass.',
+    'DAG 依赖边满足（report_done / pr_merged / manual）、PR 轮询及 ~/.otto/probes/ 下经 SHA-256 审批的巡检脚本均由确定性代码驱动（未触发消耗 0 Token）；worker 漏调 report 时最多做一次只读补报。',
   ],
-  bound7Tag: ['Profiles & Cloud Patches', '画像与云端补丁'],
-  bound7Title: ['Role-profile routing and 3-way cloud patch relay without GitHub', '角色画像分工，轻量补丁跨机三路续接'],
+  bound7Tag: ['Managed Skills & Patch Relay', '托管技能与云端补丁'],
+  bound7Title: ['Zero-disk cross-repo Managed Skills and 3-way cloud patch relay', '跨仓托管技能零磁盘污染，补丁三路续接'],
   bound7Body: [
-    'Routes work via profile notes, reasoning effort tiers, and cooldown fallback chains, locking architect/verifier/advisor roles to read-only. Blueprints (<=64KB) and redacted patches (<=256KB) stay in SQLite for cross-machine git apply --3way relays.',
-    '按画像 notes 选路并支持推理档位与冷却自动回退，调研/盲审/二诊画像硬锁只读；≤64KB 蓝图与 ≤256KB 脱敏补丁存入云端 SQLite，跨机接力直接执行 git apply --3way 续写，无需先推半成品上 GitHub。',
+    'Managed Role Skills (<=8KiB) live in SQLite and inject verbatim at new Worker start (<=3 skills, <=16KiB, strictly excluded from blind verifiers and advisors) without writing to Git worktrees; <=64KB blueprints and <=256KB redacted patches relay across machines via git apply --3way.',
+    '托管技能（≤8KiB）存于 SQLite 并按岗位绑定，仅在派发新会话时注入（≤3 份且 ≤16KiB，盲审与二诊严格隔离），不写目标仓库磁盘；≤64KB 蓝图与 ≤256KB 脱敏补丁支持跨机 git apply --3way 接力。',
   ],
-  bound8Tag: ['Gates & Pre-Merge', '门禁与预合并'],
-  bound8Title: ['Cross-engine warm repair and temporary pre-merge integration', '异构盲审温备返修，临时工作树预合并验证'],
+  bound8Tag: ['Bounded Fan-out & Gates', '有界扇出与双层门禁'],
+  bound8Title: ['Opt-in fan-out brakes, warm blind repair, and pre-merge trials', '异构会诊制动保护，温备盲审与预合并试跑'],
   bound8Body: [
-    'Connectors run shell-free scope and locally allowlisted command checks (fail-closed until approved with --allow-verify) before Steward holds builders warm for a cross-engine blind verifier and bounded in-place repair; parallel split legs test git apply --3way --index in a hooks-disabled temporary detached-HEAD worktree.',
-    '连接器先做无 Shell 元字符的范围与本地白名单命令硬校验（远端命令默认 fail-closed，需本机 --allow-verify 放行），再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在禁用钩子的临时分离头工作树完成三路合并试跑。',
+    'Automatic inbound fan-out defaults off (autoFanout) with optional per-Role maxConcurrentWorkers (Worker tokens are visible, never a hard block). Committees draft launch_plan proposals via write-blocked draftOnly turns; builders pass fail-closed local gates, cross-engine blind repair, and detached-HEAD 3-way pre-merge.',
+    '自动入站扇出默认关闭（autoFanout），支持岗位并发上限（maxConcurrentWorkers）且不按 Worker Token 硬拦派工；会诊经禁写回合起草 launch_plan，施工通过本地硬校验、异构盲审温备返修与临时分离头三路预合并。',
   ],
-  bound3Tag: ['Explicit Approval', '权限确认'],
-  bound3Title: ['Side-effecting actions require clicking a confirmation card', '涉及外部变更的操作必须点击确认卡'],
+  bound3Tag: ['Target Tokens & Re-Confirm', '目标绑定与两步重确认'],
+  bound3Title: ['Never guess a repository; drift triggers two-step re-stamping', '拒绝静默猜仓，变更差异须两步重新盖章'],
   bound3Body: [
-    'Starting or cancelling a PR watch, dispatching a cross-machine probe, removing an unmerged worktree, or writing a SKILL.md file requires clicking its dedicated card button. Repo isolation, verify-command allowlists, and probe approvals can only be changed locally via CLI; revoking other sessions and mutating Ops actions require recent strong auth.',
-    '开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离、验证命令与本地探针白名单仅允许在本机 CLI 修改，高危运维与注销其他会话需近期强认证。',
+    'Dependency-ready starts (targetToken) and parallel build squads (planTargetToken + sticky machines) bind to the exact displayed repo, machines, and skill hashes ({slug, sha256}). If a skill edits or a machine goes offline, the card lists diffs and re-stamps metadata first without auto-dispatching.',
+    '依赖解锁启动（targetToken）与并行施工方案（planTargetToken + 粘性选机）均强绑定展示给你的仓库、机器与技能版本（{slug, sha256}）；若技能编辑或机器离线，卡片列出差异并仅重盖章、绝不直接派发。',
   ],
-  bound4Tag: ['Stop & Loop Guards', '中断与熔断'],
-  bound4Title: ['Three-way independent stop and 8-hop loop circuit breaker', '三路独立停止，8 跳自动推进熔断'],
+  bound4Tag: ['Independent Stop & Breakers', '独立停止与熔断'],
+  bound4Title: ['3-way stop, fan-out halt, and 8-hop autonomous circuit breaker', '三路停止 + 扇出急停，8 跳自动推进熔断'],
   bound4Body: [
-    'Stopping the current reply, interrupting a local coding agent, and cancelling a PR watch are separate controls; autonomous event/follow-up chains automatically pause above 8 consecutive hops (autoHops) until you reply.',
-    '终止当前回复、中断本地运行中的 agent、取消后台 PR 跟进互不牵连；事件与定时回看构成的连续自动执行链超过 8 跳（autoHops）会强制暂停，防止无人值守死循环。',
+    'Stopping a reply turn, interrupting a worker, cancelling a PR watch, and halting one fan-out (cancel_fanout, preserving worktree edits for write groups) are independent; autonomous chains pause past 8 hops (autoHops), and retention pruning honors quietUntil cooldowns.',
+    '停止当前回复轮次、中断本地 worker、取消 PR 跟进与停止单次扇出（cancel_fanout，写组保留各 worktree 改动）互不牵连；无人值守推进链超过 8 跳（autoHops）强制熔断，运维清理保留静默期防重弹。',
   ],
   bound5Tag: ['Quota Cooldowns', '限流恢复'],
   bound5Title: ['Dual-granularity quota hold with automatic resume', '双粒度限流冷却挂起，到期自动续跑'],
@@ -152,8 +152,8 @@ const COPY = {
   bound6Tag: ['Blind Review & Alerts', '零检出盲审与通知'],
   bound6Title: ['Zero-checkout git-object PR review and signed notifications', '裸 Git 对象盲审，多端通知不泄密'],
   bound6Body: [
-    'PR blind review extracts diffs directly from git objects (hooks disabled, octopus merges refused, dirty local worktrees untouched) and runs an author-isolated cross-engine read-only pass; supports OS desktop alerts and SSRF-guarded Feishu V2 / DingTalk / WeCom / Slack webhooks (stripping login tokens to emit non-authenticated workspace deep links only).',
-    'PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送（自动剥离登录令牌，仅附无认证工作区深链）。',
+    'PR blind review extracts diffs directly from git objects (hooks disabled, octopus merges refused, dirty local worktrees untouched) for an author-isolated cross-engine pass; supports desktop alerts and Role-filtered Feishu V2 / DingTalk / WeCom / Slack webhooks (stripping login tokens).',
+    'PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持桌面通知与按岗位过滤的飞书 V2 / 企微 / 钉钉 / Slack 签名推送（剥离登录令牌）。',
   ],
   qsKicker: ['SETUP', '上手步骤'],
   qsTitle: [
@@ -167,11 +167,11 @@ const COPY = {
   qsTabLocal: ['Local trial', '本地快速体验'],
   qsTabVps: ['Deploy to VPS', '部署至云服务器'],
   qsTabConnect: ['Connect machines', '接入工作电脑'],
-  docsKicker: ['DOCS', '文档'],
-  docsTitle: ['Documentation', '说明文档'],
+  docsKicker: ['DOCS & ADRS', '文档'],
+  docsTitle: ['Architecture decisions & guides', '架构决策与说明文档'],
   docsSub: [
-    'Reverse proxy setup, troubleshooting steps, API formats, and multi-agent orchestration rules are documented under docs/.',
-    '具体的反向代理配置、常见故障排查、API 格式与多引擎编排方案均整理在仓库的 docs/ 目录中。',
+    'Core ADRs (Conversable Threads, Resident Roles, Cross-Repo Projects, Managed Skills, Bounded Fan-out) and self-hosted runbooks live under docs/.',
+    '核心 ADR（对话式事项、常驻岗位、跨仓项目依赖、托管技能、有界岗位扇出）及自托管运维指南均整理在仓库 docs/ 目录中。',
   ],
   footerCopy: [
     'Otto · MIT License',
@@ -180,24 +180,24 @@ const COPY = {
 };
 
 const SCENARIOS = {
-  dispatch: {
+  threads: {
     stats: { machines: '2/3', running: '1', waiting: '1', spend: '$0.14' },
     activeThread: 0,
     threads: [
-      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · running' },
-      { title: ['Split: API + UI parallel build', '前后端跨机拆单与门禁预合并'], meta: 'codex + pi · passed' },
-      { title: ['PR #42 watch & blind review', '跟进 PR #42 与盲审'], meta: 'watch · github' },
+      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · subtopic' },
+      { title: ['#auth-v2 · Web login integration', '#auth-v2 · 登录页联调'], meta: 'depready · web-app' },
+      { title: ['@pr-gatekeeper · PR #42 triage', '@pr-gatekeeper · PR #42 分诊'], meta: 'role · sec-audit@a41c92e' },
     ],
-    paneTitle: ['Debug concurrent state refresh', '排查并发状态刷新失败'],
-    paneSub: 'Thread · otto/fix-state-race',
+    paneTitle: ['Dedicated Thread Sub-Session, /btw & Isolated Worktree', '独立子会话对话、/btw 旁问与隔离 Worktree'],
+    paneSub: 'ADR-0023 · Thread Session · otto/fix-state-race',
     userMsg: [
-      'Run pi on mac-studio to check why state refresh occasionally drops. Use an isolated worktree so my active branch stays untouched.',
-      '在 mac-studio 上用 pi 排查偶发状态刷新失效的问题，拉独立 worktree 运行，保留我当前分支上的未提交改动。',
+      '/btw Without changing Thread state: why did the refresh call bypass the debounce lock? Meanwhile keep pi reproducing it in an isolated worktree on mac-studio.',
+      '/btw 先不改事项状态：为什么刚才刷新请求会绕过防抖锁？顺便让 mac-studio 在独立 worktree 里复现。',
     ],
-    agentMeta: ['OTTO · JUST NOW', 'OTTO · 刚刚'],
+    agentMeta: ['THREAD SUB-SESSION · JUST NOW', 'THREAD SUB-SESSION · 刚刚'],
     agentMsg: [
-      'Checked out otto/fix-state-race in an isolated worktree on mac-studio and started pi. Two parallel requests were overwriting state; adding a mutex and regression test.',
-      '已在 mac-studio 检出独立目录 otto/fix-state-race 并启动 pi。定位到并发刷新请求存在状态覆盖，正在补充互斥锁与回归测试。',
+      'This Thread runs its own serial session without blocking Home: /btw answers read-only without mutating Thread state, while pi on mac-studio reproduced the race inside isolated worktree otto/fix-state-race leaving your dirty checkout untouched.',
+      '此子会话与主对话并行不互锁：/btw 旁问不会改动事项状态；mac-studio 上的 pi 已在独立 worktree otto/fix-state-race 复现并发覆盖，原工作区未提交代码未受影响。',
     ],
     cardTone: 'warn',
     cardKind: ['QUESTION FROM WORKER', '待确认方案'],
@@ -206,8 +206,8 @@ const SCENARIOS = {
       '并发刷新改为进程内串行排队，还是保留 10 秒旧状态兼容窗口？',
     ],
     cardBody: [
-      'pi reproduced the issue locally and is waiting for your decision before committing.',
-      'pi 已在本地复现该问题，确认方案后将继续完成修改并提交。',
+      'pi reproduced the race locally and parked awaiting your choice before committing to otto/fix-state-race.',
+      'pi 已在独立 worktree 复现该问题，确认方案后将继续提交修改。',
     ],
     actions: [
       ['Serialize in memory', '进程内串行排队'],
@@ -215,297 +215,297 @@ const SCENARIOS = {
     ],
     facts: [
       {
-        title: 'mac-studio · pi (deepseek-flash)',
+        title: ['Non-blocking Thread scope + /btw', '独立会话作用域与 /btw'],
         body: [
-          'Edits happen inside an isolated Git worktree; uncommitted changes in your main checkout remain untouched.',
-          '文件修改均在独立 Git worktree 内进行，主工作区未提交的改动不受影响。',
+          'Each Thread owns an independent pi conversation scope; /btw asks read-only side questions with zero dispatch or state mutation.',
+          '每个事项可拥有独立对话会话，与 Home 互不排队；/btw 仅做只读旁问，绝不派工或改写事项状态。',
+        ],
+      },
+      {
+        title: 'mac-studio · pi (worktree)',
+        body: [
+          'Edits stay in an isolated Git worktree; clean exits missing a report run at most one read-only salvage pass.',
+          '修改严格限制在独立 Git worktree 内；若正常退出漏调 report，连接器最多执行一次只读补报。',
         ],
         meter: 18,
         sub: ['Context: 182k / 1M tokens (18%)', '上下文用量：182k / 1M tokens（18%）'],
       },
-      {
-        title: ['Session log & report salvage', '原始会话与补报兜底'],
-        body: [
-          'Inspect raw terminal output and diffs live; if an agent finishes cleanly without calling report, Otto runs at most one read-only salvage pass.',
-          '可随时查看该机器上的原始会话与 diff；若 agent 正常结束但漏调 report，连接器最多执行一次只读补报回收结论。',
-        ],
-      },
     ],
     caption: [
-      'Dispatch tasks from your phone or another laptop; the connector checks out an isolated Git worktree so your active branch stays clean.',
-      '从手机或另一台电脑下发任务时，连接器会按仓库策略检出独立 Git worktree，不干扰本地正在开发的分支。',
+      'Every Thread carries its own non-blocking conversation scope and /btw read-only side-ask, while connectors isolate edits in dedicated Git worktrees.',
+      '每个事项拥有独立的对话作用域与 /btw 只读旁问能力，连接器按本地写入策略检出独立 Git worktree，互不阻塞。',
     ],
   },
-  orchestrate: {
-    stats: { machines: '2/3', running: '0', waiting: '0', spend: '$0.26' },
+  roles: {
+    stats: { machines: '2/3', running: '0', waiting: '1', spend: '$0.17' },
     activeThread: 0,
     threads: [
-      { title: ['Pipeline: Export API + Web Panel', '流水线：导出接口与前端面板'], meta: 'architect -> 2 legs · merged' },
-      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · done' },
-      { title: ['Parser optimization race', '解析器性能优化双路赛马'], meta: 'race · 2 candidates' },
+      { title: ['@pr-gatekeeper · Suggestion Queue', '@pr-gatekeeper · 待审建议队列'], meta: 'triage_readonly · 2 skills' },
+      { title: ['api#pr:42 · JWT rotation', 'api#pr:42 · JWT 轮换审查'], meta: 'github webhook · verified' },
+      { title: ['Control Plane · Managed Skills', '控制面板 · 托管技能库'], meta: 'SQLite · <= 8 KiB · CAS' },
     ],
-    paneTitle: ['Blueprint Pipeline, Warm Gate & Cross-Machine Pre-Merge', '蓝图流水线、温备盲审返修与跨机预合并'],
-    paneSub: 'Pipeline · architect (codex) -> split [mac-studio + thinkpad-linux]',
+    paneTitle: ['Resident Role (@pr-gatekeeper), Inbound Triage & Managed Skills', '常驻岗位（@pr-gatekeeper）、入站分诊与跨仓托管技能'],
+    paneSub: 'ADR-0024 + ADR-0026 · Role View · always_worker: sec-audit@a41c92e',
     userMsg: [
-      'Design the audit export contract in read-only mode first, then split backend routes and frontend panel in parallel across my two machines with gated verification.',
-      '先做只读调研定下审计导出契约蓝图，再按前后端目录拆单到两台在线电脑并行实现，开启独立盲审与预合并验证。',
+      '@pr-gatekeeper Bind managed skill sec-audit as always_worker and migration-check as on_demand across our 6 backend repositories without touching their Git trees.',
+      '@pr-gatekeeper 将跨仓托管技能 sec-audit 设为 always_worker 常驻注入、migration-check 设为 on_demand 按需点名，覆盖全部 6 个后端仓库且不改动仓库 Git 文件。',
     ],
-    agentMeta: ['PRE-MERGE PASSED · OTTO/INTEGRATED/EXPORT-V1', '跨机预合并验证通过 · OTTO/INTEGRATED/EXPORT-V1'],
+    agentMeta: ['VERIFIED WEBHOOK -> ROLE SUGGESTION', '签名入站分诊 -> 岗位待审建议'],
     agentMsg: [
-      'Archived blueprint art_01j9 (8.4 KB). Backend leg (codex@mac-studio, src/api/**) passed blind review on round 1; UI leg (pi@thinkpad-linux, ui/**) warm-repaired 1 missing aria-pressed check on round 2. Both cloud patches merged cleanly via git apply --3way --index.',
-      '已归档云端蓝图 art_01j9（8.4 KB）。后端分片（codex@mac-studio，限定 src/api/**）首轮通过盲审；前端分片（pi@thinkpad-linux，限定 ui/**）经异构 verifier 指出漏设 aria-pressed 后在原温备 worktree 完成 1 轮自动返修。两路云端补丁已在临时集成树通过三路合并与单测。',
+      'Signed GitHub pull_request webhook routed to @pr-gatekeeper (route:gh-backend, read-only). Prepared a version-stamped audit suggestion carrying sec-audit@a41c92e and migration-check@7f03d1b — zero SKILL.md files written to any repo.',
+      '经 HMAC 验签的 GitHub PR 事件已路由至 @pr-gatekeeper（只读 route: 权限，无自动写派发权）。已生成绑定精确技能哈希 sec-audit@a41c92e 与 migration-check@7f03d1b 的派工建议，目标仓库零磁盘写入。',
     ],
-    cardTone: 'ok',
-    cardKind: ['INTEGRATION VERIFIED · 2 LEGS', '双层门禁与预合并已就绪'],
+    cardTone: 'warn',
+    cardKind: ['ROLE SUGGESTION · VERSION-BOUND', '岗位建议卡 · 精确技能版本绑定'],
     cardTitle: [
-      'Branch otto/integrated/export-v1 verified on mac-studio (7 files, 0 conflicts, 67 UI tests green)',
-      '集成分支 otto/integrated/export-v1 已在 mac-studio 验证通过（7 个文件零冲突，67 项测试全绿）',
+      'Dispatch read-only audit on api (attaching sec-audit@a41c92e + migration-check@7f03d1b)?',
+      '批准在 api 派发只读审查（注入 sec-audit@a41c92e + migration-check@7f03d1b）？',
     ],
     cardBody: [
-      'Temporary detached-HEAD pre-merge worktree cleaned up automatically; cloud blueprint and patches remain inspectable in Thread Details.',
-      '临时分离头预合并工作树已自动销毁回收；架构蓝图、各分片云端补丁与盲审结论均可在右侧详情面板直接预览或复制。',
+      'Approval verifies exact SHA-256 hashes (409 skill_changed on drift). Blind gate verifiers and advisor consults never inherit Role skills.',
+      '批准时校验技能 SHA-256（若期间被编辑将返回 409 skill_changed 防偷换）；质量门禁盲审与顾问二诊严格隔离岗位技能。',
     ],
     actions: [
-      ['Inspect cloud patch', '预览集成补丁'],
-      ['Open PR from branch', '基于集成分支建 PR'],
+      ['Approve with 2 skills', '批准并注入 2 份技能'],
+      ['Snooze / Dismiss (quiet)', '稍后提醒 / 静默忽略'],
     ],
     facts: [
       {
-        title: ['Profile Notes & Readonly Lock', '角色画像与只读硬锁'],
+        title: ['Zero-disk SQLite skill library', '零磁盘污染的跨仓技能库'],
         body: [
-          'architect, verifier, and advisor profiles are hard-locked to readonly; builders auto-failover along fallbackProfiles on cooldown.',
-          'architect / verifier / advisor 画像由系统强制锁定只读；施工画像遇到额度窗口冷却时自动沿 fallbackProfiles 顺延。',
+          'Roles pay an <=800-char cached index (+2.2% max at 12 bindings); Workers inject <=3 skills (<=16KiB) server-side with secret preflight.',
+          '岗位会话仅渲染 ≤800 字缓存索引（绑满 12 份仅 +2.2% 开销）；派发时服务端直注 ≤3 份（≤16KiB），绝不静默截断。',
         ],
       },
       {
-        title: ['Warm Repair & 3-Way Patch Relay', '温备返修与云端补丁中继'],
+        title: ['Read-only inbound provenance', '入站路由严控只读边界'],
         body: [
-          'Gated builders stay warm in pending_review for in-place fixes; <=256KB patches relay across machines via Steward SQLite without pushing WIP branches.',
-          '施工会话完工先进入 pending_review 温备态原位返修；≤256KB 脱敏补丁经云端 SQLite 跨机三路续接，无需向 GitHub 推送半成品分支。',
+          'Signed GitHub/GitLab routes run under observer or triage_readonly presets and can only queue owner-reviewed suggestions.',
+          'GitHub / GitLab 入站路由锁定只读预设，仅能向待处理队列提交建议卡，杜绝外部内容触发无人值守写代码。',
         ],
       },
     ],
     caption: [
-      'Combine strong read-only planning/review models with fast parallel builders across machines, backed by deterministic scope checks and temporary pre-merge trials.',
-      '用高推理只读画像出蓝图与做异构盲审，配合多台机器并行施工、原会话温备返修以及临时集成工作树三路预合并试跑。',
+      'Give standing Roles reusable methodology across 10+ repositories via SQLite-managed skills and version-pinned suggestion cards — without committing SKILL.md copies everywhere.',
+      '通过 SQLite 托管技能让常驻岗位在十余个仓库间复用统一检查清单，并以精确哈希绑定每一次审批，无需往各个仓库提交重复的 SKILL.md。',
+    ],
+  },
+  projects: {
+    stats: { machines: '2/3', running: '1', waiting: '1', spend: '$0.22' },
+    activeThread: 1,
+    threads: [
+      { title: ['#auth-v2 · JWT rotation endpoint (api)', '#auth-v2 · JWT 轮换接口（api）'], meta: 'pr_merged · pull/42 merged' },
+      { title: ['#auth-v2 · Login refresh UI (web-app)', '#auth-v2 · 登录刷新界面（web-app）'], meta: 'depready · target-bound' },
+      { title: ['#auth-v2 · Mobile SDK bump (ios-sdk)', '#auth-v2 · 移动端 SDK 升级'], meta: 'blocked · 1 upstream edge' },
+    ],
+    paneTitle: ['Cross-Repo Project (#auth-v2), DAG Gates & Target-Bound Start', '跨仓项目（#auth-v2）、DAG 依赖门禁与目标绑定确认'],
+    paneSub: 'ADR-0025 · ?project=auth-v2 · Shared otto-project-spec',
+    userMsg: [
+      'Group api, web-app, and ios-sdk under #auth-v2 with our shared token spec, and block web-app writes until api PR #42 merges.',
+      '创建 #auth-v2 项目关联 api、web-app 与 ios-sdk 并写入共享令牌规范；在 api 的 PR #42 合并前拦截 web-app 的写任务。',
+    ],
+    agentMeta: ['PR_MERGED SATISFIED -> DEPREADY CARD', '前置 PR 已合并 -> 目标仓库确认卡'],
+    agentMsg: [
+      'GitHub Watch + verified webhook observed api#42 merged. Downstream web-app Thread is now unlocked with otto-project-spec attached — confirm the target repository on mac-studio to start writing.',
+      'PR 观察器与签名 Webhook 已确认 api#42 合并。下游 web-app 事项已解锁并自动挂载 otto-project-spec 共享规范，请确认目标机器与仓库后启动施工。',
+    ],
+    cardTone: 'ok',
+    cardKind: ['DEPENDENCY READY · TARGETTOKEN BOUND', '依赖已满足 · 目标仓库强绑定确认'],
+    cardTitle: [
+      'Start write worker on web-app (mac-studio · pinned repo verified)?',
+      '确认在目标仓库 web-app（mac-studio · 固定仓已校验）启动写任务？',
+    ],
+    cardBody: [
+      'Confirmation binds to targetToken (refuses stale pin swaps with 409 pinned_repo_changed and never queues offline writes silently).',
+      '启动按钮绑定展示的 targetToken（若固定仓被并发改动则返回 409 pinned_repo_changed，且绝不静默猜仓或离线盲排）。',
+    ],
+    actions: [
+      ['Confirm & start on web-app', '确认并在 web-app 启动'],
+      ['Inspect DAG & PR observers', '查看依赖 DAG 与观察状态'],
+    ],
+    facts: [
+      {
+        title: ['Sessionless Project + shared spec', '无额外会话税的跨仓容器'],
+        body: [
+          'Projects group cross-repo Threads under #slug, inject otto-project-spec into member sessions, and roll up 7-day Steward + Worker spend.',
+          '#slug 项目不增加第四层聊天会话，自动向成员事项注入共享规范并汇总近 7 日双账本开销。',
+        ],
+      },
+      {
+        title: ['Honest PR observer attribution', '诚实的 PR 观察器归因'],
+        body: [
+          'Each blocking pr_merged edge shows live GitHub Watch polling and repo-matched GitHub/GitLab webhook delivery status.',
+          '每条未满足的 pr_merged 边逐项展示真实 Watch 轮询与仓库级 Webhook 投递状态，不拿全局密钥配置冒充已接通。',
+        ],
+      },
+    ],
+    caption: [
+      'Enforce deterministic cross-repository build order with DAG write gates, honest PR merge observers, and target-bound start confirmations.',
+      '用确定性的 DAG 写闸门、真实的 PR 合并观察归因与目标强绑定确认卡，稳妥编排跨仓库多阶段交付。',
+    ],
+  },
+  fanout: {
+    stats: { machines: '2/3', running: '0', waiting: '1', spend: '$0.29' },
+    activeThread: 0,
+    threads: [
+      { title: ['@pr-gatekeeper · 3-Lens Committee', '@pr-gatekeeper · 三视角异构会诊'], meta: 'completed · 3 diagnosis rows' },
+      { title: ['Launch Plan · Split 2 Disjoint Legs', '并行施工方案 · 双机无重叠拆单'], meta: 'planTargetToken · gated' },
+      { title: ['Pre-Merge Trial · export-v2', '三路预合并试跑 · export-v2'], meta: 'git apply --3way · green' },
+    ],
+    paneTitle: ['Heterogeneous Committee -> Draft Build Plan -> Gated Parallel Squad', '异构多仓会诊 -> 一键起草方案 -> 双层门禁并行施工'],
+    paneSub: 'ADR-0027 · Committee (3 lenses) -> draftOnly -> launch_plan (split)',
+    userMsg: [
+      'Run a 3-lens read-only committee across api and web-app (security + concurrency + test-gap), then draft a parallel build plan from the findings.',
+      '对 api 与 web-app 发起 3 视角异构只读会诊（安全 + 并发 + 测试缺口），会诊完成后基于发现板一键起草并行修复方案。',
+    ],
+    agentMeta: ['COMMITTEE_READY -> DRAFTONLY LAUNCH_PLAN', '会诊汇总完成 -> 禁写回合起草施工卡'],
+    agentMsg: [
+      '3 read-only members settled without mutating Thread repos or blocking advisor slots. Clicking Draft build plan ran a write-blocked draftOnly turn and stamped launch_plan across mac-studio (codex) and thinkpad-linux (pi).',
+      '3 名异构只读成员已完成结构化诊断（不污染事项关联仓、不挤占二诊顾问名额）。点击「起草施工方案」经 draftOnly 禁写回合生成绑定 planTargetToken 的双机拆单建议。',
+    ],
+    cardTone: 'warn',
+    cardKind: ['LAUNCH_PLAN · STICKY MACHINES & TWO-STEP RE-CONFIRM', '并行施工审批 · 粘性选机与两步重新确认'],
+    cardTitle: [
+      'Approve 2-leg split build (src/api/** on mac-studio, ui/** on thinkpad-linux · sec-audit@a41c92e)?',
+      '批准双路 split 施工（src/api/** 派往 mac-studio，ui/** 派往 thinkpad-linux · sec-audit@a41c92e）？',
+    ],
+    cardBody: [
+      'Checks disjoint inScope globs, DAG gates, machine slots, and skill hashes. Any drift offers Re-confirm with latest (re-stamping metadata only); post-build runs Tier 1 local gate, Tier 2 blind verifier, and detached 3-way pre-merge.',
+      '前置校验目录零重叠、依赖闸门与技能哈希；若机器离线或技能更新则展示差异并提供「按最新重新确认」（仅重盖章不偷派）；完工后依次执行本地硬校验、异构盲审温备返修与临时分离头三路预合并。',
+    ],
+    actions: [
+      ['Approve 2-leg squad', '批准双机并行施工'],
+      ['Re-confirm / Stop fan-out', '按最新重盖章 / 停止扇出'],
+    ],
+    facts: [
+      {
+        title: ['Opt-in brakes & cancel_fanout', '扇出制动与一键急停'],
+        body: [
+          'Inbound autoFanout is off by default (max 3 when on) with optional maxConcurrentWorkers; cancel_fanout stops any committee or group cleanly.',
+          '自动回合 autoFanout 默认关闭（开启上限 3 人），支持可选岗位并发上限；cancel_fanout 可随时急停任一会诊或施工组。',
+        ],
+      },
+      {
+        title: ['Warm Blind Gate & 3-Way Pre-Merge', '盲审隔离与三路预合并'],
+        body: [
+          'Builders stay warm in pending_review while an author-blind verifier (stripped of Role skills) checks diffs before git apply --3way --index.',
+          '施工会话保持温备态，交由剥离岗位技能的异构引擎盲审原位返修，并在禁钩子临时工作树完成三路合并试跑。',
+        ],
+      },
+    ],
+    caption: [
+      'Investigate in parallel across lenses and repos, convert findings into a target-pinned build proposal via a write-blocked turn, and verify every leg through two-tier gates.',
+      '先跨视角多仓并行只读会诊，再经禁写回合将发现板转化为目标强绑定的并行施工卡，配合双层门禁与预合并闭环交付。',
     ],
   },
   pr: {
-    stats: { machines: '2/3', running: '1', waiting: '1', spend: '$0.11' },
-    activeThread: 1,
+    stats: { machines: '2/3', running: '0', waiting: '1', spend: '$0.12' },
+    activeThread: 0,
     threads: [
-      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · idle' },
-      { title: ['PR #42 watch & blind review', '跟进 PR #42 与盲审'], meta: 'codex · blind review' },
-      { title: ['Clean old worktree folders', '清理历史分支目录'], meta: 'audit · 2 machines' },
+      { title: ['PR #42 watch & zero-checkout review', 'PR #42 跟进与零检出盲审'], meta: 'git_pr_diff · codex readonly' },
+      { title: ['Sync cache worker (quota hold)', '缓存同步重构（限流冷却挂起）'], meta: 'pi:zai-coding-cn · resets 14:00' },
+      { title: ['Probe: dist bundle check', '本地探针：构建产物巡检'], meta: 'probe · sha256 · 0 tok' },
     ],
-    paneTitle: ['Follow PR #42 & Zero-Checkout Blind Review', '跟进 PR #42 与零检出交叉盲审'],
-    paneSub: 'PR Watch · pull/42 · claude-code -> codex',
+    paneTitle: ['Zero-Checkout Blind PR Review, Quota Hold & Zero-Token Probes', 'PR 零检出盲审、双粒度限流冷却与零 Token 探针'],
+    paneSub: 'git_pr_diff (hooks off) · Cooldown auto-resume · ~/.otto/probes/',
     userMsg: [
-      'Follow PR #42 on this thread. Run a zero-checkout blind review on the latest commit without touching my local dirty checkout.',
-      '在此事项下跟进 PR #42，并对最新提交跑一次零检出盲审，不要切换或改动我本地带未提交修改的工作区。',
+      'Run a zero-checkout blind review on PR #42 without touching my dirty local checkout, keep the hourly bundle probe running, and hold throttled workers until reset.',
+      '在不触碰本地脏工作区的前提下对 PR #42 跑一次零检出盲审，保持每小时本地产物探针巡检，遇到套餐窗口限流时自动挂起待恢复。',
     ],
-    agentMeta: ['BLIND REVIEW · CODEX READONLY', '零检出盲审 · CODEX 只读会话'],
+    agentMeta: ['BLIND PR DIFF + QUOTA HOLD ARMED', '裸对象盲审完成 · 限流挂起已排期'],
     agentMsg: [
-      'Extracted unified diff from bare git objects (core.hooksPath=/dev/null, 6 files, dirty worktree untouched) and ran codex in an author-isolated read-only session.',
-      '已直接从裸 Git 对象提取 PR #42 差异（禁用 hooks，共 6 个文件，未触碰本地脏工作区），剥离原作者上下文后由异构引擎 codex 完成只读审查。',
+      'Extracted PR #42 diff directly from bare git objects (core.hooksPath=/dev/null, dirty worktree untouched) for an author-blind codex review; throttled worker w_01m89 parked in idle (serial slot released) for 14:00 zero-LLM resume.',
+      '已直接从裸 Git 对象提取 PR #42 差异（禁用 hooks，未触碰本地未提交代码）交由异构 codex 盲审；触发窗口限流的会话 w_01m89 已挂起为 idle 并释放串行槽位，将于 14:00 零模型开销自动续跑。',
     ],
     cardTone: 'warn',
-    cardKind: ['PR STUCK / REVIEW ACTION', 'PR 诊断与处理确认'],
+    cardKind: ['BLIND REVIEW & COOLDOWN DECISION', '盲审结论与冷却处理确认'],
     cardTitle: [
-      '1 race condition found in session refresh; dispatch a worker to fix or keep watching?',
-      '盲审发现会话刷新存在 1 处并发竞态；是否派发 worker 修复或继续只读跟进？',
+      '1 refresh race noted on PR #42; wait for 14:00 auto-resume or failover to codex now?',
+      'PR #42 盲审发现 1 处刷新竞态；等待 14:00 零开销续跑，还是立即切到未限流的 codex 修复？',
     ],
     cardBody: [
-      'Author reasoning was stripped before review; octopus merges (parentCount > 2) are refused automatically.',
-      '审查提示词已剥离原作者对话说明以防思维定势；遇到多父节点章鱼合并时会自动拒绝失真对比。',
+      'Hourly SHA-256 local probe completed at 0 LLM tokens (triggered: false); signed Feishu V2 card emitted with login tokens stripped.',
+      '每小时 SHA-256 本地探针已完成巡检（未触发，消耗 0 Token）；飞书 Schema 2.0 签名通知已剥离登录令牌安全送达。',
     ],
     actions: [
-      ['Dispatch fix worker', '派发 worker 修复'],
-      ['Keep watching only', '继续只读跟进'],
+      ['Failover to codex now', '立即切到 codex 修复'],
+      ['Keep 14:00 auto-resume', '保持 14:00 自动续跑'],
     ],
     facts: [
       {
         title: ['Zero-checkout git_pr_diff', '零检出裸对象提取'],
         body: [
-          'Fetches PR refs and computes three-dot diffs without git checkout, merge, or hooks — local uncommitted edits stay intact.',
-          '直接拉取远端引用计算三点差异，不执行 checkout、merge 或仓库钩子，本地未提交代码毫发无损。',
+          'Computes three-dot diffs from git objects without checkout, merge, or hooks, refusing octopus merges and never auto-merging PRs.',
+          '直接基于裸 Git 对象计算三点差异，不执行 checkout 或仓库钩子，自动拒绝章鱼合并且绝不越权自动合入 PR。',
         ],
       },
       {
-        title: ['Stalled-head alert (>2h)', '2 小时停滞去重提醒'],
+        title: ['Dual cooldowns & 0-token probes', '双粒度冷却与零 Token 探针'],
         body: [
-          'If checks, conflicts, or requested changes stall past 2 hours, Otto sends one consent card per head and never auto-merges.',
-          '同一提交卡在等待检查、冲突或待修改状态超过 2 小时时推送单次确认卡，绝不自动合并或改写远端 PR。',
+          'Separates pi:<provider> from agent:<kind> rate limits; ~/.otto/probes/ scripts consume 0 tokens until triggered (8-hop cap).',
+          '分离追踪 pi:<provider> 与 agent:<kind> 冷却窗口；本地签名探针未触发时零 Token 运行，连续自动链超 8 跳即熔断。',
         ],
       },
     ],
     caption: [
-      'Monitor CI, conflicts, and stalled heads without a running worker, and trigger cross-engine blind reviews without touching local branches.',
-      '无需挂着本地 agent 即可持续监测 CI、冲突与停滞状态，并支持在不污染本地分支的前提下执行跨引擎零检出盲审。',
-    ],
-  },
-  autoloop: {
-    stats: { machines: '2/3', running: '0', waiting: '1', spend: '$0.12' },
-    activeThread: 0,
-    threads: [
-      { title: ['Sync market cache worker', '重构行情缓存同步逻辑'], meta: 'pi:zai-coding-cn · hold' },
-      { title: ['Probe: dist bundle check', '本地探针：产物完整性巡检'], meta: 'probe · sha256 · 0 tok' },
-      { title: ['GitHub webhook: main CI', '入站事件：main 构建通知'], meta: 'verified · autoHops 2/8' },
-    ],
-    paneTitle: ['Quota Cooldown Hold & Zero-Token Probes', '额度冷却挂起与零 Token 本地探针'],
-    paneSub: 'Cooldown · pi:zai-coding-cn -> resets 14:00',
-    userMsg: [
-      'Continue refactoring the cache sync module on thinkpad-linux and run the hourly local build probe.',
-      '继续在 thinkpad-linux 上完成缓存同步模块重构，并保持每小时一次的本地构建产物探针巡检。',
-    ],
-    agentMeta: ['QUOTA HOLD · AUTO-RESUME ARMED', '额度冷却挂起 · 已排期自动续跑'],
-    agentMsg: [
-      'zai-coding-cn hit its 5-hour quota window. Worker w_01m89 parked in idle (worktree & session preserved, serial repo slot released) and will auto-resume at 14:00.',
-      'zai-coding-cn 触发套餐窗口限流。会话 w_01m89 已挂起为 idle（独立 worktree 与原会话完整保留，仓库串行写槽位已释放），将于 14:00 窗口重置后自动续跑。',
-    ],
-    cardTone: 'warn',
-    cardKind: ['QUOTA COOLDOWN · THINKPAD-LINUX', '额度窗口冷却挂起'],
-    cardTitle: [
-      'Wait for 14:00 zero-LLM auto-resume, or switch to codex / deepseek on thinkpad-linux now?',
-      '等待 14:00 到期零开销自动续跑，还是立即切到同机未限流的 codex / deepseek 继续？',
-    ],
-    cardBody: [
-      'Feishu Schema 2.0 signed card (carrying a non-authenticated /app/... deep link, never an owner login token) and local OS desktop notification delivered.',
-      '已同步推送本机系统桌面通知与飞书 Schema 2.0 签名卡片（自动剥离一次性登录令牌，仅附无认证 /app/... 工作区深链）。',
-    ],
-    actions: [
-      ['Switch to codex now', '切到同机 codex 继续'],
-      ['Wait until 14:00', '等待 14:00 自动恢复'],
-    ],
-    facts: [
-      {
-        title: ['Dual-granularity cooldowns', '双粒度冷却与自动续跑'],
-        body: [
-          'Tracks pi:<provider> separately from agent:<kind>; rate limits never mark a healthy session broken.',
-          '按 pi:<provider> 与 agent:<kind> 分离记录冷却窗口，不把临时限流误判为鉴权损坏，到期由定时器直接唤醒原会话。',
-        ],
-      },
-      {
-        title: ['SHA-256 probes & 8-hop cap', '零 Token 探针与 8 跳熔断'],
-        body: [
-          'Scripts approved via otto probe approve consume 0 LLM tokens while triggered: false; autonomous chains pause past 8 hops.',
-          '经 otto probe approve 签名的本地脚本未触发时消耗 0 Token；外部事件与回看连续自动执行超过 8 跳即触发熔断。',
-        ],
-      },
-    ],
-    caption: [
-      'Temporary rate limits park the worker cleanly until reset instead of failing the task, while SHA-256 local probes keep routine checks at zero token cost.',
-      '遇到临时限流时自动保留现场并在窗口恢复后接续执行，配合本地 SHA-256 脚本探针实现零 Token 日常巡检。',
-    ],
-  },
-  memory: {
-    stats: { machines: '2/3', running: '0', waiting: '1', spend: '$0.18' },
-    activeThread: 0,
-    threads: [
-      { title: ['Control Plane · Memory & Skills', '控制面板 · 记忆与技能'], meta: 'notes + repo skills' },
-      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · done' },
-      { title: ['PR #42 watch & blind review', '跟进 PR #42 与盲审'], meta: 'watch · green' },
-    ],
-    paneTitle: ['Project Notes & Repo Skills', '项目记忆与仓库技能'],
-    paneSub: 'Control Plane · Memory & Skills',
-    userMsg: [
-      'Record that frontend modules in this repo use plain DOM builders and disallow digits in i18n keys.',
-      '记录本仓库前端约定：UI 模块统一使用纯 DOM 构造器，且 i18n 键名不得包含数字。',
-    ],
-    agentMeta: ['SAVED NOTE + SKILL DRAFT', '已存记忆 · 附技能草稿'],
-    agentMsg: [
-      'Saved as an owner-confirmed note for otto. Since recent UI tasks hit the same test gate, prepared a SKILL.md draft for review.',
-      '已写入当前项目的常驻记忆（来源标记为本人确认）。鉴于近期多次界面修改均涉及同一测试门禁，已同步生成 SKILL.md 草稿供审阅。',
-    ],
-    cardTone: 'ok',
-    cardKind: ['SKILL DRAFT', '技能文件草稿'],
-    cardTitle: [
-      'Write .agents/skills/steward-ui-gates/SKILL.md to mac-studio?',
-      '是否将 .agents/skills/steward-ui-gates/SKILL.md 写入 mac-studio 仓库？',
-    ],
-    cardBody: [
-      'You can edit the draft in the modal before saving, or write it only into the test worktree first.',
-      '可在弹窗内编辑内容后再保存，也可仅写入当前测试 worktree 验证效果。',
-    ],
-    actions: [
-      ['Review & save', '审阅并保存'],
-      ['Keep note only', '仅保留记忆项'],
-    ],
-    facts: [
-      {
-        title: ['Provenance labels', '记录来源标记'],
-        body: [
-          'Each note records whether it came from you, a worker report, or inference, making outdated assumptions easy to audit.',
-          '每条记录均区分本人确认、worker 汇报与上下文推断三种来源，便于后续核对与修订。',
-        ],
-      },
-      {
-        title: ['Explicit file writes', '显式确认落盘'],
-        body: [
-          'Creating or updating a repository SKILL.md always presents a diff/draft for confirmation before writing to disk.',
-          '新增或更新仓库内的 SKILL.md 均需先审阅草稿并手动确认，不会在后台静默写入文件。',
-        ],
-      },
-    ],
-    caption: [
-      'Store project conventions independently of chat history, and turn recurring troubleshooting steps into repository SKILL.md files.',
-      '将项目长期约定独立于聊天上下文保存，并支持将高频排错经验沉淀为仓库内的 SKILL.md 文件。',
+      'Review pull requests safely on machines with dirty worktrees, survive temporary rate-limit windows without losing progress, and run scheduled local probes at zero token cost.',
+      '在带有未提交修改的开发机上安全执行零检出 PR 盲审，遇临时限流自动保留现场并在重置后零开销续跑，配合本地签名探针实现零 Token 巡检。',
     ],
   },
   audit: {
-    stats: { machines: '2/3', running: '1', waiting: '0', spend: '$0.21' },
+    stats: { machines: '2/3', running: '0', waiting: '0', spend: '$0.24' },
     activeThread: 2,
     threads: [
-      { title: ['Debug concurrent state refresh', '排查并发状态刷新失败'], meta: 'pi · mac-studio · done' },
-      { title: ['PR #42 watch & blind review', '跟进 PR #42 与盲审'], meta: 'watch · green' },
-      { title: ['Control Plane · Worktree Audit', '控制面板 · 目录清理'], meta: '4 merged · 1.8 GB' },
+      { title: ['Control Plane · Budget & Telemetry', '控制面板 · 双账本预算与遥测'], meta: 'Steward USD + Worker tokens' },
+      { title: ['Control Plane · Ops & Retention', '控制面板 · 存储健康与留存清理'], meta: '19 tables · FTS5 parity OK' },
+      { title: ['Control Plane · Worktree Audit', '控制面板 · Worktree 目录体检'], meta: '4 merged · 1.84 GB' },
     ],
-    paneTitle: ['Spend & Git Worktree Cleanup', '用量统计与 Worktree 清理'],
-    paneSub: 'Control Plane · Telemetry & Worktrees',
+    paneTitle: ['Dual-Ledger Spend, Watermark-Safe Retention & Worktree Audit', '双账本费用归因、水位安全留存清理与工作树清理'],
+    paneSub: '9-Tab Control Plane · Telemetry · Ops (reauth-gated) · Worktrees',
     userMsg: [
-      'Check disk usage of managed worktrees on mac-studio and clean up branches that are already merged.',
-      '查看 mac-studio 上托管 worktree 的磁盘占用情况，并清理已合并的旧分支目录。',
+      'Inspect 7-day Steward vs. local Worker usage across Roles and Projects, dry-run operational retention, and prune merged Git worktrees on mac-studio.',
+      '查看各项目与常驻岗位的双账本开销归因，预览水位安全留存清理，并回收 mac-studio 上已合并的旧 worktree 目录。',
     ],
-    agentMeta: ['WORKTREE SCAN · MAC-STUDIO', '目录扫描结果 · MAC-STUDIO'],
+    agentMeta: ['OPS & WORKTREE AUDIT · VERIFIED', '运维体检与目录扫描 · 校验通过'],
     agentMsg: [
-      'Scanned 7 Otto worktrees on mac-studio: 4 are merged and clean (1.84 GB total). 1 older branch has unmerged commits and remains unchecked.',
-      '在 mac-studio 上扫描到 7 个托管 worktree：其中 4 个已合并且工作区干净（共 1.84 GB）；另有 1 个旧分支含未合并提交，默认未勾选。',
+      'Steward spend is $0.24/$1.00 today (Role Worker tokens tracked separately without blocking dispatch). Retention dry-run found 42 prunable operational rows (preserving active quietUntil cooldowns, unreplayed webhooks, and chat history); 4 clean merged worktrees (1.84 GB) ready to prune.',
+      '今日服务端模型开销 $0.24/$1.00（各岗位本地 Worker Token 独立统计展示、不拦截派工）。留存预览命中 42 条过期运行记录（完整保留静默期去重记录、未重放事件与聊天历史）；扫描到 4 个干净已合并 worktree（1.84 GB）可安全回收。',
     ],
     cardTone: 'ok',
-    cardKind: ['CLEANUP READY', '可安全清理'],
+    cardKind: ['REAUTH-GATED OPS & CLEANUP READY', '强认证运维保护 · 可安全执行清理'],
     cardTitle: [
-      'Remove 4 merged worktrees (1.84 GB) and run git worktree prune',
-      '清理 4 个已合并目录（共 1.84 GB）并执行 git worktree prune',
+      'Prune 4 merged worktrees (1.84 GB) and 42 expired operational rows (FTS5 18/18 aligned)',
+      '清理 4 个已合并 worktree（1.84 GB）与 42 条过期运行记录（FTS5 索引 18/18 对齐）',
     ],
     cardBody: [
-      'Active workers and manually created worktrees are excluded; removing unmerged branches requires a separate confirmation.',
-      '运行中的任务目录与非 Otto 创建的 worktree 已自动排除；删除未合并分支需单独二次确认。',
+      'Mutating Ops actions require recent password/passkey auth (403 reauth_required); connector re-verifies branch & clean status before deleting any worktree.',
+      '执行留存清理或重建索引需近期密码/Passkey 强认证（403 reauth_required）；连接器在删除目录前二次核验分支与干净状态。',
     ],
     actions: [
-      ['Remove 4 clean dirs', '清理已合并目录'],
-      ['Inspect unmerged branch', '查看未合并分支'],
+      ['Prune clean worktrees', '清理已合并目录'],
+      ['Run retention dry-run', '预览账本留存清理'],
     ],
     facts: [
       {
-        title: ['Spend & context metrics', '费用与上下文监控'],
+        title: ['Dual-ledger spend attribution', '双账本核算与岗位归因'],
         body: [
-          'Displays 7/14/30-day Steward API spend in USD alongside each local worker context window utilization.',
-          '分别展示服务端近 7/14/30 天的 API 美元开销与各台机器本地会话的上下文占用比例。',
+          'Separates Steward orchestrator USD budget from local coding-agent tokens across Threads, Repos, Projects, and Resident Roles.',
+          '严格分离服务端协调预算与本地 coding agent 用量，支持按事项、仓库、跨仓项目与常驻岗位多维归因与上下文水位监控。',
         ],
-        meter: 21,
-        sub: ['Today: $0.21 / $1.00 budget', '今日服务端开销：$0.21 / $1.00'],
+        meter: 24,
+        sub: ['Steward today: $0.24 / $1.00 · FTS5 OK', '今日服务端：$0.24 / $1.00 · FTS5 健康'],
       },
       {
-        title: ['Pre-delete branch verification', '删除前二次校验'],
+        title: ['Watermark-safe retention & verify:prod', '水位安全留存与生产巡检'],
         body: [
-          'The connector re-verifies the current branch and clean status right before removing each directory.',
-          '连接器在执行删除前会再次校验目录分支名与未提交改动状态，防止误删新产生的提交。',
+          'Retention never touches unprocessed inbox rows, active suggestion cooldowns, or referenced artifacts; verify:prod locks 050 schema & auth gates.',
+          '清理逻辑严格保护未消费事件、建议静默期及关联诊断产物；verify:prod 零密钥校验 050 全量表结构与路由门禁。',
         ],
       },
     ],
     caption: [
-      'Isolated worktrees accumulate on disk over time; the audit panel lets you inspect and prune merged directories across machines.',
-      '长期使用独立 worktree 隔离任务后容易积累旧目录，可在控制面板集中扫描并安全清理已合并目录。',
+      'Keep long-running deployments fast and auditable with dual-ledger spend visibility, watermark-safe SQLite retention, FTS5 integrity checks, and verified worktree cleanup.',
+      '通过双账本费用归因、水位安全的 SQLite 留存清理、FTS5 完整性自检与二次校验的 worktree 回收，让长期运行的自托管实例始终保持清晰可控。',
     ],
   },
 };
@@ -536,7 +536,7 @@ const QUICKSTARTS = {
       'mkdir -p apps/steward/dist/ui',
       'cp -R apps/steward/ui/. apps/steward/dist/ui/',
       '',
-      '# Subsequent upgrades & read-only smoke verification (with deploy/aliyun.env):',
+      '# Subsequent upgrades & read-only 050 smoke check (with deploy/aliyun.env):',
       'pnpm deploy:vps',
       'pnpm verify:prod',
     ],
@@ -562,56 +562,80 @@ const QUICKSTARTS = {
 
 const DOCS_ITEMS = [
   {
+    path: 'docs/adr/0027-bounded-role-fanout.md',
+    title: ['ADR-0027 · Bounded Role Fan-out', 'ADR-0027 · 有界岗位扇出'],
+    desc: [
+      '2-4 heterogeneous read-only committees, opt-in autoFanout & concurrency brakes, draftOnly committee-to-plan, and target-bound launch_plan.',
+      '2–4 路异构多仓只读会诊、autoFanout 与并发上限保护、禁写回合一键转施工卡，以及 planTargetToken 两步重确认。',
+    ],
+  },
+  {
+    path: 'docs/adr/0026-managed-role-skills.md',
+    title: ['ADR-0026 · Managed Role Skills', 'ADR-0026 · 岗位托管技能'],
+    desc: [
+      'SQLite-backed cross-repo Markdown skills (<=8KiB), cached Role index, verbatim Worker injection isolated from blind verifiers, and SHA-256 version binding.',
+      '零磁盘污染的 SQLite 跨仓技能库（≤8KiB）、岗位缓存索引、与盲审隔离的服务端直注及建议卡 SHA-256 版本绑定。',
+    ],
+  },
+  {
+    path: 'docs/adr/0025-projects-and-thread-dependencies.md',
+    title: ['ADR-0025 · Projects & DAG Gates', 'ADR-0025 · 跨仓项目与依赖门禁'],
+    desc: [
+      'Sessionless #slug cross-repo containers, shared otto-project-spec, deterministic report_done / pr_merged gates, and target-bound confirmations.',
+      '无额外会话的 #slug 跨仓项目、共享规范注入、report_done / pr_merged 确定性写闸门与目标仓库强绑定启动确认。',
+    ],
+  },
+  {
+    path: 'docs/adr/0024-resident-roles.md',
+    title: ['ADR-0024 · Resident Roles & Triage', 'ADR-0024 · 常驻岗位与入站分诊'],
+    desc: [
+      'Standing @slug responsibilities, scoped repositories, role-layer working notes, read-only webhook routes, and owner-reviewed suggestion queues.',
+      '@slug 常驻岗位会话、仓库作用域、岗位层独立记忆、GitHub/GitLab 签名只读分诊路由与待审建议队列。',
+    ],
+  },
+  {
+    path: 'docs/adr/0023-conversable-thread-subtopics.md',
+    title: ['ADR-0023 · Conversable Threads', 'ADR-0023 · 可对话事项子会话'],
+    desc: [
+      'Independent non-blocking Thread pi sessions alongside Home, topic-to-matter promotion, and /btw read-only side questions.',
+      '与主对话并行不互锁的事项独立子会话、纯讨论话题自动晋升以及零状态改动的 /btw 只读旁问。',
+    ],
+  },
+  {
     path: 'docs/self-hosted.md',
     title: ['Self-Hosted Server Guide', '服务器部署手册'],
     desc: [
-      'systemd unit setup, HTTPS reverse proxy with WebSocket support, online SQLite backups, deploy:vps / verify:prod, and Web Push.',
-      'systemd 配置、HTTPS 与 WebSocket 反向代理、SQLite 在线备份、一键升级体检与 Web Push 配置。',
+      'Node.js 24 + systemd setup, HTTPS/WebSocket reverse proxy, online SQLite backups, deploy:vps / verify:prod (050), and Web Push.',
+      'Node.js 24 + systemd 配置、HTTPS/WS 反向代理、SQLite 在线备份、deploy:vps 与 verify:prod（050）生产体检。',
     ],
   },
   {
     path: 'docs/agent-connect.md',
     title: ['Connector Setup & Local Controls', '连接器安装与本地控制'],
     desc: [
-      'Service setup across macOS/Linux/Windows, multi-agent detection, repo write policies, SHA-256 probes (otto probe), and desktop alerts.',
-      'macOS、Linux、Windows 后台自启、多引擎检测、仓库隔离策略、本地 SHA-256 探针与系统桌面通知说明。',
-    ],
-  },
-  {
-    path: 'docs/plan/multi-agent-orchestration-and-gates.md',
-    title: ['Multi-Agent Orchestration & Gates', '多引擎编排与质量门禁'],
-    desc: [
-      'Role profiles, <=64KB blueprints & <=256KB 3-way cloud patches, advisor/committee consults, warm gate repair, and parallel pre-merge trials.',
-      '角色画像选路、云端蓝图与三路补丁中继、二诊顾问与并行会诊、双层门禁温备返修及跨机预合并试跑设计。',
-    ],
-  },
-  {
-    path: 'docs/usage.md',
-    title: ['Daily Usage, Webhooks & API', '使用说明与接口'],
-    desc: [
-      'Task routing, profile/artifact endpoints, inbound GitHub/GitLab webhooks, signed Feishu/DingTalk/WeCom/Slack webhooks, and Owner API.',
-      '日常派工、角色画像与云端产物接口、GitHub/GitLab 验签入站、飞书 V2 等签名出站 Webhook 以及 Owner API 格式。',
+      'Native background service on macOS/Linux/Windows, local write policies, --allow-verify gate rules, SHA-256 probes, and desktop notifications.',
+      'macOS/Linux/Windows 后台服务、本地写入策略、--allow-verify 硬门禁白名单、本地 SHA-256 探针与系统桌面通知。',
     ],
   },
   {
     path: 'docs/pr-watches.md',
     title: ['PR Watches & Blind Review', 'PR 跟进与零检出盲审'],
     desc: [
-      'Confirmation cards, CI failure & conflict triage, 2-hour stuck alerts, and zero-checkout cross-engine blind PR review.',
-      '确认卡机制、CI 失败与冲突分诊、2 小时停滞提醒，以及不污染本地脏工作区的跨引擎零检出盲审。',
+      'Confirmation cards, CI failure & conflict triage, 2-hour stalled-head alerts, and zero-checkout cross-engine blind PR review.',
+      '确认卡机制、CI 失败与冲突分诊、2 小时停滞去重提醒，以及不触碰本地脏工作区的裸对象跨引擎盲审。',
     ],
   },
   {
-    path: 'docs/design/steward.md',
-    title: ['Steward Architecture & Spec', 'Steward 架构设计'],
+    path: 'docs/usage.md',
+    title: ['Usage, Webhooks & Owner API', '使用说明、Webhook 与接口'],
     desc: [
-      'Why state lives in SQLite, how deterministic code and LLM turns divide work, serial turns, and crash recovery.',
-      '数据库账本表结构、确定性代码与大模型轮次的分工边界、串行可中止轮次以及崩溃重启恢复机制。',
+      'Everyday routing, 9-tab Control Plane, signed GitHub/GitLab inbound & Role-filtered Feishu/Slack/DingTalk/WeCom outbound webhooks, and Owner API.',
+      '日常路由、9 页签控制面、GitHub/GitLab 验签入站与按岗位过滤的飞书 V2 等签名出站 Webhook 及 Owner API。',
     ],
   },
 ];
 
-const SCENARIO_ORDER = ['dispatch', 'orchestrate', 'pr', 'autoloop', 'memory', 'audit'];
+const SCENARIO_ORDER = ['threads', 'roles', 'projects', 'fanout', 'pr', 'audit'];
 const QS_ORDER = ['local', 'vps', 'connect'];
 
 function detectInitialLang() {
@@ -623,7 +647,7 @@ function detectInitialLang() {
 }
 
 let currentLang = detectInitialLang();
-let currentScenario = 'dispatch';
+let currentScenario = 'threads';
 let currentQs = 'local';
 
 const pick = (pair) => (Array.isArray(pair) ? pair[currentLang === 'zh' ? 1 : 0] : pair);
@@ -644,8 +668,9 @@ function el(tag, props, ...children) {
   return node;
 }
 
-function nextRoving(list, active, key) {
-  const idx = Math.max(0, list.indexOf(active));
+function nextRoving(list, current, key) {
+  const idx = list.indexOf(current);
+  if (idx < 0) return null;
   if (key === 'ArrowRight') return list[(idx + 1) % list.length];
   if (key === 'ArrowLeft') return list[(idx - 1 + list.length) % list.length];
   if (key === 'Home') return list[0];

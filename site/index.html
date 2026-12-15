@@ -6,12 +6,12 @@
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#070a08">
   <title>Otto · 在一个网页里调度你几台电脑上的 coding agent</title>
-  <meta name="description" content="Otto 在你自己的服务器上运行常驻进程，把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页使用，支持角色画像选路、云端蓝图与补丁中继、异构盲审温备返修、跨机并行预合并与限流自动续跑，代码和会话留在原机器上。">
+  <meta name="description" content="Otto 在你自己的服务器上运行常驻进程（Steward），把各台电脑上的 pi、Claude Code、Codex CLI、OpenCode 连到同一个网页工作台，支持对话式事项、常驻岗位、跨仓项目与依赖门禁、跨仓托管技能、有界异构会诊与双层质量门禁，代码和会话留在原机器上。">
   <link rel="canonical" href="https://isaac-ingrid.github.io/otto/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://isaac-ingrid.github.io/otto/">
   <meta property="og:title" content="Otto">
-  <meta property="og:description" content="Coordinate local coding agents across your computers with role profiles, two-tier quality gates, cloud patch relay, and parallel pre-merge trials.">
+  <meta property="og:description" content="Self-hosted workspace for local coding agents across your computers — with cross-repo Projects, Resident Roles, Managed Skills, bounded fan-out committees, and two-tier quality gates.">
   <meta property="og:image" content="./og-card.svg">
   <link rel="icon" type="image/svg+xml" href="./brand/otto.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -55,7 +55,7 @@
           <span data-i18n="heroEyebrow">开源 · 自托管</span>
         </span>
         <h1 data-i18n="heroTitle">在一个网页里，调度你几台电脑上的 coding agent。</h1>
-        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪各台机器上的任务进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护对话、角色画像、云端蓝图与补丁产物、双层质量门禁和限流冷却恢复；涉及读写代码的任务则分发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库与完整会话日志始终留在本地。</p>
+        <p class="hero-lead" data-i18n="heroLead">在笔记本、台式机和手机之间切换工作时，往往很难集中追踪多台机器上的开发进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护可独立对话的事项（Thread）、常驻岗位（@slug）、跨仓项目与依赖写闸门（#slug）、跨仓托管技能、有界异构会诊及双层质量门禁；读写代码的任务则经纯出站连接派发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库、本地密钥与原始会话始终留在本机。</p>
 
         <div class="hero-actions">
           <a class="btn btn-primary" href="#quickstart" data-i18n="heroCtaStart">安装与运行</a>
@@ -69,8 +69,8 @@
 
         <div class="hero-facts">
           <span><i></i><span data-i18n="factAgents">本地适配器：pi · Claude Code · Codex CLI · OpenCode / Agentica（ACP）· dsh / zcode</span></span>
-          <span><i></i><span data-i18n="factOS">连接器运行环境：macOS · Linux · Windows（出站连接，含本地硬门禁、三路预合并、探针与桌面通知）</span></span>
-          <span><i></i><span data-i18n="factHost">服务端运行环境：Linux VPS（Node.js + SQLite）或 Cloudflare Workers</span></span>
+          <span><i></i><span data-i18n="factOS">连接器环境：macOS · Linux · Windows（纯出站 WSS，含本地硬门禁、三路预合并、零检出盲审与探针）</span></span>
+          <span><i></i><span data-i18n="factHost">服务端编排：Linux VPS（Node.js 24 + SQLite）或 Cloudflare Workers（项目 · 岗位 · 托管技能 · 有界扇出）</span></span>
         </div>
       </div>
     </section>
@@ -84,33 +84,33 @@
         </div>
 
         <div class="scenario-tabs" role="tablist" aria-label="Otto Scenarios" id="scenario-tablist">
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-dispatch" aria-selected="true" aria-controls="sc-panel" tabindex="0" data-scenario="dispatch">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-threads" aria-selected="true" aria-controls="sc-panel" tabindex="0" data-scenario="threads">
             <span class="tab-num">01</span>
-            <span data-i18n="scTabDispatch">派发本地任务</span>
+            <span data-i18n="scTabThreads">对话式事项与 /btw</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-orchestrate" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="orchestrate">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-roles" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="roles">
             <span class="tab-num">02</span>
-            <span data-i18n="scTabOrchestrate">多引擎编排与门禁</span>
+            <span data-i18n="scTabRoles">常驻岗位与托管技能</span>
+          </button>
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-projects" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="projects">
+            <span class="tab-num">03</span>
+            <span data-i18n="scTabProjects">跨仓项目与依赖门禁</span>
+          </button>
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-fanout" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="fanout">
+            <span class="tab-num">04</span>
+            <span data-i18n="scTabFanout">异构会诊与质量门禁</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-pr" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="pr">
-            <span class="tab-num">03</span>
-            <span data-i18n="scTabPr">PR 跟进与盲审</span>
-          </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-autoloop" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="autoloop">
-            <span class="tab-num">04</span>
-            <span data-i18n="scTabAutoloop">限流挂起与探针</span>
-          </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-memory" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="memory">
             <span class="tab-num">05</span>
-            <span data-i18n="scTabMemory">项目记忆与技能</span>
+            <span data-i18n="scTabPr">PR 盲审、冷却与探针</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="sc-tab-audit" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="audit">
             <span class="tab-num">06</span>
-            <span data-i18n="scTabAudit">费用与目录清理</span>
+            <span data-i18n="scTabAudit">双账本费用与运维清理</span>
           </button>
         </div>
 
-        <div class="stamped-card mock-window" id="sc-panel" role="tabpanel" tabindex="0" aria-labelledby="sc-tab-dispatch">
+        <div class="stamped-card mock-window" id="sc-panel" role="tabpanel" tabindex="0" aria-labelledby="sc-tab-threads">
           <div class="mock-topbar">
             <div class="mock-topbar-left">
               <span class="mock-brand"><img src="./brand/otto.svg" alt=""> Otto</span>
@@ -127,10 +127,10 @@
           <div class="mock-grid">
             <aside class="mock-sidebar">
               <div>
-                <span class="mock-label" data-i18n="mockThreadsLabel">事项列表</span>
+                <span class="mock-label" data-i18n="mockThreadsLabel">事项与项目</span>
                 <div class="mock-thread-list" id="mock-threads">
-                  <div class="mock-thread active"><div>排查并发状态刷新失败</div><small>pi · mac-studio · running</small></div>
-                  <div class="mock-thread"><div>跟进 PR #42 与盲审</div><small>watch · github</small></div>
+                  <div class="mock-thread active"><div>排查并发状态刷新失败</div><small>pi · mac-studio · subtopic</small></div>
+                  <div class="mock-thread"><div>#auth-v2 · 登录页联调</div><small>depready · web-app</small></div>
                 </div>
               </div>
               <div>
@@ -145,14 +145,14 @@
 
             <div class="mock-main" id="mock-main-pane">
               <div class="mock-main-head">
-                <h3 id="mock-pane-title">排查并发状态刷新失败</h3>
-                <span id="mock-pane-sub">Thread · otto/fix-state-race</span>
+                <h3 id="mock-pane-title">独立子会话对话、/btw 旁问与隔离 Worktree</h3>
+                <span id="mock-pane-sub">Thread Session · otto/fix-state-race</span>
               </div>
               <div class="mock-feed" id="mock-feed">
-                <div class="mock-msg-user">在 mac-studio 上用 pi 排查偶发状态刷新失效的问题，拉独立 worktree 运行，保留我当前分支上的未提交改动。</div>
+                <div class="mock-msg-user">/btw 先不改事项状态：为什么刚才刷新请求会绕过防抖锁？顺便让 mac-studio 在独立 worktree 里复现。</div>
                 <div class="mock-msg-agent">
-                  <span class="mock-msg-meta">OTTO · 刚刚</span>
-                  <div>已在 mac-studio 检出独立目录 otto/fix-state-race 并启动 pi。定位到并发刷新请求存在状态覆盖，正在补充互斥锁与回归测试。</div>
+                  <span class="mock-msg-meta">THREAD SUB-SESSION · 刚刚</span>
+                  <div>此子会话与主对话并行不互锁：/btw 旁问不会改动事项状态；mac-studio 上的 pi 已在独立 worktree otto/fix-state-race 复现并发覆盖，原工作区未提交代码未受影响。</div>
                 </div>
               </div>
             </div>
@@ -168,7 +168,7 @@
         </div>
 
         <p class="scenario-caption" id="scenario-caption">
-          从手机或另一台电脑下发任务时，连接器会按仓库策略检出独立 Git worktree，不干扰本地正在开发的分支。
+          每个事项拥有独立的对话作用域与 /btw 只读旁问能力，连接器按本地写入策略检出独立 Git worktree，互不阻塞。
         </p>
       </div>
     </section>
@@ -178,7 +178,7 @@
         <div class="section-head">
           <span class="section-kicker" data-i18n="archKicker">系统结构</span>
           <h2 data-i18n="archTitle">整体架构与职责划分</h2>
-          <p data-i18n="archSub">服务端使用单个 SQLite 文件持久化事项、画像、蓝图补丁与门禁状态；本地电脑通过出站 WebSocket 接入，无需公网 IP 或端口映射。</p>
+          <p data-i18n="archSub">服务端用单个 SQLite 账本持久化项目、常驻岗位、跨仓托管技能、云端蓝图补丁与门禁状态；各台电脑经纯出站 WebSocket 接入，免开任何入站端口。</p>
         </div>
 
         <div class="stamped-card arch-card">
@@ -192,10 +192,10 @@
             <rect x="16" y="34" width="248" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
             <text x="34" y="64" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">01 · WEB &amp; CHANNELS</text>
             <text x="34" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT1Title">浏览器与外部通知</text>
-            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 7 页签控制面 + 蓝图补丁预览</text>
+            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 9 页签控制面 + 项目与岗位视图</text>
             <text x="34" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B2">• Cmd/Ctrl+K 全文混合检索</text>
-            <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">• Passkey、Push 与飞书签名卡</text>
-            <text x="34" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">ES Modules · No bundler</text>
+            <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">• Passkey、Push 与多端签名卡</text>
+            <text x="34" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">ES Modules · Zero HTML sinks</text>
 
             <line x1="268" y1="112" x2="348" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
             <text x="308" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5">HTTPS / WS</text>
@@ -205,11 +205,11 @@
             <text x="374" y="48" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">02 · STEWARD</text>
             <text x="374" y="76" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT2Title">云服务器（或 Workers）</text>
             <rect x="374" y="92" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：门禁 / 预合并 / 冷却</text>
+            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：依赖闸门 / 预合并 / 冷却</text>
             <rect x="374" y="134" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">模型协调：画像选路 / 并行编排</text>
+            <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">协调层：常驻岗位 / 技能 / 扇出</text>
             <rect x="374" y="176" width="244" height="36" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">SQLite（蓝图/补丁/FTS5）+ Webhook</text>
+            <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">SQLite（项目/技能/产物/FTS5）</text>
 
             <line x1="722" y1="112" x2="642" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)"/>
             <text x="682" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5" data-i18n="svgLink2Top">出站连接</text>
@@ -228,8 +228,8 @@
         <div class="pillar-grid">
           <article class="info-card">
             <span class="tag" data-i18n="pillarATag">离线可用</span>
-            <h3 data-i18n="pillarATitle">本地设备休眠时仍可记录与排期</h3>
-            <p data-i18n="pillarABody">笔记本休眠期间，网页端依然可以发起对话、记录备忘、查看历史事项与云端蓝图。需要读写代码的任务会先进入队列或顺延回退画像，待目标机器在线后下发。</p>
+            <h3 data-i18n="pillarATitle">本地设备休眠时仍可规划项目与审阅建议</h3>
+            <p data-i18n="pillarABody">笔记本休眠期间，网页工作台依然可编辑 #slug 跨仓项目规范、审阅常驻岗位的入站分诊建议、管理托管技能或查看云端蓝图；依赖解锁后的写任务只在目标机器在线且经你确认目标仓后才下发。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="pillarBTag">网络与密钥</span>
@@ -250,39 +250,39 @@
         <div class="section-head">
           <span class="section-kicker" data-i18n="boundKicker">设计取舍</span>
           <h2 data-i18n="boundTitle">关键工程取舍</h2>
-          <p data-i18n="boundSub">针对长周期与多机并行开发中常见的上下文遗忘、配额限流、自审盲区、合并冲突与死循环问题，系统在实现上做了以下约束。</p>
+          <p data-i18n="boundSub">针对跨仓多机开发中常见的上下文冲刷、目标错派、技能漂移、自审盲区、配额限流与无人值守死循环问题，系统在实现上做了以下硬边界。</p>
         </div>
 
         <div class="boundary-grid">
           <article class="info-card">
-            <span class="tag" data-i18n="bound1Tag">状态存储</span>
-            <h3 data-i18n="bound1Title">事项进度与项目备注独立存入 SQLite</h3>
-            <p data-i18n="bound1Body">事项状态、worker 汇报和项目约定都保存在结构化表里，每轮对话仅向模型注入当前状态摘要，避免长对话压缩历史记录时丢失早期约定。</p>
+            <span class="tag" data-i18n="bound1Tag">结构化账本与作用域</span>
+            <h3 data-i18n="bound1Title">项目规范、独立子会话与备注均落入 SQLite</h3>
+            <p data-i18n="bound1Body">跨仓项目的共享规范（otto-project-spec）、事项独立子会话、常驻岗位记忆与 worker 汇报全部持久化在 SQLite 结构化表中；各事项子会话并行不互锁，避免长对话压缩冲掉早期约束。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound2Tag">减少模型依赖</span>
-            <h3 data-i18n="bound2Title">固定流程与本地探针直接走常规代码</h3>
-            <p data-i18n="bound2Body">超时检测、PR 轮询与 ~/.otto/probes/ 下经 SHA-256 审批的本地巡检脚本均由确定性代码驱动（未触发时消耗 0 Token）；worker 漏调 report 时也仅做最多一次只读补报。</p>
+            <span class="tag" data-i18n="bound2Tag">确定性代码优先</span>
+            <h3 data-i18n="bound2Title">依赖解锁、PR 观察与本地探针零模型开销</h3>
+            <p data-i18n="bound2Body">DAG 依赖边满足（report_done / pr_merged / manual）、PR 轮询及 ~/.otto/probes/ 下经 SHA-256 审批的巡检脚本均由确定性代码驱动（未触发消耗 0 Token）；worker 漏调 report 时最多做一次只读补报。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound7Tag">画像与云端补丁</span>
-            <h3 data-i18n="bound7Title">角色画像分工，轻量补丁跨机三路续接</h3>
-            <p data-i18n="bound7Body">按画像 notes 选路并支持推理档位与冷却自动回退，调研/盲审/二诊画像硬锁只读；≤64KB 蓝图与 ≤256KB 脱敏补丁存入云端 SQLite，跨机接力直接执行 git apply --3way 续写，无需先推半成品上 GitHub。</p>
+            <span class="tag" data-i18n="bound7Tag">托管技能与云端补丁</span>
+            <h3 data-i18n="bound7Title">跨仓托管技能零磁盘污染，补丁三路续接</h3>
+            <p data-i18n="bound7Body">托管技能（≤8KiB）存于 SQLite 并按岗位绑定，仅在派发新会话时注入（≤3 份且 ≤16KiB，盲审与二诊严格隔离），不写目标仓库磁盘；≤64KB 蓝图与 ≤256KB 脱敏补丁支持跨机 git apply --3way 接力。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound8Tag">门禁与预合并</span>
-            <h3 data-i18n="bound8Title">异构盲审温备返修，临时工作树预合并验证</h3>
-            <p data-i18n="bound8Body">连接器先做无 Shell 元字符的范围与本地白名单命令硬校验（远端命令默认 fail-closed，需本机 --allow-verify 放行），再将施工会话留在温备态交由异构只读引擎盲审并在原 worktree 内自动返修；并行 split 分片先在禁用钩子的临时分离头工作树完成三路合并试跑。</p>
+            <span class="tag" data-i18n="bound8Tag">有界扇出与双层门禁</span>
+            <h3 data-i18n="bound8Title">异构会诊制动保护，温备盲审与预合并试跑</h3>
+            <p data-i18n="bound8Body">自动入站扇出默认关闭（autoFanout），支持岗位并发上限（maxConcurrentWorkers）且不按 Worker Token 硬拦派工；会诊经禁写回合起草 launch_plan，施工通过本地硬校验、异构盲审温备返修与临时分离头三路预合并。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound3Tag">权限确认</span>
-            <h3 data-i18n="bound3Title">涉及外部变更的操作必须点击确认卡</h3>
-            <p data-i18n="bound3Body">开启或取消 PR 跟进、派发跨机只读探针、清理含未合并提交的 worktree、写入仓库技能文件，均需点击专用确认按钮；仓库隔离、验证命令与本地探针白名单仅允许在本机 CLI 修改，高危运维与注销其他会话需近期强认证。</p>
+            <span class="tag" data-i18n="bound3Tag">目标绑定与两步重确认</span>
+            <h3 data-i18n="bound3Title">拒绝静默猜仓，变更差异须两步重新盖章</h3>
+            <p data-i18n="bound3Body">依赖解锁启动（targetToken）与并行施工方案（planTargetToken + 粘性选机）均强绑定展示给你的仓库、机器与技能版本（{slug, sha256}）；若技能编辑或机器离线，卡片列出差异并仅重盖章、绝不直接派发。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound4Tag">中断与熔断</span>
-            <h3 data-i18n="bound4Title">三路独立停止，8 跳自动推进熔断</h3>
-            <p data-i18n="bound4Body">终止当前回复、中断本地运行中的 agent、取消后台 PR 跟进互不牵连；事件与定时回看构成的连续自动执行链超过 8 跳（autoHops）会强制暂停，防止无人值守死循环。</p>
+            <span class="tag" data-i18n="bound4Tag">独立停止与熔断</span>
+            <h3 data-i18n="bound4Title">三路停止 + 扇出急停，8 跳自动推进熔断</h3>
+            <p data-i18n="bound4Body">停止当前回复轮次、中断本地 worker、取消 PR 跟进与停止单次扇出（cancel_fanout，写组保留各 worktree 改动）互不牵连；无人值守推进链超过 8 跳（autoHops）强制熔断，运维清理保留静默期防重弹。</p>
           </article>
           <article class="info-card">
             <span class="tag" data-i18n="bound5Tag">限流恢复</span>
@@ -292,7 +292,7 @@
           <article class="info-card">
             <span class="tag" data-i18n="bound6Tag">零检出盲审与通知</span>
             <h3 data-i18n="bound6Title">裸 Git 对象盲审，多端通知不泄密</h3>
-            <p data-i18n="bound6Body">PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持本机桌面通知与 SSRF 防护下的飞书 V2 / 企微 / 钉钉签名推送（自动剥离登录令牌，仅附无认证工作区深链）。</p>
+            <p data-i18n="bound6Body">PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持桌面通知与按岗位过滤的飞书 V2 / 企微 / 钉钉 / Slack 签名推送（剥离登录令牌）。</p>
           </article>
         </div>
       </div>
@@ -339,8 +339,8 @@ pnpm local:up</code></pre>
       <div class="container">
         <div class="section-head">
           <span class="section-kicker" data-i18n="docsKicker">文档</span>
-          <h2 data-i18n="docsTitle">说明文档</h2>
-          <p data-i18n="docsSub">具体的反向代理配置、常见故障排查、API 格式与多引擎编排方案均整理在仓库的 docs/ 目录中。</p>
+          <h2 data-i18n="docsTitle">架构决策与说明文档</h2>
+          <p data-i18n="docsSub">核心 ADR（对话式事项、常驻岗位、跨仓项目依赖、托管技能、有界岗位扇出）及自托管运维指南均整理在仓库 docs/ 目录中。</p>
         </div>
 
         <div class="docs-grid" id="docs-grid"></div>

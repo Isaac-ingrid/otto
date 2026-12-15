@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="370" viewBox="0 0 1200 370"
      role="img" aria-labelledby="orch-zh-title orch-zh-desc">
-  <title id="orch-zh-title">多智能体编排与双层质量门禁流水线</title>
-  <desc id="orch-zh-desc">五阶段执行序列：只读 Architect 产出云端架构蓝图、多机并行 Builder 在独立 worktree 施工、连接器本地硬门禁校验、异构只读 Verifier 盲审并触发原树温备返修、以及临时分离工作树三路预合并试跑。</desc>
+  <title id="orch-zh-title">受限扇出、多机编排与双层质量门禁流水线</title>
+  <desc id="orch-zh-desc">五阶段执行序列：异构只读会诊或架构调研产出发现与蓝图、附带托管技能的多机并行 Builder 在独立 worktree 施工、连接器本地硬门禁校验、隔离作者与岗位技能的异构只读 Verifier 盲审并触发温备返修、以及临时分离工作树三路预合并试跑。</desc>
 
   <defs>
     <marker id="step-arr-zh" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
@@ -17,17 +17,17 @@
   <rect x="0.75" y="0.75" width="1198.5" height="368.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="36" y="46" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" letter-spacing="0.8">多引擎编排、双层门禁与跨机预合并</text>
-  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SPLIT · PIPELINE · RACE</text>
+  <text x="36" y="46" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="700" letter-spacing="0.8">受限扇出、双层门禁与跨机预合并</text>
+  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">COMMITTEE · SPLIT · PIPELINE · RACE</text>
   <line x1="36" y1="64" x2="1164" y2="64" stroke="#1E261D" stroke-width="1.2"/>
 
   <!-- Stage 01: Architect -->
   <g id="stage-1" transform="translate(36 86)">
     <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
     <text x="16" y="30" fill="#7AB8D4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">01 · 只读硬锁</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">架构调研</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">只读排查仓库</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">产出结构化蓝图</text>
+    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">会诊与蓝图</text>
+    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">2–4 路异构视角</text>
+    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">一键起草施工方案</text>
     <text x="16" y="168" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SQLite &lt;= 64 KB</text>
   </g>
 
@@ -37,10 +37,10 @@
   <g id="stage-2" transform="translate(266 86)">
     <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
     <text x="16" y="30" fill="#5ECB4A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · 隔离施工</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">跨机并行拆单</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">按目录互不重叠</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">独立 worktree 写码</text>
-    <text x="16" y="168" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">限流冷却自动回退</text>
+    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">跨机并行施工</text>
+    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">自动注入托管技能</text>
+    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">目录范围互不重叠</text>
+    <text x="16" y="168" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">粘性选机 · 冷却回退</text>
   </g>
 
   <line x1="474" y1="184" x2="492" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr-zh)"/>
@@ -64,7 +64,7 @@
     <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="22" font-weight="700">异构只读盲审</text>
     <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">剥离原作者思路</text>
     <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">施工会话温备待命</text>
-    <text x="16" y="168" fill="#EA9B8B" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">杜绝自写自审</text>
+    <text x="16" y="168" fill="#EA9B8B" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">隔离作者与岗位技能</text>
   </g>
 
   <line x1="934" y1="184" x2="952" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr-zh)"/>

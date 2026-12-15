@@ -28,7 +28,7 @@
     <text x="22" y="72" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="24" font-weight="700">浏览器与通知渠道</text>
 
     <text x="22" y="114" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 9 页签控制面与项目透镜</text>
-    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 常驻岗位 @role 与子会话</text>
+    <text x="22" y="148" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 常驻岗位 @role 与扇出卡</text>
     <text x="22" y="182" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• Cmd/Ctrl+K FTS5 全文检索</text>
     <text x="22" y="216" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">• 入站验签与飞书/企微卡片</text>
 
@@ -60,12 +60,12 @@
     <!-- Layer B: Steward & Resident Roles -->
     <rect x="20" y="168" width="312" height="68" rx="4" fill="#0B0F0C" stroke="#263824" stroke-width="1.2"/>
     <text x="34" y="196" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">Steward 与常驻岗位</text>
-    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">事项子会话 · 并行拆单 · 8 跳熔断</text>
+    <text x="34" y="222" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">托管技能 · 受限扇出 · 8 跳熔断</text>
 
     <!-- Layer C: SQLite Ledger -->
     <rect x="20" y="246" width="312" height="66" rx="4" fill="#0B0F0C" stroke="#3D2E14" stroke-width="1.2"/>
     <text x="34" y="274" fill="#F5B455" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600">SQLite + FTS5 账本</text>
-    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 蓝图/补丁 · 双账本遥测</text>
+    <text x="34" y="298" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 技能 · 蓝图与补丁</text>
   </g>
 
   <!-- Connector Arrow 2: Outbound ONLY (Points Left) -->

@@ -40,7 +40,7 @@
     <text x="0" y="176" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">在一个网页工作台里，持续调度你</text>
     <text x="0" y="214" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">各台电脑上的 coding agent。</text>
 
-    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跨仓项目、常驻岗位与依赖门禁跑在你的服务器 · 代码与密钥留在本机。</text>
+    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跨仓项目、常驻岗位、托管技能与受限扇出 · 代码与密钥留在本机。</text>
 
     <!-- Compact capability rail -->
     <g transform="translate(0 284)">
@@ -71,7 +71,7 @@
     <!-- Steward Core Card -->
     <rect x="20" y="56" width="416" height="66" rx="4" fill="#0F1A0D" stroke="#2A4225" stroke-width="1.2"/>
     <text x="36" y="83" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="600">统一对话 · SQLite 事项账本</text>
-    <text x="36" y="109" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 常驻岗位 · 依赖门禁 · 云端补丁</text>
+    <text x="36" y="109" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 常驻岗位 · 托管技能 · 受限扇出</text>
 
     <!-- Outbound WebSocket connector indicator -->
     <line x1="64" y1="160" x2="64" y2="134" stroke="#5ECB4A" stroke-width="1.8"/>
