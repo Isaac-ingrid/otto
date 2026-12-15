@@ -117,6 +117,22 @@ export class LocalStore {
     this.addColumnIfMissing("worker", "promptAccepted", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("worker", "contractJson", "TEXT");
     this.addColumnIfMissing("worker", "localGateAttempts", "INTEGER NOT NULL DEFAULT 0");
+    this.addColumnIfMissing("worker", "account", "TEXT");
+    this.db.exec(`CREATE TABLE IF NOT EXISTS agent_account (
+      agent TEXT NOT NULL,
+      slot TEXT NOT NULL,
+      dirPath TEXT NOT NULL,
+      managed INTEGER NOT NULL DEFAULT 1,
+      enabled INTEGER NOT NULL DEFAULT 1,
+      removed INTEGER NOT NULL DEFAULT 0,
+      needsSignIn INTEGER NOT NULL DEFAULT 1,
+      priority INTEGER NOT NULL DEFAULT 100,
+      authMode TEXT,
+      identityHash TEXT,
+      createdAt INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL,
+      PRIMARY KEY (agent, slot)
+    )`);
     for (const column of ["workerId", "kind", "sessionFile", "afterEntryId"]) {
       this.addColumnIfMissing("command", column, "TEXT");
     }
@@ -557,12 +573,13 @@ export class LocalStore {
   upsertWorker(worker: WorkerRow): void {
     this.db
       .prepare(
-        `INSERT INTO worker (workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, branch, worktree, base, agent, lastOutcome, createdAt, updatedAt, requestedModel, modelSource)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO worker (workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, branch, worktree, base, agent, account, lastOutcome, createdAt, updatedAt, requestedModel, modelSource)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workerId) DO UPDATE SET state = excluded.state, sessionId = excluded.sessionId,
            sessionFile = excluded.sessionFile, lastKnownEntryId = excluded.lastKnownEntryId,
            branch = excluded.branch, worktree = excluded.worktree,
-           base = excluded.base, lastOutcome = excluded.lastOutcome, updatedAt = excluded.updatedAt`,
+           base = excluded.base, account = COALESCE(worker.account, excluded.account),
+           lastOutcome = excluded.lastOutcome, updatedAt = excluded.updatedAt`,
       )
       .run(
         worker.workerId,
@@ -577,6 +594,7 @@ export class LocalStore {
         worker.worktree ?? null,
         worker.base ?? null,
         worker.agent ?? "pi",
+        worker.account ?? null,
         worker.lastOutcome ?? null,
         worker.createdAt ?? Date.now(),
         Date.now(),
@@ -589,7 +607,7 @@ export class LocalStore {
     return (
       (this.db
         .prepare(
-          `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel, contractJson, localGateAttempts
+          `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, account, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel, contractJson, localGateAttempts
            FROM worker WHERE workerId = ?`,
         )
         .get(workerId) as WorkerRow | undefined) ?? null
@@ -646,10 +664,135 @@ export class LocalStore {
     // Creation order (workerId as tiebreak): the serial write queue drains FIFO on it.
     return this.db
       .prepare(
-        `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel
+        `SELECT workerId, threadId, repoId, mode, state, sessionId, sessionFile, lastKnownEntryId, promptAccepted, branch, worktree, base, worktreeCleanedAt, agent, account, lastOutcome, createdAt, updatedAt, requestedModel, modelSource, launchObservedModel, lastObservedModel
          FROM worker ORDER BY createdAt, workerId`,
       )
       .all() as unknown as WorkerRow[];
+  }
+
+  // --- Agent account slots (ADR-0028) ---------------------------------------------------
+
+  private toAgentAccountRow(raw: Record<string, unknown>): AgentAccountRow {
+    return {
+      agent: String(raw.agent),
+      slot: String(raw.slot),
+      dirPath: String(raw.dirPath),
+      managed: Number(raw.managed ?? 0) === 1,
+      enabled: Number(raw.enabled ?? 0) === 1,
+      removed: Number(raw.removed ?? 0) === 1,
+      needsSignIn: Number(raw.needsSignIn ?? 0) === 1,
+      priority: Number(raw.priority ?? 100),
+      authMode: typeof raw.authMode === "string" ? raw.authMode : null,
+      identityHash: typeof raw.identityHash === "string" ? raw.identityHash : null,
+      createdAt: Number(raw.createdAt ?? 0),
+      updatedAt: Number(raw.updatedAt ?? 0),
+    };
+  }
+
+  getAccountRow(agent: string, slot: string): AgentAccountRow | null {
+    const row = this.db
+      .prepare("SELECT * FROM agent_account WHERE agent = ? AND slot = ?")
+      .get(agent, slot) as Record<string, unknown> | undefined;
+    return row ? this.toAgentAccountRow(row) : null;
+  }
+
+  listAccountRows(agent?: string, opts?: { includeRemoved?: boolean }): AgentAccountRow[] {
+    const includeRemoved = opts?.includeRemoved === true;
+    const rows = agent
+      ? (this.db
+          .prepare(
+            includeRemoved
+              ? "SELECT * FROM agent_account WHERE agent = ? ORDER BY priority ASC, slot ASC"
+              : "SELECT * FROM agent_account WHERE agent = ? AND removed = 0 ORDER BY priority ASC, slot ASC",
+          )
+          .all(agent) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            includeRemoved
+              ? "SELECT * FROM agent_account ORDER BY agent ASC, priority ASC, slot ASC"
+              : "SELECT * FROM agent_account WHERE removed = 0 ORDER BY agent ASC, priority ASC, slot ASC",
+          )
+          .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.toAgentAccountRow(r));
+  }
+
+  upsertAccountRow(input: {
+    agent: string;
+    slot: string;
+    dirPath: string;
+    managed: boolean;
+    enabled: boolean;
+    removed: boolean;
+    needsSignIn: boolean;
+    priority: number;
+    authMode: string | null;
+    identityHash: string | null;
+  }): AgentAccountRow {
+    const ts = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO agent_account (agent, slot, dirPath, managed, enabled, removed, needsSignIn, priority, authMode, identityHash, createdAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(agent, slot) DO UPDATE SET
+           dirPath = excluded.dirPath,
+           managed = excluded.managed,
+           enabled = excluded.enabled,
+           removed = excluded.removed,
+           needsSignIn = excluded.needsSignIn,
+           priority = excluded.priority,
+           authMode = excluded.authMode,
+           identityHash = excluded.identityHash,
+           updatedAt = excluded.updatedAt`,
+      )
+      .run(
+        input.agent,
+        input.slot,
+        input.dirPath,
+        input.managed ? 1 : 0,
+        input.enabled ? 1 : 0,
+        input.removed ? 1 : 0,
+        input.needsSignIn ? 1 : 0,
+        input.priority,
+        input.authMode,
+        input.identityHash,
+        ts,
+        ts,
+      );
+    return this.getAccountRow(input.agent, input.slot)!;
+  }
+
+  updateAccountAuthState(
+    agent: string,
+    slot: string,
+    patch: {
+      enabled?: boolean;
+      removed?: boolean;
+      needsSignIn?: boolean;
+      priority?: number;
+      authMode?: string | null;
+      identityHash?: string | null;
+    },
+  ): boolean {
+    const existing = this.getAccountRow(agent, slot);
+    if (!existing) return false;
+    this.db
+      .prepare(
+        `UPDATE agent_account
+         SET enabled = ?, removed = ?, needsSignIn = ?, priority = ?, authMode = ?, identityHash = ?, updatedAt = ?
+         WHERE agent = ? AND slot = ?`,
+      )
+      .run(
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        (patch.removed ?? existing.removed) ? 1 : 0,
+        (patch.needsSignIn ?? existing.needsSignIn) ? 1 : 0,
+        patch.priority ?? existing.priority,
+        patch.authMode !== undefined ? patch.authMode : existing.authMode,
+        patch.identityHash !== undefined ? patch.identityHash : existing.identityHash,
+        Date.now(),
+        agent,
+        slot,
+      );
+    return true;
   }
 
   /** Drops the worktree/branch columns after cleanup_worktree removed the directory. */
@@ -799,6 +942,8 @@ export interface WorkerRow {
   state: string;
   /** Which agent owns the worker (issue #17); 'pi' for rows predating Claude Code. */
   agent?: string | null;
+  /** Pinned local account slot (ADR-0028); null means implicit 'default'. */
+  account?: string | null;
   requestedModel?: string | null;
   modelSource?: 'agent-default' | 'task-default' | 'override';
   /** JSON-encoded trusted CLI observations; never filled from requestedModel. */
@@ -821,5 +966,20 @@ export interface WorkerRow {
   lastOutcome?: string | null;
   createdAt?: number;
   updatedAt?: number;
+}
+
+export interface AgentAccountRow {
+  agent: string;
+  slot: string;
+  dirPath: string;
+  managed: boolean;
+  enabled: boolean;
+  removed: boolean;
+  needsSignIn: boolean;
+  priority: number;
+  authMode: string | null;
+  identityHash: string | null;
+  createdAt: number;
+  updatedAt: number;
 }
 

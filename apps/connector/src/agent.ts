@@ -76,6 +76,12 @@ export interface StartSpec {
   reasoningEffort?: ReasoningEffort;
   /** Trusted CLI state, never a model's own prose or the requested value. */
   onModelObserved?: (observation: AgentModelObservation) => void;
+  /** Named local account slot (ADR-0028; omitted/null = system default). */
+  account?: string;
+  /** Resolved filesystem home directory for the pinned account slot (`CODEX_HOME` / `CLAUDE_CONFIG_DIR`). */
+  accountDir?: string;
+  /** True when `accountDir` is an Otto-managed slot directory (enables short auth-file readiness wait). */
+  managedAccount?: boolean;
   /** Continuation launches (send-relaunch, resume, stall respawn) set this when the worker
    *  already has a session: agents whose session id is not the workerId (Claude Code's UUID)
    *  resume with it instead of deriving a fresh one. Pi ignores it — its session id IS the

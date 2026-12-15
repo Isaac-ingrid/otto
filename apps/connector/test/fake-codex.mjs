@@ -25,6 +25,44 @@ if (argv[0] === "login" && argv[1] === "status") {
   process.exit(0);
 }
 
+if (argv[0] === "login" && argv[1] === "--device-auth") {
+  const cfgPath = process.env.FAKE_CODEX_DEVICE_AUTH;
+  const cfg = cfgPath && existsSync(cfgPath) ? JSON.parse(readFileSync(cfgPath, "utf8")) : {};
+  const url = cfg.url ?? "https://auth.openai.com/codex/device";
+  const code = cfg.code ?? "ABCD-EFGH";
+  (async () => {
+    if (cfg.chunked) {
+      process.stdout.write(`\x1b[36mFollow steps to sign in:\x1b[0m\n1. Open ${url}\n2. Enter this one-time code\n   ${code.slice(0, 5)}`);
+      await new Promise((r) => setTimeout(r, 30));
+      process.stdout.write(`${code.slice(5)}\n`);
+    } else {
+      process.stdout.write(`Open ${url}\nEnter this one-time code (expires in 15 minutes)\n  ${code}\n`);
+    }
+    if (cfg.hangMs) {
+      await new Promise((r) => setTimeout(r, cfg.hangMs));
+    }
+    if (typeof cfg.exitCode === "number" && cfg.exitCode !== 0) {
+      if (cfg.corruptBeforeExit && process.env.CODEX_HOME) {
+        writeFileSync(join(process.env.CODEX_HOME, "auth.json"), "{\"corrupt\":true}");
+      }
+      process.exit(cfg.exitCode);
+    }
+    if (!cfg.skipWriteAuth && process.env.CODEX_HOME) {
+      const authPayload = cfg.authJson ?? {
+        auth_mode: "chatgpt",
+        tokens: {
+          account_id: cfg.accountId ?? "acct_plus_a",
+          refresh_token: cfg.refreshToken ?? "rt_plus_a",
+          access_token: cfg.accessToken ?? "at_plus_a",
+        },
+      };
+      mkdirSync(process.env.CODEX_HOME, { recursive: true });
+      writeFileSync(join(process.env.CODEX_HOME, "auth.json"), JSON.stringify(authPayload));
+    }
+    process.exit(0);
+  })();
+} else {
+
 const argvLog = process.env.FAKE_CODEX_ARGV_LOG;
 if (argvLog) {
   mkdirSync(dirname(argvLog), { recursive: true });
@@ -72,7 +110,10 @@ process.stdin.on("end", async () => {
   const promptLog = process.env.FAKE_CODEX_LOG;
   if (promptLog) {
     mkdirSync(dirname(promptLog), { recursive: true });
-    appendFileSync(promptLog, JSON.stringify({ prompt, argv, imagePaths, stdinEnded: true }) + "\n");
+    appendFileSync(
+      promptLog,
+      JSON.stringify({ prompt, argv, imagePaths, stdinEnded: true, codexHome: process.env.CODEX_HOME ?? null }) + "\n",
+    );
   }
 
   const startup = scenario.startup ?? {};
@@ -157,3 +198,4 @@ process.stdin.on("end", async () => {
     );
   }
 });
+}

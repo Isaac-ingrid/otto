@@ -6,10 +6,16 @@ import { randomUUID } from "node:crypto";
 import os from "node:os";
 import WebSocket from "ws";
 import {
+  AccountOpMessageSchema,
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   AgentModelsRequestSchema,
   AgentModelCatalogSchema,
+  type AccountOpArgs,
+  type AccountOpResult,
+  type AccountOpResultMessage,
+  type AccountStatusMessage,
+  type AgentAccountSummary,
   type AgentModelCatalog,
   DirectoryListMessageSchema,
   ExportWorkerPatchMessageSchema,
@@ -92,12 +98,14 @@ export interface ClientOptions {
   exportWorkerPatch?: (args: { workerId: string; maxBytes?: number }) => Promise<ExportWorkerPatchResult>;
   qualityGates?: boolean;
   premergeVerify?: (args: Omit<PremergeVerifyMessage, "t" | "id">) => Promise<PremergeVerifyOutcome>;
-  /** Honest hello snapshot for the non-worker sections (protocol §6.1): agents, repos, limits. */
+  accountOp?: (op: AccountOpArgs) => Promise<AccountOpResult>;
+  /** Honest hello snapshot for the non-worker sections (protocol §6.1): agents, repos, limits, accounts. */
   snapshot?: () => {
     agents: unknown[];
     repos: unknown[];
     limits: { maxWorkers: number; running: number };
     approvedProbes?: string[];
+    accounts?: AgentAccountSummary[];
   };
   /** L3 raw-history loader (connector-pi.md §11.4): when set, `history_req` messages are
    *  answered with windowed `history_chunk` streams; without it they get `error{unsupported}`. */
@@ -152,6 +160,7 @@ export class ConnectorClient {
   private prDiffReads = 0;
   private patchExportOps = 0;
   private premergeOps = 0;
+  private accountOps = 0;
   private discoveringModels = false;
   private maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES;
   /** §6.6 history streams for the current connection; reset whenever the socket dies. */
@@ -208,6 +217,13 @@ export class ConnectorClient {
     return stored.seq;
   }
 
+  /** Sends an online-only `account_status` frame for an async device-code login settlement (ADR-0028). */
+  sendAccountStatus(payload: Omit<AccountStatusMessage, "t">): void {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== this.WebSocketImpl.OPEN) return;
+    this.send(ws, { t: "account_status", ...payload });
+  }
+
   private connectOnce(): void {
     const credentials = this.store.getCredentials();
     if (!credentials) throw new Error("no credentials saved; pair with `connect <url> <code>` first");
@@ -226,6 +242,7 @@ export class ConnectorClient {
     ws.on("open", () => {
       this.lastFrameAt = Date.now();
       this.pendingPing = undefined;
+      const snap = this.options.snapshot?.();
       ws.send(
         JSON.stringify({
           t: "hello",
@@ -246,18 +263,18 @@ export class ConnectorClient {
             patchRelay: Boolean(this.options.exportWorkerPatch),
             qualityGates: Boolean(this.options.qualityGates),
             premergeVerify: Boolean(this.options.premergeVerify),
+            accountOps: Boolean(this.options.accountOp),
           },
           machine: {
             name: this.options.machineName ?? os.hostname(),
             memTotalMB: Math.round(os.totalmem() / 1_000_000),
             memFreeMB: Math.round(os.freemem() / 1_000_000),
           },
-          agents: this.options.snapshot?.().agents ?? [],
-          repos: this.options.snapshot?.().repos ?? [],
-          limits: this.options.snapshot?.().limits ?? { maxWorkers: 1, running: 0 },
-          ...(this.options.snapshot?.().approvedProbes?.length
-            ? { approvedProbes: this.options.snapshot()!.approvedProbes }
-            : {}),
+          agents: snap?.agents ?? [],
+          repos: snap?.repos ?? [],
+          limits: snap?.limits ?? { maxWorkers: 1, running: 0 },
+          ...(snap?.approvedProbes?.length ? { approvedProbes: snap.approvedProbes } : {}),
+          ...(snap?.accounts?.length ? { accounts: snap.accounts } : {}),
           workers: this.options.workersSnapshot?.() ?? [],
           pendingAcks: this.commands.pendingAcks(),
         }),
@@ -561,6 +578,27 @@ export class ConnectorClient {
           const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
           if (this.ws === ws) this.send(ws, { t: "premerge_verify_result", re: request.id, ok: false, code: "premerge_failed", ...(msg ? { message: msg } : {}) } satisfies PremergeVerifyResultMessage);
         }).finally(() => { this.premergeOps--; });
+        return;
+      }
+      case "account_op": {
+        const parsed = AccountOpMessageSchema.safeParse(message);
+        if (!parsed.success) return;
+        const request = parsed.data;
+        if (!this.options.accountOp) {
+          this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "unsupported" } satisfies AccountOpResultMessage);
+          return;
+        }
+        if (this.accountOps >= 2) {
+          this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "busy" } satisfies AccountOpResultMessage);
+          return;
+        }
+        this.accountOps++;
+        void this.options.accountOp(request.op).then((result) => {
+          if (this.ws === ws) this.send(ws, { t: "account_op_result", re: request.id, ...result } satisfies AccountOpResultMessage);
+        }).catch((err) => {
+          const msg = err instanceof Error ? err.message.slice(0, 300) : undefined;
+          if (this.ws === ws) this.send(ws, { t: "account_op_result", re: request.id, ok: false, code: "io_failed", ...(msg ? { message: msg } : {}) } satisfies AccountOpResultMessage);
+        }).finally(() => { this.accountOps--; });
         return;
       }
       case "history_req": {

@@ -67,6 +67,7 @@ import {
 import { getServiceInstaller, installService, OTTO_LABEL, type ServiceInstaller, type ServiceSpec } from "./service.ts";
 import { CLAUDE_COMMAND_ENV, claudeCommandFromEnv, detectClaude } from "./claude-adapter.ts";
 import { CODEX_COMMAND_ENV, codexCommandFromEnv, detectCodex } from "./codex-adapter.ts";
+import { runAccountCommand } from "./account-cli.ts";
 import { parseVerifyArgv } from "./gate-check.ts";
 import {
   computeHooksApprovalDigest,
@@ -134,6 +135,9 @@ usage:
   otto probe [list | approve <name> [--script <file>] | clear <name>]
                                           manage local SHA-256-approved zero-token probes
                                           under ~/.otto/probes/ (never settable remotely)
+  otto account <list|add|login|enable|disable|remove> ...
+                                          manage isolated local coding-agent account slots
+                                          (codex, claude-code; credentials never leave disk)
   otto notify [on | off | test | status]      toggle or test local OS desktop notifications
   otto daemon [--supervise]                   internal: run the connector daemon; --supervise
                                                   keeps a crashed daemon coming back (backoff,
@@ -266,6 +270,8 @@ async function main(argv: string[]): Promise<void> {
       return repoConfig(rest);
     case "probe":
       return probeCommand(rest);
+    case "account":
+      return runAccountCommand(rest, { stateDir, takeFlag, fail, usage, noteServiceRestart });
     case "notify":
       return notifyCommand(rest);
     case "daemon":

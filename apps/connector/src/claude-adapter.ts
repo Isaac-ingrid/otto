@@ -29,6 +29,7 @@ import {
   type HistoryPage,
 } from "@isaac2ingrid/protocol";
 import { AdapterError } from "./agent.ts";
+import { waitForAccountCredentialReady } from "./accounts.ts";
 import { adjudicate, REWRITE_REPORT_PROMPT, type Adjudication, type RunWindow } from "./adjudication.ts";
 import { claudeSessionPath } from "./full-session-history.ts";
 import { childEnv, extractTarget, normalizeProposal, normalizeReport, RESUME_PROMPT } from "./pi-adapter.ts";
@@ -161,6 +162,7 @@ interface WorkerRuntime {
   spec: StartSpec;
   process: ClaudeProcess;
   cwd: string;
+  accountDir?: string;
   sessionId: string;
   configPath: string;
   reportFile: string;
@@ -269,16 +271,28 @@ export class ClaudeAdapter implements AgentAdapter {
     return validateClaudeModelId(model);
   }
 
-  /** Effective Claude config directory (`options.env.CLAUDE_CONFIG_DIR` -> `process.env.CLAUDE_CONFIG_DIR` -> `~/.claude`). */
-  claudeConfigDir(): string {
+  /** Effective Claude config directory (`overrideDir` -> `options.env.CLAUDE_CONFIG_DIR` -> `process.env.CLAUDE_CONFIG_DIR` -> `~/.claude`). */
+  claudeConfigDir(overrideDir?: string): string {
+    if (typeof overrideDir === "string" && overrideDir.length > 0) return overrideDir;
     const envDir = this.options.env?.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR;
     return typeof envDir === "string" && envDir.length > 0 ? envDir : join(homedir(), ".claude");
   }
 
   /** Locates `<claudeConfig>/projects/.../<sessionId>.jsonl` for this adapter's config root. */
-  resolveSessionPath(cwd: string | null | undefined, sessionId: string | null | undefined): string | null {
+  resolveSessionPath(
+    cwd: string | null | undefined,
+    sessionId: string | null | undefined,
+    overrideConfigDir?: string,
+  ): string | null {
     if (!sessionId) return null;
-    return claudeSessionPath(cwd, sessionId, this.claudeConfigDir());
+    return claudeSessionPath(cwd, sessionId, this.claudeConfigDir(overrideConfigDir));
+  }
+
+  private workerEnv(accountDir?: string): Record<string, string | undefined> {
+    return childEnv(
+      process.env,
+      accountDir ? { ...this.options.env, CLAUDE_CONFIG_DIR: accountDir } : this.options.env,
+    );
   }
 
   private readonly options: ClaudeAdapterOptions;
@@ -392,6 +406,15 @@ export class ClaudeAdapter implements AgentAdapter {
     }
     const launch = this.launchResolution;
     if (launch.error) throw new AdapterError("launch_unresolved", launch.error);
+    if (spec.accountDir && spec.managedAccount) {
+      const ready = await waitForAccountCredentialReady("claude-code", spec.accountDir);
+      if (!ready) {
+        throw new AdapterError(
+          "account_missing",
+          `Credentials in managed Claude Code slot '${spec.account ?? "managed"}' are missing or not ready`,
+        );
+      }
+    }
     const assets = installClaudeAssets(this.options.stateDir);
     const serverPath = assets.serverPath;
     if (this.workerLogsDir) mkdirSync(this.workerLogsDir, { recursive: true });
@@ -403,7 +426,7 @@ export class ClaudeAdapter implements AgentAdapter {
       command: launch.argv,
       args: this.buildArgs(spec, configPath),
       cwd: spec.cwd,
-      env: childEnv(process.env, this.options.env),
+      env: this.workerEnv(spec.accountDir),
       stderrFile: this.workerLogsDir ? join(this.workerLogsDir, `claude-${spec.workerId}.log`) : undefined,
       onEvent: (record) => this.onStreamEvent(runtime, record),
       onExit: (info) => this.onExit(runtime, info),
@@ -413,6 +436,7 @@ export class ClaudeAdapter implements AgentAdapter {
       spec,
       process: proc,
       cwd: spec.cwd,
+      accountDir: spec.accountDir,
       sessionId,
       configPath,
       reportFile,
@@ -577,7 +601,7 @@ export class ClaudeAdapter implements AgentAdapter {
     if (!runtime || runtime.process.hasExited) {
       throw new AdapterError("not_running", `no live claude process for worker ${id}`);
     }
-    const diskPath = this.resolveSessionPath(runtime.cwd, runtime.sessionId);
+    const diskPath = this.resolveSessionPath(runtime.cwd, runtime.sessionId, runtime.accountDir);
     if (diskPath) {
       return readClaudeSessionHistory(diskPath, { since, maxBytes });
     }
@@ -908,7 +932,7 @@ export class ClaudeAdapter implements AgentAdapter {
       command: launch.argv,
       args: this.buildArgs(prevRuntime.spec, prevRuntime.configPath, { rewriteReportOnly: true }),
       cwd: prevRuntime.cwd,
-      env: childEnv(process.env, this.options.env),
+      env: this.workerEnv(prevRuntime.accountDir),
       stderrFile: this.workerLogsDir ? join(this.workerLogsDir, `claude-${prevRuntime.workerId}.log`) : undefined,
       onEvent: (record) => this.onStreamEvent(rewriteRuntime, record),
       onExit: (info) => this.onExit(rewriteRuntime, info),

@@ -8,7 +8,24 @@ import os from "node:os";
 import { isAbsolute, join } from "node:path";
 import { ConnectorClient, type ClientOptions } from "./client.ts";
 import { CommandLog, type CommandResult } from "./commands.ts";
-import { RegisterRepoArgsSchema, type CmdMessage } from "@isaac2ingrid/protocol";
+import {
+  AccountOpErrorCodeSchema,
+  RegisterRepoArgsSchema,
+  type AccountOpArgs,
+  type AccountOpErrorCode,
+  type AccountOpResult,
+  type AgentAccountSummary,
+  type CmdMessage,
+} from "@isaac2ingrid/protocol";
+import { AccountLoginManager } from "./account-login.ts";
+import {
+  AccountError,
+  addAccountSlot,
+  assertAccountSlotRemovable,
+  removeAccountSlot,
+  setAccountSlotEnabled,
+  summarizeAgentAccounts,
+} from "./accounts.ts";
 import { registerRepository } from "./repository.ts";
 import { EventLog } from "./events.ts";
 import { repoHookCapabilitySummary } from "./hooks.ts";
@@ -19,7 +36,7 @@ import { CommandError, WorkerManager, type RecoveryOptions } from "./worker-mana
 import type { AgentAdapter } from "./agent.ts";
 import { PiAdapter } from "./pi-adapter.ts";
 import { ClaudeAdapter, claudeCommandFromEnv, detectClaude } from "./claude-adapter.ts";
-import { CodexAdapter, codexCommandFromEnv, detectCodex } from "./codex-adapter.ts";
+import { CodexAdapter, codexCommandFromEnv, detectCodex, resolveDefaultCodexCommand } from "./codex-adapter.ts";
 import {
   AcpAdapter,
   agenticaCommandFromEnv,
@@ -169,6 +186,7 @@ export class ConnectorApp {
   private readonly log?: (event: string, fields?: Record<string, unknown>) => void;
   readonly manager: WorkerManager;
   readonly client: ConnectorClient;
+  readonly loginManager: AccountLoginManager;
   private commandLog: CommandLog;
   private stopped = false;
 
@@ -211,6 +229,26 @@ export class ConnectorApp {
         this.maybeNotifyDesktop(workerId, fields, options.desktopNotifyExec);
       },
       onExpectMarker: (cmdId, meta) => this.commandLog.expectMarker(cmdId, meta),
+    });
+
+    this.loginManager = new AccountLoginManager({
+      store: options.store,
+      stateDir: options.stateDir,
+      codexCommand: () => options.codexCommand ?? resolveDefaultCodexCommand(),
+      onSettled: (settlement) => {
+        this.log?.("account_login_settled", {
+          loginId: settlement.loginId,
+          agent: settlement.agent,
+          slot: settlement.slot,
+          status: settlement.status,
+        });
+        if (!this.stopped && this.store.isOpen) {
+          this.client.sendAccountStatus({
+            ...settlement,
+            accounts: this.accountsSnapshot(),
+          });
+        }
+      },
     });
 
     this.client = new ConnectorClient({
@@ -280,6 +318,10 @@ export class ConnectorApp {
         this.log?.("premerge_verify_requested", { repoId: args.repoId, groupId: args.groupId, legs: args.legs.length });
         return this.manager.premergeVerify(args);
       },
+      accountOp: (op) => {
+        this.log?.("account_op_requested", { action: op.action, agent: op.agent, slot: op.slot });
+        return this.executeAccountOp(op);
+      },
       // L3 raw-history reads (§11.4): live get_entries while the process runs, the session
       // JSONL along the current branch otherwise. Logged at lifecycle level only — the
       // transcript itself never reaches the log.
@@ -329,6 +371,7 @@ export class ConnectorApp {
 
   stop(): void {
     this.stopped = true;
+    this.loginManager.stopAll();
     this.manager.stop();
     this.client.stop();
   }
@@ -336,6 +379,7 @@ export class ConnectorApp {
   /** Test support: emulate a connector crash (issue #12 fault injection). */
   simulateCrash(): void {
     this.stopped = true;
+    this.loginManager.stopAll();
     this.manager.simulateCrash();
     this.client.stop();
   }
@@ -379,6 +423,7 @@ export class ConnectorApp {
     return this.store.listWorkers().map((w) => ({
       workerId: w.workerId,
       agent: w.agent ?? "pi",
+      ...(w.account ? { account: w.account } : {}),
       state: w.state,
       lastSeq: events.nextSeq(w.workerId) - 1,
       sessionId: w.sessionId ?? "",
@@ -410,7 +455,125 @@ export class ConnectorApp {
     }
   }
 
-  /** Honest hello snapshot (protocol §6.1): agents, repos, limits, and approved probe names. */
+  accountsSnapshot(): AgentAccountSummary[] {
+    return summarizeAgentAccounts({
+      store: this.store,
+      installedAgents: this.manager.agents,
+      isLoginActive: (agent, slot) => this.loginManager.isLoginActive(agent, slot),
+    });
+  }
+
+  private async executeAccountOp(op: AccountOpArgs): Promise<AccountOpResult> {
+    try {
+      if (op.action === "upsert") {
+        const existing = this.store.getAccountRow(op.agent, op.slot);
+        let created = false;
+        if (op.slot !== "default" && (!existing || existing.removed)) {
+          const added = addAccountSlot({
+            store: this.store,
+            stateDir: this.stateDir,
+            agent: op.agent,
+            slot: op.slot,
+            priority: op.priority,
+          });
+          created = added.created;
+          if (op.enabled === false) {
+            setAccountSlotEnabled({
+              store: this.store,
+              agent: op.agent,
+              slot: op.slot,
+              enabled: false,
+              force: op.force,
+            });
+          }
+        } else {
+          setAccountSlotEnabled({
+            store: this.store,
+            agent: op.agent,
+            slot: op.slot,
+            enabled: op.enabled ?? (existing ? existing.enabled : true),
+            priority: op.priority,
+            force: op.force,
+          });
+        }
+        const accounts = this.accountsSnapshot();
+        const account = accounts.find((a) => a.agent === op.agent && a.slot === op.slot);
+        if (!account) {
+          return { ok: false, code: "not_found", message: `Account slot '${op.agent}:${op.slot}' was not found after upsert` };
+        }
+        return {
+          ok: true,
+          data: {
+            action: "upsert",
+            created,
+            account,
+            accounts,
+            ...(created ? { autoSelectionNotice: true } : {}),
+          },
+        };
+      }
+      if (op.action === "remove") {
+        // Validate removability first so a rejected `slot_in_use` remove never kills an active login,
+        // then cancel & await any in-flight device-code process BEFORE deleting auth files so it
+        // cannot resurrect credentials into the tombstoned directory.
+        assertAccountSlotRemovable({
+          store: this.store,
+          agent: op.agent,
+          slot: op.slot,
+          force: op.force,
+        });
+        await this.loginManager.cancelAndWait(op.agent, op.slot, { removed: true, silent: true });
+        removeAccountSlot({
+          store: this.store,
+          stateDir: this.stateDir,
+          agent: op.agent,
+          slot: op.slot,
+          force: op.force,
+        });
+        return {
+          ok: true,
+          data: {
+            action: "remove",
+            removed: true,
+            accounts: this.accountsSnapshot(),
+          },
+        };
+      }
+      if (op.action === "login_start") {
+        const { challenge } = await this.loginManager.startCodexDeviceLogin(op.slot);
+        return {
+          ok: true,
+          data: {
+            action: "login_start",
+            loginId: challenge.loginId,
+            verificationUrl: challenge.verificationUrl,
+            userCode: challenge.userCode,
+            expiresAt: challenge.expiresAt,
+            accounts: this.accountsSnapshot(),
+          },
+        };
+      }
+      const cancelled = this.loginManager.cancel(op.agent, op.slot, op.loginId);
+      return {
+        ok: true,
+        data: {
+          action: "login_cancel",
+          cancelled,
+          accounts: this.accountsSnapshot(),
+        },
+      };
+    } catch (err) {
+      if (err instanceof AccountError) {
+        const parsedCode = AccountOpErrorCodeSchema.safeParse(err.code);
+        const code: AccountOpErrorCode = parsedCode.success ? parsedCode.data : "io_failed";
+        return { ok: false, code, message: err.message.slice(0, 400) };
+      }
+      const msg = err instanceof Error ? err.message.slice(0, 400) : String(err).slice(0, 400);
+      return { ok: false, code: "io_failed", message: msg };
+    }
+  }
+
+  /** Honest hello snapshot (protocol §6.1): agents, repos, limits, approved probe names, and account slot summaries. */
   private snapshot() {
     const workers = this.store.listWorkers();
     const probesCfg = this.store.getProbesConfig();
@@ -419,6 +582,7 @@ export class ConnectorApp {
       .map((cfg) => cfg.probeName)
       .sort()
       .slice(0, 64);
+    const accounts = this.accountsSnapshot();
     return {
       agents: this.manager.agents.map((a) => ({
         kind: a.kind,
@@ -451,6 +615,7 @@ export class ConnectorApp {
         running: workers.filter((w) => w.state === "running" || w.state === "starting").length,
       },
       ...(approvedProbes.length > 0 ? { approvedProbes } : {}),
+      ...(accounts.length > 0 ? { accounts } : {}),
     };
   }
 }

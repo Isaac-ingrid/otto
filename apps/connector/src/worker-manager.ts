@@ -25,6 +25,7 @@ import type { ClaudeAdapter } from "./claude-adapter.ts";
 import type { CodexAdapter } from "./codex-adapter.ts";
 import {
   acceptsAgentModel,
+  AccountSlotSchema,
   AgentModelIdSchema,
   InitialPatchSchema,
   ReasoningEffortSchema,
@@ -48,6 +49,11 @@ import {
   type WorktreeCleanupResult,
 } from "@isaac2ingrid/protocol";
 import type { LocalStore, RegisteredRepo, WorkerRow } from "./store.ts";
+import {
+  AccountError,
+  resolveWorkerAccountHistoryDir,
+  resolveWorkerAccountLaunch,
+} from "./accounts.ts";
 import { formatLocalGateRepairPrompt, runLocalGateCheck } from "./gate-check.ts";
 import {
   applyInitialPatchInWorktree,
@@ -154,6 +160,10 @@ export interface StartWorkerArgs {
   prompt: string;
   /** Which agent runs the task (issue #17); default 'pi'. Must be one of hello.agents. */
   agent?: string;
+  /** Named local account slot (ADR-0028); omitted or 'default' uses the machine's default home. */
+  account?: string;
+  /** Cold-handoff source worker whose existing worktree/branch is atomically adopted (ADR-0028 Decision 5). */
+  handoffFromWorkerId?: string;
   base?: string;
   images?: { data: string; mimeType: string }[];
   model?: string;
@@ -492,6 +502,31 @@ export class WorkerManager {
     return { model, onModelObserved: observation => this.store.setModelObservation(worker.workerId, observation) };
   }
 
+  private resolveAccountSpec(
+    agentKind: string,
+    account: string | null | undefined,
+  ): Pick<StartSpec, "account" | "accountDir" | "managedAccount"> {
+    try {
+      const resolved = resolveWorkerAccountLaunch({
+        store: this.store,
+        stateDir: this.stateDir,
+        agent: agentKind,
+        account,
+      });
+      return {
+        ...(resolved.account ? { account: resolved.account } : {}),
+        ...(resolved.accountDir
+          ? { accountDir: resolved.accountDir, managedAccount: resolved.managed }
+          : {}),
+      };
+    } catch (err) {
+      if (err instanceof AccountError) {
+        throw new CommandError(err.code, err.message, false);
+      }
+      throw err;
+    }
+  }
+
   async startWorker(commandId: string, args: StartWorkerArgs): Promise<StartWorkerResult> {
     // Command dedup (§6.3) is the transport's job: ConnectorClient's CommandLog answers
     // redeliveries with `duplicate` and calls this handler only for unseen commandIds.
@@ -542,6 +577,14 @@ export class WorkerManager {
     if (existingRow && (existingRow.requestedModel ?? null) !== (args.model ?? null)) {
       throw new CommandError('model_mismatch', 'A worker keeps its original model request; start a new session to change it');
     }
+    const requestedAccount = args.account && args.account !== "default" ? args.account : null;
+    if (existingRow && (existingRow.account ?? null) !== requestedAccount) {
+      throw new CommandError(
+        "account_mismatch",
+        `worker ${args.workerId} is pinned to account '${existingRow.account ?? "default"}'; start a new session to change accounts`,
+      );
+    }
+    this.resolveAccountSpec(agentKind, requestedAccount);
 
     // --- Repository whitelist (§8.1): a start_worker for an unregistered repo is rejected.
     const repo = this.store.getRepo(args.repoId);
@@ -561,6 +604,7 @@ export class WorkerManager {
           threadId: args.threadId,
           repoId: args.repoId,
           agent: agentKind,
+          account: requestedAccount,
           requestedModel: args.model ?? null,
           modelSource: args.modelSource ?? (args.model ? 'override' : 'agent-default'),
           mode: "write",
@@ -591,8 +635,11 @@ export class WorkerManager {
    * client, only the single JS turn serializes them). The same claim closes the stop-vs-pump
    * window (finding 3): a stop landing after the claim sees `starting`, not `queued`. */
   private async launchWorker(commandId: string, args: StartWorkerArgs, repo: RegisteredRepo): Promise<StartWorkerResult> {
-    const adapter = this.adapterFor(args.agent); // unknown agents never reach a lock or a row
+    const agentKind = args.agent ?? "pi";
+    const adapter = this.adapterFor(agentKind); // unknown agents never reach a lock or a row
     this.validateRequestedModel(adapter, args.model);
+    const pinnedAccount = args.account && args.account !== "default" ? args.account : null;
+    const accountSpec = this.resolveAccountSpec(agentKind, pinnedAccount);
     // --- One process per session (§4.3): lock file, `lock_held` when alive, stale removed.
     const lock = acquireLock(this.stateDir, args.workerId);
     if (!lock.ok) {
@@ -607,7 +654,8 @@ export class WorkerManager {
       workerId: args.workerId,
       threadId: args.threadId,
       repoId: args.repoId,
-      agent: args.agent ?? "pi",
+      agent: agentKind,
+      account: pinnedAccount,
       requestedModel: args.model ?? null,
       modelSource: args.modelSource ?? (args.model ? 'override' : 'agent-default'),
       mode: args.mode,
@@ -619,6 +667,7 @@ export class WorkerManager {
     let branch: string | undefined;
     let base: string | undefined;
     let readonlyWorktree = false;
+    let adoptedWorktree: { workerId: string; worktree: string; branch: string | null; base: string | null } | null = null;
     try {
       // --- §8.2 workspace resolution. Write + worktree/serial → a dedicated worktree; write +
       // main, and readonly runs without a relay base (§8.3) → the repository's own checkout.
@@ -627,8 +676,33 @@ export class WorkerManager {
       // working directory.
       const useWorktree = useWorktreeFor(repo, args);
       let cwd = repo.path;
+      if (args.handoffFromWorkerId) {
+        const prev = this.store.getWorker(args.handoffFromWorkerId);
+        if (prev && prev.repoId === args.repoId) {
+          await this.adapterOfWorkerOrNull(prev)?.stopProcess(prev.workerId).catch(() => undefined);
+          this.cancelIdleReclaim(prev.workerId);
+          releaseLock(this.stateDir, prev.workerId);
+          if (args.mode === "write" && prev.worktree) {
+            adoptedWorktree = {
+              workerId: prev.workerId,
+              worktree: prev.worktree,
+              branch: prev.branch ?? null,
+              base: prev.base ?? null,
+            };
+            this.store.clearWorkerWorktree(prev.workerId);
+          }
+          // Always mark the handed-off source worker superseded locally (worktree, in-place, or
+          // readonly) so the old slot is no longer treated as rate-limit-parked (`slot_in_use`).
+          this.store.setWorkerState(prev.workerId, "idle", "superseded:account_handoff");
+        }
+      }
       if (useWorktree) {
-        try {
+        if (adoptedWorktree) {
+          cwd = adoptedWorktree.worktree;
+          worktree = adoptedWorktree.worktree;
+          branch = adoptedWorktree.branch ?? undefined;
+          base = adoptedWorktree.base ?? undefined;
+        } else try {
           if (args.mode === "readonly") {
             // The base is the previous leg's branch or initialPatch.baseSha — resolve it to a commit first so the
             // detached HEAD pins the exact tip even if the branch moves while this runs.
@@ -682,7 +756,7 @@ export class WorkerManager {
       // Git worktrees — never on main-checkout readonly runs, in-place write runs, or
       // detached-HEAD `createReadonlyWorktree` checkouts. Worker stays `starting` and
       // emits `progress{phase:"setup_hook"}` first to refresh Steward's `lastEventAt`.
-      if (useWorktree && !readonlyWorktree && worktree !== undefined && repo.hooks.setupHook !== null) {
+      if (useWorktree && !readonlyWorktree && !adoptedWorktree && worktree !== undefined && repo.hooks.setupHook !== null) {
         await this.emitEvent(args.workerId, "progress", { phase: "setup_hook", target: "setup" });
         if (this.stopRequested.has(args.workerId)) {
           throw new CommandError("aborted", "worker was stopped during startup");
@@ -757,6 +831,7 @@ export class WorkerManager {
         approveProject: repo.approved === true ? true : undefined,
         images: args.images,
         model: args.model,
+        ...accountSpec,
         ...(args.reasoningEffort ? { reasoningEffort: args.reasoningEffort } : {}),
         onModelObserved: observation => this.store.setModelObservation(args.workerId, observation, initialLaunch),
       };
@@ -788,7 +863,8 @@ export class WorkerManager {
         workerId: args.workerId,
         threadId: args.threadId,
         repoId: args.repoId,
-        agent: args.agent ?? "pi",
+        agent: agentKind,
+        account: pinnedAccount,
         mode: args.mode,
         state: "running",
         sessionId: handle.sessionId,
@@ -802,6 +878,7 @@ export class WorkerManager {
       // `started` (§11.1): successful start — the run is live, progress follows.
       await this.emitEvent(args.workerId, "started", {
         ...this.modelEventFields(args.workerId),
+        ...(pinnedAccount ? { account: pinnedAccount } : {}),
         sessionId: handle.sessionId,
         cwd,
         branch,
@@ -817,13 +894,29 @@ export class WorkerManager {
         // A stop settled this worker (idle + settled:aborted) while the launch was in
         // flight; the launch must not overwrite that with broken/running state or events.
         this.stopRequested.delete(args.workerId);
-        await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, handle !== undefined);
+        if (adoptedWorktree && handle === undefined) {
+          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
+            worktree: adoptedWorktree.worktree,
+            branch: adoptedWorktree.branch,
+            base: adoptedWorktree.base,
+          });
+        } else {
+          await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, handle !== undefined);
+        }
         throw err;
       }
       // Stage 2 (Plan B): if launch failed before the coding agent ever started (e.g.
       // `setup_hook_failed`), roll back the freshly allocated empty worktree on the spot.
       if (handle === undefined && worktree !== undefined) {
-        await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, false);
+        if (adoptedWorktree) {
+          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
+            worktree: adoptedWorktree.worktree,
+            branch: adoptedWorktree.branch,
+            base: adoptedWorktree.base,
+          });
+        } else {
+          await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, false);
+        }
       }
       const code = (err as { code?: string }).code ?? "startup_failed";
       this.store.setWorkerState(args.workerId, "broken", code === "setup_hook_failed" ? "setup_hook_failed" : undefined);
@@ -1032,8 +1125,19 @@ export class WorkerManager {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      const failureCode = err instanceof CommandError && err.code === "setup_hook_failed" ? "setup_hook_failed" : "startup_failed";
-      await this.breakWorker(worker.workerId, "unknown", `Queued start failed: ${message}`, failureCode);
+      const isAccountMissing = err instanceof CommandError && err.code === "account_missing";
+      const failureCode =
+        isAccountMissing
+          ? "account_missing"
+          : err instanceof CommandError && err.code === "setup_hook_failed"
+            ? "setup_hook_failed"
+            : "startup_failed";
+      await this.breakWorker(
+        worker.workerId,
+        isAccountMissing ? "auth" : "unknown",
+        `Queued start failed: ${message}`,
+        failureCode,
+      );
     }
   }
 
@@ -1470,6 +1574,20 @@ export class WorkerManager {
     return this.withTransition(workerId, () => this.relaunchForSend(worker, commandId, input));
   }
 
+  private async requireWorkerAccountForContinuation(
+    worker: WorkerRow,
+  ): Promise<Pick<StartSpec, "account" | "accountDir" | "managedAccount">> {
+    try {
+      return this.resolveAccountSpec(worker.agent ?? "pi", worker.account);
+    } catch (err) {
+      if (err instanceof CommandError && err.code === "account_missing") {
+        await this.adapterOfWorkerOrNull(worker)?.stopProcess(worker.workerId).catch(() => undefined);
+        await this.breakWorker(worker.workerId, "auth", err.message, "account_missing");
+      }
+      throw err;
+    }
+  }
+
   /** The idle-hot prompt cell: the state flips to `running` before the RPC so a concurrent
    *  send cannot double-prompt. A failed RPC rolls back to idle and re-arms §4.1 idle
    *  reclamation — the timer was cancelled when the send was accepted, and without the
@@ -1480,6 +1598,7 @@ export class WorkerManager {
     input: { text: string; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
+    await this.requireWorkerAccountForContinuation(worker);
     this.store.setWorkerState(workerId, "running");
     this.expectCommandMarker(commandId, workerId);
     try {
@@ -1489,7 +1608,12 @@ export class WorkerManager {
       this.armIdleReclaim(workerId);
       throw err;
     }
-    await this.emitEvent(workerId, "started", { ...this.modelEventFields(workerId), sessionId: worker.sessionId ?? workerId, cwd: worker.worktree ?? undefined });
+    await this.emitEvent(workerId, "started", {
+      ...this.modelEventFields(workerId),
+      ...(worker.account ? { account: worker.account } : {}),
+      sessionId: worker.sessionId ?? workerId,
+      cwd: worker.worktree ?? undefined,
+    });
     return { delivery: "prompt" };
   }
 
@@ -1501,6 +1625,7 @@ export class WorkerManager {
     input: { text: string; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
+    const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     const repo = this.store.getRepo(worker.repoId);
     const cwd = worker.worktree ?? repo?.path;
     if (!cwd) throw new CommandError("startup_failed", `no worktree or repo path to reach worker ${workerId} in`);
@@ -1529,6 +1654,7 @@ export class WorkerManager {
       prompt: input.text,
       commandId,
       ...this.workerModelSpec(worker),
+      ...accountSpec,
       onSession: (sessionFile, lastKnownEntryId) => {
         if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
         this.expectCommandMarker(commandId, workerId, sessionFile, lastKnownEntryId);
@@ -1553,6 +1679,8 @@ export class WorkerManager {
         workerId,
         threadId: worker.threadId,
         repoId: worker.repoId,
+        agent: worker.agent ?? "pi",
+        account: worker.account ?? null,
         mode: spec.mode,
         state: "running",
         sessionId: handle.sessionId,
@@ -1564,6 +1692,7 @@ export class WorkerManager {
       this.startSnapshotLoop();
       await this.emitEvent(workerId, "started", {
         ...this.modelEventFields(workerId),
+        ...(worker.account ? { account: worker.account } : {}),
         sessionId: handle.sessionId,
         cwd,
         branch: worker.branch ?? undefined,
@@ -1572,10 +1701,14 @@ export class WorkerManager {
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
-      this.store.setWorkerState(workerId, "idle");
-      this.armIdleReclaim(workerId); // no live process → the reclaim no-ops; keeps the idle paths symmetric
       const code = (err as { code?: string }).code ?? "startup_failed";
       const message = err instanceof Error ? err.message : String(err);
+      if (code === "account_missing") {
+        await this.breakWorker(workerId, "auth", message, "account_missing");
+      } else {
+        this.store.setWorkerState(workerId, "idle");
+        this.armIdleReclaim(workerId); // no live process → the reclaim no-ops; keeps the idle paths symmetric
+      }
       throw new CommandError(code, `cold-start send failed: ${message}`);
     }
   }
@@ -1872,18 +2005,22 @@ export class WorkerManager {
   private resolveClaudeTranscriptPath(worker: WorkerRow): string | null {
     if (!worker.sessionId) return null;
     const cwd = worker.worktree ?? this.store.getRepo(worker.repoId)?.path;
+    const accountDir = resolveWorkerAccountHistoryDir(this.store, "claude-code", worker.account);
+    if (worker.account && worker.account !== "default" && !accountDir) return null;
     const claudeAdapter = this.adapters.get("claude-code") as ClaudeAdapter | undefined;
     return claudeAdapter
-      ? claudeAdapter.resolveSessionPath(cwd, worker.sessionId)
-      : claudeSessionPath(cwd, worker.sessionId);
+      ? claudeAdapter.resolveSessionPath(cwd, worker.sessionId, accountDir)
+      : claudeSessionPath(cwd, worker.sessionId, accountDir);
   }
 
   private resolveCodexTranscriptPath(worker: WorkerRow): string | null {
     if (!worker.sessionId) return null;
+    const accountDir = resolveWorkerAccountHistoryDir(this.store, "codex", worker.account);
+    if (worker.account && worker.account !== "default" && !accountDir) return null;
     const codexAdapter = this.adapters.get("codex") as CodexAdapter | undefined;
     return codexAdapter
-      ? codexAdapter.resolveSessionPath(worker.sessionId)
-      : codexSessionPath(worker.sessionId);
+      ? codexAdapter.resolveSessionPath(worker.sessionId, accountDir)
+      : codexSessionPath(worker.sessionId, accountDir);
   }
 
   async history(workerId: string, since: string | undefined, maxBytes: number, format?: "full"): Promise<HistoryPage> {
@@ -2066,10 +2203,10 @@ export class WorkerManager {
       // interrupt waits it out instead of racing the relaunch.
       await this.withTransition(workerId, () => this.resumeWorker(workerId, reason, count, { commandId: `auto-${workerId}-${count}-${this.now()}` }));
     } catch (err) {
-      if (err instanceof CommandError && err.code === "aborted") {
+      if (err instanceof CommandError && (err.code === "aborted" || err.code === "account_missing")) {
         // PR #43 review N2: a stop_process settled this worker while the resume relaunch was
-        // in flight. That is the user's stop, not a resume failure — write nothing here (the
-        // stop owns the row and its settled:aborted) and let it be.
+        // in flight (`aborted`), or `requireWorkerAccountForContinuation` already failed closed
+        // and settled the worker (`account_missing`).
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
@@ -2097,6 +2234,7 @@ export class WorkerManager {
       // starts on its own when the repo's serial slot frees.
       throw new CommandError("not_started", `worker ${workerId} is queued behind another write task; it starts when that one settles`);
     }
+    const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     // §8.2 (issue #16 merge with #45): a manual resume is a continuation that must
     // re-acquire a serial repo's write slot; retriable because the holder settles on its
     // own. The automatic path never trips this — a `lost` worker holds its own slot until
@@ -2161,6 +2299,7 @@ export class WorkerManager {
       prompt: RESUME_PROMPT,
       commandId: options.commandId ?? `resume-${count}-${this.now()}`,
       ...this.workerModelSpec(worker),
+      ...accountSpec,
       onSession: (sessionFile, lastKnownEntryId) => {
         if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
         this.expectCommandMarker(options.commandId, workerId, sessionFile, lastKnownEntryId);
@@ -2199,6 +2338,8 @@ export class WorkerManager {
         workerId,
         threadId: worker.threadId,
         repoId: worker.repoId,
+        agent: worker.agent ?? "pi",
+        account: worker.account ?? null,
         mode: spec.mode,
         state: "running",
         sessionId: handle.sessionId,
@@ -2209,7 +2350,12 @@ export class WorkerManager {
       });
       this.startSnapshotLoop();
       this.watchdog.start();
-      await this.emitEvent(workerId, "resumed", { ...this.modelEventFields(workerId), reason, count });
+      await this.emitEvent(workerId, "resumed", {
+        ...this.modelEventFields(workerId),
+        ...(worker.account ? { account: worker.account } : {}),
+        reason,
+        count,
+      });
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
@@ -2217,6 +2363,10 @@ export class WorkerManager {
         // The stop already settled this worker (idle + settled:aborted); leave its
         // bookkeeping untouched (review finding 3, same window on the resume path).
         this.stopRequested.delete(workerId);
+      } else if ((err as { code?: string }).code === "account_missing") {
+        const message = err instanceof Error ? err.message : String(err);
+        await this.breakWorker(workerId, "auth", message, "account_missing");
+        throw new CommandError("account_missing", message);
       }
       throw err;
     } finally {
@@ -2245,7 +2395,12 @@ export class WorkerManager {
     // §3 (issue #17): texts deferred past run end can never deliver on a broken worker —
     // hand them back instead of dropping them.
     await this.flushDeferredSends(workerId, "broken");
-    await this.emitEvent(workerId, "settled", { outcome: "error", errorClass, lastText: detail });
+    await this.emitEvent(workerId, "settled", {
+      outcome: "error",
+      errorClass,
+      ...(lastOutcome === "account_missing" ? { code: "account_missing", errorMessage: detail } : {}),
+      lastText: detail,
+    });
     // §8.2: a broken write worker frees the repo's serial slot for the next queued one.
     this.pumpQueuedWorkers();
   }
@@ -2289,6 +2444,11 @@ export class WorkerManager {
         // consumed. The user's stop is the verdict then — never a terminal error:stall on
         // top of it (two settles for one run).
         const settled = this.store.getWorker(workerId);
+        if (err instanceof CommandError && err.code === "account_missing") {
+          this.watchdog.forget(workerId);
+          this.runPrompts.delete(workerId);
+          return;
+        }
         if (err instanceof CommandError && err.code === "aborted" && settled && settled.state !== "running" && settled.state !== "recovering") {
           this.watchdog.forget(workerId);
           this.runPrompts.delete(workerId);
@@ -2337,6 +2497,7 @@ export class WorkerManager {
   private async respawnStalled(workerId: string, why: string): Promise<void> {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
+    const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     const repo = this.store.getRepo(worker.repoId);
     const cwd = worker.worktree ?? repo?.path;
     if (!cwd) throw new CommandError("startup_failed", `no worktree or repo path to respawn worker ${workerId} in`);
@@ -2351,6 +2512,7 @@ export class WorkerManager {
       prompt: `${original}\n\n${stallContinueNote(why)}`,
       commandId: `stall-respawn-${this.now()}`,
       ...this.workerModelSpec(worker),
+      ...accountSpec,
       onPromptAccepted: () => this.store.setPromptAccepted(workerId, true),
       onSessionId: (sid) => {
         if (sid) this.store.setWorkerSessionId(workerId, sid);
@@ -2384,6 +2546,8 @@ export class WorkerManager {
         workerId,
         threadId: worker.threadId,
         repoId: worker.repoId,
+        agent: worker.agent ?? "pi",
+        account: worker.account ?? null,
         mode: spec.mode,
         state: "running",
         sessionId: handle.sessionId,
@@ -2856,7 +3020,17 @@ function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {
     images,
   };
   if (typeof args.agent === "string" && args.agent.length > 0) parsed.agent = args.agent;
+  if (args.account !== undefined && args.account !== null) {
+    const acct = AccountSlotSchema.safeParse(args.account);
+    if (!acct.success) throw new CommandError("bad_request", "Invalid account slot identifier");
+    if (acct.data !== "default") parsed.account = acct.data;
+  }
   if (typeof args.base === "string" && args.base.length > 0) parsed.base = args.base;
+  if (args.handoffFromWorkerId !== undefined && args.handoffFromWorkerId !== null) {
+    const hId = String(args.handoffFromWorkerId);
+    if (!WORKER_ID_RE.test(hId)) throw new CommandError("bad_request", "Invalid handoffFromWorkerId");
+    parsed.handoffFromWorkerId = hId;
+  }
   if (args.model !== undefined) {
     const model = AgentModelIdSchema.safeParse(args.model);
     if (!model.success) throw new CommandError('invalid_model', 'Model must be a bounded, exact model identifier');

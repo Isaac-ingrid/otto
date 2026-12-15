@@ -23,6 +23,7 @@ import {
   type HistoryPage,
 } from "@isaac2ingrid/protocol";
 import { AdapterError } from "./agent.ts";
+import { waitForAccountCredentialReady } from "./accounts.ts";
 import { adjudicate, REWRITE_REPORT_PROMPT, type Adjudication, type RunWindow } from "./adjudication.ts";
 import { codexSessionPath } from "./full-session-history.ts";
 import { installClaudeAssets, WORKER_SYSTEM_PROMPT } from "./install.ts";
@@ -230,6 +231,7 @@ interface WorkerRuntime {
   spec: StartSpec;
   process: CodexProcess;
   cwd: string;
+  accountDir?: string;
   sessionId: string | null;
   observedModel: string | null;
   mcpServerPath: string;
@@ -281,16 +283,24 @@ export class CodexAdapter implements AgentAdapter {
     return !/[/:@.]$/.test(model);
   }
 
-  /** Effective Codex home directory (`options.env.CODEX_HOME` -> `process.env.CODEX_HOME` -> `~/.codex`). */
-  codexHomeDir(): string {
+  /** Effective Codex home directory (`overrideDir` -> `options.env.CODEX_HOME` -> `process.env.CODEX_HOME` -> `~/.codex`). */
+  codexHomeDir(overrideDir?: string): string {
+    if (typeof overrideDir === "string" && overrideDir.length > 0) return overrideDir;
     const envDir = this.options.env?.CODEX_HOME ?? process.env.CODEX_HOME;
     return typeof envDir === "string" && envDir.length > 0 ? envDir : join(homedir(), ".codex");
   }
 
   /** Locates `<codexHome>/sessions/<yyyy>/<mm>/<dd>/rollout-*-<sessionId>.jsonl`. */
-  resolveSessionPath(sessionId: string | null | undefined): string | null {
+  resolveSessionPath(sessionId: string | null | undefined, overrideHomeDir?: string): string | null {
     if (!sessionId) return null;
-    return codexSessionPath(sessionId, this.codexHomeDir());
+    return codexSessionPath(sessionId, this.codexHomeDir(overrideHomeDir));
+  }
+
+  private workerEnv(accountDir?: string): Record<string, string | undefined> {
+    return childEnv(
+      process.env,
+      accountDir ? { ...this.options.env, CODEX_HOME: accountDir } : this.options.env,
+    );
   }
 
   private readonly options: CodexAdapterOptions;
@@ -452,6 +462,15 @@ export class CodexAdapter implements AgentAdapter {
     }
     const launch = this.launchResolution;
     if (launch.error) throw new AdapterError("launch_unresolved", launch.error);
+    if (spec.accountDir && spec.managedAccount) {
+      const ready = await waitForAccountCredentialReady("codex", spec.accountDir);
+      if (!ready) {
+        throw new AdapterError(
+          "account_missing",
+          `Credentials in managed Codex slot '${spec.account ?? "managed"}' are missing or not ready`,
+        );
+      }
+    }
     const assets = installClaudeAssets(this.options.stateDir);
     if (this.workerLogsDir) mkdirSync(this.workerLogsDir, { recursive: true });
     const mcp = this.prepareMcpFiles(spec.workerId, assets.serverPath);
@@ -462,7 +481,7 @@ export class CodexAdapter implements AgentAdapter {
       command: launch.argv,
       args: this.buildArgs(spec, mcp, imagePaths),
       cwd: spec.cwd,
-      env: childEnv(process.env, this.options.env),
+      env: this.workerEnv(spec.accountDir),
       stderrFile: this.workerLogsDir ? join(this.workerLogsDir, `codex-${spec.workerId}.log`) : undefined,
       onEvent: (record) => this.onStreamEvent(runtime, spec, record),
       onExit: (info) => this.onExit(runtime, info),
@@ -474,6 +493,7 @@ export class CodexAdapter implements AgentAdapter {
       spec,
       process: proc,
       cwd: spec.cwd,
+      accountDir: spec.accountDir,
       sessionId: initialSessionId,
       observedModel: null,
       mcpServerPath: assets.serverPath,
@@ -649,7 +669,7 @@ export class CodexAdapter implements AgentAdapter {
     if (!runtime || runtime.process.hasExited) {
       throw new AdapterError("not_running", `no live codex process for worker ${id}`);
     }
-    const diskPath = this.resolveSessionPath(runtime.sessionId);
+    const diskPath = this.resolveSessionPath(runtime.sessionId, runtime.accountDir);
     if (diskPath) {
       const diskPage = readCodexSessionHistory(diskPath, { since, maxBytes });
       if (diskPage.entries.length > 0 || since) return diskPage;
@@ -703,7 +723,7 @@ export class CodexAdapter implements AgentAdapter {
 
   private observeModelFromRollout(runtime: WorkerRuntime, spec: StartSpec): void {
     if (runtime.observedModel) return;
-    const rolloutPath = this.resolveSessionPath(runtime.sessionId);
+    const rolloutPath = this.resolveSessionPath(runtime.sessionId, runtime.accountDir);
     if (!rolloutPath || !existsSync(rolloutPath)) return;
     try {
       const lines = readFileSync(rolloutPath, "utf8").split("\n");
@@ -1135,7 +1155,7 @@ export class CodexAdapter implements AgentAdapter {
       command: launch.argv,
       args: this.buildArgs(prevRuntime.spec, mcp, [], { rewriteSessionId: sessionId }),
       cwd: prevRuntime.cwd,
-      env: childEnv(process.env, this.options.env),
+      env: this.workerEnv(prevRuntime.accountDir),
       stderrFile: this.workerLogsDir ? join(this.workerLogsDir, `codex-${prevRuntime.workerId}.log`) : undefined,
       onEvent: (record) => this.onStreamEvent(rewriteRuntime, prevRuntime.spec, record),
       onExit: (info) => this.onExit(rewriteRuntime, info),

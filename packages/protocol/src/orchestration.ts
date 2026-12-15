@@ -1,6 +1,7 @@
 // Multi-agent orchestration, artifact relay, deterministic/blind quality gates, and
 // parallel pre-merge protocol contracts (Migrations 054–057).
 import { z } from "zod";
+import { ProfileAccountSelectorSchema } from "./accounts.ts";
 
 export const PROFILE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
@@ -30,6 +31,7 @@ export const AgentProfileSchema = z.strictObject({
   notes: z.string().trim().min(1).max(200),
   deviceHint: z.string().trim().min(1).max(128).nullable().optional(),
   agent: z.string().trim().min(1).max(64),
+  account: ProfileAccountSelectorSchema.nullable().optional(),
   model: z.string().trim().min(1).max(160).nullable().optional(),
   reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
   defaultMode: z.enum(["readonly", "write"]).default("write"),

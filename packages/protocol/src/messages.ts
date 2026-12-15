@@ -5,6 +5,7 @@ import { type RepoCapability } from "./git.ts";
 import { AgentModelCatalogSchema, AgentModelIdSchema, AgentModelObservationSchema } from './agent-models.ts';
 import { REPO_SKILL_HELLO_MAX_ITEMS, RepoSkillBriefSchema } from "./repo-skills.ts";
 import { RepoWritePolicySchema } from "./worktree-audit.ts";
+import { AccountSlotSchema, AgentAccountSummarySchema } from "./accounts.ts";
 
 export const PROTOCOL_VERSION = { min: 1, max: 1 } as const;
 
@@ -59,6 +60,7 @@ export function capabilityOf(repo: { capability?: RepoCapability; path: string; 
 const WorkerSnapshotSchema = z.object({
   workerId: z.string(),
   agent: z.string(),
+  account: AccountSlotSchema.nullable().optional(),
   state: z.string(),
   lastSeq: z.number().int(),
   sessionId: z.string(),
@@ -96,8 +98,10 @@ export const HelloMessageSchema = z.object({
     patchRelay: z.boolean().optional(),
     qualityGates: z.boolean().optional(),
     premergeVerify: z.boolean().optional(),
+    accountOps: z.boolean().optional(),
   }).optional(),
   approvedProbes: z.array(z.string().min(1).max(80)).max(64).optional(),
+  accounts: z.array(AgentAccountSummarySchema).max(64).optional(),
   machine: z.object({ name: z.string(), memTotalMB: z.number(), memFreeMB: z.number() }),
   agents: z.array(AgentCapabilitySchema),
   repos: z.array(RepoSchema),
