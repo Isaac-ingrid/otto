@@ -3,7 +3,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import {
   ACCOUNT_V1_AGENTS,
   isValidNamedAccountSlot,
@@ -60,6 +60,32 @@ function setBoundedCache<V>(cache: Map<string, V>, key: string, value: V): void 
     if (oldest !== undefined) cache.delete(oldest);
   }
   cache.set(key, value);
+}
+
+function pathWithinDir(candidatePath: string, rootDir: string): boolean {
+  const normCandidate = resolve(candidatePath);
+  const normRoot = resolve(rootDir);
+  if (process.platform === "win32") {
+    const c = normCandidate.toLowerCase();
+    const r = normRoot.toLowerCase();
+    return c === r || c.startsWith(`${r}${sep}`);
+  }
+  return normCandidate === normRoot || normCandidate.startsWith(`${normRoot}${sep}`);
+}
+
+/** Evicts stat-cache entries tied to `dirPath` (used on slot removal / recreation). */
+export function invalidateAccountDirCaches(dirPath: string): void {
+  for (const key of [...mirrorFileCache.keys()]) {
+    const [srcPath, dstPath] = key.split("\0");
+    if ((srcPath && pathWithinDir(srcPath, dirPath)) || (dstPath && pathWithinDir(dstPath, dirPath))) {
+      mirrorFileCache.delete(key);
+    }
+  }
+  for (const key of [...credInspectCache.keys()]) {
+    const colon = key.indexOf(":");
+    const filePath = colon >= 0 ? key.slice(colon + 1) : key;
+    if (pathWithinDir(filePath, dirPath)) credInspectCache.delete(key);
+  }
 }
 
 function atomicWriteUtf8(targetPath: string, content: string, mode = 0o600): void {
@@ -145,7 +171,11 @@ function mirrorFileIfValid(options: {
     const existingDst = dstSt ? readFileSync(dstPath, "utf8") : null;
     if (options.canOverwrite && !options.canOverwrite(existingDst)) return true;
     const updatedDst = writeIfChanged(dstPath, nextContent, dstSt !== null, existingDst);
-    if (updatedDst) setBoundedCache(mirrorFileCache, cacheKey, `${srcSt.stamp}|${updatedDst.stamp}`);
+    if (updatedDst && now - srcSt.mtimeMs >= RACY_CLEAN_WINDOW_MS && now - updatedDst.mtimeMs >= RACY_CLEAN_WINDOW_MS) {
+      setBoundedCache(mirrorFileCache, cacheKey, `${srcSt.stamp}|${updatedDst.stamp}`);
+    } else {
+      mirrorFileCache.delete(cacheKey);
+    }
     return true;
   } catch (err) {
     mirrorFileCache.delete(cacheKey);
@@ -247,15 +277,21 @@ function inspectCachedFile(
   noCache: boolean,
   parse: (loaded: { raw: string; data: Record<string, unknown> }) => CredentialInspection | null,
 ): { exists: boolean; result: CredentialInspection | null } {
+  const readStartNow = Date.now();
   const st = statFileStamp(filePath);
   if (!st) { credInspectCache.delete(cacheKey); return { exists: false, result: null }; }
-  if (!noCache && Date.now() - st.mtimeMs >= RACY_CLEAN_WINDOW_MS) {
+  const cacheable = readStartNow - st.mtimeMs >= RACY_CLEAN_WINDOW_MS;
+  if (!noCache && cacheable) {
     const cached = credInspectCache.get(cacheKey);
     if (cached && cached.stamp === st.stamp) return { exists: true, result: cached.result };
   }
   const loaded = readJsonObject(filePath);
   const result = loaded ? parse(loaded) : null;
-  setBoundedCache(credInspectCache, cacheKey, { stamp: st.stamp, result });
+  if (cacheable) {
+    setBoundedCache(credInspectCache, cacheKey, { stamp: st.stamp, result });
+  } else {
+    credInspectCache.delete(cacheKey);
+  }
   return { exists: true, result };
 }
 

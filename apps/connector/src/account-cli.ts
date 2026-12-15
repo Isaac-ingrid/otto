@@ -1,13 +1,15 @@
 // Local CLI handler for `otto account list|add|login|enable|disable|remove` (ADR-0028).
 // Extracted from cli.ts to keep the main CLI entrypoint lean while preserving exact UX.
-import { accessSync, constants, existsSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { ACCOUNT_V1_AGENTS, type AccountV1Agent } from "@isaac2ingrid/protocol";
 import { LocalStore } from "./store.ts";
 import { claudeCommandFromEnv, probeClaudeAuthStatus } from "./claude-adapter.ts";
 import { codexCommandFromEnv, MACOS_CODEX_APP_PATHS, probeCodexAuthStatus, resolveDefaultCodexCommand } from "./codex-adapter.ts";
-import { launchCheck, resolveExecutableLaunch } from "./pi-launch.ts";
+import { isResolvedLaunchExecutable, resolveExecutableLaunch } from "./pi-launch.ts";
 import {
+  ACCOUNT_PRIORITY_MAX,
+  ACCOUNT_PRIORITY_MIN,
   AccountError,
   addAccountSlot,
   isSupportedAccountAgent,
@@ -27,19 +29,16 @@ export interface AccountCliDeps {
 
 /** Zero-subprocess installation check (matching `otto status`); avoids spawning 5 CLIs on `otto account list`. */
 function resolveInstalledAgentArgv(agent: AccountV1Agent): string[] | null {
+  const codexEnv = agent === "codex" ? codexCommandFromEnv() : undefined;
   const candidates: string[][] =
     agent === "codex"
-      ? [codexCommandFromEnv() ?? ["codex"], ...(process.platform === "darwin" ? MACOS_CODEX_APP_PATHS.filter(existsSync).map((p) => [p]) : [])]
+      ? codexEnv
+        ? [codexEnv]
+        : [["codex"], ...(process.platform === "darwin" ? MACOS_CODEX_APP_PATHS.filter(existsSync).map((p) => [p]) : [])]
       : [claudeCommandFromEnv() ?? ["claude"]];
-  const isExecFile = (p: string) => { try { accessSync(p, constants.X_OK); return !statSync(p).isDirectory(); } catch { return false; } };
-  const posixDirs = (process.env.PATH ?? "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin").split(":").map((d) => d.trim()).filter(Boolean);
   for (const cmd of candidates) {
     const resolved = resolveExecutableLaunch(cmd);
-    const head = resolved.argv[0];
-    if (resolved.error || !head) continue;
-    if (process.platform === "win32" ? launchCheck(resolved).ok : /[\\/]/.test(head) ? isExecFile(head) : posixDirs.some((d) => isExecFile(join(d, head)))) {
-      return resolved.argv;
-    }
+    if (isResolvedLaunchExecutable(resolved)) return resolved.argv;
   }
   return null;
 }
@@ -53,7 +52,11 @@ function requireAgentSlot(rest: string[], usageText: string, fail: (msg: string)
 function parsePriorityFlag(present: boolean, value: string | undefined, fail: (msg: string) => never): number | undefined {
   if (!present) return undefined;
   if (!value || !/^-?\d+$/.test(value)) fail("--priority requires an integer");
-  return Number.parseInt(value, 10);
+  const parsed = Number.parseInt(value, 10);
+  if (parsed < ACCOUNT_PRIORITY_MIN || parsed > ACCOUNT_PRIORITY_MAX) {
+    fail(`--priority must be an integer between ${ACCOUNT_PRIORITY_MIN} and ${ACCOUNT_PRIORITY_MAX}`);
+  }
+  return parsed;
 }
 
 export async function runAccountCommand(argv: string[], deps: AccountCliDeps): Promise<void> {

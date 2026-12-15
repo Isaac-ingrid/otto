@@ -189,6 +189,7 @@ export class ConnectorApp {
   readonly loginManager: AccountLoginManager;
   private commandLog: CommandLog;
   private stopped = false;
+  private readonly accountSlotLocks = new Map<string, Promise<void>>();
 
   constructor(options: ConnectorAppOptions) {
     this.store = options.store;
@@ -471,7 +472,27 @@ export class ConnectorApp {
     });
   }
 
+  private withAccountSlotLock<T>(agent: string, slot: string, fn: () => Promise<T>): Promise<T> {
+    const key = `${agent}:${slot.trim()}`;
+    const prev = this.accountSlotLocks.get(key) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const tail = prev.then(() => gate, () => gate);
+    this.accountSlotLocks.set(key, tail);
+    return prev.then(fn, fn).finally(() => {
+      release();
+      if (this.accountSlotLocks.get(key) === tail) this.accountSlotLocks.delete(key);
+    });
+  }
+
   private async executeAccountOp(op: AccountOpArgs): Promise<AccountOpResult> {
+    if (op.action === "login_cancel") {
+      return this.executeAccountOpUnlocked(op);
+    }
+    return this.withAccountSlotLock(op.agent, op.slot, () => this.executeAccountOpUnlocked(op));
+  }
+
+  private async executeAccountOpUnlocked(op: AccountOpArgs): Promise<AccountOpResult> {
     try {
       if (op.action === "upsert") {
         const existing = this.store.getAccountRow(op.agent, op.slot);
@@ -493,9 +514,10 @@ export class ConnectorApp {
         return { ok: true, data: { action: "upsert", created, account, accounts, ...(created ? { autoSelectionNotice: true } : {}) } };
       }
       if (op.action === "remove") {
-        // Validate removability before cancelling active login, then re-validate inside removeAccountSlot after await.
-        assertAccountSlotRemovable({ store: this.store, agent: op.agent, slot: op.slot, force: op.force });
-        await this.loginManager.cancelAndWait(op.agent, op.slot, { removed: true, silent: true });
+        // Pre-validate removability + containment, cancel any in-flight login with rollback intact
+        // (so a late rejection never destroys a working slot's auth.json), then atomically tombstone + clean.
+        assertAccountSlotRemovable({ store: this.store, stateDir: this.stateDir, agent: op.agent, slot: op.slot, force: op.force });
+        await this.loginManager.cancelAndWait(op.agent, op.slot);
         await removeAccountSlot({ store: this.store, stateDir: this.stateDir, agent: op.agent, slot: op.slot, force: op.force });
         return { ok: true, data: { action: "remove", removed: true, accounts: this.accountsSnapshot() } };
       }

@@ -268,7 +268,7 @@ export function pickAccountSlot(input: PickAccountSlotInput): PickAccountSlotRes
         };
       }
     }
-    if (input.claimedInBatch) {
+    if (!input.availabilityOnly && input.claimedInBatch) {
       const key = slotClaimKey(machine.deviceId, agent, req);
       input.claimedInBatch.set(key, (input.claimedInBatch.get(key) ?? 0) + 1);
     }

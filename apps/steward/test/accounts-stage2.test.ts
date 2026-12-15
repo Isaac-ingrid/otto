@@ -100,7 +100,35 @@ describe("ADR-0028 Stage 2 — local agent account slots, cooldowns, scheduling 
       `.map((r) => r.detail).join(" | ");
       expect(activePlan).toContain("idx_sh_worker_active_slot");
       expect(parkedPlan).toContain("idx_sh_worker_parked_slot");
+      const unionPlan = boundSql<{ detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, 'active' AS bucket, COUNT(*) AS n
+        FROM sh_worker
+        WHERE state IN ('starting', 'running', 'recovering', 'queued')
+        GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+        UNION ALL
+        SELECT deviceId, agent, COALESCE(NULLIF(account, ''), 'default') AS slot, 'parked' AS bucket, COUNT(*) AS n
+        FROM sh_worker
+        WHERE state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited')
+        GROUP BY deviceId, agent, COALESCE(NULLIF(account, ''), 'default')
+      `.map((r) => r.detail).join(" | ");
+      expect(unionPlan).toContain("idx_sh_worker_active_slot");
+      expect(unionPlan).toContain("idx_sh_worker_parked_slot");
       expect(s.ledger.machines.get(deviceId)?.accounts).toEqual([]);
+
+      // S2: malformed elements inside accountsJson must be filtered out instead of crashing viewMachine / pickSlot.
+      const malformedJson = JSON.stringify([
+        null,
+        { bad: 1 },
+        { agent: "codex", slot: 123, managed: false, enabled: true, needsSignIn: false, priority: 0, authStatus: "ready" },
+        { agent: "codex", slot: "default", managed: false, enabled: true, needsSignIn: false, priority: 0, authStatus: "ready" },
+      ]);
+      boundSql`UPDATE sh_machine SET accountsJson = ${malformedJson} WHERE deviceId = ${deviceId}`;
+      const sanitized = s.ledger.machines.get(deviceId)!;
+      expect(sanitized.accounts).toHaveLength(1);
+      expect(sanitized.accounts?.[0]?.slot).toBe("default");
+      expect(s.ledger.cooldowns.pickSlot(sanitized, { agent: "codex" })).toMatchObject({ ok: true, slot: "default" });
+      boundSql`UPDATE sh_machine SET accountsJson = '[]' WHERE deviceId = ${deviceId}`;
     });
 
     const out = await ownerStub().dispatchForTest({
@@ -537,6 +565,26 @@ describe("ADR-0028 Stage 2 — local agent account slots, cooldowns, scheduling 
       expect(rev.ok).toBe(true);
       expect(rev.dispatchedWorkerId).toBeTruthy();
       expect(s.ledger.workers.get(rev.dispatchedWorkerId!)?.account).toBe("plus-b");
+
+      // S5: availabilityOnly must NOT mutate claimedInBatch even for explicit slots; mixed pinned+auto batch picker spreads cleanly.
+      s.ledger.cooldowns.clear(deviceId, "agent:codex");
+      const machine = s.ledger.machines.get(deviceId)!;
+      const probeClaims = new Map<string, number>();
+      expect(
+        s.ledger.cooldowns.pickSlot(machine, {
+          agent: "codex",
+          requestedAccount: "plus-b",
+          claimedInBatch: probeClaims,
+          availabilityOnly: true,
+        }),
+      ).toMatchObject({ ok: true, slot: "plus-b" });
+      expect(probeClaims.size).toBe(0);
+
+      const batch = s.ledger.cooldowns.createBatchPicker();
+      const leg1 = batch.pick(machine, { agent: "codex", requestedAccount: "plus-b" });
+      const leg2 = batch.pick(machine, { agent: "codex", requestedAccount: "auto" });
+      expect(leg1).toMatchObject({ ok: true, slot: "plus-b" });
+      expect(leg2).toMatchObject({ ok: true, slot: "default" });
     });
 
     const blindCmd = await reader.nextWhere((m) => m.t === "cmd" && String(m.id).startsWith("blindreview:"));

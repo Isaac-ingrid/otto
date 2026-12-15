@@ -306,4 +306,44 @@ describe("ConnectorClient", () => {
     expect(closeCalls).toBe(0);
     expect(() => store.setLastConnectionError("late error")).not.toThrow();
   });
+
+  it("M4: releases rpcInFlight and returns fallback error frame when a bounded RPC handler throws synchronously", async () => {
+    let calls = 0;
+    const client = new ConnectorClient({
+      store,
+      WebSocketImpl: FakeWebSocket as never,
+      minBackoffMs: 10,
+      accountOp: () => {
+        calls += 1;
+        if (calls <= 3) throw new Error(`sync boom ${calls}`);
+        return Promise.resolve({
+          ok: true,
+          data: { action: "remove", removed: true, accounts: [] },
+          t: "evil_override",
+          re: "evil_re",
+        } as never);
+      },
+    });
+    client.start();
+    const ws = FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    // maxInFlight for account_op is 2; 3 synchronous throws must NEVER leak slots into `busy`.
+    for (let i = 1; i <= 4; i += 1) {
+      ws.simulateMessage({
+        t: "account_op",
+        id: `req-sync-${i}`,
+        op: { action: "remove", agent: "codex", slot: "plus-a" },
+      });
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    const frames = ws.sent.map((f) => JSON.parse(f)).filter((m) => m.t === "account_op_result");
+    expect(frames).toHaveLength(4);
+    expect(frames.slice(0, 3)).toEqual([
+      expect.objectContaining({ t: "account_op_result", re: "req-sync-1", ok: false, code: "io_failed" }),
+      expect.objectContaining({ t: "account_op_result", re: "req-sync-2", ok: false, code: "io_failed" }),
+      expect.objectContaining({ t: "account_op_result", re: "req-sync-3", ok: false, code: "io_failed" }),
+    ]);
+    expect(frames[3]).toMatchObject({ t: "account_op_result", re: "req-sync-4", ok: true });
+    client.stop();
+  });
 });

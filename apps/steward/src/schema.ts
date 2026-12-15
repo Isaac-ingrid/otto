@@ -2473,6 +2473,10 @@ export const MIGRATIONS: readonly Migration[] = [
     id: "076_agent_account_slot_indexes",
     up: (sql) => {
       if (!hasTable(sql, "sh_worker")) return false;
+      const workerCols = new Set(
+        sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_worker')`.map((r) => r.name),
+      );
+      if (!workerCols.has("account") || !workerCols.has("lastOutcome")) return false;
       sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_active_slot ON sh_worker (deviceId, agent, account) WHERE state IN ('starting', 'running', 'recovering', 'queued')`;
       sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_parked_slot ON sh_worker (deviceId, agent, account) WHERE state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited')`;
     },

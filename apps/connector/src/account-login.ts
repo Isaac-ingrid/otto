@@ -331,6 +331,11 @@ export class AccountLoginManager {
           );
         }
 
+        if (!this.options.store.isOpen) {
+          restoreOptionalBytes(authPath, session.removed ? null : initialSnapshot);
+          resolveDone({ loginId, agent: "codex", slot, status: "cancelled", message: "Connector stopped during login." });
+          return;
+        }
         const latestRow = this.options.store.getAccountRow("codex", slot);
         const slotRemoved = session.removed || !latestRow || latestRow.removed;
         let settlement: DeviceLoginSettlement;

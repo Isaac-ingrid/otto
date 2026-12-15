@@ -8,7 +8,7 @@
 //
 // Resolution is deliberately conservative: it only rewrites a single bare command name (the
 // default `["pi"]`), never a path or an explicit argv prefix (tests, OTTO_PI_COMMAND).
-import { readFileSync, existsSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
 /** How the final argv was obtained; logged and surfaced by `otto doctor`. `windows-unresolved`
@@ -212,4 +212,35 @@ export function checkLaunchSpawnable(argv: string[], deps: LaunchDeps = {}): Lau
 export function launchCheck(resolution: LaunchResolution, deps: LaunchDeps = {}): LaunchCheck {
   if (resolution.error) return { ok: false, detail: resolution.error };
   return checkLaunchSpawnable(resolution.argv, deps);
+}
+
+const DEFAULT_POSIX_PATH = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
+export function isExecutableFile(candidate: string, platform: NodeJS.Platform = process.platform): boolean {
+  try {
+    if (platform === "win32") return existsSync(candidate) && !statSync(candidate).isDirectory();
+    accessSync(candidate, constants.X_OK);
+    return !statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function findPosixExecutableOnPath(name: string, pathEnv: string = process.env.PATH ?? DEFAULT_POSIX_PATH): string | null {
+  for (const rawDir of pathEnv.split(":")) {
+    const clean = rawDir.trim();
+    if (!clean) continue;
+    const candidate = join(clean, name);
+    if (isExecutableFile(candidate, "linux")) return candidate;
+  }
+  return null;
+}
+
+/** Zero-subprocess spawnability check shared by `otto status` and `otto account list`. */
+export function isResolvedLaunchExecutable(resolution: LaunchResolution, pathEnv?: string): boolean {
+  const head = resolution.argv[0];
+  if (resolution.error || !head) return false;
+  if (/[\\/]/.test(head)) return isExecutableFile(head);
+  if (process.platform === "win32") return launchCheck(resolution).ok;
+  return findPosixExecutableOnPath(head, pathEnv) !== null;
 }

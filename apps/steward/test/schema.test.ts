@@ -758,5 +758,28 @@ describe("migration 010 (routing, issue #7)", () => {
       expect(() => runMigrations(sql, MIGRATIONS, tx)).not.toThrow();
     });
   });
+
+  it("076_agent_account_slot_indexes: defers when sh_worker lacks account/lastOutcome columns, then applies cleanly", async () => {
+    const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
+    const stub = env.Steward.get(id);
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T): T =>
+        (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+
+      // Simulate an out-of-order/partial sh_worker table created before 075 added `account`.
+      sql`CREATE TABLE sh_worker (workerId TEXT PRIMARY KEY, deviceId TEXT, agent TEXT, state TEXT)`;
+      const m76 = MIGRATIONS.filter((m) => m.id === "076_agent_account_slot_indexes");
+      expect(() => runMigrations(sql, m76, tx)).not.toThrow();
+      expect(sql<{ id: string }>`SELECT id FROM _migrations`).toEqual([]);
+
+      // Drop the synthetic stub table and run full migrations; 076 must now apply and record.
+      sql`DROP TABLE sh_worker`;
+      runMigrations(sql, MIGRATIONS, tx);
+      expect(
+        sql<{ id: string }>`SELECT id FROM _migrations WHERE id = '076_agent_account_slot_indexes'`,
+      ).toEqual([{ id: "076_agent_account_slot_indexes" }]);
+    });
+  });
 });
 

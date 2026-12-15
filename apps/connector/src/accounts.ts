@@ -15,6 +15,7 @@ import {
   AccountError,
   defaultAgentHomeDir,
   inspectAccountCredentials,
+  invalidateAccountDirCaches,
   isSupportedAccountAgent,
   managedAccountsRoot,
   managedAccountSlotDir,
@@ -27,6 +28,16 @@ export * from "./accounts-mirror.ts";
 
 const PRESERVED_HISTORY_ENTRIES: ReadonlySet<string> = new Set(["sessions", "archived_sessions", "history.jsonl", "projects"]);
 const WIN_TRANSIENT_RM_CODES: ReadonlySet<string> = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
+
+export const ACCOUNT_PRIORITY_MIN = -1000;
+export const ACCOUNT_PRIORITY_MAX = 10000;
+
+export function assertValidAccountPriority(priority: number): number {
+  if (!Number.isInteger(priority) || priority < ACCOUNT_PRIORITY_MIN || priority > ACCOUNT_PRIORITY_MAX) {
+    throw new AccountError("invalid_slot", `Priority must be an integer between ${ACCOUNT_PRIORITY_MIN} and ${ACCOUNT_PRIORITY_MAX}`);
+  }
+  return priority;
+}
 
 function assertSupportedAgent(agent: string): asserts agent is AccountV1Agent {
   if (!isSupportedAccountAgent(agent)) {
@@ -54,11 +65,11 @@ export function findDuplicateAccountSlot(options: {
   for (const row of store.listAccountRows(agent, { includeRemoved: false })) {
     if (row.slot === "default") checkedDefault = true;
     if (row.slot === slot) continue;
-    const liveHash = inspectAccountCredentials(agent, row.dirPath).identityHash ?? row.identityHash;
+    const liveHash = inspectAccountCredentials(agent, row.dirPath, { noCache: true }).identityHash ?? row.identityHash;
     if (liveHash && liveHash === identityHash) return row.slot;
   }
   if (slot !== "default" && !checkedDefault) {
-    const defHash = inspectAccountCredentials(agent, options.defaultHomeDir ?? defaultAgentHomeDir(agent)).identityHash;
+    const defHash = inspectAccountCredentials(agent, options.defaultHomeDir ?? defaultAgentHomeDir(agent), { noCache: true }).identityHash;
     if (defHash && defHash === identityHash) return "default";
   }
   return null;
@@ -98,8 +109,7 @@ export function addAccountSlot(options: {
   assertSupportedAgent(options.agent);
   const slot = options.slot.trim();
   if (!isValidNamedAccountSlot(slot)) throw new AccountError("invalid_slot", `Invalid slot name '${options.slot}' ('default' and 'auto' are reserved)`);
-  const priority = options.priority ?? 100;
-  if (!Number.isInteger(priority) || priority < -1000 || priority > 10000) throw new AccountError("invalid_slot", "Priority must be an integer between -1000 and 10000");
+  const priority = assertValidAccountPriority(options.priority ?? 100);
   const enabled = options.enabled ?? true;
   if (!enabled) assertSlotIdleOrForced(options.store, options.agent, slot, "disable", options.force);
 
@@ -107,6 +117,7 @@ export function addAccountSlot(options: {
   const isNewOrRevived = !existing || existing.removed;
   const managed = options.dir === undefined;
   const dirPath = managed ? managedAccountSlotDir(options.stateDir, options.agent, slot) : resolve(options.dir!);
+  if (isNewOrRevived) invalidateAccountDirCaches(dirPath);
   let warnings: string[] = [];
 
   if (managed) {
@@ -139,6 +150,7 @@ export function setAccountSlotEnabled(options: {
   assertSupportedAgent(options.agent);
   const slot = options.slot.trim();
   if (!isValidConcreteAccountSlot(slot)) throw new AccountError("invalid_slot", `Invalid slot name '${options.slot}'`);
+  if (options.priority !== undefined) assertValidAccountPriority(options.priority);
   if (!options.enabled) assertSlotIdleOrForced(options.store, options.agent, slot, "disable", options.force);
 
   const existing = options.store.getAccountRow(options.agent, slot);
@@ -160,8 +172,8 @@ export function setAccountSlotEnabled(options: {
 
 /** Pre-flight validation for slot removal (run before cancelling in-flight logins and again after await). */
 export function assertAccountSlotRemovable(options: {
-  store: LocalStore; agent: string; slot: string; force?: boolean;
-}): { slot: string; existing: AgentAccountRow } {
+  store: LocalStore; stateDir?: string; agent: string; slot: string; force?: boolean;
+}): { slot: string; existing: AgentAccountRow; safeReal: string | null } {
   assertSupportedAgent(options.agent);
   const slot = options.slot.trim();
   if (slot === "default") {
@@ -171,36 +183,46 @@ export function assertAccountSlotRemovable(options: {
   const existing = options.store.getAccountRow(options.agent, slot);
   if (!existing || existing.removed) throw new AccountError("not_found", `Account slot '${options.agent}:${slot}' does not exist`);
   assertSlotIdleOrForced(options.store, options.agent, slot, "remove", options.force);
-  return { slot, existing };
+  let safeReal: string | null = null;
+  if (options.stateDir && existing.managed && existsSync(existing.dirPath)) {
+    safeReal = verifyManagedSlotContainment(options.stateDir, options.agent, slot, existing.dirPath);
+  }
+  return { slot, existing, safeReal };
 }
 
 export async function removeAccountSlot(options: {
   store: LocalStore; stateDir: string; agent: string; slot: string; purgeHistory?: boolean; force?: boolean;
 }): Promise<{ tombstoned: AgentAccountRow; diskCleaned: boolean; historyPreserved: boolean }> {
-  const { slot, existing } = assertAccountSlotRemovable(options);
-  let diskCleaned = false;
-  let historyPreserved = false;
-  if (existing.managed && existsSync(existing.dirPath)) {
-    const safeReal = verifyManagedSlotContainment(options.stateDir, options.agent, slot, existing.dirPath);
-    if (options.purgeHistory) {
-      await removePathWithWinRetry(safeReal);
-    } else {
-      for (const entry of readdirSync(safeReal)) {
-        if (PRESERVED_HISTORY_ENTRIES.has(entry)) { historyPreserved = true; continue; }
-        await removePathWithWinRetry(join(safeReal, entry));
-      }
-    }
-    diskCleaned = true;
-  }
+  const { slot, existing, safeReal } = assertAccountSlotRemovable(options);
+  // Tombstone synchronously BEFORE awaiting async disk removal so concurrent launches or
+  // partial disk-cleanup failures can never leave a live slot pointing at a half-deleted dir.
   const tombstoned = options.store.updateAccountAuthState(options.agent, slot, {
     enabled: false, removed: true, needsSignIn: true, authMode: null, identityHash: null,
   })!;
+  invalidateAccountDirCaches(existing.dirPath);
+  let diskCleaned = false;
+  let historyPreserved = false;
+  if (safeReal) {
+    try {
+      if (options.purgeHistory) {
+        await removePathWithWinRetry(safeReal);
+      } else {
+        for (const entry of readdirSync(safeReal)) {
+          if (PRESERVED_HISTORY_ENTRIES.has(entry)) { historyPreserved = true; continue; }
+          await removePathWithWinRetry(join(safeReal, entry));
+        }
+      }
+      diskCleaned = true;
+    } finally {
+      invalidateAccountDirCaches(existing.dirPath);
+    }
+  }
   return { tombstoned, diskCleaned, historyPreserved };
 }
 
 /** Resolves and validates a worker's pinned account slot before launch/continuation (fail-closed). */
 export function resolveWorkerAccountLaunch(options: {
-  store: LocalStore; stateDir: string; agent: string; account?: string | null; skipMirror?: boolean;
+  store: LocalStore; stateDir: string; agent: string; account?: string | null;
   sourceHome?: string; platform?: NodeJS.Platform; warn?: (msg: string) => void;
 }): { account: string | null; accountDir: string | undefined; managed: boolean } {
   const slot = normalizeAccountSlot(options.account) ?? "default";
@@ -220,7 +242,7 @@ export function resolveWorkerAccountLaunch(options: {
   if (!row || row.removed) throw new AccountError("account_missing", `Account slot '${options.agent}:${slot}' does not exist or was removed`);
   if (!row.enabled) throw new AccountError("account_missing", `Account slot '${options.agent}:${slot}' is disabled`);
   if (row.needsSignIn) throw new AccountError("account_missing", `Account slot '${options.agent}:${slot}' has not completed sign-in`);
-  if (row.managed && isSupportedAccountAgent(options.agent) && !options.skipMirror) {
+  if (row.managed && isSupportedAccountAgent(options.agent)) {
     mirrorManagedAccountDir({
       stateDir: options.stateDir, agent: options.agent, slot, slotDir: row.dirPath,
       sourceHome: options.sourceHome, platform: options.platform, warn: options.warn,

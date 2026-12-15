@@ -20,6 +20,7 @@ export function createAccountSlotsController(deps) {
   const coldHandoffBusy = new Set();
   const coldHandoffTargetByWorker = new Map();
   let confirmState = null; // { key, mode: 'disable' | 'remove' } | null
+  let closeEpoch = 0;
   let dialogRev = 0;
   let contextRev = 0;
 
@@ -41,7 +42,7 @@ export function createAccountSlotsController(deps) {
   }
 
   async function runAccountOp(deviceId, busyKey, op, { refreshAfter = true } = {}) {
-    if (!deviceId || opBusy.has(busyKey)) return { ok: false, error: null };
+    if (!deviceId || opBusy.has(busyKey)) return { ok: false, error: null, refreshed: false };
     opBusy.add(busyKey);
     touchDialog();
     let shouldRefresh = false;
@@ -49,19 +50,19 @@ export function createAccountSlotsController(deps) {
       const { status, data } = await request(`/app/api/machines/${encodeURIComponent(deviceId)}/accounts`, { id: uuid(), ...op });
       if (status === 403 && data?.error === 'reauth_required') {
         globalThis.location?.assign?.(`/?reauth=1&next=${encodeURIComponent(globalThis.location.pathname ?? '/app')}`);
-        return { ok: false, error: 'reauth_required' };
+        return { ok: false, error: 'reauth_required', refreshed: false };
       }
       if (status === 200 && data?.ok) {
         shouldRefresh = refreshAfter;
-        return { ok: true, data };
+        return { ok: true, data, refreshed: shouldRefresh };
       }
       const errCode = typeof data?.error === 'string' ? data.error : null;
       if (status !== 401) toast(t(accountOpErrorKey(errCode)));
-      shouldRefresh = refreshAfter && status >= 409;
-      return { ok: false, error: errCode };
+      shouldRefresh = refreshAfter && (status === 404 || status >= 409);
+      return { ok: false, error: errCode, refreshed: shouldRefresh };
     } catch {
       toast(t('acctOpFailed'));
-      return { ok: false, error: 'io_failed' };
+      return { ok: false, error: 'io_failed', refreshed: false };
     } finally {
       opBusy.delete(busyKey);
       touchDialog();
@@ -71,14 +72,15 @@ export function createAccountSlotsController(deps) {
 
   async function runForceableOp(mode, deviceId, agent, slot, op, canEscalate) {
     const key = `${deviceId}:${agent}:${slot}`;
+    const epoch = closeEpoch;
     confirmState = null;
     const res = await runAccountOp(deviceId, `op:${key}`, op);
     if (res.ok) {
-      forceConfirmKeys.delete(key);
+      if (forceConfirmKeys.delete(key)) touchDialog();
       toast(t('acctOpDone'));
       return;
     }
-    if (canEscalate && res.error === 'slot_in_use') {
+    if (canEscalate && res.error === 'slot_in_use' && epoch === closeEpoch) {
       forceConfirmKeys.add(key);
       confirmState = { key, mode };
       touchDialog();
@@ -87,18 +89,25 @@ export function createAccountSlotsController(deps) {
 
   async function addAccountSlot(deviceId, agent) {
     const draftKey = `${deviceId}:${agent}`;
-    const slot = normalizeNewSlotName(slotDrafts.get(draftKey));
+    const rawDraft = slotDrafts.get(draftKey);
+    const slot = normalizeNewSlotName(rawDraft);
     if (!slot) {
       toast(t('acctSlotInvalid'));
       return;
     }
+    const epoch = closeEpoch;
     const res = await runAccountOp(deviceId, `add:${deviceId}:${agent}`, { action: 'upsert', agent, slot }, { refreshAfter: false });
     if (!res.ok) return;
-    slotDrafts.delete(draftKey);
-    touchDialog();
+    if (epoch === closeEpoch && slotDrafts.get(draftKey) === rawDraft) {
+      slotDrafts.delete(draftKey);
+      touchDialog();
+    }
     toast(t(res.data.autoSelectionNotice ? 'acctAutoSelectionNotice' : 'acctOpDone'));
     if (agent === 'codex' && res.data.account?.needsSignIn) {
-      await runAccountOp(deviceId, `op:${deviceId}:${agent}:${slot}`, { action: 'login_start', agent, slot });
+      const loginRes = await runAccountOp(deviceId, `op:${deviceId}:${agent}:${slot}`, { action: 'login_start', agent, slot });
+      if (!loginRes.ok && loginRes.error !== 'reauth_required' && !loginRes.refreshed) {
+        await refresh();
+      }
     } else {
       await refresh();
     }
@@ -195,6 +204,7 @@ export function createAccountSlotsController(deps) {
       dialogRev += 1;
     },
     onDialogClose() {
+      closeEpoch += 1;
       if (confirmState !== null || forceConfirmKeys.size > 0) {
         confirmState = null;
         forceConfirmKeys.clear();

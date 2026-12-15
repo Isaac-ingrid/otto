@@ -89,6 +89,7 @@ const COST = {
   "accounts-stage3.test.ts": 8,
   "accounts-stage4.test.ts": 10,
   "ops-gates-manifest.test.ts": 8,
+  "ui-account-slots.test.ts": 4,
 };
 const DEFAULT_COST = 3;
 

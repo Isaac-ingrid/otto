@@ -32,7 +32,6 @@ import {
   slotStatusTone,
   slotSummaryStatusKey,
 } from "../ui/account-slots-view.js";
-import { createAccountSlotsController } from "../ui/account-slots-controller.js";
 import { ROLE_SKILLS_INDEX_SECTION, renderRoleSkillsIndexSection } from "../src/llm/role-skill-tools.ts";
 import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
 import { ROLE_VIEW_I18N_KEYS, formatSuggestionChange, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
@@ -1179,81 +1178,6 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
     expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "unauthenticated" })).toBe("acctStatus_unauthenticated");
     expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "ready" })).toBeNull();
     expect("default" in STRINGS).toBe(false);
-  });
-
-  it("drives account-slots-controller with O(1) numeric signatures, lifecycle guards, and zero HTTP polling", async () => {
-    const requests: Array<{ path: string; body: unknown }> = [];
-    const toasts: string[] = [];
-    let dialogBumps = 0;
-    let contextRenders = 0;
-    let refreshCalls = 0;
-    let nextRes: Array<{ status: number; data: Record<string, unknown> }> = [];
-    const ctrl = createAccountSlotsController({
-      request: async (path: string, body?: unknown) => {
-        requests.push({ path, body });
-        return nextRes.shift() ?? { status: 200, data: { ok: true } };
-      },
-      uuid: () => "req-test-1",
-      toast: (msg: string) => { toasts.push(msg); },
-      bumpDialog: () => { dialogBumps += 1; },
-      renderContext: () => { contextRenders += 1; },
-      refresh: async () => { refreshCalls += 1; return true; },
-      serverNow: () => 1_700_000_000_000,
-    });
-
-    // Signatures are O(1) integers (never serialized snapshot arrays).
-    expect(typeof ctrl.dialogSignature()).toBe("number");
-    expect(typeof ctrl.contextSignature()).toBe("number");
-    expect(ctrl.isBusy()).toBe(false);
-    expect(ctrl.hasUnsavedDrafts()).toBe(false);
-
-    // Draft lifecycle guards.
-    ctrl.setDraft("dev-1", "codex", " plus-b ");
-    expect(ctrl.hasUnsavedDrafts()).toBe(true);
-    ctrl.discardDrafts();
-    expect(ctrl.hasUnsavedDrafts()).toBe(false);
-
-    // Confirm state toggles dialogRev and clears cleanly on dialog close.
-    const rev0 = ctrl.dialogSignature();
-    expect(ctrl.handleAction("account-disable-ask", { machine: "dev-1", agent: "codex", slot: "plus-b" })).toBe(true);
-    expect(ctrl.dialogSignature()).toBeGreaterThan(rev0);
-    ctrl.onDialogClose();
-    expect(ctrl.dialogSignature()).toBeGreaterThan(rev0 + 1);
-
-    // Chained Codex add (upsert -> login_start) triggers 2 POSTs, 1 refresh, and 0 GET /accounts calls.
-    ctrl.setDraft("dev-1", "codex", "plus-b");
-    nextRes = [
-      { status: 200, data: { ok: true, account: { needsSignIn: true }, autoSelectionNotice: true } },
-      { status: 200, data: { ok: true, loginId: "l-1" } },
-    ];
-    ctrl.handleAction("account-add", { machine: "dev-1", agent: "codex" });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(requests.map((r) => [r.path, (r.body as { action?: string })?.action])).toEqual([
-      ["/app/api/machines/dev-1/accounts", "upsert"],
-      ["/app/api/machines/dev-1/accounts", "login_start"],
-    ]);
-    expect(refreshCalls).toBe(1);
-    expect(ctrl.hasUnsavedDrafts()).toBe(false);
-
-    // 403 reauth_required and 400 client error do NOT trigger redundant refresh().
-    nextRes = [{ status: 403, data: { error: "reauth_required" } }];
-    ctrl.handleAction("account-remove-yes", { machine: "dev-1", agent: "codex", slot: "plus-b", force: "false" });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(refreshCalls).toBe(1);
-    nextRes = [{ status: 400, data: { error: "invalid_slot" } }];
-    ctrl.handleAction("account-remove-yes", { machine: "dev-1", agent: "codex", slot: "plus-b", force: "false" });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(refreshCalls).toBe(1);
-
-    // Cold handoff bumps numeric contextRev without needing drawn.delete('context').
-    const ctxRev0 = ctrl.contextSignature();
-    nextRes = [{ status: 200, data: { ok: true, agent: "codex", toAccount: "plus-b" } }];
-    ctrl.handleAction("cold-handoff-worker", { worker: "w-1" });
-    await new Promise((r) => setTimeout(r, 0));
-    expect(ctrl.contextSignature()).toBeGreaterThan(ctxRev0);
-    expect(contextRenders).toBeGreaterThan(0);
-    expect(dialogBumps).toBeGreaterThan(0);
-    expect(toasts.length).toBeGreaterThan(0);
   });
 
   it("wires ARIA tabpanel/aria-controls in control-plane & search-palette and viewport resize on model-picker", async () => {

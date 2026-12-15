@@ -13,6 +13,7 @@ import {
   AgentModelCatalogSchema,
   type AccountOpArgs,
   type AccountOpResult,
+  type AccountOpResultMessage,
   type AccountStatusMessage,
   type AgentAccountSummary,
   type AgentModelCatalog,
@@ -31,23 +32,32 @@ import {
   WorktreeCleanupMessageSchema,
   type CmdMessage,
   type DirectoryListingMessage,
+  type ExportWorkerPatchResultMessage,
   type GitPrDiffArgs,
   type GitPrDiffResult,
+  type GitPrDiffResultMessage,
   type PremergeVerifyMessage,
   type PremergeVerifyOutcome,
+  type PremergeVerifyResultMessage,
   type ProbeResult,
+  type ProbeResultMessage,
   type RepoSkillOpArgs,
   type RepoSkillResult,
+  type RepoSkillResultMessage,
   type RunProbeArgs,
   type WelcomeMessage,
   type WorkerCheckpointArgs,
   type WorkerCheckpointResult,
+  type WorkerCheckpointResultMessage,
   type WorkerDiffArgs,
   type WorkerDiffResult,
+  type WorkerDiffResultMessage,
   type WorktreeAuditArgs,
   type WorktreeAuditResult,
+  type WorktreeAuditResultMessage,
   type WorktreeCleanupArgs,
   type WorktreeCleanupResult,
+  type WorktreeCleanupResultMessage,
 } from "@isaac2ingrid/protocol";
 import type { ExportWorkerPatchResult } from "./patch-relay.ts";
 import { CommandLog, type CommandResult } from "./commands.ts";
@@ -60,6 +70,23 @@ import { VERSION } from "./version.ts";
 import { browseDirectory } from "./directory-browser.ts";
 
 export type CommandHandler = (cmd: CmdMessage) => Promise<CommandResult>;
+
+interface BoundedRpcResultMap {
+  worker_diff_result: WorkerDiffResultMessage;
+  worker_checkpoint_result: WorkerCheckpointResultMessage;
+  repo_skill_result: RepoSkillResultMessage;
+  worktree_audit_result: WorktreeAuditResultMessage;
+  worktree_cleanup_result: WorktreeCleanupResultMessage;
+  probe_result: ProbeResultMessage;
+  git_pr_diff_result: GitPrDiffResultMessage;
+  export_worker_patch_result: ExportWorkerPatchResultMessage;
+  premerge_verify_result: PremergeVerifyResultMessage;
+  account_op_result: AccountOpResultMessage;
+}
+
+type DistributeOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type BoundedRpcPayload<K extends keyof BoundedRpcResultMap> = DistributeOmit<BoundedRpcResultMap[K], "t" | "re">;
+type BoundedRpcErrorCode<K extends keyof BoundedRpcResultMap> = Extract<BoundedRpcResultMap[K], { ok: false }>["code"];
 
 export interface ClientOptions {
   store: LocalStore;
@@ -436,38 +463,48 @@ export class ConnectorClient {
     }
   }
 
-  private dispatchBoundedRpc<TReq extends { id: string }, TArgs, TRes extends Record<string, unknown>>(
+  private dispatchBoundedRpc<
+    K extends keyof BoundedRpcResultMap,
+    TReq extends { id: string },
+    TArgs,
+    TRes extends BoundedRpcPayload<K>,
+  >(
     ws: WebSocket,
     message: Record<string, unknown>,
     schema: { safeParse: (input: unknown) => { success: true; data: TReq } | { success: false } },
     handler: ((args: TArgs) => Promise<TRes>) | undefined,
     extractArgs: (req: TReq) => TArgs,
-    resultType: string,
+    resultType: K,
     slotKey: string,
     maxInFlight: number,
-    fallbackCode: string,
+    fallbackCode: BoundedRpcErrorCode<K>,
     includeErrorMessage = false,
   ): void {
     const parsed = schema.safeParse(message);
     if (!parsed.success) return;
     const req = parsed.data;
     if (!handler) {
-      this.send(ws, { t: resultType, re: req.id, ok: false, code: "unsupported" });
+      const frame = { t: resultType, re: req.id, ok: false as const, code: "unsupported" as const } as BoundedRpcResultMap[K];
+      this.send(ws, frame);
       return;
     }
     const current = this.rpcInFlight.get(slotKey) ?? 0;
     if (current >= maxInFlight) {
-      this.send(ws, { t: resultType, re: req.id, ok: false, code: "busy" });
+      const frame = { t: resultType, re: req.id, ok: false as const, code: "busy" as const } as BoundedRpcResultMap[K];
+      this.send(ws, frame);
       return;
     }
     this.rpcInFlight.set(slotKey, current + 1);
-    void handler(extractArgs(req))
+    void Promise.resolve()
+      .then(() => handler(extractArgs(req)))
       .then((result) => {
-        if (this.ws === ws) this.send(ws, { t: resultType, re: req.id, ...result });
+        const frame = { ...result, t: resultType, re: req.id } as unknown as BoundedRpcResultMap[K];
+        if (this.ws === ws) this.send(ws, frame);
       })
       .catch((err) => {
         const msg = includeErrorMessage && err instanceof Error ? err.message.slice(0, 300) : undefined;
-        if (this.ws === ws) this.send(ws, { t: resultType, re: req.id, ok: false, code: fallbackCode, ...(msg ? { message: msg } : {}) });
+        const frame = { t: resultType, re: req.id, ok: false as const, code: fallbackCode, ...(msg ? { message: msg } : {}) } as BoundedRpcResultMap[K];
+        if (this.ws === ws) this.send(ws, frame);
       })
       .finally(() => {
         const next = (this.rpcInFlight.get(slotKey) ?? 1) - 1;

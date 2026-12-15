@@ -408,7 +408,7 @@ describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /a
         };
         const quotedScript = verifyProd.buildRemoteSchemaCheckScript("/tmp/otto db's.sqlite");
         expect(quotedScript).toContain("'/tmp/otto db'\\''s.sqlite'");
-        expect(quotedScript.match(/sqlite3 -readonly/g)?.length).toBe(1);
+        expect(quotedScript.match(/sqlite3 -readonly -bail/g)?.length).toBe(1);
         for (const table of PROD_SCHEMA_EXPECTATIONS.tables) {
           expect(quotedScript, `verify-prod SQL missing table ${table}`).toContain(`'${table}'`);
         }

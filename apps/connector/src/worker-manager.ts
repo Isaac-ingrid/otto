@@ -506,12 +506,10 @@ export class WorkerManager {
   private resolveAccountSpec(
     agentKind: string,
     account: string | null | undefined,
-    opts?: { skipMirror?: boolean },
   ): Pick<StartSpec, "account" | "accountDir" | "managedAccount"> {
     try {
       const resolved = resolveWorkerAccountLaunch({
         store: this.store, stateDir: this.stateDir, agent: agentKind, account,
-        ...(opts?.skipMirror ? { skipMirror: true } : {}),
       });
       return {
         ...(resolved.account ? { account: resolved.account } : {}),
@@ -1568,10 +1566,9 @@ export class WorkerManager {
 
   private async requireWorkerAccountForContinuation(
     worker: WorkerRow,
-    opts?: { skipMirror?: boolean },
   ): Promise<Pick<StartSpec, "account" | "accountDir" | "managedAccount">> {
     try {
-      return this.resolveAccountSpec(worker.agent ?? "pi", worker.account, opts);
+      return this.resolveAccountSpec(worker.agent ?? "pi", worker.account);
     } catch (err) {
       if (err instanceof CommandError && err.code === "account_missing") {
         await this.adapterOfWorkerOrNull(worker)?.stopProcess(worker.workerId).catch(() => undefined);
@@ -1591,7 +1588,7 @@ export class WorkerManager {
     input: { text: string; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
-    await this.requireWorkerAccountForContinuation(worker, { skipMirror: true });
+    await this.requireWorkerAccountForContinuation(worker);
     this.store.setWorkerState(workerId, "running");
     this.expectCommandMarker(commandId, workerId);
     try {

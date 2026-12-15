@@ -710,6 +710,23 @@ export const jsonOrNull = <T>(value: string | null | undefined): T | null => {
   }
 };
 
+function isAgentAccountSummaryLike(v: unknown): v is AgentAccountSummary {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const o = v as Record<string, unknown>;
+  return (
+    typeof o.agent === "string" &&
+    o.agent.length > 0 &&
+    typeof o.slot === "string" &&
+    o.slot.length > 0 &&
+    typeof o.managed === "boolean" &&
+    typeof o.enabled === "boolean" &&
+    typeof o.needsSignIn === "boolean" &&
+    typeof o.priority === "number" &&
+    Number.isFinite(o.priority) &&
+    typeof o.authStatus === "string"
+  );
+}
+
 export const viewMachine = (r: Record<string, unknown>): MachineRow => ({
   deviceId: r.deviceId as string,
   name: r.name as string,
@@ -722,7 +739,7 @@ export const viewMachine = (r: Record<string, unknown>): MachineRow => ({
   approvedProbes: jsonOrNull<string[]>(r.approvedProbes as string | null) ?? [],
   accounts: (() => {
     const parsed = jsonOrNull<unknown>(r.accountsJson as string | null);
-    return Array.isArray(parsed) ? (parsed as AgentAccountSummary[]) : [];
+    return Array.isArray(parsed) ? parsed.filter(isAgentAccountSummaryLike) : [];
   })(),
   maxWorkers: (r.maxWorkers as number | null) ?? 1,
   bootId: (r.bootId as string | null) ?? null,

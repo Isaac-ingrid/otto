@@ -62,7 +62,7 @@ export function buildRemoteSchemaCheckScript(dbPath = "/var/lib/otto/steward.sql
 
   return [
     "set -euo pipefail",
-    `sudo -u otto sqlite3 -readonly ${quotedDbPath} <<'SQL'`,
+    `sudo -u otto sqlite3 -readonly -bail ${quotedDbPath} <<'SQL'`,
     ...sqlBatch,
     "SQL",
   ].join("\n");
@@ -196,6 +196,8 @@ export function runVerifyProdCli() {
       const [ftsCount, threadCount] = ftsRatio.split("/");
       if (ftsCount === threadCount) pass(`FTS5 thread index parity OK (${ftsRatio})`);
       else failCheck(`FTS5 thread index drift detected (${ftsRatio}) — run rebuild_fts in Ops control plane`);
+    } else {
+      failCheck("Missing FTS5 parity output from remote SQLite inspection");
     }
   } catch (err) {
     failCheck(`Remote SQLite inspection failed: ${err instanceof Error ? err.message : String(err)}`);

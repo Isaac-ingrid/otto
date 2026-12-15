@@ -3325,6 +3325,18 @@ function syncDialogDismissPolicy() {
   dialogEl.setAttribute('closedby', isDialogLightDismissBlocked() ? 'closerequest' : 'any');
 }
 
+function canSwitchDialog() {
+  if (!state.dialog) return true;
+  if (isDialogBusy()) return false;
+  if (hasUnsavedDialogDraft()) {
+    if (typeof window.confirm === 'function' && !window.confirm(t('unsavedChangesConfirm'))) return false;
+  }
+  if (state.dialog.type === 'search') searchPalette.abort();
+  if (state.dialog.type === 'machines') accountSlots.onDialogClose();
+  discardDialogDrafts();
+  return true;
+}
+
 function closeDialog(options = {}) {
   const force = options?.force === true;
   const confirmDirty = options?.confirmDirty === true;
@@ -4948,21 +4960,25 @@ document.addEventListener('click', (event) => {
       controlPlane.open('telemetry');
       return renderDialog();
     case 'repo-skills':
+      if (!canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('skills');
       return renderDialog();
     case 'machine-skills':
+      if (!canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('skills', { deviceId: dataset.machine });
       return renderDialog();
     case 'worktree-audit':
+      if (!canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('worktrees');
       return renderDialog();
     case 'machine-worktrees':
+      if (!canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('worktrees', { deviceId: dataset.machine });

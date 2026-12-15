@@ -29,7 +29,7 @@
 //                          lock is held by this process and the daemon runs as its child, so a
 //                          crash is restarted with backoff (decision 12) — what the Windows
 //                          logon launcher starts, since a Run value cannot restart anything.
-import { accessSync, closeSync, constants, existsSync, mkdirSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -84,7 +84,7 @@ import {
   verifyProbeApproval,
 } from "./probes.ts";
 import { sendDesktopNotification } from "./desktop-notify.ts";
-import { launchCheck, PI_COMMAND_ENV, piCommandFromEnv, resolveExecutableLaunch } from "./pi-launch.ts";
+import { findPosixExecutableOnPath, isExecutableFile, launchCheck, PI_COMMAND_ENV, piCommandFromEnv, resolveExecutableLaunch } from "./pi-launch.ts";
 import { LocalStore, type Credentials } from "./store.ts";
 import { identifyWorkspace } from "./worktree.ts";
 import { runUpgrade } from "./upgrade.ts";
@@ -436,22 +436,6 @@ async function noteServiceRestart(): Promise<void> {
 /** Fast, zero-subprocess launchability check for optional agent CLIs in `otto status` (`otto doctor`
  *  runs the slower `--version` / `acp --help` probes). Avoids spawning 3–4 heavy agent CLIs on every
  *  status read or under parallel test load. */
-function findPosixExecutableOnPath(name: string): string | null {
-  const pathEnv = process.env.PATH ?? DEFAULT_PATH;
-  for (const rawDir of pathEnv.split(":")) {
-    const clean = rawDir.trim();
-    if (!clean) continue;
-    const candidate = join(clean, name);
-    try {
-      accessSync(candidate, constants.X_OK);
-      if (!statSync(candidate).isDirectory()) return candidate;
-    } catch {
-      // not in this PATH entry
-    }
-  }
-  return null;
-}
-
 function describeOptionalAgentLaunch(
   defaultName: string,
   override: string[] | undefined,
@@ -467,26 +451,15 @@ function describeOptionalAgentLaunch(
     return override ? `NOT SPAWNABLE (${envName}=${override.join(" ")})` : "not installed";
   }
   if (/[\\/]/.test(head)) {
-    try {
-      if (process.platform === "win32") {
-        if (existsSync(head) && !statSync(head).isDirectory()) {
-          return `installed (${launch.source} — ${launch.detail ?? head}${extraNote})`;
-        }
-      } else {
-        accessSync(head, constants.X_OK);
-        if (!statSync(head).isDirectory()) {
-          return `installed (${launch.source} — ${launch.detail ?? head}${extraNote})`;
-        }
-      }
-    } catch {
-      // fall through
+    if (isExecutableFile(head)) {
+      return `installed (${launch.source} — ${launch.detail ?? head}${extraNote})`;
     }
     return override ? `NOT SPAWNABLE (${envName}=${override.join(" ")})` : "not installed";
   }
   if (process.platform === "win32") {
     return override ? `NOT SPAWNABLE (${envName}=${override.join(" ")})` : "not installed";
   }
-  const found = findPosixExecutableOnPath(head);
+  const found = findPosixExecutableOnPath(head, process.env.PATH ?? DEFAULT_PATH);
   if (found) return `installed (${launch.source} — ${found}${extraNote})`;
   return override ? `NOT SPAWNABLE (${envName}=${override.join(" ")})` : "not installed";
 }
