@@ -55,6 +55,8 @@ export interface ConnState {
   premergeVerify?: boolean;
   /** ADR-0028 Stage 4: the connector accepts online-only `account_op` frames. */
   accountOps?: boolean;
+  /** ADR-0030: the connector supports cross-engine in-place handoff + local L1 checkpoint injection. */
+  inPlaceHandoff?: boolean;
   /** Set on a browser connection by `subscribe` (issue #84, §6.8): the one worker session
    *  view it currently has open, and the only `workerId` it may send `worker_cmd` to. */
   viewingWorkerId?: string;
@@ -390,6 +392,11 @@ export class HistorySubscriptions {
     const state = connection.state as unknown as ConnState | null;
     if (state?.viewingWorkerId !== cmd.workerId) {
       this.deps.sendError(connection, "forbidden", `subscribe to ${cmd.workerId} before sending worker_cmd`, cmd.id);
+      return;
+    }
+    const targetWorker = this.deps.ledger.workers.get(cmd.workerId);
+    if (targetWorker?.lastOutcome?.startsWith("superseded:")) {
+      this.deps.sendError(connection, "bad_request", "worker_superseded", cmd.id);
       return;
     }
     this.sql`INSERT OR REPLACE INTO web_cmd_relay (cmdId, webConnId, createdAt) VALUES (${cmd.id}, ${connection.id}, ${Date.now()})`;

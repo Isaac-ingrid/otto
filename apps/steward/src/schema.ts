@@ -139,7 +139,8 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE TABLE IF NOT EXISTS sh_channel_token (
         channel TEXT PRIMARY KEY, token TEXT NOT NULL, expiresAt INTEGER NOT NULL
       )`;
-      // 5 QPS-per-receiver pacing (feishu-channel.md §4): last send time per receive_id.
+      // @deprecated (ADR-0029): legacy Feishu 5 QPS-per-receiver pacing table — unused since
+      // ADR-0003; unified quiet-hours & notification pacing lives in `sh_quiet_policy` (077).
       sql`CREATE TABLE IF NOT EXISTS sh_channel_pace (
         channel TEXT NOT NULL, receiveId TEXT NOT NULL, lastSendAt INTEGER NOT NULL,
         PRIMARY KEY (channel, receiveId)
@@ -2479,6 +2480,109 @@ export const MIGRATIONS: readonly Migration[] = [
       if (!workerCols.has("account") || !workerCols.has("lastOutcome")) return false;
       sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_active_slot ON sh_worker (deviceId, agent, account) WHERE state IN ('starting', 'running', 'recovering', 'queued')`;
       sql`CREATE INDEX IF NOT EXISTS idx_sh_worker_parked_slot ON sh_worker (deviceId, agent, account) WHERE state = 'lost' OR (state = 'idle' AND lastOutcome = 'error:rate_limited')`;
+    },
+  },
+  {
+    // ADR-0029: Always-on session rollover (`sessionGeneration`, `sessionRotatedAt`), leased
+    // `sh_wake` retries (`leaseToken`, `leaseExpiresAt`, `attempts`, `nextAttemptAt`, `lastError`),
+    // unified quiet-hours policy (`sh_quiet_policy`, `sh_outbound.holdReason`/`heldUntil`), and
+    // deferred routing disambiguation actions (`sh_question.deferredActionJson`/`deferredExpiresAt`).
+    id: "077_always_on_governance",
+    up: (sql) => {
+      if (
+        !hasTable(sql, "sh_wake") ||
+        !hasTable(sql, "sh_thread") ||
+        !hasTable(sql, "sh_resident_role") ||
+        !hasTable(sql, "sh_outbound") ||
+        !hasTable(sql, "sh_question")
+      ) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN leaseToken TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN leaseExpiresAt INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN nextAttemptAt INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_wake ADD COLUMN lastError TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN sessionGeneration INTEGER NOT NULL DEFAULT 1`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN sessionRotatedAt INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN sessionGeneration INTEGER NOT NULL DEFAULT 1`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN sessionRotatedAt INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN sessionCompactions INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN sessionEntryCursor INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN sessionCompactions INTEGER NOT NULL DEFAULT 0`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_resident_role ADD COLUMN sessionEntryCursor INTEGER`;
+      });
+      sql`CREATE TABLE IF NOT EXISTS sh_quiet_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        timeZone TEXT NOT NULL DEFAULT 'UTC',
+        startHour INTEGER NOT NULL DEFAULT 22,
+        endHour INTEGER NOT NULL DEFAULT 8,
+        allowCriticalPush INTEGER NOT NULL DEFAULT 1,
+        allowCriticalWebhook INTEGER NOT NULL DEFAULT 1,
+        morningDigestEnabled INTEGER NOT NULL DEFAULT 1,
+        lastDigestFlushedAt INTEGER,
+        updatedAt INTEGER NOT NULL
+      )`;
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_outbound ADD COLUMN holdReason TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_outbound ADD COLUMN heldUntil INTEGER`;
+      });
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_outbound_held ON sh_outbound (holdReason, heldUntil) WHERE holdReason IS NOT NULL`;
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_question ADD COLUMN deferredActionJson TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_question ADD COLUMN deferredExpiresAt INTEGER`;
+      });
+    },
+  },
+  {
+    // ADR-0030: Cross-engine in-place handoff write lineage (`sh_worker.lineageEnginesJson`)
+    // and persistent automatic handoff settings (`sh_auto_handoff_policy`).
+    id: "078_in_place_engine_handoff",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_worker")) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_worker ADD COLUMN lineageEnginesJson TEXT`;
+      });
+      sql`CREATE TABLE IF NOT EXISTS sh_auto_handoff_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 1,
+        minWaitMinutes INTEGER NOT NULL DEFAULT 20,
+        maxEngineSwitchesPer24h INTEGER NOT NULL DEFAULT 2,
+        agentOrderJson TEXT,
+        updatedAt INTEGER NOT NULL DEFAULT 0
+      )`;
     },
   },
 ];

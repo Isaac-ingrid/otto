@@ -104,6 +104,14 @@ const state = {
   pushAction: null, // the data-action of the control that is waiting, so its label can say so
   pushNotice: null, // i18n key of the last push result, shown inside the dialog the toast cannot reach
   pushQuiet: true,
+  quietPolicy: null,
+  savingQuietPolicy: false,
+  quietPolicyNotice: null,
+  autoHandoffPolicy: null,
+  autoHandoffDraft: null,
+  savingAutoHandoffPolicy: false,
+  autoHandoffPolicyNotice: null,
+  rotatingSessions: new Set(),
   changingModel: false,
   savingAgentModel: false,
   agentModelNotice: null,
@@ -973,6 +981,7 @@ function renderFeed(stick) {
         onOpenArchive: (r) => openRoleArchiveDialog(r),
         onRestore: (r) => void setRoleStatusAction(r.roleId, 'active', { wasArchived: true }),
         onEdit: (r) => openControlPlaneTab('roles', { editRoleId: r.roleId }),
+        onRotateSession: (r) => void rotateRoleSession(r.roleId),
       }));
       if (sugStrip) {
         const stripNode = renderRoleSuggestionsStrip({
@@ -1950,7 +1959,11 @@ function workerNode(thread, worker) {
       worktreeKey ? h('span', { class: `worktree-badge ${worker.worktreeStatus}` }, t(worktreeKey)) : null) : null,
     workerContextNode(thread, worker, hasCheckpoint),
     progress ? h('div', { class: 'worker-facts' }, t('progress', { what: progress })) : null,
+    Array.isArray(worker.lineageEngines) && worker.lineageEngines.length > 1
+      ? h('div', { class: 'worker-facts' }, t('handoffLineageLabel', { engines: worker.lineageEngines.join(' → ') }))
+      : null,
     accountSlots.renderCooldownHold(worker),
+    accountSlots.renderWorkerHandoff(worker),
     outcome ? h('div', { class: 'worker-facts' }, outcome) : null,
     facts.length ? h('div', { class: 'worker-facts' }, facts.join(' · ')) : null,
     pr?.url ? h('p', { class: 'worker-pr' }, `${t('prCreated')}: `, safeUrl(pr.url) ? h('a', { href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer' }, pr.url) : pr.url)
@@ -2065,6 +2078,14 @@ function renderContext() {
               disabled: cancellingOrch ? true : null,
               dataset: { action: 'cancel-thread-orchestration', thread: thread.id, focus: `cancel-orch:${thread.id}` },
             }, icon('stop'), cancellingOrch ? t('cancellingOrchestration') : t('cancelOrchestrationBtn')) : null,
+            !thread.archived ? h('button', {
+              type: 'button',
+              class: 'button quiet',
+              disabled: state.rotatingSessions.has(`t:${thread.id}`) ? true : null,
+              dataset: { action: 'rotate-thread-session', thread: thread.id, focus: `rotate-session:${thread.id}` },
+            }, state.rotatingSessions.has(`t:${thread.id}`)
+              ? t('rotateSessionBusy')
+              : t('rotateSessionBtn', { gen: thread.sessionGeneration ?? 1 })) : null,
             h('button', {
               type: 'button', class: 'button quiet',
               disabled: archiving || (!thread.archived && hasActive) ? true : null,
@@ -2088,6 +2109,7 @@ function renderContext() {
         }),
         threadPlansSection(thread),
         threadArtifactsSection(thread),
+        threadAutoHandoffSection(thread),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t(workers.length ? 'agent' : 'execution'), h('span', null, workers.length ? '' : t('noWorkers'))),
           workers.map((worker) => workerNode(thread, worker))),
@@ -2552,10 +2574,106 @@ async function saveAgentModel(form) {
   finally { state.savingAgentModel = false; bumpDialog(); }
 }
 
+function threadAutoHandoffSection(thread) {
+  const entries = Array.isArray(thread?.autoHandoffs) ? thread.autoHandoffs : [];
+  const budget = thread?.autoHandoffBudget ?? null;
+  if (entries.length === 0 && (!budget || !thread?.workers?.length)) return null;
+  return h('section', { class: 'context-section' },
+    h('h3', { class: 'section-title' },
+      t('autoHandoffHistoryTitle'),
+      budget ? h('span', { class: 'worktree-badge' }, t('autoHandoffBudgetBadge', { remaining: budget.remaining24h, limit: budget.limit24h })) : null),
+    entries.length > 0
+      ? h('div', { class: 'auto-handoff-list' }, entries.map((entry) => {
+        const fromLabel = entry.fromAccount ? `${entry.fromAgent ?? '?'}@${entry.fromAccount}` : (entry.fromAgent ?? '?');
+        const toLabel = entry.toAccount ? `${entry.toAgent ?? '?'}@${entry.toAccount}` : (entry.toAgent ?? '?');
+        const tierLabel = entry.tier || 'A';
+        return h('div', { class: 'worker-facts' },
+          h('strong', null, t('autoHandoffLogItem', { tier: tierLabel, from: fromLabel, to: toLabel })),
+          entry.reasonText ? ` · ${entry.reasonText}` : '',
+          entry.ts ? h('small', null, ` · ${ago(entry.ts)}`) : null);
+      }))
+      : null);
+}
+
+function autoHandoffSection() {
+  const saved = state.autoHandoffPolicy ?? state.snapshot?.autoHandoffPolicy ?? {
+    enabled: true,
+    minWaitMinutes: 20,
+    maxEngineSwitchesPer24h: 2,
+    agentOrder: null,
+  };
+  const draft = state.autoHandoffDraft;
+  const enabled = draft ? draft.enabled : Boolean(saved.enabled);
+  const minWaitVal = draft ? draft.minWaitMinutes : String(saved.minWaitMinutes ?? 20);
+  const maxSwitchesVal = draft ? draft.maxEngineSwitchesPer24h : String(saved.maxEngineSwitchesPer24h ?? 2);
+  const orderText = draft
+    ? draft.agentOrderText
+    : (Array.isArray(saved.agentOrder) ? saved.agentOrder.join(', ') : '');
+  return h('section', { class: 'settings-section' },
+    h('div', { class: 'section-heading' }, icon('repeat'),
+      h('div', null, h('h3', null, t('autoHandoffTitle')), h('p', { class: 'dialog-copy' }, t('autoHandoffHelp')))),
+    h('form', { id: 'auto-handoff-form', class: 'model-form' },
+      h('label', null,
+        h('input', { type: 'checkbox', name: 'enabled', checked: enabled ? true : null, disabled: state.savingAutoHandoffPolicy ? true : null }),
+        ' ', t('autoHandoffEnabled')),
+      h('label', { for: 'auto-handoff-min-wait' }, t('autoHandoffMinWait')),
+      h('input', { id: 'auto-handoff-min-wait', name: 'minWaitMinutes', type: 'number', min: 1, max: 1440, step: 1, value: minWaitVal, disabled: state.savingAutoHandoffPolicy ? true : null }),
+      h('label', { for: 'auto-handoff-max-switches' }, t('autoHandoffMaxSwitches')),
+      h('input', { id: 'auto-handoff-max-switches', name: 'maxEngineSwitchesPer24h', type: 'number', min: 0, max: 20, step: 1, value: maxSwitchesVal, disabled: state.savingAutoHandoffPolicy ? true : null }),
+      h('label', { for: 'auto-handoff-agent-order' }, t('autoHandoffAgentOrder')),
+      h('input', { id: 'auto-handoff-agent-order', name: 'agentOrder', type: 'text', value: orderText, placeholder: t('autoHandoffAgentOrderPlaceholder'), maxlength: 256, autocomplete: 'off', disabled: state.savingAutoHandoffPolicy ? true : null }),
+      h('button', { type: 'submit', class: 'button', disabled: state.savingAutoHandoffPolicy ? true : null },
+        t(state.savingAutoHandoffPolicy ? 'autoHandoffSaving' : 'autoHandoffSave')),
+      state.autoHandoffPolicyNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.autoHandoffPolicyNotice)) : null));
+}
+
+function quietPolicySection() {
+  const browserTz = (() => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
+  })();
+  const p = state.quietPolicy ?? {
+    enabled: false,
+    timeZone: browserTz,
+    startHour: 22,
+    endHour: 8,
+    allowCriticalPush: true,
+    allowCriticalWebhook: true,
+    morningDigestEnabled: true,
+  };
+  const hours = Array.from({ length: 24 }, (_, idx) => idx);
+  return h('section', { class: 'settings-section' },
+    h('div', { class: 'section-heading' }, icon('bell'),
+      h('div', null, h('h3', null, t('quietPolicyTitle')), h('p', { class: 'dialog-copy' }, t('quietPolicyHelp')))),
+    h('form', { id: 'quiet-policy-form', class: 'model-form' },
+      h('label', null,
+        h('input', { type: 'checkbox', name: 'enabled', checked: p.enabled ? true : null, disabled: state.savingQuietPolicy ? true : null }),
+        ' ', t('quietPolicyEnabled')),
+      h('label', { for: 'quiet-policy-tz' }, t('quietPolicyTimeZone')),
+      h('input', { id: 'quiet-policy-tz', name: 'timeZone', type: 'text', value: p.timeZone || browserTz, maxlength: 100, autocomplete: 'off', disabled: state.savingQuietPolicy ? true : null }),
+      h('label', { for: 'quiet-policy-start' }, t('quietPolicyStartHour')),
+      h('select', { id: 'quiet-policy-start', name: 'startHour', disabled: state.savingQuietPolicy ? true : null },
+        hours.map((hr) => h('option', { value: String(hr), selected: hr === p.startHour ? true : null }, `${String(hr).padStart(2, '0')}:00`))),
+      h('label', { for: 'quiet-policy-end' }, t('quietPolicyEndHour')),
+      h('select', { id: 'quiet-policy-end', name: 'endHour', disabled: state.savingQuietPolicy ? true : null },
+        hours.map((hr) => h('option', { value: String(hr), selected: hr === p.endHour ? true : null }, `${String(hr).padStart(2, '0')}:00`))),
+      h('label', null,
+        h('input', { type: 'checkbox', name: 'allowCriticalPush', checked: p.allowCriticalPush ? true : null, disabled: state.savingQuietPolicy ? true : null }),
+        ' ', t('quietPolicyAllowCritPush')),
+      h('label', null,
+        h('input', { type: 'checkbox', name: 'allowCriticalWebhook', checked: p.allowCriticalWebhook ? true : null, disabled: state.savingQuietPolicy ? true : null }),
+        ' ', t('quietPolicyAllowCritWebhook')),
+      h('label', null,
+        h('input', { type: 'checkbox', name: 'morningDigestEnabled', checked: p.morningDigestEnabled ? true : null, disabled: state.savingQuietPolicy ? true : null }),
+        ' ', t('quietPolicyMorningDigest')),
+      h('button', { type: 'submit', class: 'button', disabled: state.savingQuietPolicy ? true : null },
+        t(state.savingQuietPolicy ? 'quietPolicySaving' : 'quietPolicySave')),
+      state.quietPolicyNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.quietPolicyNotice)) : null));
+}
+
 function accountSection() {
   if (!state.settings) return [h('p', { class: 'dialog-copy' }, t(state.settingsError ? 'settingsLoadFailed' : 'settingsLoading')),
     state.settingsError ? h('button', { class: 'button', dataset: { action: 'retry-settings' } }, t('settingsRetry')) : null];
-  return [modelSection(), agentModelSection(), securitySection(), pushSection(),
+  return [modelSection(), agentModelSection(), securitySection(), pushSection(), quietPolicySection(), autoHandoffSection(),
     h('div', { class: 'settings-footer' }, h('p', { class: 'dialog-hint' }, t('accountBody')),
       h('button', { type: 'button', class: 'button quiet', dataset: { action: 'sign-out' } }, t('signOut')))];
 }
@@ -3198,7 +3316,7 @@ function renderDialog() {
     type === 'archive-confirm' ? [state.dialog.threadId, state.dialog.unmergedWorkers, [...state.archivingThreads]] : null,
     type === 'role-archive' ? [state.roleArchiveDraft?.roleId, state.roleArchiveDraft?.successorRoleId, state.roleArchiveDraft?.needsExpand, state.roleArchiveDraft?.expandScope, state.roleArchiveDraft?.saving, state.roleArchiveDraft?.error] : null,
     type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
-    type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
+    type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
     const sameType = state.dialog.renderedType === type;
@@ -3241,6 +3359,8 @@ function openDialog(type) {
   state.dialog = { type, rev: 0, pairing: null, confirm: null, passkeyAdd: null };
   state.modelDraftNotice = null;
   state.pushNotice = null; // a fresh visit shows the current state, not the last attempt's result
+  state.autoHandoffPolicyNotice = null;
+  state.autoHandoffDraft = null;
   drawn.delete('dialog');
   if (type === 'account' || type === 'machines') void loadSettings();
   if (type === 'control-plane') controlPlane.open();
@@ -3261,6 +3381,7 @@ function isDialogBusy() {
     || securityState()?.passkeyAdd === 'creating'
     || state.savingAgentModel
     || state.refreshingAgentModels
+    || state.savingAutoHandoffPolicy
     || (state.dialog.type === 'archive-confirm' && state.archivingThreads.has(state.dialog.threadId))
     || (state.dialog.type === 'role-archive' && Boolean(state.roleArchiveDraft?.saving))
     || (state.dialog.type === 'machines' && accountSlots.isBusy())
@@ -4164,13 +4285,17 @@ try { state.pushQuiet = localStorage.getItem('otto.push.quiet') !== 'false'; } c
 
 async function loadSettings(initial = false) {
   try {
-    const [{ status, data }, sessRes] = await Promise.all([
+    const [{ status, data }, sessRes, qpRes, ahRes] = await Promise.all([
       request('/app/api/settings'),
       request('/app/api/sessions').catch(() => ({ status: 0, data: null })),
+      request('/app/api/settings/quiet-policy').catch(() => ({ status: 0, data: null })),
+      request('/app/api/settings/auto-handoff').catch(() => ({ status: 0, data: null })),
     ]);
     if (status === 401) return;
     if (status !== 200 || !data) throw new Error('settings_failed');
     const sessions = sessRes.status === 200 && Array.isArray(sessRes.data?.sessions) ? sessRes.data.sessions : [];
+    if (qpRes.status === 200 && qpRes.data?.policy) state.quietPolicy = qpRes.data.policy;
+    if (ahRes.status === 200 && ahRes.data?.policy) state.autoHandoffPolicy = ahRes.data.policy;
     state.settings = { ...data, sessions };
     renderComposerModels();
     state.settingsError = false;
@@ -4196,6 +4321,133 @@ async function loadSettings(initial = false) {
     renderOnboarding();
     bumpDialog();
     return false;
+  }
+}
+
+async function saveAutoHandoffPolicy(form) {
+  if (state.savingAutoHandoffPolicy) return;
+  // WF-4: capture the user's edited form values BEFORE `bumpDialog()` re-renders the dialog so
+  // validation errors (400) or transient failures preserve their input instead of resetting it.
+  const fd = new FormData(form);
+  const enabled = fd.has('enabled');
+  const rawMinWait = String(fd.get('minWaitMinutes') ?? '').trim();
+  const rawMaxSwitches = String(fd.get('maxEngineSwitchesPer24h') ?? '').trim();
+  const rawOrder = String(fd.get('agentOrder') ?? '').trim();
+  state.autoHandoffDraft = {
+    enabled,
+    minWaitMinutes: rawMinWait,
+    maxEngineSwitchesPer24h: rawMaxSwitches,
+    agentOrderText: rawOrder,
+  };
+  state.savingAutoHandoffPolicy = true;
+  state.autoHandoffPolicyNotice = null;
+  bumpDialog();
+  try {
+    const agentOrder = rawOrder
+      ? rawOrder.split(/[,\s]+/).map((s) => s.trim()).filter(Boolean)
+      : null;
+    const body = {
+      enabled,
+      minWaitMinutes: Number(rawMinWait),
+      maxEngineSwitchesPer24h: Number(rawMaxSwitches),
+      agentOrder,
+    };
+    const { status, data } = await request('/app/api/settings/auto-handoff', body, 'PUT');
+    if (status === 200 && data?.policy) {
+      state.autoHandoffPolicy = data.policy;
+      state.autoHandoffDraft = null;
+      state.autoHandoffPolicyNotice = 'autoHandoffSaved';
+    } else if (status === 400) {
+      state.autoHandoffPolicyNotice = 'autoHandoffInvalid';
+    } else if (status !== 401) {
+      state.autoHandoffPolicyNotice = 'autoHandoffSaveFailed';
+    }
+  } catch {
+    state.autoHandoffPolicyNotice = 'autoHandoffSaveFailed';
+  } finally {
+    state.savingAutoHandoffPolicy = false;
+    bumpDialog();
+  }
+}
+
+async function saveQuietPolicy(form) {
+  if (state.savingQuietPolicy) return;
+  state.savingQuietPolicy = true;
+  state.quietPolicyNotice = null;
+  bumpDialog();
+  try {
+    const fd = new FormData(form);
+    const body = {
+      enabled: fd.has('enabled'),
+      timeZone: String(fd.get('timeZone') ?? '').trim(),
+      startHour: Number(fd.get('startHour')),
+      endHour: Number(fd.get('endHour')),
+      allowCriticalPush: fd.has('allowCriticalPush'),
+      allowCriticalWebhook: fd.has('allowCriticalWebhook'),
+      morningDigestEnabled: fd.has('morningDigestEnabled'),
+    };
+    const { status, data } = await request('/app/api/settings/quiet-policy', body, 'PUT');
+    if (status === 200 && data?.policy) {
+      state.quietPolicy = data.policy;
+      state.quietPolicyNotice = 'quietPolicySaved';
+    } else if (status === 400 && data?.error === 'invalid_timezone') {
+      state.quietPolicyNotice = 'quietPolicyInvalidTz';
+    } else if (status !== 401) {
+      state.quietPolicyNotice = 'quietPolicySaveFailed';
+    }
+  } catch {
+    state.quietPolicyNotice = 'quietPolicySaveFailed';
+  } finally {
+    state.savingQuietPolicy = false;
+    bumpDialog();
+  }
+}
+
+async function rotateThreadSession(threadId) {
+  const key = `t:${threadId}`;
+  if (!threadId || state.rotatingSessions.has(key)) return;
+  state.rotatingSessions.add(key);
+  renderContext();
+  try {
+    const { status, data } = await request(`/app/api/threads/${encodeURIComponent(threadId)}/rotate-session`, { id: uuid() });
+    if (status === 200 && data?.ok) {
+      toast(t('rotateSessionDone', { gen: data.generation ?? 1 }));
+      await refresh();
+    } else if (status === 409 && data?.error === 'run_in_progress') {
+      toast(t('rotateSessionBusyErr'));
+    } else if (status !== 401) {
+      toast(t('rotateSessionFailed'));
+    }
+  } catch {
+    toast(t('rotateSessionFailed'));
+  } finally {
+    state.rotatingSessions.delete(key);
+    renderContext();
+  }
+}
+
+async function rotateRoleSession(roleId) {
+  const key = `r:${roleId}`;
+  if (!roleId || state.rotatingSessions.has(key)) return;
+  state.rotatingSessions.add(key);
+  state.roleBusyAction = `rotate:${roleId}`;
+  renderFeed(false);
+  try {
+    const { status, data } = await request(`/app/api/roles/${encodeURIComponent(roleId)}/rotate-session`, { id: uuid() });
+    if (status === 200 && data?.ok) {
+      toast(t('rotateSessionDone', { gen: data.generation ?? 1 }));
+      await Promise.all([refresh(), loadRolesDetail()]);
+    } else if (status === 409 && data?.error === 'run_in_progress') {
+      toast(t('rotateSessionBusyErr'));
+    } else if (status !== 401) {
+      toast(t('rotateSessionFailed'));
+    }
+  } catch {
+    toast(t('rotateSessionFailed'));
+  } finally {
+    state.rotatingSessions.delete(key);
+    if (state.roleBusyAction === `rotate:${roleId}`) state.roleBusyAction = null;
+    renderFeed(false);
   }
 }
 
@@ -5095,6 +5347,7 @@ document.addEventListener('click', (event) => {
     case 'pause-thread-routine': return void mutateThreadPlanItem({ action: 'pause_routine', routineId: dataset.routine, paused: true }, `r:${dataset.routine}`);
     case 'archive-thread': return void archiveThread(dataset.thread, true, 'auto');
     case 'unarchive-thread': return void archiveThread(dataset.thread, false);
+    case 'rotate-thread-session': return void rotateThreadSession(dataset.thread);
     case 'archive-confirm-keep': return void archiveThread(dataset.thread, true, 'keep');
     case 'archive-confirm-force': return void archiveThread(dataset.thread, true, 'force');
     default: if (dataset.action) accountSlots.handleAction(dataset.action, dataset);
@@ -5207,6 +5460,14 @@ document.addEventListener('submit', (event) => {
   if (event.target.id === 'passkey-form') {
     event.preventDefault();
     return void addPasskey();
+  }
+  if (event.target.id === 'quiet-policy-form') {
+    event.preventDefault();
+    return void saveQuietPolicy(event.target);
+  }
+  if (event.target.id === 'auto-handoff-form') {
+    event.preventDefault();
+    return void saveAutoHandoffPolicy(event.target);
   }
 });
 

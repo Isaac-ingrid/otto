@@ -34,6 +34,7 @@ export const ROLE_VIEW_I18N_KEYS = [
   'roleArchiveBtn',
   'roleRestoreBtn',
   'roleEditBtn',
+  'rotateSessionBtn',
   'roleSuggestionsTitle',
   'roleSugApproveBtn',
   'roleSugSnoozeBtn',
@@ -127,17 +128,26 @@ export function renderSidebarRoles({ roles, selectedRoleId, busyScopes, attentio
         })));
 }
 
-export function renderRoleHeaderBar({ role, busyAction, onTogglePause, onOpenArchive, onRestore, onEdit }) {
+export function renderRoleHeaderBar({ role, busyAction, onTogglePause, onOpenArchive, onRestore, onEdit, onRotateSession }) {
   if (!role) return null;
   const busy = Boolean(busyAction);
   const presetLabel = tOr(`rolePreset_${role.allowedToolPreset}`, role.allowedToolPreset);
   const statusLabel = tOr(`roleStatus_${role.status}`, role.status);
+  const gen = role.sessionGeneration ?? 1;
   return h('div', { class: 'role-banner-inner' },
     h('div', { class: 'role-banner-meta' },
       h('code', { class: 'role-slug-chip' }, `@${role.slug}`),
       h('span', { class: 'cp-badge' }, presetLabel),
       h('span', { class: `cp-badge status-${role.status}` }, statusLabel)),
     h('div', { class: 'scope-banner-actions' },
+      role.status !== 'archived' && onRotateSession
+        ? h('button', {
+          type: 'button',
+          disabled: busy ? true : null,
+          dataset: { focus: `role-rotate:${role.roleId}` },
+          onclick: () => onRotateSession(role),
+        }, t('rotateSessionBtn', { gen }))
+        : null,
       role.status !== 'archived'
         ? h('button', {
           type: 'button',

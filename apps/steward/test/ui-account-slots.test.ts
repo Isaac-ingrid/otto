@@ -1,8 +1,10 @@
 // Dedicated unit tests for account-slots-controller.js: O(1) numeric signatures,
 // in-flight deduplication, S6 force-confirm cleanup redraw, S7 404/chained-add fallback refresh,
 // S8 closeEpoch stale-response protection, and zero HTTP polling.
+import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { createAccountSlotsController } from "../ui/account-slots-controller.js";
+import { renderWorkerCooldownHoldBox } from "../ui/account-slots-view.js";
 import { t } from "../ui/i18n.js";
 
 function makeHarness(
@@ -187,5 +189,188 @@ describe("account-slots-controller (ADR-0028)", () => {
     expect(h.ctrl.contextSignature()).toBeGreaterThan(ctxRev0);
     expect(h.contextRenders).toBeGreaterThan(0);
     expect(h.toasts.at(-1)).toContain("plus-b");
+  });
+
+  it("ADR-0030: requires warm confirmation before POST /app/api/workers/:id/handoff and posts profile/agent target + instruction", async () => {
+    const h = makeHarness();
+    const ctxRev0 = h.ctrl.contextSignature();
+
+    // Clicking warm handoff once opens inline confirmation without issuing a request yet.
+    expect(h.ctrl.handleAction("handoff-worker", { worker: "w-warm", warm: "true", defaultTarget: "profile:builder-claude" })).toBe(true);
+    expect(h.requests).toHaveLength(0);
+    expect(h.ctrl.contextSignature()).toBeGreaterThan(ctxRev0);
+
+    // Cancelling dismisses warm confirmation with zero requests.
+    expect(h.ctrl.handleAction("handoff-worker-cancel", { worker: "w-warm" })).toBe(true);
+    expect(h.requests).toHaveLength(0);
+
+    // Confirming posts warm: true + targetProfileId to /app/api/workers/:id/handoff.
+    h.queue.push({ status: 200, data: { ok: true, agent: "claude-code", toAccount: "default" } });
+    expect(h.ctrl.handleAction("handoff-worker-confirm", { worker: "w-warm", defaultTarget: "profile:builder-claude" })).toBe(true);
+    await flush();
+    expect(h.requests).toHaveLength(1);
+    expect(h.requests[0]).toEqual({
+      path: "/app/api/workers/w-warm/handoff",
+      body: { id: "req-test-1", targetProfileId: "builder-claude", warm: true },
+    });
+    expect(h.refreshCalls).toBe(1);
+    expect(h.toasts.at(-1)).toContain("claude-code");
+  });
+
+  it("ADR-0030 regressions: agent:slot + instruction submission, stale target pruning (WF-5), warm confirm reset (WS-2), single unified picker on upgraded connector (WF-1), and workspace.css rules (WF-2)", async () => {
+    // 1. agent:<agent>:<slot> + instruction submission (WS-1 & WS-2 lastIndexOf(':')).
+    const h = makeHarness();
+    // Minimal DOM stub so renderWorkerHandoff / renderWorkerCooldownHoldBox run in workerd & Node.
+    interface FakeNode {
+      tag: string;
+      attrs: Record<string, string>;
+      dataset: Record<string, string>;
+      children: Array<FakeNode | string>;
+      listeners: Record<string, Array<(e: { target: { value: string } }) => void>>;
+      setAttribute: (k: string, v: string) => void;
+      addEventListener: (ev: string, fn: (e: { target: { value: string } }) => void) => void;
+      appendChild: (c: FakeNode | string) => FakeNode | string;
+      append: (...cs: Array<FakeNode | string>) => void;
+    }
+    const makeEl = (tag: string): FakeNode => {
+      const node: FakeNode = {
+        tag,
+        attrs: {},
+        dataset: {},
+        children: [],
+        listeners: {},
+        setAttribute(k, v) { this.attrs[k] = String(v); },
+        addEventListener(ev, fn) { (this.listeners[ev] ??= []).push(fn); },
+        appendChild(c) { this.children.push(c); return c; },
+        append(...cs) { this.children.push(...cs); },
+      };
+      return node;
+    };
+    const flatten = (n: FakeNode | string | null | undefined): FakeNode[] => {
+      if (!n || typeof n === "string") return [];
+      const out: FakeNode[] = [n];
+      for (const c of n.children) out.push(...flatten(c));
+      return out;
+    };
+    const textOf = (n: FakeNode | string | null | undefined): string => {
+      if (!n) return "";
+      if (typeof n === "string") return n;
+      return n.children.map(textOf).join("");
+    };
+    const prevDoc = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: makeEl,
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (txt: string) => txt,
+    };
+    try {
+      // WF-1: upgraded connector with cooldownHold renders status-only hold box (NO duplicate cold-handoff button, NO contradictory hint).
+      const upgradedWorker = {
+        id: "w-up",
+        agent: "codex",
+        account: "plus-a",
+        cooldownHold: {
+          scopeLabel: "codex (plus-a)",
+          limitedUntil: 1_700_000_000_000 + 30 * 60_000,
+          machineOnline: true,
+          alternateSlots: ["plus-b"],
+        },
+        handoff: {
+          eligible: true,
+          case: "parked_cold",
+          warmRequired: false,
+          canCrossEngine: true,
+          machineOnline: true,
+          profiles: [],
+          agentSlots: [
+            { agent: "codex", slot: "plus-b", sameEngine: true },
+            { agent: "claude-code", slot: "default", sameEngine: false },
+          ],
+        },
+      };
+      const holdUp = renderWorkerCooldownHoldBox({ worker: upgradedWorker, onSelectSlot: () => {} }) as unknown as FakeNode;
+      expect(flatten(holdUp).some((n) => n.dataset.action === "cold-handoff-worker")).toBe(false);
+      expect(textOf(holdUp)).not.toContain(t("acctHoldNoAlternateHint"));
+
+      // Legacy connector (canCrossEngine: false) retains cold-handoff button inside hold box.
+      const legacyWorker = {
+        ...upgradedWorker,
+        id: "w-leg",
+        handoff: { ...upgradedWorker.handoff, canCrossEngine: false },
+      };
+      const holdLeg = renderWorkerCooldownHoldBox({ worker: legacyWorker, onSelectSlot: () => {} }) as unknown as FakeNode;
+      expect(flatten(holdLeg).some((n) => n.dataset.action === "cold-handoff-worker")).toBe(true);
+
+      // WF-5: user picks target A, then snapshot drops target A -> controller prunes stale target and submits live fallback B with instruction.
+      const rendered1 = h.ctrl.renderWorkerHandoff(upgradedWorker as never) as unknown as FakeNode;
+      const selectEl = flatten(rendered1).find((n) => n.tag === "select");
+      const inputEl = flatten(rendered1).find((n) => n.tag === "input");
+      for (const fn of selectEl?.listeners.change ?? []) fn({ target: { value: "agent:codex:plus-b" } });
+      for (const fn of inputEl?.listeners.input ?? []) fn({ target: { value: "  Keep failing test green  " } });
+
+      // Refresh snapshot without codex:plus-b -> view falls back to agent:claude-code:default!
+      const refreshedWorker = {
+        ...upgradedWorker,
+        handoff: {
+          ...upgradedWorker.handoff,
+          agentSlots: [{ agent: "claude-code", slot: "work-1", sameEngine: false }],
+        },
+      };
+      const rendered2 = h.ctrl.renderWorkerHandoff(refreshedWorker as never) as unknown as FakeNode;
+      const submitBtn = flatten(rendered2).find((n) => n.dataset.action === "handoff-worker");
+      expect(submitBtn?.dataset.defaultTarget).toBe("agent:claude-code:work-1");
+
+      h.queue.push({ status: 200, data: { ok: true, agent: "claude-code", toAccount: "work-1" } });
+      h.ctrl.handleAction("handoff-worker", {
+        worker: "w-up",
+        warm: "false",
+        defaultTarget: submitBtn!.dataset.defaultTarget!,
+      });
+      await flush();
+      expect(h.requests).toHaveLength(1);
+      expect(h.requests[0]).toEqual({
+        path: "/app/api/workers/w-up/handoff",
+        body: {
+          id: "req-test-1",
+          targetAgent: "claude-code",
+          targetAccount: "work-1",
+          instruction: "Keep failing test green",
+        },
+      });
+
+      // WS-2: warmConfirmWorkerId clears when warmRequired flips true -> false.
+      const warmWorker = {
+        ...refreshedWorker,
+        id: "w-flip",
+        handoff: { ...refreshedWorker.handoff, warmRequired: true },
+      };
+      h.ctrl.handleAction("handoff-worker", { worker: "w-flip", warm: "true", defaultTarget: "agent:claude-code:work-1" });
+      const confirmTree = h.ctrl.renderWorkerHandoff(warmWorker as never) as unknown as FakeNode;
+      expect(flatten(confirmTree).some((n) => n.dataset.action === "handoff-worker-confirm")).toBe(true);
+      const settledWorker = { ...warmWorker, handoff: { ...warmWorker.handoff, warmRequired: false } };
+      h.ctrl.renderWorkerHandoff(settledWorker as never);
+      const warmAgainTree = h.ctrl.renderWorkerHandoff(warmWorker as never) as unknown as FakeNode;
+      expect(flatten(warmAgainTree).some((n) => n.dataset.action === "handoff-worker-confirm")).toBe(false);
+    } finally {
+      if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;
+      else (globalThis as Record<string, unknown>).document = prevDoc;
+    }
+
+    // WF-2: verify all 8 new ADR-0030 CSS classes + mobile font-size rule exist in shipped workspace.css.
+    const cssResp = await env.ASSETS.fetch(new Request("https://assets.invalid/workspace.css"));
+    expect(cssResp.ok).toBe(true);
+    const css = await cssResp.text();
+    for (const cls of [
+      ".worker-handoff-box",
+      ".worker-handoff-head",
+      ".worker-handoff-controls",
+      ".worker-handoff-select",
+      ".worker-handoff-instruction",
+      ".worker-handoff-confirm",
+      ".worker-handoff-confirm-actions",
+      ".auto-handoff-list",
+    ]) {
+      expect(css, `workspace.css must define ${cls}`).toContain(cls);
+    }
   });
 });

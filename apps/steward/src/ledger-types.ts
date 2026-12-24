@@ -23,6 +23,7 @@ import type { MachineReliability } from "./machine-status.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
 import type { QuietSection } from "./report-template.ts";
 import { toPersistedAccount } from "./account-slots.ts";
+import { normalizeLineageEngines } from "./auto-handoff-policy.ts";
 import { escapeMarkers } from "./wake-text.ts";
 
 /** Tagged-template SQL over the DO's SQLite (same shape schema.ts migrations use). */
@@ -98,6 +99,10 @@ export interface ThreadRow {
   kind?: ThreadKind;
   pinnedRepoId?: string | null;
   piSessionId?: string | null;
+  sessionGeneration?: number;
+  sessionRotatedAt?: number | null;
+  sessionCompactions?: number;
+  sessionEntryCursor?: number | null;
   ownerRoleId?: string | null;
   projectId?: string | null;
   externalRef?: string | null;
@@ -170,6 +175,8 @@ export interface WorkerRow {
   compactionCount?: number;
   lastToolDurationMs?: number | null;
   lastEventGap?: WorkerEventGap | null;
+  /** ADR-0030 Decision 7: cumulative write-engine lineage across in-place handoffs & same-branch continuations. */
+  lineageEngines?: string[];
   createdAt: number;
 }
 
@@ -208,6 +215,8 @@ export interface QuestionRow {
   kind: "steward" | "report" | "failure" | "unreported";
   fallbackDueAt: number | null;
   handledAt: number | null;
+  deferredActionJson?: string | null;
+  deferredExpiresAt?: number | null;
 }
 
 /** The ask_user question's button mapping (issue #7): what each card button means. */
@@ -421,8 +430,9 @@ export interface WakeRow {
   dedupeKey: string;
   text: string;
   priority: "low" | "normal" | "high";
-  /** 'skipped' = the daily budget cap or autoHops circuit breaker kept this wake from the model. */
-  status: "pending" | "merged" | "submitted" | "skipped";
+  /** 'skipped' = the daily budget cap or autoHops circuit breaker kept this wake from the model;
+   *  'dead' = exhausted retry attempts after repeated submit failures (ADR-0029). */
+  status: "pending" | "merged" | "submitted" | "skipped" | "dead";
   autoHops?: number;
   targetSession?: string;
   targetRoleId?: string | null;
@@ -431,6 +441,11 @@ export interface WakeRow {
   routeRepoId?: string | null;
   dueAt: number;
   mergedInto: number | null;
+  leaseToken?: string | null;
+  leaseExpiresAt?: number | null;
+  attempts?: number;
+  nextAttemptAt?: number;
+  lastError?: string | null;
   createdAt: number;
   submittedAt: number | null;
 }
@@ -677,6 +692,8 @@ export interface NewWorkerInput {
   proposalDepth?: number;
   /** Whether the connector will create an isolated git worktree (`write` or `readonly` with `base`). */
   hasWorktree?: boolean;
+  /** ADR-0030 Decision 7: prior write-engine lineage to union with `agent` on write workers. */
+  lineageEngines?: readonly string[];
 }
 
 /** One event row lifted out of the protocol layer's `event_inbox`. */
@@ -808,6 +825,10 @@ export const viewWorker = (r: Record<string, unknown>): WorkerRow => ({
   compactionCount: typeof r.compactionCount === "number" ? r.compactionCount : 0,
   lastToolDurationMs: typeof r.lastToolDurationMs === "number" ? r.lastToolDurationMs : null,
   lastEventGap: jsonOrNull<WorkerEventGap>(r.lastEventGapJson as string | null),
+  lineageEngines: normalizeLineageEngines(
+    jsonOrNull<string[]>(r.lineageEnginesJson as string | null),
+    r.agent as string,
+  ),
   createdAt: r.createdAt as number,
 });
 
@@ -864,6 +885,8 @@ export const viewQuestion = (r: Record<string, unknown>): QuestionRow => ({
   kind: (r.kind as QuestionRow["kind"]) ?? "steward",
   fallbackDueAt: (r.fallbackDueAt as number | null) ?? null,
   handledAt: (r.handledAt as number | null) ?? null,
+  deferredActionJson: (r.deferredActionJson as string | null) ?? null,
+  deferredExpiresAt: typeof r.deferredExpiresAt === "number" ? r.deferredExpiresAt : null,
 });
 
 export const viewPrConsent = (r: Record<string, unknown>): PrConsentRow => ({
@@ -936,6 +959,10 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   kind: r.kind === "topic" ? "topic" : "matter",
   pinnedRepoId: (r.pinnedRepoId as string | null) ?? null,
   piSessionId: (r.piSessionId as string | null) ?? null,
+  sessionGeneration: typeof r.sessionGeneration === "number" ? r.sessionGeneration : 1,
+  sessionRotatedAt: typeof r.sessionRotatedAt === "number" ? r.sessionRotatedAt : null,
+  sessionCompactions: typeof r.sessionCompactions === "number" ? r.sessionCompactions : 0,
+  sessionEntryCursor: typeof r.sessionEntryCursor === "number" ? r.sessionEntryCursor : null,
   ownerRoleId: (r.ownerRoleId as string | null) ?? null,
   projectId: (r.projectId as string | null) ?? null,
   externalRef: (r.externalRef as string | null) ?? null,

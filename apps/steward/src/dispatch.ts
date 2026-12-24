@@ -27,6 +27,7 @@ import {
 } from "@isaac2ingrid/protocol";
 import { isSpendQuery } from "./budget.ts";
 import { toPersistedAccount } from "./account-slots.ts";
+import { isSupersededOutcome, normalizeLineageEngines } from "./auto-handoff-policy.ts";
 import { formatAdvisorReplyBody, type CommitteeMemberMeta } from "./committee.ts";
 import { classifyFanoutOrigin, evaluateRoleFanoutGuard } from "./fanout-guards.ts";
 import { resolveStartWorkerRepoTarget } from "./role-templates.ts";
@@ -58,7 +59,7 @@ import {
   type DispatchPlanOutcome,
 } from "./parallel-groups.ts";
 import { decideContinuation, renderHandoffBrief, renderRepoContextBrief, type NewSessionReason } from "./handoff.ts";
-import type { Ledger, OfflineDispatchRow, ThreadRow, WorkerRow } from "./ledger.ts";
+import { MAX_AUTO_HOPS, type Ledger, type OfflineDispatchRow, type ThreadRow, type WorkerRow } from "./ledger.ts";
 import type { StoredArtifact } from "./profiles-artifacts.ts";
 import {
   buildGateEscalationCard,
@@ -219,6 +220,8 @@ export interface StartWorkerInput {
 /** How a dispatch continued the Thread (issue #8): reused session or new one. */
 export interface StartWorkerContinuation {
   action: "resume" | "new_session";
+  /** Newly registered worker id when `action === "new_session"`. */
+  workerId?: string;
   reason?: NewSessionReason;
   parentWorker: string | null;
   base?: string;
@@ -240,11 +243,23 @@ export interface StartWorkerContinuation {
 }
 
 import {
+  runAutoRateLimitHandoff,
+  runHandoffSourceMissingFallback,
+} from "./auto-handoff.ts";
+import {
   executeColdHandoffWorker,
+  executeInPlaceHandoff,
   type ColdHandoffWorkerInput,
   type ColdHandoffWorkerOutcome,
+  type InPlaceHandoffInput,
+  type InPlaceHandoffOutcome,
 } from "./cold-handoff.ts";
-export type { ColdHandoffWorkerInput, ColdHandoffWorkerOutcome };
+export type {
+  ColdHandoffWorkerInput,
+  ColdHandoffWorkerOutcome,
+  InPlaceHandoffInput,
+  InPlaceHandoffOutcome,
+};
 
 export type StartWorkerOutcome =
   | {
@@ -386,6 +401,12 @@ export interface DispatcherDeps {
   ledger: Ledger;
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
   isDeviceOnline?: (deviceId: string) => boolean;
+  /** ADR-0030: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
+  hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
+  /** ADR-0030: relay `worker_superseded` to waiting web-direct WS sockets when outbox rows settle atomically. */
+  onOutboxSuperseded?: (cmdId: string) => void;
+  /** ADR-0030: emits a non-critical `quiet`-tier notice to the owner (respects ADR-0029 quiet-hours policy). */
+  sendQuietNotice?: (args: { id: string; threadId: string; text: string }) => Promise<void>;
   /** Enqueues a connector command (steward.enqueue); `notAfter: null` = wait until online. */
   enqueueCommand: (
     deviceId: string,
@@ -402,7 +423,7 @@ export interface DispatcherDeps {
   /** `private`: the text carries a credential (login link, pairing code) — delivered to the owner,
    *  never shown in the workspace's conversation. */
   sendText: (text: string, threadId?: string | null, opts?: { private?: boolean }) => Promise<void>;
-  sendCard: (card: unknown, threadId: string, id?: string) => Promise<void>;
+  sendCard: (card: unknown, threadId: string, id?: string, opts?: { questionId?: string }) => Promise<void>;
   /** Issues a one-time pairing code (protocol §5.2) for `/加机器`. */
   createPairing: () => Promise<{ code: string }>;
   /** The deployment's public origin for the connect command; null until a request revealed it. */
@@ -1088,10 +1109,10 @@ export class Dispatcher {
         reason: `worker ${input.workerId} 已损坏（需要人工决定），指令不会被送达。先和用户确认下一步。`,
       };
     }
-    if (worker.lastOutcome === "superseded:account_handoff") {
+    if (isSupersededOutcome(worker.lastOutcome)) {
       return {
         kind: "refused",
-        reason: `worker ${input.workerId} 已通过换号冷接力由备用账号新会话接替，不可再向旧会话追加指令。`,
+        reason: `worker ${input.workerId} 已通过原地接力（${worker.lastOutcome}）由新会话接替，不可再向旧会话追加指令。`,
       };
     }
     if (worker.lastOutcome === "account_missing") {
@@ -1162,10 +1183,10 @@ export class Dispatcher {
     if (worker.state === "broken") {
       return { kind: "refused", reason: `worker ${input.workerId} 已损坏（需要人工决定），没有运行中的任务可停。` };
     }
-    if (worker.lastOutcome === "superseded:account_handoff") {
+    if (isSupersededOutcome(worker.lastOutcome)) {
       return {
         kind: "refused",
-        reason: `worker ${input.workerId} 已通过换号冷接力由备用账号新会话接替，不可再对旧会话执行中断或续跑指令。`,
+        reason: `worker ${input.workerId} 已通过原地接力（${worker.lastOutcome}）由新会话接替，不可再对旧会话执行中断或续跑指令。`,
       };
     }
     if (worker.lastOutcome === "account_missing") {
@@ -1235,12 +1256,25 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0028 Decision 5 / Stage 2 (§4.5): Owner-triggered atomic cold handoff for a worker parked
-   * in `idle` (`lastOutcome = 'error:rate_limited'`). In a single synchronous ledger transaction:
-   * (1) marks the parked worker `superseded:account_handoff` and releases its worktree ownership,
-   * (2) removes it from `sh_agent_cooldown.parkedWorkerIdsJson` so `cooldown_due` never wakes it,
-   * (3) claims an uncooled alternate slot on the same `(deviceId, agent)` and registers a fresh
-   *     session bound to the same branch/worktree (without cross-account `--resume`).
+   * ADR-0030 Decisions 1–3, 5, 7: Atomic in-place handoff (same-agent account switch OR
+   * cross-engine switch) adopting the source worker's existing worktree/branch on the same machine.
+   */
+  async handoffWorker(input: InPlaceHandoffInput): Promise<InPlaceHandoffOutcome> {
+    return executeInPlaceHandoff(
+      {
+        ledger: this.ledger,
+        enqueueCommand: this.#deps.enqueueCommand,
+        isDeviceOnline: this.#deps.isDeviceOnline,
+        hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
+        onOutboxSuperseded: this.#deps.onOutboxSuperseded,
+        buildRepoContextPrefix: (repoId, deviceId, opts) => this.buildRepoContextPrefix(repoId, deviceId, opts),
+      },
+      input,
+    );
+  }
+
+  /**
+   * ADR-0028 Decision 5 / Stage 2 (§4.5): Backward-compatible cold account handoff wrapper.
    */
   async coldHandoffWorker(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome> {
     return executeColdHandoffWorker(
@@ -1248,10 +1282,98 @@ export class Dispatcher {
         ledger: this.ledger,
         enqueueCommand: this.#deps.enqueueCommand,
         isDeviceOnline: this.#deps.isDeviceOnline,
+        hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
+        onOutboxSuperseded: this.#deps.onOutboxSuperseded,
         buildRepoContextPrefix: (repoId, deviceId, opts) => this.buildRepoContextPrefix(repoId, deviceId, opts),
       },
       input,
     );
+  }
+
+  /**
+   * ADR-0030 Decision 2 (Tier A): Deterministic zero-LLM automatic handoff when a worker settles
+   * into `error:rate_limited` with `limitedUntil - now > autoHandoff.minWaitMinutes`.
+   */
+  private autoHandoffDeps() {
+    return {
+      ledger: this.ledger,
+      agentModelDefault: this.#deps.agentModelDefault,
+      isDeviceOnline: this.#deps.isDeviceOnline,
+      hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
+      handoffWorker: (input: InPlaceHandoffInput) => this.handoffWorker(input),
+      sendCard: this.#deps.sendCard,
+      sendQuietNotice: this.#deps.sendQuietNotice,
+      drainWakesAndNotices: this.#deps.drainWakesAndNotices,
+      onParallelGroupWorkerSettled: (workerId: string) => this.onParallelGroupWorkerSettled(workerId),
+      startFallbackNewSession: (args: {
+        thread: ThreadRow;
+        deviceId: string;
+        repoId: string;
+        prompt: string;
+        provenance: string;
+        cmdId: string;
+        mode: "write" | "readonly";
+        decision: { from: WorkerRow | null; reason?: NewSessionReason };
+        agent: string;
+        selection: { model?: string; modelSource: "agent-default" | "task-default" | "override" };
+        orchestration: {
+          profileId?: string;
+          requestedAccount?: string;
+          explicitBlueprint?: StoredArtifact | null;
+          recipe?: SquadRecipe;
+          contract?: WorkerContract;
+          resolvedSkills?: ResolvedDispatchSkills;
+          skipLocalBase: true;
+          inheritLineage?: readonly string[];
+          groupId?: string | null;
+          legRole?: string | null;
+          workerRelation?: WorkerRow["workerRelation"];
+          proposalDepth?: number | null;
+          replaceParallelGroupWorkerId?: string | null;
+        };
+      }) =>
+        this.startNewSession(
+          args.thread,
+          args.deviceId,
+          args.repoId,
+          args.prompt,
+          false,
+          args.provenance,
+          args.cmdId,
+          args.mode,
+          args.decision,
+          args.agent,
+          args.selection,
+          args.orchestration,
+        ) as Promise<{ action: "new_session"; workerId?: string } | { refusedReason: string }>,
+    };
+  }
+
+  /**
+   * ADR-0030 Decision 2 (Tier A): deterministic zero-LLM automatic handoff when a worker is
+   * rate-limit parked longer than `autoHandoff.minWaitMinutes`.
+   */
+  async attemptAutoRateLimitHandoff(info: {
+    workerId: string;
+    deviceId: string;
+    limitedUntil: number;
+    scopeKey: string;
+    scopeLabel: string;
+    reason: string | null;
+  }): Promise<
+    | { action: "dispatched"; outcome: Extract<InPlaceHandoffOutcome, { kind: "dispatched" }> }
+    | { action: "budget_exhausted"; used24h: number; limit24h: number }
+    | { action: "skipped"; reason: string }
+  > {
+    return runAutoRateLimitHandoff(this.autoHandoffDeps(), info);
+  }
+
+  /**
+   * ADR-0030 Decision 4 step 4: settle `handoff_source_missing` quietly and fall back to an
+   * ordinary new-session continuation via `decideContinuation()`.
+   */
+  async handleHandoffSourceMissing(failedWorkerId: string): Promise<{ ok: boolean; fallbackWorkerId?: string }> {
+    return runHandoffSourceMissingFallback(this.autoHandoffDeps(), failedWorkerId);
   }
 
   /**
@@ -1511,6 +1633,16 @@ export class Dispatcher {
       recipe?: SquadRecipe;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
+      /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
+      skipLocalBase?: boolean;
+      /** ADR-0030 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
+      inheritLineage?: readonly string[];
+      /** Preserves parallel-group membership when falling back from a failed in-place handoff leg. */
+      groupId?: string | null;
+      legRole?: string | null;
+      workerRelation?: WorkerRow["workerRelation"];
+      proposalDepth?: number | null;
+      replaceParallelGroupWorkerId?: string | null;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string } | undefined> {
     if (this.#deps.commandExists(cmdId)) return undefined;
@@ -1648,6 +1780,16 @@ export class Dispatcher {
       recipe?: SquadRecipe;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
+      /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
+      skipLocalBase?: boolean;
+      /** ADR-0030 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
+      inheritLineage?: readonly string[];
+      /** Preserves parallel-group membership when falling back from a failed in-place handoff leg. */
+      groupId?: string | null;
+      legRole?: string | null;
+      workerRelation?: WorkerRow["workerRelation"];
+      proposalDepth?: number | null;
+      replaceParallelGroupWorkerId?: string | null;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string }> {
     const workerId = `w_${ulid()}`;
@@ -1679,7 +1821,15 @@ export class Dispatcher {
         : `${repoContext}\n\n本次任务：\n${prompt}`
       : taskPrompt;
     const initialPatch = orchestration.initialPatch;
-    const useLocalBase = Boolean(baseWorker && !initialPatch);
+    const useLocalBase = Boolean(baseWorker && !initialPatch && !orchestration.skipLocalBase);
+    const inheritedLineage =
+      mode === "write"
+        ? normalizeLineageEngines(
+            orchestration.inheritLineage ??
+              (baseWorker ? baseWorker.lineageEngines : undefined),
+            agent,
+          )
+        : undefined;
     const machine = this.ledger.machines.get(deviceId);
     const claimed = this.ledger.tx(() => {
       const slotPick = machine
@@ -1703,7 +1853,7 @@ export class Dispatcher {
         agent,
         account: chosenAccount,
         mode,
-        hasWorktree: mode === "write" || Boolean(baseWorker) || Boolean(initialPatch),
+        hasWorktree: mode === "write" || useLocalBase || Boolean(initialPatch),
         requestedModel: selection.model ?? null,
         modelSource: selection.modelSource ?? 'agent-default',
         parentWorker: previous?.workerId,
@@ -1713,7 +1863,19 @@ export class Dispatcher {
         contract: orchestration.contract ?? null,
         gateStatus: "none",
         repairRound: 0,
+        ...(inheritedLineage ? { lineageEngines: inheritedLineage } : {}),
+        ...(orchestration.groupId ? { groupId: orchestration.groupId } : {}),
+        ...(orchestration.legRole ? { legRole: orchestration.legRole } : {}),
+        ...(orchestration.workerRelation ? { workerRelation: orchestration.workerRelation } : {}),
+        ...(typeof orchestration.proposalDepth === "number" ? { proposalDepth: orchestration.proposalDepth } : {}),
       });
+      if (orchestration.groupId && orchestration.replaceParallelGroupWorkerId) {
+        this.ledger.parallelGroups.replaceLegWorker(
+          orchestration.groupId,
+          orchestration.replaceParallelGroupWorkerId,
+          workerId,
+        );
+      }
       this.ledger.threads.addRepo(thread.threadId, repoId);
       this.ledger.threads.setLastMachine(thread.threadId, deviceId);
       this.ledger.recomputeThreadState(thread.threadId);
@@ -1752,16 +1914,22 @@ export class Dispatcher {
     }
     const baseDesc = initialPatch
       ? `，已应用跨机云端补丁 ${initialPatch.artifactId ?? initialPatch.baseSha.slice(0, 8)}`
-      : baseWorker
-        ? `，新会话从分支 ${baseWorker.branch} 起跑`
-        : "，首棒无前序分支";
+      : useLocalBase
+        ? `，新会话从分支 ${baseWorker!.branch} 起跑`
+        : orchestration.skipLocalBase
+          ? "，原工作区/分支已缺失，改从仓库默认分支干净起跑"
+          : "，首棒无前序分支";
     const bpDesc = blueprint ? `，已注入蓝图 ${blueprint.artifactId}` : "";
     const reasonLabel =
       decision.reason === "skill_changed"
         ? `原因：岗位技能已更新${decision.skillDiff ? ` ${decision.skillDiff}` : ""}`
-        : decision.reason
-          ? `原因 ${decision.reason}`
-          : "";
+        : decision.reason === "compaction_drift"
+          ? "原因：原会话已多次压缩，自动新开会话（compaction_drift）"
+          : decision.reason === "stale_session"
+            ? "原因：原会话静置较久且上下文较重，自动新开会话（stale_session）"
+            : decision.reason
+              ? `原因 ${decision.reason}`
+              : "";
     const reasonText =
       decision.from === null
         ? bpDesc ? `（${bpDesc.slice(1)}）` : ""
@@ -1785,10 +1953,11 @@ export class Dispatcher {
     );
     return {
       action: "new_session",
+      workerId,
       ...(decision.reason !== undefined ? { reason: decision.reason } : {}),
       parentWorker: previous?.workerId ?? null,
       ...(useLocalBase ? { base: baseWorker!.branch! } : {}),
-      crossMachine: baseWorker !== null && baseWorker.deviceId !== deviceId && !initialPatch,
+      crossMachine: !orchestration.skipLocalBase && baseWorker !== null && baseWorker.deviceId !== deviceId && !initialPatch,
       ...(initialPatch ? { patchRelayed: true } : {}),
       ...(blueprint ? { blueprintId: blueprint.artifactId } : {}),
       account: claimed.slot,
@@ -2013,6 +2182,20 @@ export class Dispatcher {
       this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : dbOnline;
 
     const lookupCooldown = this.ledger.cooldowns.activeLookup();
+    // ADR-0030 Decision 7: exclude every engine in the thread's latest write lineage before
+    // falling back to an in-lineage engine when no external readonly engine is available.
+    const threadWriteLineage = new Set<string>();
+    if (attach) {
+      const latestWrite = this.ledger.workers
+        .listByThread(attach.threadId)
+        .filter((w) => w.mode === "write" && (w.workerRelation ?? "relay") !== "sibling")
+        .at(-1);
+      if (latestWrite) {
+        for (const eng of normalizeLineageEngines(latestWrite.lineageEngines, latestWrite.agent)) {
+          threadWriteLineage.add(eng);
+        }
+      }
+    }
 
     const pickHeterogeneousReadonlyTarget = (
       repoRef: string,
@@ -2034,6 +2217,9 @@ export class Dispatcher {
         return idx === -1 ? preferredAgentOrder.length : idx;
       };
       candidates.sort((a, b) => {
+        const la = threadWriteLineage.has(a.agent) ? 1 : 0;
+        const lb = threadWriteLineage.has(b.agent) ? 1 : 0;
+        if (la !== lb) return la - lb;
         const ua = agentUsageCount.get(a.agent) ?? 0;
         const ub = agentUsageCount.get(b.agent) ?? 0;
         if (ua !== ub) return ua - ub;
@@ -2668,21 +2854,35 @@ export class Dispatcher {
     if (!builder.repoId) return null;
     const repoRow = this.ledger.repos.get(builder.repoId, builder.deviceId);
     const repoRef = repoRow?.name ?? builder.repoId;
+    // ADR-0030 Decision 7: exclude every engine in the builder's write lineage before falling back
+    // to same-engine clean-session review when no external engine is available.
+    const lineageSet = new Set(normalizeLineageEngines(builder.lineageEngines, builder.agent));
 
-    // 1. Prefer enabled `verifier` profiles (cross-family first)
+    // 1. Prefer enabled `verifier` profiles outside the write lineage (keep in-lineage as fallback).
     const verifierProfiles = this.ledger.profiles
       .list({ enabledOnly: true, roleKind: "verifier" })
-      .sort((a, b) => Number(a.agent === builder.agent) - Number(b.agent === builder.agent));
+      .sort((a, b) => Number(lineageSet.has(a.agent)) - Number(lineageSet.has(b.agent)));
+    let inLineageProfileFallback: {
+      deviceId: string;
+      machineName: string;
+      repoId: string;
+      agent: string;
+      requestedAccount?: string | null;
+      profileId?: string;
+      reasoningEffort?: ReasoningEffort;
+    } | null = null;
     for (const prof of verifierProfiles) {
+      // Pass 1: exclude write-lineage engines so fallbackProfiles cannot detour back into lineage.
       const res = this.ledger.profiles.resolveForDispatch({
         profileId: prof.profileId,
         repoRef,
         requestedMode: "readonly",
+        excludeAgents: lineageSet,
       });
       if (res.ok && res.online) {
         const m = this.ledger.machines.get(res.deviceId);
         const canReadonly = m?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
-        if (canReadonly) {
+        if (canReadonly && !lineageSet.has(res.agent)) {
           return {
             deviceId: res.deviceId,
             machineName: res.machineName,
@@ -2694,9 +2894,32 @@ export class Dispatcher {
           };
         }
       }
+      // Pass 2: keep first in-lineage fallback only if no external-lineage verifier profile resolves.
+      if (!inLineageProfileFallback) {
+        const fallbackRes = this.ledger.profiles.resolveForDispatch({
+          profileId: prof.profileId,
+          repoRef,
+          requestedMode: "readonly",
+        });
+        if (fallbackRes.ok && fallbackRes.online) {
+          const m = this.ledger.machines.get(fallbackRes.deviceId);
+          const canReadonly = m?.agentCapabilities?.[fallbackRes.agent]?.readonly ?? (fallbackRes.agent !== "command");
+          if (canReadonly) {
+            inLineageProfileFallback = {
+              deviceId: fallbackRes.deviceId,
+              machineName: fallbackRes.machineName,
+              repoId: fallbackRes.repoId,
+              agent: fallbackRes.agent,
+              ...(fallbackRes.profile.account ? { requestedAccount: fallbackRes.profile.account } : {}),
+              profileId: fallbackRes.profile.profileId,
+              ...(fallbackRes.reasoningEffort ? { reasoningEffort: fallbackRes.reasoningEffort } : {}),
+            };
+          }
+        }
+      }
     }
 
-    // 2. Otherwise pick an online machine having `repoRef` (same machine first) with a cross-family readonly agent
+    // 2. Otherwise pick an online machine having `repoRef` (same machine first) with a readonly agent outside lineageSet.
     const preferredOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
     const matches = this.ledger.repos
       .machinesHaving(repoRef)
@@ -2720,8 +2943,8 @@ export class Dispatcher {
         return this.ledger.cooldowns.hasAvailableSlotOnMachine(m, kind, { activeCooldown: lookupCooldown }).ok;
       };
       const cross =
-        preferredOrder.find((a) => a !== builder.agent && m.agents.includes(a) && supportsReadonly(a)) ??
-        m.agents.find((a) => a !== builder.agent && supportsReadonly(a));
+        preferredOrder.find((a) => !lineageSet.has(a) && m.agents.includes(a) && supportsReadonly(a)) ??
+        m.agents.find((a) => !lineageSet.has(a) && supportsReadonly(a));
       if (cross) {
         return {
           deviceId: m.deviceId,
@@ -2742,7 +2965,7 @@ export class Dispatcher {
         }
       }
     }
-    return sameAgentFallback;
+    return inLineageProfileFallback ?? sameAgentFallback;
   }
 
   /** N7: whether this pending_review builder currently has its required machines online to run its gate. */

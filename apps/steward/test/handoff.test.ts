@@ -4,15 +4,20 @@
 import { describe, expect, it } from "vitest";
 import {
   assembleBrief,
+  COMPACTION_DRIFT_COUNT,
   decideContinuation,
   HIGH_CONTEXT_USAGE,
   REPO_CONTEXT_BRIEF_CAP,
   renderHandoffBrief,
   renderRepoContextBrief,
+  STALE_SESSION_CONTEXT_PERCENT,
+  STALE_SESSION_IDLE_MS,
   type BriefSource,
 } from "../src/handoff.ts";
 import type { ReportRow, WorkerRow } from "../src/ledger.ts";
 import type { NoteRow } from "../src/notes.ts";
+
+const NOW = 1_760_000_000_000;
 
 const worker = (overrides: Partial<WorkerRow> = {}): WorkerRow => ({
   workerId: "w_1",
@@ -27,10 +32,11 @@ const worker = (overrides: Partial<WorkerRow> = {}): WorkerRow => ({
   cmdId: null,
   parentWorker: null,
   lastOutcome: "reported:done",
-  lastEventAt: 1,
+  lastEventAt: NOW - 60_000,
   lastProgress: null,
   contextPercent: null,
-  createdAt: 1,
+  compactionCount: 0,
+  createdAt: NOW - 120_000,
   ...overrides,
 });
 
@@ -53,14 +59,71 @@ describe("decideContinuation (spec §5.3: resume vs new session)", () => {
   });
 
   it("new session on high context usage (percent at or above the threshold)", () => {
-    expect(decideContinuation({ previous: worker({ contextPercent: HIGH_CONTEXT_USAGE * 100 }), next, freshReview: false })).toMatchObject({
+    expect(decideContinuation({ previous: worker({ contextPercent: HIGH_CONTEXT_USAGE * 100 }), next, freshReview: false, now: NOW })).toMatchObject({
       action: "new_session",
       reason: "context_high",
     });
-    expect(decideContinuation({ previous: worker({ contextPercent: HIGH_CONTEXT_USAGE * 100 - 1 }), next, freshReview: false })).toMatchObject({
+    expect(decideContinuation({ previous: worker({ contextPercent: HIGH_CONTEXT_USAGE * 100 - 1 }), next, freshReview: false, now: NOW })).toMatchObject({
       action: "resume",
     });
-    expect(decideContinuation({ previous: worker({ contextPercent: null }), next, freshReview: false })).toMatchObject({ action: "resume" });
+    expect(decideContinuation({ previous: worker({ contextPercent: null }), next, freshReview: false, now: NOW })).toMatchObject({ action: "resume" });
+  });
+
+  it("ADR-0029: compaction_drift forces a new session at >= 2 compactions even with low instantaneous context", () => {
+    expect(
+      decideContinuation({
+        previous: worker({ contextPercent: 32, compactionCount: COMPACTION_DRIFT_COUNT }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "new_session", reason: "compaction_drift" });
+    expect(
+      decideContinuation({
+        previous: worker({ contextPercent: 32, compactionCount: COMPACTION_DRIFT_COUNT - 1 }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "resume" });
+  });
+
+  it("ADR-0029: stale_session forces a new session after >= 36h idle with >= 50% context or >= 1 compaction; light overnight sessions still resume", () => {
+    const staleAt = NOW - STALE_SESSION_IDLE_MS;
+    expect(
+      decideContinuation({
+        previous: worker({ lastEventAt: staleAt, contextPercent: STALE_SESSION_CONTEXT_PERCENT, compactionCount: 0 }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "new_session", reason: "stale_session" });
+    expect(
+      decideContinuation({
+        previous: worker({ lastEventAt: staleAt, contextPercent: 20, compactionCount: 1 }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "new_session", reason: "stale_session" });
+    // Light overnight session (< 50% context, 0 compactions) still resumes.
+    expect(
+      decideContinuation({
+        previous: worker({ lastEventAt: staleAt - 86_400_000, contextPercent: STALE_SESSION_CONTEXT_PERCENT - 1, compactionCount: 0 }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "resume" });
+    // When lastEventAt is null, createdAt is used as the silence clock.
+    expect(
+      decideContinuation({
+        previous: worker({ lastEventAt: null, createdAt: staleAt, contextPercent: STALE_SESSION_CONTEXT_PERCENT, compactionCount: 0 }),
+        next,
+        freshReview: false,
+        now: NOW,
+      }),
+    ).toMatchObject({ action: "new_session", reason: "stale_session" });
   });
 
   it("new session on an explicit fresh-review request — even same agent + machine", () => {

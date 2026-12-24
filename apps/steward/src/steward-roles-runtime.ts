@@ -28,7 +28,9 @@ export interface RolesRuntimeDeps {
   logChannel?: (reason: string, detail: string) => void;
 }
 
-/** First-turn trusted system context injected once when a Role PiSession opens. */
+const ROLE_SEED_MAX_CHARS = 2_000;
+
+/** First-turn trusted system context injected once when a Role PiSession opens or rotates. */
 export function buildRoleSessionSeed(ledger: Ledger, role: ResidentRoleRow): string {
   const scopeDesc =
     role.scopeMode === "all_repos"
@@ -38,10 +40,24 @@ export function buildRoleSessionSeed(ledger: Ledger, role: ResidentRoleRow): str
         : "未绑定任何仓库";
   const routes = ledger.inboundRoutes.list({ targetRoleId: role.roleId, enabledOnly: true });
   const parts = [
-    `（系统注：这是常驻岗位「${escapeMarkers(role.name)}」（@${escapeMarkers(role.slug)}，${role.roleId}）的专属独立会话首轮上下文。`,
-    `工具预设：${role.allowedToolPreset}；仓库作用域：${escapeMarkers(scopeDesc)}；启用入站路由数：${routes.length}。）`,
+    `（系统注：这是常驻岗位「${escapeMarkers(role.name)}」（@${escapeMarkers(role.slug)}，${role.roleId}，会话代际 Gen ${role.sessionGeneration ?? 1}）的专属独立会话首轮上下文。` +
+      `工具预设：${role.allowedToolPreset}；仓库作用域：${escapeMarkers(scopeDesc)}；启用入站路由数：${routes.length}。）`,
   ];
-  return `${parts.join("")}\n\n`;
+  const ownedThreads = ledger.threads.list().filter((t) => t.ownerRoleId === role.roleId).slice(0, 6);
+  if (ownedThreads.length > 0) {
+    const lines = ownedThreads.map((t) => {
+      const q = ledger.questions.openForThread(t.threadId);
+      const latestWorker = ledger.workers.listByThread(t.threadId).at(-1);
+      const branchPart = latestWorker?.branch ? ` · 分支 ${escapeMarkers(latestWorker.branch)}` : "";
+      const summaryPart = t.summary ? `：${escapeMarkers(t.summary.slice(0, 140))}` : "";
+      const qPart = q ? ` [未决提问：${escapeMarkers(q.text.slice(0, 80))}]` : "";
+      return `- ${t.threadId}「${escapeMarkers(t.title)}」[${t.state}]${branchPart}${summaryPart}${qPart}`;
+    });
+    parts.push(`本岗位活跃事项：\n${lines.join("\n")}`);
+  }
+  const joined = parts.join("\n");
+  const bounded = joined.length <= ROLE_SEED_MAX_CHARS ? joined : `${joined.slice(0, ROLE_SEED_MAX_CHARS - 1)}…`;
+  return `${bounded}\n\n`;
 }
 
 export class StewardRolesRuntime {
@@ -102,6 +118,35 @@ export class StewardRolesRuntime {
     } finally {
       this.#pendingSessionCreates.delete(roleId);
     }
+  }
+
+  /** ADR-0029: allocate a fresh pi-durable conversation and atomically rotate the Role when idle. */
+  async rotateRoleSession(
+    roleId: string,
+    reason: string,
+  ): Promise<
+    | { ok: true; sessionId: string; previousSessionId: string | null; generation: number }
+    | { ok: false; status: 404 | 409; code: "role_not_found" | "role_archived" | "run_in_progress" }
+  > {
+    const pre = this.#deps.ledger.roles.get(roleId);
+    if (!pre) return { ok: false, status: 404, code: "role_not_found" };
+    if (pre.status === "archived") return { ok: false, status: 409, code: "role_archived" };
+    if (pre.piSessionId && this.#deps.ledger.runs.hasOpenForSession(pre.piSessionId)) {
+      return { ok: false, status: 409, code: "run_in_progress" };
+    }
+    const created = await this.#deps.createPiSession();
+    const res = this.#deps.ledger.roles.rotatePiSession(roleId, created.id);
+    if (!res.ok) {
+      return { ok: false, status: res.code === "role_not_found" ? 404 : 409, code: res.code };
+    }
+    const generation = res.role.sessionGeneration;
+    this.#deps.ledger.timeline.add(
+      null,
+      "session_rotated",
+      `常驻岗位「${res.role.name}」会话已轮换至 Gen ${generation}（原因：${reason}）`,
+      { roleId, reason, generation, previousSessionId: res.previousSessionId, nextSessionId: created.id },
+    );
+    return { ok: true, sessionId: created.id, previousSessionId: res.previousSessionId, generation };
   }
 
   /** Home -> Role explicit delegation (`delegate_to_role`). */

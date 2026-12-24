@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`076`) shared between
+// Zero-dependency production verification manifest (`050`–`078`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -22,7 +22,7 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–076",
+  migrationRange: "050–078",
   tables: [
     // 050–065
     "event_gap",
@@ -45,6 +45,10 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_thread_dep",
     "sh_managed_skill",
     "sh_role_skill_binding",
+    // 077 (ADR-0029)
+    "sh_quiet_policy",
+    // 078 (ADR-0030)
+    "sh_auto_handoff_policy",
   ],
   columns: [
     // 058–065
@@ -92,6 +96,26 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_machine", column: "accountsJson" },
     { table: "sh_worker", column: "account" },
     { table: "sh_agent_profile", column: "account" },
+    // 077: ADR-0029 always-on governance
+    { table: "sh_wake", column: "leaseToken" },
+    { table: "sh_wake", column: "leaseExpiresAt" },
+    { table: "sh_wake", column: "attempts" },
+    { table: "sh_wake", column: "nextAttemptAt" },
+    { table: "sh_wake", column: "lastError" },
+    { table: "sh_thread", column: "sessionGeneration" },
+    { table: "sh_thread", column: "sessionRotatedAt" },
+    { table: "sh_thread", column: "sessionCompactions" },
+    { table: "sh_thread", column: "sessionEntryCursor" },
+    { table: "sh_resident_role", column: "sessionGeneration" },
+    { table: "sh_resident_role", column: "sessionRotatedAt" },
+    { table: "sh_resident_role", column: "sessionCompactions" },
+    { table: "sh_resident_role", column: "sessionEntryCursor" },
+    { table: "sh_outbound", column: "holdReason" },
+    { table: "sh_outbound", column: "heldUntil" },
+    { table: "sh_question", column: "deferredActionJson" },
+    { table: "sh_question", column: "deferredExpiresAt" },
+    // 078: ADR-0030 cross-engine in-place handoff
+    { table: "sh_worker", column: "lineageEnginesJson" },
   ],
   indexes: [
     // 059–065
@@ -112,6 +136,8 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     // 076: ADR-0028 partial covering indexes on sh_worker
     "idx_sh_worker_active_slot",
     "idx_sh_worker_parked_slot",
+    // 077: ADR-0029 quiet-hours held outbound rows
+    "idx_sh_outbound_held",
   ],
 };
 
@@ -126,5 +152,8 @@ export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
   { method: "GET", path: "/app/api/projects", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/role-skills", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/machines/dev_probe/accounts", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/settings/quiet-policy", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/settings/auto-handoff", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "POST", path: "/app/api/workers/w_probe/handoff", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/nonexistent", expectedStatus: 404, gateDescription: "unregistered route rejected with 404 (no false-positive 401)" },
 ];

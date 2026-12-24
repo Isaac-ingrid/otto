@@ -295,6 +295,8 @@ export interface WebDeps {
     | "cleanupWorktrees"
     | "stopWorker"
     | "coldHandoffWorker"
+    | "handoffWorker"
+    | "hasInPlaceHandoffCapability"
     | "stopThread"
     | "cancelFanout"
     | "draftPlanFromCommittee"
@@ -309,6 +311,10 @@ export interface WebDeps {
     | "pushSubscribe"
     | "pushUnsubscribe"
     | "pushTest"
+    | "onQuietPolicyChanged"
+    | "onAutoHandoffPolicyChanged"
+    | "rotateThreadSession"
+    | "rotateRoleSession"
   >;
   sessionEnded?(sid: string): void;
   loginLinkPolicy?: LoginLinkPolicy;

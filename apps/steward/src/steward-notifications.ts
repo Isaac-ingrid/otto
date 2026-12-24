@@ -1,9 +1,15 @@
 // Outbound notification rendering, local delivery, quiet merging, push queueing, and webhook fan-out.
 import type { ServerKey } from "@isaac2ingrid/protocol";
+import { isSupersededOutcome } from "./auto-handoff-policy.ts";
 import { fanOutOutboundWebhooks, sanitizeCardForExternalWebhook, type OutboundWebhookStore } from "./channel/webhooks.ts";
 import type { Ledger, LedgerSql, NotifyRow, OutboundDeliveryRow } from "./ledger.ts";
 import { renderChangeReports } from "./notes.ts";
 import type { PushService } from "./push.ts";
+import {
+  classifyOutboundTier,
+  isInQuietWindow,
+  nextQuietWindowEndMs,
+} from "./quiet-policy.ts";
 import {
   type LocalMessage,
   type QuietSection,
@@ -39,6 +45,8 @@ import { linkTargetForRole, linkTargetForThread, type WebApp } from "./web.ts";
 export interface StewardNotificationDeps {
   sql: LedgerSql;
   ledger: Ledger;
+  tx?: <T>(fn: () => T) => T;
+  now?: () => number;
   web: WebApp;
   push: PushService;
   outboundWebhooks: OutboundWebhookStore;
@@ -132,6 +140,13 @@ export class StewardNotificationService {
     const worker = intent.workerId ? this.deps.ledger.workers.get(intent.workerId) : null;
     const thread = this.deps.ledger.threads.get(intent.threadId);
     if (!worker || !thread) return null;
+    // ADR-0030 Decision 5 / SF-1: drop stale hold/stall/failure cards once the source worker is superseded.
+    if (
+      isSupersededOutcome(worker.lastOutcome) &&
+      (intent.kind === "quota_hold" || intent.kind === "stall_notice" || intent.kind === "failure_push")
+    ) {
+      return null;
+    }
     const machine = this.deps.ledger.machines.get(worker.deviceId);
     const machineName = machine?.name ?? worker.deviceId;
     // Review note (c): only cards bound to an open REPORT-kind question teach the answer
@@ -403,12 +418,21 @@ export class StewardNotificationService {
     this.deps.ledger.notes.markPendingMaintenanceReported(batch[batch.length - 1]!.id);
   }
 
+  private nowMs(): number {
+    return this.deps.now?.() ?? Date.now();
+  }
+
+  private tx<T>(fn: () => T): T {
+    return this.deps.tx ? this.deps.tx(fn) : fn();
+  }
+
   async deliverOutboundPass(): Promise<void> {
+    const now = this.nowMs();
     // Reclaim rows whose delivery pass died mid-send (claim expired): back to queued.
-    this.deps.ledger.outbound.reclaimExpiredClaims(Date.now());
+    this.deps.ledger.outbound.reclaimExpiredClaims(now);
     // Issue #11: due QUIET rows for one channel+receiver fold into a single merged message —
     // everything else (push) goes out on its own, in arrival order.
-    const due = this.deps.ledger.outbound.dueRows(Date.now(), OUTBOUND_BATCH);
+    const due = this.deps.ledger.outbound.dueRows(now, OUTBOUND_BATCH);
     const grouped = new Set<string>();
     for (const row of due) {
       if (grouped.has(row.id)) continue;
@@ -423,6 +447,8 @@ export class StewardNotificationService {
       if (group.length === 1) await this.deliverOneOutbound(row.id);
       else await this.deliverMergedGroup(group.map((r) => r.id));
     }
+    // ADR-0029: flush any quiet-hours-held rows whose window has now ended.
+    await this.flushHeldQuietOutbound();
     this.deps.rearmDeliveryAlarm();
   }
 
@@ -432,9 +458,10 @@ export class StewardNotificationService {
    *  decides which matter the reply belongs to). GET /api/messages groups on that shared id
    *  and re-renders the same merged text for the group. */
   private async deliverMergedGroup(ids: string[]): Promise<void> {
+    const now = this.nowMs();
     const claimed: Array<{ row: OutboundDeliveryRow }> = [];
     for (const id of ids) {
-      const row = this.deps.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
+      const row = this.deps.ledger.outbound.claimForDelivery(id, now, OUTBOUND_CLAIM_MS);
       if (row) claimed.push({ row });
     }
     if (claimed.length === 0) return;
@@ -447,22 +474,26 @@ export class StewardNotificationService {
       // Nothing mergeable (unreachable with today's producers, but merging must never emit
       // an empty message on their behalf): fail the rows loudly and permanently.
       for (const { row } of claimed) {
-        this.deps.ledger.outbound.settleFailure(row.id, row.claim, row.attempts + 1, "no_mergeable_sections", null, Date.now());
+        this.deps.ledger.outbound.settleFailure(row.id, row.claim, row.attempts + 1, "no_mergeable_sections", null, now);
       }
       return;
     }
     mergeQuietOutbound(sections); // validates the budget path; the read side re-renders it
     const providerMsgId = mergedSendUuid(claimed.map(({ row }) => row.id));
+    const policy = this.deps.ledger.quietPolicy.get();
+    const inQuiet = isInQuietWindow(policy, now, (tz) => this.deps.logChannel("quiet_policy_invalid_tz", tz));
+    const endMs = inQuiet ? nextQuietWindowEndMs(policy, now) : 0;
     for (const { row } of claimed) {
-      this.deps.ledger.outbound.settleSent(row.id, row.claim, providerMsgId, Date.now());
-      await this.queuePushForOutbound(row);
+      this.deps.ledger.outbound.settleSent(row.id, row.claim, providerMsgId, now);
+      const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage; private?: boolean };
+      await this.dispatchExternalSideEffects(row, parsed, { policy, inQuiet, endMs });
     }
   }
 
   private async deliverOneOutbound(id: string): Promise<void> {
     // The claim: only a queued row (or one whose claim has expired) can be taken, so two
     // concurrent passes never both settle it.
-    const row = this.deps.ledger.outbound.claimForDelivery(id, Date.now(), OUTBOUND_CLAIM_MS);
+    const row = this.deps.ledger.outbound.claimForDelivery(id, this.nowMs(), OUTBOUND_CLAIM_MS);
     if (!row) return; // another pass owns this row
     await this.deliverClaimed(row);
   }
@@ -470,11 +501,237 @@ export class StewardNotificationService {
   /** ADR-0003: "delivery" is local — the row IS the message (providerMsgId = row id), read
    *  back through GET /api/messages. Malformed payloads fail loudly instead of "sending". */
   private async deliverClaimed(row: OutboundDeliveryRow): Promise<void> {
+    const now = this.nowMs();
     const parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage; private?: boolean };
-    this.deps.ledger.outbound.settleSent(row.id, row.claim, row.id, Date.now());
+    this.deps.ledger.outbound.settleSent(row.id, row.claim, row.id, now);
     if (parsed.private === true) return;
-    await this.queuePushForOutbound(row);
-    await this.fanOutOutboundWebhookForRow(row, parsed);
+    const policy = this.deps.ledger.quietPolicy.get();
+    const inQuiet = isInQuietWindow(policy, now, (tz) => this.deps.logChannel("quiet_policy_invalid_tz", tz));
+    const endMs = inQuiet ? nextQuietWindowEndMs(policy, now) : 0;
+    await this.dispatchExternalSideEffects(row, parsed, { policy, inQuiet, endMs });
+  }
+
+  private async dispatchExternalSideEffects(
+    row: OutboundDeliveryRow,
+    parsed: { text?: string; card?: LocalMessage; private?: boolean },
+    ctx: { policy: ReturnType<Ledger["quietPolicy"]["get"]>; inQuiet: boolean; endMs: number },
+  ): Promise<void> {
+    const tier = classifyOutboundTier(row, parsed);
+    if (tier === "silent") return;
+    if (!ctx.inQuiet) {
+      await this.queuePushForOutbound(row);
+      await this.fanOutOutboundWebhookForRow(row, parsed);
+      return;
+    }
+    if (tier === "critical") {
+      const holdPush = !ctx.policy.allowCriticalPush;
+      const holdWebhook = !ctx.policy.allowCriticalWebhook;
+      if (!holdPush) await this.queuePushForOutbound(row);
+      if (!holdWebhook) await this.fanOutOutboundWebhookForRow(row, parsed);
+      if (holdPush && holdWebhook) {
+        this.deps.ledger.outbound.markHeld(row.id, "quiet_hours", ctx.endMs);
+      } else if (holdPush) {
+        this.deps.ledger.outbound.markHeld(row.id, "quiet_hours:push", ctx.endMs);
+      } else if (holdWebhook) {
+        this.deps.ledger.outbound.markHeld(row.id, "quiet_hours:webhook", ctx.endMs);
+      }
+      return;
+    }
+    // tier === "quiet" inside quiet hours: local message is already settled 'sent',
+    // external push & webhook side-effects are held until quiet window end.
+    this.deps.ledger.outbound.markHeld(row.id, "quiet_hours", ctx.endMs);
+  }
+
+  /** ADR-0029: flush held quiet-hours outbound rows when the window ends or policy is turned off. */
+  async flushHeldQuietOutbound(opts?: { force?: boolean }): Promise<{ flushed: number; digested: number }> {
+    const now = this.nowMs();
+    const held = this.deps.ledger.outbound.listHeld(opts?.force ? undefined : now);
+    if (held.length === 0) return { flushed: 0, digested: 0 };
+
+    const policy = this.deps.ledger.quietPolicy.get();
+    type PreparedHeld = {
+      row: (typeof held)[number];
+      parsed: { text?: string; card?: LocalMessage; part?: QuietSection; private?: boolean };
+      tier: "critical" | "quiet";
+    };
+    const criticalItems: PreparedHeld[] = [];
+    const quietItems: PreparedHeld[] = [];
+
+    for (const row of held) {
+      let parsed: { text?: string; card?: LocalMessage; part?: QuietSection; private?: boolean };
+      try {
+        parsed = JSON.parse(row.payload) as { text?: string; card?: LocalMessage; part?: QuietSection; private?: boolean };
+      } catch {
+        continue;
+      }
+      const tier = classifyOutboundTier(row, parsed);
+      if (tier === "silent") continue;
+      if (row.questionId !== null) {
+        const q = this.deps.ledger.questions.get(row.questionId);
+        if (q && q.status !== "open") continue;
+      }
+      if (tier === "quiet" && row.threadId) {
+        const thread = this.deps.ledger.threads.get(row.threadId);
+        if (thread && !thread.unread) continue; // owner already read overnight
+      }
+      if (tier === "critical") criticalItems.push({ row, parsed, tier });
+      else quietItems.push({ row, parsed, tier });
+    }
+
+    const useDigest = quietItems.length >= 2 && policy.morningDigestEnabled;
+    let pushEnqueued = false;
+
+    // Atomically clear holdReason/heldUntil and enqueue durable push jobs in one transaction.
+    this.tx(() => {
+      this.deps.ledger.outbound.clearHold(held.map((r) => r.id));
+      for (const item of criticalItems) {
+        if (item.row.holdReason === "quiet_hours" || item.row.holdReason === "quiet_hours:push") {
+          if (this.queuePushJobSync(item.row)) pushEnqueued = true;
+        }
+      }
+      if (useDigest) {
+        if (this.deps.push.settings().available && quietItems.some((item) => this.isPushEligible(item.row))) {
+          this.deps.push.queue(`quietdigest:${now}`, "digest");
+          pushEnqueued = true;
+        }
+        this.deps.ledger.quietPolicy.markDigestFlushed(now);
+      } else {
+        for (const item of quietItems) {
+          if (this.queuePushJobSync(item.row)) pushEnqueued = true;
+        }
+      }
+    });
+
+    if (pushEnqueued) {
+      await this.deps.schedule(1, "drainPush");
+    }
+
+    // External webhooks remain at-most-once outside the transaction.
+    for (const item of criticalItems) {
+      if (item.row.holdReason === "quiet_hours" || item.row.holdReason === "quiet_hours:webhook") {
+        await this.fanOutOutboundWebhookForRow(item.row, item.parsed);
+      }
+    }
+    if (useDigest) {
+      await this.fanOutQuietDigestWebhooks(quietItems, now);
+    } else {
+      for (const item of quietItems) {
+        await this.fanOutOutboundWebhookForRow(item.row, item.parsed);
+      }
+    }
+
+    return {
+      flushed: criticalItems.length + quietItems.length,
+      digested: useDigest ? quietItems.length : 0,
+    };
+  }
+
+  private async fanOutQuietDigestWebhooks(
+    items: Array<{
+      row: OutboundDeliveryRow;
+      parsed: { text?: string; card?: LocalMessage; part?: QuietSection; private?: boolean };
+    }>,
+    nowMs: number,
+  ): Promise<void> {
+    // Fetch enabled hooks directly so each hook receives only items matching its roleFilter.
+    const rawHooks = this.deps.sql<{
+      id: string;
+      kind: string;
+      url: string;
+      secretEnc: string | null;
+      eventsJson: string;
+      roleFilterJson: string | null;
+      enabled: number;
+      createdAt: number;
+      updatedAt: number;
+    }>`SELECT * FROM sh_outbound_webhook WHERE enabled = 1 ORDER BY createdAt ASC`;
+    const candidateHooks = rawHooks.filter((hook) => {
+      try {
+        const ev = JSON.parse(hook.eventsJson) as unknown;
+        if (Array.isArray(ev) && !ev.includes("*") && !ev.includes("quiet_digest")) return false;
+      } catch {
+        // tolerate legacy
+      }
+      return true;
+    });
+    if (candidateHooks.length === 0) return;
+
+    const resolveEffectiveRoleId = (row: OutboundDeliveryRow): string | null => {
+      const threadRow = row.threadId ? this.deps.ledger.threads.get(row.threadId) : null;
+      const threadOwnerRole = threadRow?.ownerRoleId ? this.deps.ledger.roles.get(threadRow.ownerRoleId) : null;
+      const activeThreadRoleId = threadOwnerRole && threadOwnerRole.status !== "archived" ? threadOwnerRole.roleId : null;
+      return row.roleId ?? activeThreadRoleId ?? null;
+    };
+
+    const keys = await this.deps.serverKeys();
+    const captureFetch = this.makeCaptureFetch();
+
+    for (const hook of candidateHooks) {
+      let allowedRoles: string[] | null = null;
+      if (hook.roleFilterJson) {
+        try {
+          const rf = JSON.parse(hook.roleFilterJson) as unknown;
+          if (!Array.isArray(rf)) continue;
+          const cleaned = rf.filter((x): x is string => typeof x === "string" && x.trim().length > 0);
+          if (cleaned.length > 0) allowedRoles = cleaned;
+        } catch {
+          continue; // fail-closed
+        }
+      }
+      const matched = items.filter(({ row }) => {
+        if (!allowedRoles) return true;
+        const rid = resolveEffectiveRoleId(row);
+        return rid !== null && allowedRoles.includes(rid);
+      });
+      if (matched.length === 0) continue;
+
+      const sections = matched
+        .map(({ parsed }) => sectionFromPayload(parsed))
+        .filter((s): s is QuietSection => s !== null);
+      const mergedText =
+        sections.length > 0
+          ? `🌙 昨夜免打扰时段汇总（${matched.length} 条进展）\n\n${mergeQuietOutbound(sections).text}`
+          : `🌙 昨夜免打扰时段汇总（${matched.length} 条进展）\n\n${matched
+              .map(({ parsed }) => (parsed.card?.text ?? parsed.text ?? "").trim())
+              .filter(Boolean)
+              .slice(0, 8)
+              .join("\n---\n")}`;
+      const workspaceUrl = this.deps.web.appUrl("home");
+      const externalCard = sanitizeCardForExternalWebhook({ text: mergedText }, workspaceUrl);
+      await fanOutOutboundWebhooks({
+        hooks: [hook as import("./channel/webhooks.ts").OutboundWebhookRow],
+        event: {
+          id: `quietdigest:${nowMs}:${hook.id}`,
+          eventType: "quiet_digest",
+          threadId: null,
+          card: externalCard,
+          workspaceUrl,
+        },
+        secretKeys: keys,
+        onReseal: (id, sealed) => this.deps.outboundWebhooks.updateSealedSecret(id, sealed),
+        ...(captureFetch ? { fetchImpl: captureFetch } : {}),
+        onLog: (reason, detail) => this.deps.logChannel(reason, detail),
+      });
+    }
+  }
+
+  private makeCaptureFetch(): typeof fetch | undefined {
+    const testCapture = this.recordedWebhookDeliveriesForTest;
+    if (!testCapture) return undefined;
+    return (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const headersObj: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object") {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headersObj[k.toLowerCase()] = String(v);
+        }
+      }
+      testCapture.push({
+        url: String(input),
+        headers: headersObj,
+        body: String(init?.body ?? ""),
+      });
+      return new Response("ok", { status: 200 });
+    }) as typeof fetch;
   }
 
   private async fanOutOutboundWebhookForRow(
@@ -554,12 +811,20 @@ export class StewardNotificationService {
     });
   }
 
-  private async queuePushForOutbound(row: OutboundDeliveryRow): Promise<void> {
+  private isPushEligible(row: OutboundDeliveryRow): boolean {
     // Only durable cards needing the owner's input and worker reports; not LLM replies,
     // machine presence, routine chatter or private card text. No message content leaves here.
-    if (!this.deps.push.settings().available || row.kind !== "card" ||
-        (row.questionId === null && !row.id.startsWith("notify:report:"))) return;
+    return row.kind === "card" && (row.questionId !== null || row.id.startsWith("notify:report:"));
+  }
+
+  private queuePushJobSync(row: OutboundDeliveryRow): boolean {
+    if (!this.deps.push.settings().available || !this.isPushEligible(row)) return false;
     this.deps.push.queue(row.id, row.questionId ? "attention" : "done");
+    return true;
+  }
+
+  private async queuePushForOutbound(row: OutboundDeliveryRow): Promise<void> {
+    if (!this.queuePushJobSync(row)) return;
     await this.deps.schedule(1, "drainPush");
   }
 }

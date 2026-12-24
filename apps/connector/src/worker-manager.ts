@@ -27,10 +27,13 @@ import {
   acceptsAgentModel,
   AccountSlotSchema,
   AgentModelIdSchema,
+  HandoffReasonSchema,
   InitialPatchSchema,
+  L1_CHECKPOINT_MARKER,
   ReasoningEffortSchema,
   WorkerContractSchema,
   type GateReceipt,
+  type HandoffReason,
   type HistoryPage,
   type InitialPatch,
   type PremergeVerifyMessage,
@@ -65,10 +68,16 @@ import {
 import { runPremergeVerify } from "./premerge.ts";
 import { executeRepoSkillOp } from "./repo-skills.ts";
 import { StallWatchdog, stallContinueNote, type StallWatchdogOptions, type WatchdogCandidate } from "./watchdog.ts";
+import {
+  collectAndInjectL1HandoffCheckpoint,
+  resolveHandoffWorktree,
+  type AdoptedHandoffWorktree,
+} from "./in-place-handoff.ts";
 import { collectWorkerCheckpoint } from "./worker-checkpoint.ts";
 import { collectWorkerDiff } from "./worker-diff.ts";
 import { collectWorktreeAudit, executeWorktreeCleanup } from "./worktree-audit.ts";
 import { WorktreeManager, createReadonlyWorktree } from "./worktree.ts";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
@@ -151,6 +160,11 @@ interface DeferredSend {
 
 const DEFAULT_IDLE_RECLAIM_MS = 10 * 60_000;
 const DEFAULT_ABORT_SETTLE_TIMEOUT_MS = 5_000;
+const DEFAULT_L1_CHECKPOINT_TIMEOUT_MS = 3_000;
+
+function isSupersededWorker(worker: WorkerRow | null | undefined): boolean {
+  return typeof worker?.lastOutcome === "string" && worker.lastOutcome.startsWith("superseded:");
+}
 
 /** `start_worker` args (connector-pi.md §6.1 / protocol §6.2). */
 export interface StartWorkerArgs {
@@ -163,8 +177,10 @@ export interface StartWorkerArgs {
   agent?: string;
   /** Named local account slot (ADR-0028); omitted or 'default' uses the machine's default home. */
   account?: string;
-  /** Cold-handoff source worker whose existing worktree/branch is atomically adopted (ADR-0028 Decision 5). */
+  /** In-place handoff source worker whose existing worktree/branch is atomically adopted (ADR-0028 / ADR-0030). */
   handoffFromWorkerId?: string;
+  /** ADR-0030: distinguishes same-agent slot handoff vs cross-engine in-place handoff. */
+  handoffReason?: HandoffReason;
   base?: string;
   images?: { data: string; mimeType: string }[];
   model?: string;
@@ -210,6 +226,8 @@ export interface RecoveryOptions {
   findSessionHolders?: (workerId: string, sessionFile: string | null | undefined, excludePids: number[]) => Promise<Array<{ pid: number; args: string }>>;
   /** ms within which a session-entry change counts as "someone is using it right now". */
   sessionInUseWindowMs?: number;
+  /** ADR-0030 Decision 6: timeout bound for local L1 checkpoint collection during handoff (default 3 000 ms). */
+  l1CheckpointTimeoutMs?: number;
 }
 
 export interface WorkerManagerOptions {
@@ -331,6 +349,7 @@ export class WorkerManager {
    *  wait-for-agent_settled{aborted:true} step). */
   private readonly abortWaiters = new Map<string, Set<() => void>>();
   private readonly abortSettleTimeoutMs: number;
+  private readonly l1CheckpointTimeoutMs: number;
 
   // --- stall watchdog (issue #13) -----------------------------------------------------------
   private readonly watchdog: StallWatchdog;
@@ -364,6 +383,7 @@ export class WorkerManager {
     this.resumeWindowMs = recovery.resumeWindowMs ?? 3_600_000;
     this.idleReclaimMs = recovery.idleReclaimMs ?? DEFAULT_IDLE_RECLAIM_MS;
     this.abortSettleTimeoutMs = recovery.abortSettleTimeoutMs ?? DEFAULT_ABORT_SETTLE_TIMEOUT_MS;
+    this.l1CheckpointTimeoutMs = recovery.l1CheckpointTimeoutMs ?? DEFAULT_L1_CHECKPOINT_TIMEOUT_MS;
     this.listDescendantsFn = recovery.listDescendants ?? listDescendants;
     this.killOrphansFn = recovery.killOrphans ?? killOrphans;
     this.inspectTailFn = recovery.inspectTail ?? inspectSessionTail;
@@ -586,12 +606,24 @@ export class WorkerManager {
       throw new CommandError("not_registered_repo", `repo '${args.repoId}' is not registered on this machine`);
     }
 
+    // CM-2: reject duplicate/replayed handoff against an already-superseded local source
+    // BEFORE considering the serial queue so a doomed handoff never parks behind active work.
+    if (args.handoffFromWorkerId) {
+      const prevSource = this.store.getWorker(args.handoffFromWorkerId);
+      if (prevSource && isSupersededWorker(prevSource)) {
+        throw new CommandError(
+          "worker_superseded",
+          `handoff source worker ${prevSource.workerId} was already superseded (${prevSource.lastOutcome})`,
+        );
+      }
+    }
+
     // --- §8.2 serial mode: only one write worker at a time in the repo. A second write task
     // is queued (FIFO) and starts when the current one settles; the command result says so,
     // and the `started` event follows when the slot frees. Readonly tasks are never isolated
     // (§8.3) and never queue.
     if (args.mode === "write" && repo.writePolicy.concurrency === "serial") {
-      const holder = this.writeSlotHolder(args.repoId, args.workerId);
+      const holder = this.writeSlotHolder(args.repoId, args.workerId, args.handoffFromWorkerId);
       if (holder) {
         this.store.upsertWorker({
           workerId: args.workerId,
@@ -666,7 +698,8 @@ export class WorkerManager {
     let branch: string | undefined;
     let base: string | undefined;
     let readonlyWorktree = false;
-    let adoptedWorktree: { workerId: string; worktree: string; branch: string | null; base: string | null } | null = null;
+    let adoptedWorktree: AdoptedHandoffWorktree | null = null;
+    let handoffSourceSnapshot: WorkerRow | null = null;
     try {
       // --- §8.2 workspace resolution. Write + worktree/serial → a dedicated worktree; write +
       // main, and readonly runs without a relay base (§8.3) → the repository's own checkout.
@@ -677,22 +710,42 @@ export class WorkerManager {
       let cwd = repo.path;
       if (args.handoffFromWorkerId) {
         const prev = this.store.getWorker(args.handoffFromWorkerId);
+        // CM-2: refuse duplicate/replayed handoff against an already-superseded local source.
+        if (prev && isSupersededWorker(prev)) {
+          throw new CommandError(
+            "worker_superseded",
+            `handoff source worker ${prev.workerId} was already superseded (${prev.lastOutcome})`,
+          );
+        }
+        const handoffReason: HandoffReason =
+          args.handoffReason ??
+          (prev && (prev.agent ?? "pi") !== agentKind ? "engine_handoff" : "account_handoff");
         if (prev && prev.repoId === args.repoId) {
-          await this.adapterOfWorkerOrNull(prev)?.stopProcess(prev.workerId).catch(() => undefined);
-          this.cancelIdleReclaim(prev.workerId);
-          releaseLock(this.stateDir, prev.workerId);
-          if (args.mode === "write" && prev.worktree) {
-            adoptedWorktree = {
-              workerId: prev.workerId,
-              worktree: prev.worktree,
-              branch: prev.branch ?? null,
-              base: prev.base ?? null,
-            };
-            this.store.clearWorkerWorktree(prev.workerId);
-          }
-          // Always mark the handed-off source worker superseded locally (worktree, in-place, or
-          // readonly) so the old slot is no longer treated as rate-limit-parked (`slot_in_use`).
-          this.store.setWorkerState(prev.workerId, "idle", "superseded:account_handoff");
+          handoffSourceSnapshot = { ...prev };
+          // ADR-0030 Decision 4: dedicated supersede-stop (no pumpQueuedWorkers, cancels timers,
+          // stops adapter, flushes deferred sends with "superseded", cleans orphans, forgets
+          // watchdog, clears runPrompts, emits settled{aborted} if in-flight).
+          await this.supersedeStopSource(prev, handoffReason);
+        }
+        // ADR-0030 Decision 4: 4-step worktree adoption ladder for write handoffs (with CM-2 single-writer check).
+        if (useWorktree && args.mode === "write") {
+          adoptedWorktree = await resolveHandoffWorktree(
+            {
+              worktrees: this.worktrees,
+              listWorkers: () => this.store.listWorkers(),
+              isAdapterRunning: (w) => Boolean(this.adapterOfWorkerOrNull(w)?.isRunning?.(w.workerId)),
+              clearWorkerWorktree: (id) => this.store.clearWorkerWorktree(id),
+              makeCommandError: (code, msg) => new CommandError(code, msg),
+            },
+            {
+              successorWorkerId: args.workerId,
+              handoffFromWorkerId: args.handoffFromWorkerId,
+              threadId: args.threadId,
+              base: args.base,
+              repo,
+              sourceSnapshot: handoffSourceSnapshot,
+            },
+          );
         }
       }
       if (useWorktree) {
@@ -795,10 +848,32 @@ export class WorkerManager {
         }
       }
 
+      // ADR-0030 Decision 6: Connector-local L1 checkpoint zero-RTT injection (bounded <= 3 s).
+      let effectivePrompt = args.prompt;
+      if (args.handoffFromWorkerId || args.prompt.includes(L1_CHECKPOINT_MARKER)) {
+        effectivePrompt = await collectAndInjectL1HandoffCheckpoint(
+          {
+            readNormalizedHistory: (w, maxBytes) => this.readNormalizedHistory(w, undefined, maxBytes),
+            redactionSecrets: () => this.redactionSecrets(),
+            emitSkipped: () => this.emitEvent(args.workerId, "progress", { phase: "handoff_checkpoint_skipped" }),
+            timeoutMs: this.l1CheckpointTimeoutMs,
+          },
+          {
+            prompt: args.prompt,
+            sourceSnapshot: handoffSourceSnapshot,
+            repo,
+            adopted: { worktree, base },
+          },
+        );
+      }
+      if (this.stopRequested.has(args.workerId)) {
+        throw new CommandError("aborted", "worker was stopped during startup");
+      }
+
       this.active.set(args.workerId, { repoId: args.repoId, worktree, branch, base });
       // The original task prompt, so a stall respawn can resend it with the continuation
       // note (issue #13); cleared when the run ends or the launch fails.
-      this.runPrompts.set(args.workerId, args.prompt);
+      this.runPrompts.set(args.workerId, effectivePrompt);
       if (args.contract && args.mode === "write") {
         this.workerContracts.set(args.workerId, args.contract);
         this.store.setWorkerGateContract(args.workerId, JSON.stringify(args.contract));
@@ -813,7 +888,7 @@ export class WorkerManager {
         threadId: args.threadId,
         cwd,
         mode: args.mode,
-        prompt: args.prompt,
+        prompt: effectivePrompt,
         commandId,
         // §6.3/§10: fires between get_state and the prompt RPC — the earliest moment the
         // session exists. From here on, a crash leaves decidable evidence behind: the
@@ -881,6 +956,7 @@ export class WorkerManager {
         sessionId: handle.sessionId,
         cwd,
         branch,
+        ...(adoptedWorktree ? { adoption: adoptedWorktree.adoption } : {}),
         ...(readonlyWorktree ? { base } : {}),
       });
       return result;
@@ -891,9 +967,15 @@ export class WorkerManager {
       this.runPrompts.delete(args.workerId);
       const rollbackWorktree = async (processRan: boolean) => {
         if (adoptedWorktree && !processRan) {
-          this.store.setWorkerWorktree(adoptedWorktree.workerId, {
-            worktree: adoptedWorktree.worktree, branch: adoptedWorktree.branch, base: adoptedWorktree.base,
-          });
+          if (adoptedWorktree.adoption === "recreated") {
+            await this.worktrees.removeWorktreeKeepBranch(repo.path, adoptedWorktree.worktree).catch(() => undefined);
+          } else if (handoffSourceSnapshot) {
+            this.store.setWorkerWorktree(adoptedWorktree.workerId, {
+              worktree: adoptedWorktree.worktree,
+              branch: adoptedWorktree.branch,
+              base: adoptedWorktree.base,
+            });
+          }
         } else {
           await this.discardLaunchArtifacts(args.workerId, repo, { worktree, branch, base }, processRan);
         }
@@ -903,13 +985,23 @@ export class WorkerManager {
         // flight; the launch must not overwrite that with broken/running state or events.
         this.stopRequested.delete(args.workerId);
         await rollbackWorktree(handle !== undefined);
+        this.launching.delete(args.workerId);
+        this.pumpQueuedWorkers();
         throw err;
       }
       // Stage 2 (Plan B): if launch failed before the coding agent ever started (e.g.
       // `setup_hook_failed`), roll back the freshly allocated empty worktree on the spot.
       if (handle === undefined && worktree !== undefined) await rollbackWorktree(false);
       const code = (err as { code?: string }).code ?? "startup_failed";
-      this.store.setWorkerState(args.workerId, "broken", code === "setup_hook_failed" ? "setup_hook_failed" : undefined);
+      if (code === "handoff_source_missing") {
+        this.store.setWorkerState(args.workerId, "idle", "handoff_source_missing");
+      } else {
+        this.store.setWorkerState(args.workerId, "broken", code === "setup_hook_failed" ? "setup_hook_failed" : undefined);
+      }
+      // CM-1: a failed launch (especially after `supersedeStopSource` inherited a serial write
+      // slot without pumping) must release the serial queue so queued writers never deadlock.
+      this.launching.delete(args.workerId);
+      this.pumpQueuedWorkers();
       const message = err instanceof Error ? err.message : String(err);
       throw new CommandError(code, message);
     } finally {
@@ -1006,10 +1098,98 @@ export class WorkerManager {
 
   // --- Serial write queue (connector-pi.md §8.2) --------------------------------------------
 
+  /** ADR-0030 Decision 4: dedicated supersede-stop for an in-place handoff source worker.
+   *  Cancels timers, stops the adapter, flushes deferred sends with "superseded", cleans orphans,
+   *  forgets watchdog, clears runPrompts, marks `idle`/`superseded:<reason>`, and NEVER calls
+   *  `pumpQueuedWorkers()` (the handoff successor takes the serial slot immediately). */
+  private async supersedeStopSource(prev: WorkerRow, handoffReason: HandoffReason): Promise<void> {
+    const prevId = prev.workerId;
+    const wasInFlight = IN_FLIGHT_STATES.has(prev.state) || prev.state === "lost";
+    this.cancelIdleReclaim(prevId);
+    const timer = this.resumeTimers.get(prevId);
+    if (timer) {
+      clearTimeout(timer);
+      this.resumeTimers.delete(prevId);
+    }
+    if (wasInFlight && this.launching.has(prevId)) {
+      this.stopRequested.add(prevId);
+      this.hookAborters.get(prevId)?.abort();
+    }
+    // Reject any locally queued sends on the superseded source immediately.
+    const pending = this.pendingSends.get(prevId);
+    if (pending) {
+      this.pendingSends.delete(prevId);
+      for (const send of pending) {
+        send.reject(new CommandError("worker_superseded", `worker ${prevId} was superseded by in-place handoff`));
+      }
+    }
+    // Mark superseded BEFORE awaiting stopProcess so a racing process_exit/settled adapter event
+    // never schedules auto-resume or pumps the serial queue out from under the successor.
+    this.store.setWorkerState(prevId, "idle", `superseded:${handoffReason}`);
+    const owner = this.adapterOfWorkerOrNull(prev);
+    if (owner) await owner.stopProcess(prevId).catch(() => undefined);
+    else await this.stopProcessEverywhere(prevId).catch(() => undefined);
+    await this.flushDeferredSends(prevId, "superseded");
+    await this.cleanupOrphans(prevId);
+    releaseLock(this.stateDir, prevId);
+    this.active.delete(prevId);
+    this.throttles.delete(prevId);
+    this.pendingTelemetry.delete(prevId);
+    this.watchdog.forget(prevId);
+    this.runPrompts.delete(prevId);
+    // Re-assert local superseded state in case an async hook wrote before stop settled.
+    this.store.setWorkerState(prevId, "idle", `superseded:${handoffReason}`);
+    if (wasInFlight) {
+      await this.emitEvent(prevId, "settled", { outcome: "aborted" });
+    }
+  }
+
+  /** Reads normalized history for `worker` (live adapter when running, else local session file). */
+  private async readNormalizedHistory(
+    worker: WorkerRow,
+    since: string | undefined,
+    maxBytes: number,
+  ): Promise<HistoryPage> {
+    const adapter = this.adapterOfWorkerOrNull(worker);
+    if (typeof adapter?.history === "function" && adapter.isRunning?.(worker.workerId)) {
+      try {
+        return await adapter.history(worker.workerId, since, maxBytes);
+      } catch (err) {
+        if ((err as { code?: string }).code !== "not_running") throw err;
+      }
+    }
+    const agent = worker.agent ?? "pi";
+    if (agent === "claude-code") {
+      const claudePath = this.resolveClaudeTranscriptPath(worker);
+      if (!claudePath) {
+        throw new CommandError("no_history", `worker ${worker.workerId} has no Claude session file to read`);
+      }
+      return readClaudeSessionHistory(claudePath, { since, maxBytes });
+    }
+    if (agent === "codex") {
+      const codexPath = this.resolveCodexTranscriptPath(worker) ?? worker.sessionFile ?? null;
+      if (!codexPath) {
+        throw new CommandError("no_history", `worker ${worker.workerId} has no Codex session file to read`);
+      }
+      return readCodexSessionHistory(codexPath, { since, maxBytes });
+    }
+    if (!worker.sessionFile) {
+      throw new CommandError("no_history", `worker ${worker.workerId} has no session file to read`);
+    }
+    return readSessionHistory(worker.sessionFile, { since, maxBytes });
+  }
+
   /** The write worker holding the repo's serial slot, if any (creation order; `lost` still
    * holds the slot while an automatic resume may bring it back). `exclude` keeps a worker
-   * from blocking itself. */
-  private writeSlotHolder(repoId: string, excludeWorkerId?: string): string | undefined {
+   * (or its in-place handoff source) from blocking itself. */
+  private writeSlotHolder(repoId: string, excludeWorkerId?: string, excludeHandoffSourceId?: string): string | undefined {
+    const handoffSource = excludeHandoffSourceId ? this.store.getWorker(excludeHandoffSourceId) : null;
+    const inheritsActiveSlot = Boolean(
+      handoffSource &&
+        handoffSource.repoId === repoId &&
+        handoffSource.mode === "write" &&
+        (IN_FLIGHT_STATES.has(handoffSource.state) || handoffSource.state === "lost"),
+    );
     const holders = this.store
       .listWorkers()
       .filter(
@@ -1017,7 +1197,9 @@ export class WorkerManager {
           w.repoId === repoId &&
           w.mode === "write" &&
           w.workerId !== excludeWorkerId &&
-          SERIAL_SLOT_STATES.has(w.state),
+          w.workerId !== excludeHandoffSourceId &&
+          SERIAL_SLOT_STATES.has(w.state) &&
+          (!inheritsActiveSlot || w.state !== "queued"),
       );
     // Name the live runner, not another queued worker, when one exists.
     return holders.find((w) => w.state !== "queued")?.workerId ?? holders[0]?.workerId;
@@ -1115,6 +1297,26 @@ export class WorkerManager {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
+      if (err instanceof CommandError && err.code === "handoff_source_missing") {
+        // CS-2: preserve `idle / handoff_source_missing` (set by launchWorker) and notify Steward
+        // via a coded settled event so queued handoffs also trigger silent new-session fallback.
+        const queue = this.pendingSends.get(worker.workerId);
+        if (queue) {
+          this.pendingSends.delete(worker.workerId);
+          for (const send of queue) {
+            send.reject(new CommandError("handoff_source_missing", message));
+          }
+        }
+        await this.flushDeferredSends(worker.workerId, "broken");
+        await this.emitEvent(worker.workerId, "settled", {
+          outcome: "error",
+          errorClass: "unknown",
+          code: "handoff_source_missing",
+          errorMessage: message,
+          lastText: message,
+        });
+        return;
+      }
       const isAccountMissing = err instanceof CommandError && err.code === "account_missing";
       const failureCode =
         isAccountMissing
@@ -1467,6 +1669,9 @@ export class WorkerManager {
     if (worker.state === "broken") {
       throw new CommandError("broken_worker", `worker ${args.workerId} is broken and needs a human decision`);
     }
+    if (isSupersededWorker(worker)) {
+      throw new CommandError("worker_superseded", `worker ${args.workerId} was superseded by in-place handoff`);
+    }
     // §3 gate (PR #59 review finding 2): the images check is NOT start_worker-only — every
     // delivery path (steer, follow-up, deferral, hot prompt, cold relaunch) would otherwise
     // carry images an images=false agent silently drops. Refuse at the entrance instead.
@@ -1505,13 +1710,16 @@ export class WorkerManager {
     input: { text: string; intent: SendArgs["intent"]; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
+    if (isSupersededWorker(worker)) {
+      throw new CommandError("worker_superseded", `worker ${workerId} was superseded by in-place handoff`);
+    }
     // §8.2 serial repos (issue #16): an idle/reviving write worker must re-acquire the
     // repo's single write slot before it may run again — a hot prompt or cold relaunch
     // while another write task holds the slot would put two live write runs in a repo the
     // owner pinned to one-at-a-time. The send parks in the same pendingSends queue that
     // holds sends for lost/recovering workers and drains when the slot frees (the serial
     // pump calls drainPendingSends); it is never dropped and never races the holder.
-    if (this.serialSlotHeldByAnother(worker)) {
+    if (worker.state !== "running" && worker.state !== "recovering" && this.serialSlotHeldByAnother(worker)) {
       return new Promise<SendResult>((resolve, reject) => {
         const queue = this.pendingSends.get(workerId) ?? [];
         this.pendingSends.set(workerId, queue);
@@ -1615,6 +1823,9 @@ export class WorkerManager {
     input: { text: string; images?: SendArgs["images"] },
   ): Promise<SendResult> {
     const { workerId } = worker;
+    if (isSupersededWorker(this.store.getWorker(workerId) ?? worker)) {
+      throw new CommandError("worker_superseded", `worker ${workerId} was superseded by in-place handoff`);
+    }
     const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     const repo = this.store.getRepo(worker.repoId);
     const cwd = worker.worktree ?? repo?.path;
@@ -1629,6 +1840,17 @@ export class WorkerManager {
       releaseLock(this.stateDir, workerId);
       throw err;
     }
+    // CM-3: re-check superseded/stopRequested after async session check before claiming `starting`.
+    const postCheck = this.store.getWorker(workerId);
+    if (!postCheck || isSupersededWorker(postCheck)) {
+      releaseLock(this.stateDir, workerId);
+      throw new CommandError("worker_superseded", `worker ${workerId} was superseded by in-place handoff`);
+    }
+    if (this.stopRequested.has(workerId)) {
+      releaseLock(this.stateDir, workerId);
+      throw new CommandError("aborted", `worker ${workerId} was stopped during relaunch`);
+    }
+    this.launching.add(workerId);
     this.store.setWorkerState(workerId, "starting");
     this.active.set(workerId, {
       repoId: worker.repoId,
@@ -1665,6 +1887,16 @@ export class WorkerManager {
       const adapter = this.adapterOfWorker(worker);
       this.validateRequestedModel(adapter, spec.model);
       const handle = await adapter.start(spec);
+      const afterStart = this.store.getWorker(workerId);
+      if (!afterStart || isSupersededWorker(afterStart) || this.stopRequested.has(workerId)) {
+        await adapter.stopProcess(workerId).catch(() => undefined);
+        releaseLock(this.stateDir, workerId);
+        this.active.delete(workerId);
+        if (!afterStart || isSupersededWorker(afterStart)) {
+          throw new CommandError("worker_superseded", `worker ${workerId} was superseded during relaunch`);
+        }
+        throw new CommandError("aborted", `worker ${workerId} was stopped during relaunch`);
+      }
       this.store.upsertWorker({
         workerId,
         threadId: worker.threadId,
@@ -1691,6 +1923,14 @@ export class WorkerManager {
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       this.active.delete(workerId);
+      if (
+        isSupersededWorker(this.store.getWorker(workerId)) ||
+        (err instanceof CommandError && (err.code === "worker_superseded" || err.code === "aborted"))
+      ) {
+        throw err instanceof CommandError
+          ? err
+          : new CommandError("worker_superseded", `worker ${workerId} was superseded during relaunch`);
+      }
       const code = (err as { code?: string }).code ?? "startup_failed";
       const message = err instanceof Error ? err.message : String(err);
       if (code === "account_missing") {
@@ -1700,6 +1940,9 @@ export class WorkerManager {
         this.armIdleReclaim(workerId); // no live process → the reclaim no-ops; keeps the idle paths symmetric
       }
       throw new CommandError(code, `cold-start send failed: ${message}`);
+    } finally {
+      this.launching.delete(workerId);
+      this.stopRequested.delete(workerId);
     }
   }
 
@@ -1710,6 +1953,9 @@ export class WorkerManager {
    */
   private async interruptWorker(commandId: string, args: InterruptArgs): Promise<InterruptOutcome> {
     const worker = this.requireWorker(args.workerId);
+    if (isSupersededWorker(worker)) {
+      throw new CommandError("worker_superseded", `worker ${args.workerId} was superseded by in-place handoff`);
+    }
     const adapter = this.adapterOfWorker(worker);
     this.cancelIdleReclaim(args.workerId);
     this.supersedePendingSends(args.workerId);
@@ -1866,6 +2112,7 @@ export class WorkerManager {
       try {
         const worker = this.requireWorker(workerId);
         if (worker.state === "broken") throw new CommandError("broken_worker", `worker ${workerId} is broken`);
+        if (isSupersededWorker(worker)) throw new CommandError("worker_superseded", `worker ${workerId} was superseded`);
         // The state table applies at delivery time: after startup/resume the worker is
         // running, so the queued message steers (or follows up) rather than prompting into
         // a busy agent — pi rejects a bare prompt mid-run ("Agent is already processing").
@@ -1924,6 +2171,7 @@ export class WorkerManager {
       try {
         const worker = this.requireWorker(workerId);
         if (worker.state === "broken") throw new CommandError("broken_worker", `worker ${workerId} is broken`);
+        if (isSupersededWorker(worker)) return;
         await this.deliverSend(worker, send.commandId, { text: send.text, intent: "auto", images: send.images });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -2028,34 +2276,7 @@ export class WorkerManager {
       if (!path) throw new CommandError("no_history", "This worker has not recorded a local session yet.");
       return readFullSessionHistory(path, since, maxBytes);
     }
-    const adapter = this.adapterOfWorker(worker);
-    if (typeof adapter.history === "function" && adapter.isRunning?.(workerId)) {
-      try {
-        return await adapter.history(workerId, since, maxBytes);
-      } catch (err) {
-        // The process died between the isRunning check and the RPC: the run is over, so the
-        // session file is now the truth — fall through instead of surfacing the race.
-        if ((err as { code?: string }).code !== "not_running") throw err;
-      }
-    }
-    if (worker.agent === "claude-code") {
-      const claudePath = this.resolveClaudeTranscriptPath(worker);
-      if (!claudePath) {
-        throw new CommandError("no_history", `worker ${workerId} has no Claude session file to read`);
-      }
-      return readClaudeSessionHistory(claudePath, { since, maxBytes });
-    }
-    if (worker.agent === "codex") {
-      const codexPath = this.resolveCodexTranscriptPath(worker) ?? worker.sessionFile ?? null;
-      if (!codexPath) {
-        throw new CommandError("no_history", `worker ${workerId} has no Codex session file to read`);
-      }
-      return readCodexSessionHistory(codexPath, { since, maxBytes });
-    }
-    if (!worker.sessionFile) {
-      throw new CommandError("no_history", `worker ${workerId} has no session file to read`);
-    }
-    return readSessionHistory(worker.sessionFile, { since, maxBytes });
+    return this.readNormalizedHistory(worker, since, maxBytes);
   }
 
   // --- Startup reconciliation (connector-pi.md §9.1) ----------------------------------------
@@ -2075,6 +2296,7 @@ export class WorkerManager {
     removeStaleLocks(this.stateDir);
     for (const worker of this.store.listWorkers()) {
       if (this.crashed) return;
+      if (isSupersededWorker(worker)) continue;
       if (worker.state === "lost") {
         // A resume was pending when the connector died (e.g. killed mid-reconciliation or
         // inside the backoff window): schedule again — the persisted budget bounds this.
@@ -2171,7 +2393,7 @@ export class WorkerManager {
   private async autoResume(workerId: string, reason: string): Promise<void> {
     if (this.crashed) return;
     const worker = this.store.getWorker(workerId);
-    if (!worker) return;
+    if (!worker || isSupersededWorker(worker)) return;
     const resumable =
       worker.state === "lost" ||
       worker.state === "recovering" ||
@@ -2219,6 +2441,9 @@ export class WorkerManager {
   ): Promise<void> {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
+    if (isSupersededWorker(worker)) {
+      throw new CommandError("worker_superseded", `worker ${workerId} was superseded by in-place handoff`);
+    }
     const adapter = this.adapterOfWorker(worker);
     if (worker.state === "queued") {
       // §8.2: a queued write worker has no session yet — there is nothing to resume. It
@@ -2419,23 +2644,29 @@ export class WorkerManager {
   private async handleStallStrike(workerId: string, strike: 1 | 2, why: string): Promise<void> {
     if (this.crashed) return;
     const worker = this.store.getWorker(workerId);
-    if (!worker || (worker.state !== "running" && worker.state !== "recovering")) return; // run ended meanwhile
+    if (!worker || isSupersededWorker(worker) || (worker.state !== "running" && worker.state !== "recovering")) return; // run ended meanwhile
     await this.emitEvent(workerId, "progress", { phase: "tool", tool: "stall-watchdog", target: why.slice(0, 80) });
     if (strike === 1) {
+      if (isSupersededWorker(this.store.getWorker(workerId))) return;
       this.store.setWorkerState(workerId, "recovering", "stall");
       await this.reclaimStalledProcess(workerId); // expected exit: releases the lock, no lost/auto-resume
+      if (isSupersededWorker(this.store.getWorker(workerId))) {
+        this.watchdog.forget(workerId);
+        this.runPrompts.delete(workerId);
+        return;
+      }
       try {
         // Inside withTransition (PR #46 review round 3): a send parked on `recovering` during
         // the strike window drains the moment the respawn lands — without this the user's
         // message would sit in pendingSends until the run settled hours later.
         await this.withTransition(workerId, () => this.respawnStalled(workerId, why));
       } catch (err) {
-        // A stop is not a transition and can settle the run mid-respawn (idle +
-        // settled:aborted); respawnStalled also aborts itself when its `recovering` was
-        // consumed. The user's stop is the verdict then — never a terminal error:stall on
-        // top of it (two settles for one run).
+        // A stop or supersede-stop can settle the run mid-respawn; never emit terminal error:stall on top of it.
         const settled = this.store.getWorker(workerId);
-        if (err instanceof CommandError && err.code === "account_missing") {
+        if (
+          isSupersededWorker(settled) ||
+          (err instanceof CommandError && (err.code === "account_missing" || err.code === "worker_superseded"))
+        ) {
           this.watchdog.forget(workerId);
           this.runPrompts.delete(workerId);
           return;
@@ -2451,10 +2682,9 @@ export class WorkerManager {
       return;
     }
     await this.reclaimStalledProcess(workerId);
-    // The same stop-race guard as strike 1: if a stop settled this run while the wedged
-    // process was being reclaimed, its aborted settle is the verdict — not a stall error.
+    // The same stop/supersede-race guard as strike 1.
     const settled = this.store.getWorker(workerId);
-    if (!settled || (settled.state !== "running" && settled.state !== "recovering")) {
+    if (!settled || isSupersededWorker(settled) || (settled.state !== "running" && settled.state !== "recovering")) {
       this.watchdog.forget(workerId);
       this.runPrompts.delete(workerId);
       return;
@@ -2488,8 +2718,18 @@ export class WorkerManager {
   private async respawnStalled(workerId: string, why: string): Promise<void> {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
+    if (isSupersededWorker(worker)) {
+      throw new CommandError("worker_superseded", `worker ${workerId} was superseded before stall respawn`);
+    }
     const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     const repo = this.store.getRepo(worker.repoId);
+    // CM-3: never fall back to `repo.path` for a write worktree worker whose worktree was transferred/cleared.
+    const requiresWorktree =
+      worker.mode === "write" &&
+      Boolean(repo && useWorktreeFor(repo, { mode: "write" }));
+    if (requiresWorktree && !worker.worktree) {
+      throw new CommandError("aborted", `worker ${workerId} worktree is no longer owned by this worker`);
+    }
     const cwd = worker.worktree ?? repo?.path;
     if (!cwd) throw new CommandError("startup_failed", `no worktree or repo path to respawn worker ${workerId} in`);
     const lock = acquireLock(this.stateDir, workerId); // released by the expected process_exit above
@@ -2529,8 +2769,11 @@ export class WorkerManager {
       // — reclaim the just-spawned process, emit nothing, let the caller honor the stop
       // (PR #46 review round 3, finding 2b).
       const current = this.store.getWorker(workerId);
-      if (!current || current.state !== "recovering") {
+      if (!current || isSupersededWorker(current) || current.state !== "recovering") {
         await this.adapterOfWorker(worker).stopProcess(workerId).catch(() => undefined); // expected exit: no settle
+        if (isSupersededWorker(current)) {
+          throw new CommandError("worker_superseded", `worker ${workerId} was superseded during stall respawn`);
+        }
         throw new CommandError("aborted", `worker ${workerId} was stopped during the stall respawn`);
       }
       this.store.upsertWorker({
@@ -2664,11 +2907,22 @@ export class WorkerManager {
         return;
       }
       case "settled": {
+        const storedWorker = this.store.getWorker(event.workerId);
+        if (isSupersededWorker(storedWorker)) {
+          // ADR-0030 Decision 4: superseded source worker must never schedule auto-resume,
+          // overwrite its terminal superseded outcome, or pump the serial queue.
+          for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
+          this.abortWaiters.delete(event.workerId);
+          this.throttles.delete(event.workerId);
+          this.pendingTelemetry.delete(event.workerId);
+          this.watchdog.forget(event.workerId);
+          this.runPrompts.delete(event.workerId);
+          return;
+        }
         if (event.sessionId) {
           this.store.setWorkerSessionId(event.workerId, event.sessionId);
         }
         const context = this.active.get(event.workerId);
-        const storedWorker = this.store.getWorker(event.workerId);
         const gateWorkDir =
           context?.worktree ??
           storedWorker?.worktree ??
@@ -2706,6 +2960,16 @@ export class WorkerManager {
             extraSecrets: this.redactionSecrets(),
             allowedVerifyCommands: gateRepo?.verifyAllowlist ?? null,
           });
+          // CM-3: abort settle handling if superseded while local gate ran.
+          if (isSupersededWorker(this.store.getWorker(event.workerId))) {
+            for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
+            this.abortWaiters.delete(event.workerId);
+            this.throttles.delete(event.workerId);
+            this.pendingTelemetry.delete(event.workerId);
+            this.watchdog.forget(event.workerId);
+            this.runPrompts.delete(event.workerId);
+            return;
+          }
           if (!gateReceipt.passed && !alreadyRetried) {
             this.localGateRetried.add(event.workerId);
             this.store.incrementWorkerGateAttempts(event.workerId);
@@ -2736,11 +3000,31 @@ export class WorkerManager {
             context?.worktree && context.base
               ? await collectGitFacts(context.worktree, context.base).catch(() => undefined)
               : undefined;
+          // CM-3: re-verify superseded fence after async git collection.
+          if (isSupersededWorker(this.store.getWorker(event.workerId))) {
+            for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
+            this.abortWaiters.delete(event.workerId);
+            this.throttles.delete(event.workerId);
+            this.pendingTelemetry.delete(event.workerId);
+            this.watchdog.forget(event.workerId);
+            this.runPrompts.delete(event.workerId);
+            return;
+          }
           await this.emitEvent(event.workerId, "report", {
             ...event.report,
             ...(git ? { git } : {}),
             ...(gateReceipt ? { gateReceipt } : {}),
           });
+        }
+        // CM-3: final guard right before mutating local state / emitting settled / pumping queue.
+        if (isSupersededWorker(this.store.getWorker(event.workerId))) {
+          for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
+          this.abortWaiters.delete(event.workerId);
+          this.throttles.delete(event.workerId);
+          this.pendingTelemetry.delete(event.workerId);
+          this.watchdog.forget(event.workerId);
+          this.runPrompts.delete(event.workerId);
+          return;
         }
         const mergedTelemetry = mergeWorkerTelemetry(
           this.pendingTelemetry.get(event.workerId),
@@ -2807,8 +3091,13 @@ export class WorkerManager {
         const worker = this.store.getWorker(event.workerId);
         // An unexpected exit mid-run → lost (§9.1): sweep this worker's orphaned tool
         // children (§9.3), then try the automatic resume (§9.2).
-        if (event.unexpected && worker && IN_FLIGHT_STATES.has(worker.state)) {
+        if (event.unexpected && worker && !isSupersededWorker(worker) && IN_FLIGHT_STATES.has(worker.state)) {
           await this.cleanupOrphans(event.workerId);
+          // CM-3: re-verify after async orphan cleanup so supersede-stop is never overwritten by `lost`.
+          const postCleanup = this.store.getWorker(event.workerId);
+          if (!postCleanup || isSupersededWorker(postCleanup) || !IN_FLIGHT_STATES.has(postCleanup.state)) {
+            return;
+          }
           this.store.setWorkerState(event.workerId, "lost", "crash");
           await this.emitEvent(event.workerId, "lost", {
             reason: "process_exit",
@@ -3021,6 +3310,11 @@ function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {
     const hId = String(args.handoffFromWorkerId);
     if (!WORKER_ID_RE.test(hId)) throw new CommandError("bad_request", "Invalid handoffFromWorkerId");
     parsed.handoffFromWorkerId = hId;
+  }
+  if (args.handoffReason !== undefined && args.handoffReason !== null) {
+    const reasonParsed = HandoffReasonSchema.safeParse(args.handoffReason);
+    if (!reasonParsed.success) throw new CommandError("bad_request", "Invalid handoffReason");
+    parsed.handoffReason = reasonParsed.data;
   }
   if (args.model !== undefined) {
     const model = AgentModelIdSchema.safeParse(args.model);

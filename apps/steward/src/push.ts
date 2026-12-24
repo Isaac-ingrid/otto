@@ -1,6 +1,7 @@
 // Optional, content-free Web Push. The inbox is always authoritative; push is a best-effort
 // wake-up signal, never a transport for decisions, task text or sign-in links.
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
+import { isInQuietWindow, nextQuietWindowEndMs } from "./quiet-policy.ts";
 import type { SqlExecutor } from "./schema.ts";
 
 const MAX_DEVICES = 8;
@@ -51,9 +52,11 @@ export function validSubscription(value: unknown): value is SubscriptionInput {
 
 export function quietNow(timeZone: string, at: number): boolean {
   try {
-    const hour = Number(new Intl.DateTimeFormat("en-GB", { hour: "2-digit", hourCycle: "h23", timeZone }).format(new Date(at)));
-    return hour >= 22 || hour < 8;
-  } catch { return true; } // bad stored timezone: fail closed, not a midnight surprise
+    new Intl.DateTimeFormat("en", { timeZone });
+  } catch {
+    return true; // bad stored timezone: fail closed, not a midnight surprise
+  }
+  return isInQuietWindow({ enabled: true, timeZone, startHour: 22, endHour: 8 }, at);
 }
 
 export class PushService {
@@ -112,7 +115,7 @@ export class PushService {
   }
 
   /** Stable outbound id × endpoint: retries and DO restarts cannot create a second job. */
-  queue(outboundId: string, kind: "attention" | "done" | "health"): void {
+  queue(outboundId: string, kind: "attention" | "done" | "health" | "digest"): void {
     if (!this.settings().available) return;
     const now = Date.now();
     this.sql`INSERT OR IGNORE INTO sh_push_job (outboundId, endpoint, kind, createdAt, dueAt)
@@ -130,7 +133,8 @@ export class PushService {
   }
 
   /** Close the crash window between settling an outbound row and scheduling its push job.
-   *  Sent/exhausted jobs remain for 24h so an isolate restart never replays a delivered alert. */
+   *  Sent/exhausted jobs remain for 24h so an isolate restart never replays a delivered alert.
+   *  ADR-0029: exclude rows currently held by `sh_quiet_policy` (`holdReason IS NULL`). */
   reconcile(): void {
     if (!this.settings().available) return;
     const now = Date.now();
@@ -138,6 +142,7 @@ export class PushService {
       SELECT o.id, s.endpoint, CASE WHEN o.questionId IS NOT NULL THEN 'attention' ELSE 'done' END, o.sentAt, ${now}
       FROM sh_outbound o JOIN sh_push_sub s ON s.createdAt <= o.sentAt
       WHERE o.status = 'sent' AND o.kind = 'card' AND o.sentAt >= ${now - MAX_AGE_MS}
+        AND o.holdReason IS NULL
         AND (o.questionId IS NOT NULL OR o.id LIKE 'notify:report:%')`;
   }
 
@@ -160,6 +165,13 @@ export class PushService {
       JOIN sh_push_sub s ON j.endpoint = s.endpoint
       LEFT JOIN sh_outbound o ON o.id = j.outboundId
       WHERE j.sentAt IS NULL AND j.dueAt <= ${now} ORDER BY j.dueAt LIMIT 10`;
+    const policyEnabled = (() => {
+      try {
+        return Number(this.sql<{ enabled: number }>`SELECT enabled FROM sh_quiet_policy WHERE id = 1`[0]?.enabled ?? 0) === 1;
+      } catch {
+        return false;
+      }
+    })();
     for (const job of jobs) {
       if (job.kind === "attention") {
         const open = this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_outbound o JOIN sh_question q ON q.qid = o.questionId
@@ -169,8 +181,13 @@ export class PushService {
           continue;
         }
       }
-      if (job.kind !== "test" && job.quiet && quietNow(job.timeZone, Date.now())) {
-        this.sql`UPDATE sh_push_job SET dueAt = ${Date.now() + 60 * 60_000} WHERE outboundId = ${job.outboundId} AND endpoint = ${job.endpoint}`;
+      // ADR-0029: when unified sh_quiet_policy is enabled, it governs push holding & critical breakthrough;
+      // when disabled, keep legacy per-device quiet hours (22:00-08:00) but jump straight to window end.
+      if (!policyEnabled && job.kind !== "test" && job.quiet && quietNow(job.timeZone, Date.now())) {
+        const nowTick = Date.now();
+        const endMs = nextQuietWindowEndMs({ timeZone: job.timeZone, startHour: 22, endHour: 8 }, nowTick);
+        const nextDue = endMs > nowTick ? endMs : nowTick + 60 * 60_000;
+        this.sql`UPDATE sh_push_job SET dueAt = ${nextDue} WHERE outboundId = ${job.outboundId} AND endpoint = ${job.endpoint}`;
         continue;
       }
       try {

@@ -4,7 +4,7 @@
 // while authenticated requests continue through `handleWorkspaceApi` (preserving 405 semantics).
 
 export interface WorkspaceApiRouteProbe {
-  readonly method: "GET" | "POST" | "PATCH";
+  readonly method: "GET" | "POST" | "PATCH" | "PUT";
   readonly path: string;
 }
 
@@ -15,6 +15,8 @@ const WORKSPACE_API_GET_PATHS = new Set<string>([
   "/app/api/messages/around",
   "/app/api/messages/page",
   "/app/api/settings",
+  "/app/api/settings/quiet-policy",
+  "/app/api/settings/auto-handoff",
   "/app/api/sessions",
   "/app/api/memory",
   "/app/api/profiles",
@@ -40,6 +42,11 @@ const WORKSPACE_API_GET_PATTERNS: readonly RegExp[] = [
 const WORKSPACE_API_PATCH_PATTERNS: readonly RegExp[] = [
   /^\/app\/api\/threads\/[\w-]{1,128}$/,
 ];
+
+const WORKSPACE_API_PUT_PATHS = new Set<string>([
+  "/app/api/settings/quiet-policy",
+  "/app/api/settings/auto-handoff",
+]);
 
 const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/threads",
@@ -80,13 +87,13 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
 ]);
 
 const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
-  /^\/app\/api\/workers\/[\w.-]{1,128}\/(?:diff|stop|reconcile|checkpoint|distill|cold-handoff)$/,
-  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop|read)$/,
+  /^\/app\/api\/workers\/[\w.-]{1,128}\/(?:diff|stop|reconcile|checkpoint|distill|cold-handoff|handoff)$/,
+  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop|read|rotate-session)$/,
   /^\/app\/api\/repos\/skills\/(?:list|read|write|delete)$/,
   /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/cleanup$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/accounts$/,
-  /^\/app\/api\/roles\/[\w-]{1,128}\/(?:suggestions|skills)$/,
+  /^\/app\/api\/roles\/[\w-]{1,128}\/(?:suggestions|skills|rotate-session)$/,
   /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/,
 ];
 
@@ -108,9 +115,11 @@ export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   { method: "POST", path: "/app/api/workers/w_probe/checkpoint" },
   { method: "POST", path: "/app/api/workers/w_probe/distill" },
   { method: "POST", path: "/app/api/workers/w_probe/cold-handoff" },
+  { method: "POST", path: "/app/api/workers/w_probe/handoff" },
   { method: "POST", path: "/app/api/threads/t_probe/archive" },
   { method: "POST", path: "/app/api/threads/t_probe/stop" },
   { method: "POST", path: "/app/api/threads/t_probe/read" },
+  { method: "POST", path: "/app/api/threads/t_probe/rotate-session" },
   { method: "POST", path: "/app/api/repos/skills/list" },
   { method: "POST", path: "/app/api/repos/skills/read" },
   { method: "POST", path: "/app/api/repos/skills/write" },
@@ -120,7 +129,9 @@ export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   { method: "POST", path: "/app/api/machines/dev_probe/accounts" },
   { method: "POST", path: "/app/api/roles/role_probe/suggestions" },
   { method: "POST", path: "/app/api/roles/role_probe/skills" },
+  { method: "POST", path: "/app/api/roles/role_probe/rotate-session" },
   { method: "POST", path: "/app/api/projects/prj_probe/threads" },
+  ...[...WORKSPACE_API_PUT_PATHS].map((path): WorkspaceApiRouteProbe => ({ method: "PUT", path })),
   // Kept last so authenticated contract sweeps do not end their session mid-loop.
   { method: "POST", path: "/app/api/logout" },
 ];
@@ -142,6 +153,9 @@ export function isKnownWorkspaceApiRoute(method: string, pathname: string): bool
   }
   if (verb === "PATCH") {
     return WORKSPACE_API_PATCH_PATTERNS.some((re) => re.test(pathname));
+  }
+  if (verb === "PUT") {
+    return WORKSPACE_API_PUT_PATHS.has(pathname);
   }
   return false;
 }

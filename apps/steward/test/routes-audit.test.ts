@@ -59,6 +59,8 @@ const PROBE_PATHS = [
   "/app/api/workers/w_probe/distill",
   "/app/api/workers/w_probe/stop",
   "/app/api/workers/w_probe/cold-handoff",
+  "/app/api/workers/w_probe/handoff",
+  "/app/api/settings/auto-handoff",
   "/app/api/threads/t_probe/stop",
   "/app/api/pr-watches/watch_probe/diagnosis",
   "/app/api/roles",

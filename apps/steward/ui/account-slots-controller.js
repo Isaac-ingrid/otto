@@ -5,9 +5,11 @@
 import { t } from './i18n.js';
 import {
   accountOpErrorKey,
+  buildHandoffTargetOptions,
   normalizeNewSlotName,
   renderMachineAccountSlotsSection,
   renderWorkerCooldownHoldBox,
+  renderWorkerHandoffBox,
 } from './account-slots-view.js';
 
 export function createAccountSlotsController(deps) {
@@ -19,6 +21,10 @@ export function createAccountSlotsController(deps) {
   const forceConfirmKeys = new Set();
   const coldHandoffBusy = new Set();
   const coldHandoffTargetByWorker = new Map();
+  const handoffBusy = new Set();
+  const handoffTargetByWorker = new Map();
+  const handoffInstructionByWorker = new Map();
+  let warmConfirmWorkerId = null;
   let confirmState = null; // { key, mode: 'disable' | 'remove' } | null
   let closeEpoch = 0;
   let dialogRev = 0;
@@ -123,8 +129,57 @@ export function createAccountSlotsController(deps) {
     }
   }
 
+  async function handoffWorkerInline(workerId, defaultTarget, warm) {
+    if (!workerId || handoffBusy.has(workerId) || coldHandoffBusy.has(workerId)) return;
+    // WF-5: prefer `defaultTarget` (which carries the view's validated `effectiveTarget`) over
+    // potentially stale cached selection so UI display and submitted target never diverge.
+    const rawTarget = defaultTarget || handoffTargetByWorker.get(workerId) || '';
+    const payload = { id: uuid() };
+    if (rawTarget.startsWith('profile:')) {
+      payload.targetProfileId = rawTarget.slice('profile:'.length);
+    } else if (rawTarget.startsWith('agent:')) {
+      const rest = rawTarget.slice('agent:'.length);
+      const sep = rest.lastIndexOf(':');
+      if (sep > 0) {
+        payload.targetAgent = rest.slice(0, sep);
+        const slot = rest.slice(sep + 1);
+        if (slot && slot !== 'auto') payload.targetAccount = slot;
+      } else if (rest) {
+        payload.targetAgent = rest;
+      }
+    }
+    const rawInstr = (handoffInstructionByWorker.get(workerId) ?? '').trim();
+    if (rawInstr) payload.instruction = rawInstr.slice(0, 500);
+    if (warm) payload.warm = true;
+
+    handoffBusy.add(workerId);
+    if (warmConfirmWorkerId === workerId) warmConfirmWorkerId = null;
+    touchContext();
+    try {
+      const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/handoff`, payload);
+      if (status === 200 && data?.ok) {
+        handoffTargetByWorker.delete(workerId);
+        handoffInstructionByWorker.delete(workerId);
+        const toAgent = data.agent ?? '';
+        const toSlot = data.toAccount || 'default';
+        toast(t('handoffSuccessToast', { agent: toAgent, slot: toSlot }));
+        await refresh();
+        return;
+      }
+      if (status !== 401) {
+        toast(typeof data?.message === 'string' && data.message ? data.message : t('handoffFailedToast'));
+        await refresh();
+      }
+    } catch {
+      toast(t('handoffFailedToast'));
+    } finally {
+      handoffBusy.delete(workerId);
+      touchContext();
+    }
+  }
+
   async function coldHandoffWorkerInline(workerId) {
-    if (!workerId || coldHandoffBusy.has(workerId)) return;
+    if (!workerId || coldHandoffBusy.has(workerId) || handoffBusy.has(workerId)) return;
     const targetAccount = coldHandoffTargetByWorker.get(workerId) || 'auto';
     coldHandoffBusy.add(workerId);
     touchContext();
@@ -155,6 +210,26 @@ export function createAccountSlotsController(deps) {
     switch (action) {
       case 'refresh-machine-accounts': void refreshMachineAccounts(machine); return true;
       case 'cold-handoff-worker': void coldHandoffWorkerInline(dataset.worker); return true;
+      case 'handoff-worker': {
+        const wid = dataset.worker;
+        const warm = dataset.warm === 'true';
+        if (warm && warmConfirmWorkerId !== wid) {
+          warmConfirmWorkerId = wid;
+          touchContext();
+          return true;
+        }
+        void handoffWorkerInline(wid, dataset.defaultTarget, warm);
+        return true;
+      }
+      case 'handoff-worker-confirm':
+        void handoffWorkerInline(dataset.worker, dataset.defaultTarget, true);
+        return true;
+      case 'handoff-worker-cancel':
+        if (warmConfirmWorkerId === dataset.worker) {
+          warmConfirmWorkerId = null;
+          touchContext();
+        }
+        return true;
       case 'account-add': void addAccountSlot(machine, agent); return true;
       case 'account-login':
         if (agent === 'codex') void runAccountOp(machine, `op:${machine}:${agent}:${slot}`, { action: 'login_start', agent, slot });
@@ -233,11 +308,46 @@ export function createAccountSlotsController(deps) {
       return renderWorkerCooldownHoldBox({
         worker,
         selectedSlot: coldHandoffTargetByWorker.get(worker.id) ?? 'auto',
-        busy: coldHandoffBusy.has(worker.id),
+        busy: coldHandoffBusy.has(worker.id) || handoffBusy.has(worker.id),
         nowMs: serverNow(),
         onSelectSlot: (slot) => {
           coldHandoffTargetByWorker.set(worker.id, slot);
           touchContext();
+        },
+      });
+    },
+    renderWorkerHandoff(worker) {
+      if (!worker?.handoff?.eligible) {
+        if (worker?.id) {
+          handoffTargetByWorker.delete(worker.id);
+          handoffInstructionByWorker.delete(worker.id);
+          if (warmConfirmWorkerId === worker.id) warmConfirmWorkerId = null;
+        }
+        return null;
+      }
+      // WS-2: clear stale warm confirmation if the worker settled to a non-warm state.
+      if (!worker.handoff.warmRequired && warmConfirmWorkerId === worker.id) {
+        warmConfirmWorkerId = null;
+      }
+      // WF-5: drop stale cached target selection if it disappeared from current snapshot options.
+      const options = buildHandoffTargetOptions(worker.handoff);
+      const cachedTarget = handoffTargetByWorker.get(worker.id) ?? null;
+      const validSelected = cachedTarget && options.some((o) => o.value === cachedTarget) ? cachedTarget : null;
+      if (cachedTarget && !validSelected) {
+        handoffTargetByWorker.delete(worker.id);
+      }
+      return renderWorkerHandoffBox({
+        worker,
+        selectedTarget: validSelected,
+        instruction: handoffInstructionByWorker.get(worker.id) ?? '',
+        warmConfirming: warmConfirmWorkerId === worker.id,
+        busy: handoffBusy.has(worker.id) || coldHandoffBusy.has(worker.id),
+        onSelectTarget: (target) => {
+          handoffTargetByWorker.set(worker.id, target);
+          touchContext();
+        },
+        onInstructionChange: (text) => {
+          handoffInstructionByWorker.set(worker.id, text);
         },
       });
     },

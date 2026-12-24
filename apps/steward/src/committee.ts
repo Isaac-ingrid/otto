@@ -15,6 +15,7 @@ import {
   type ProposalRejectCode,
 } from "@isaac2ingrid/protocol";
 import { toPersistedAccount, type AccountSlotMachineLike, type PickAccountSlotResult } from "./account-slots.ts";
+import { normalizeLineageEngines } from "./auto-handoff-policy.ts";
 import type { StoredArtifact } from "./profiles-artifacts.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -198,6 +199,7 @@ export function createCommitteesAndAdvisor(deps: {
       profileId: string;
       repoRef: string;
       requestedMode?: "write" | "readonly";
+      excludeAgents?: ReadonlySet<string>;
     }) =>
       | {
           ok: true;
@@ -236,6 +238,7 @@ export function createCommitteesAndAdvisor(deps: {
       workerRelation?: string;
       proposalDepth?: number;
       profileId?: string | null;
+      lineageEngines?: string[];
     } | null;
     register: (input: {
       workerId: string;
@@ -483,7 +486,7 @@ export function createCommitteesAndAdvisor(deps: {
 
   function selectCrossFamilyReadonlyAgent(
     machine: NonNullable<ReturnType<typeof deps.machines.get>>,
-    parentAgent: string,
+    excludedAgents: ReadonlySet<string>,
   ): string | null {
     const activeCooldown = deps.cooldowns.activeLookup(machine.deviceId);
     const supportsStrictReadonly = (kind: string): boolean => {
@@ -494,10 +497,10 @@ export function createCommitteesAndAdvisor(deps: {
 
     const preferredOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
     const crossCandidates = preferredOrder.filter(
-      (a) => a !== parentAgent && machine.agents.includes(a) && supportsStrictReadonly(a),
+      (a) => !excludedAgents.has(a) && machine.agents.includes(a) && supportsStrictReadonly(a),
     );
     if (crossCandidates.length > 0) return crossCandidates[0]!;
-    const anyOther = machine.agents.find((a) => a !== parentAgent && supportsStrictReadonly(a));
+    const anyOther = machine.agents.find((a) => !excludedAgents.has(a) && supportsStrictReadonly(a));
     if (anyOther) return anyOther;
     const sameFallback = machine.agents.find((a) => supportsStrictReadonly(a));
     return sameFallback ?? null;
@@ -583,27 +586,60 @@ export function createCommitteesAndAdvisor(deps: {
     let selectedProfileId: string | null = null;
     let selectedAccountHint: string | null = null;
 
+    // ADR-0030 Decision 7: exclude every engine in the worker's write lineage before falling back.
+    const lineageSet = new Set(normalizeLineageEngines(worker.lineageEngines, worker.agent));
     const advisorProfiles = deps.profiles.list({ enabledOnly: true, roleKind: "advisor" });
     const sortedAdvisorProfiles = [...advisorProfiles].sort(
-      (a, b) => Number(a.agent === worker.agent) - Number(b.agent === worker.agent),
+      (a, b) => Number(lineageSet.has(a.agent)) - Number(lineageSet.has(b.agent)),
     );
+    let inLineageAdvisorProfile: {
+      deviceId: string;
+      repoId: string;
+      agent: string;
+      profileId: string;
+      accountHint: string | null;
+    } | null = null;
     for (const prof of sortedAdvisorProfiles) {
+      // Pass 1: exclude every write-lineage engine so fallbackProfiles cannot detour back into lineage.
       const res = deps.profiles.resolveForDispatch({
         profileId: prof.profileId,
         repoRef,
         requestedMode: "readonly",
+        excludeAgents: lineageSet,
       });
       if (res.ok && res.online) {
         const machine = deps.machines.get(res.deviceId);
         const canReadonly =
           machine?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
-        if (canReadonly) {
+        if (canReadonly && !lineageSet.has(res.agent)) {
           targetDeviceId = res.deviceId;
           targetRepoId = res.repoId;
           selectedAgent = res.agent;
           selectedProfileId = res.profile.profileId;
           selectedAccountHint = res.profile.account ?? null;
           break;
+        }
+      }
+      // Pass 2: record an in-lineage fallback only when no external-lineage advisor profile resolves.
+      if (!inLineageAdvisorProfile) {
+        const fallbackRes = deps.profiles.resolveForDispatch({
+          profileId: prof.profileId,
+          repoRef,
+          requestedMode: "readonly",
+        });
+        if (fallbackRes.ok && fallbackRes.online) {
+          const machine = deps.machines.get(fallbackRes.deviceId);
+          const canReadonly =
+            machine?.agentCapabilities?.[fallbackRes.agent]?.readonly ?? (fallbackRes.agent !== "command");
+          if (canReadonly) {
+            inLineageAdvisorProfile = {
+              deviceId: fallbackRes.deviceId,
+              repoId: fallbackRes.repoId,
+              agent: fallbackRes.agent,
+              profileId: fallbackRes.profile.profileId,
+              accountHint: fallbackRes.profile.account ?? null,
+            };
+          }
         }
       }
     }
@@ -617,9 +653,9 @@ export function createCommitteesAndAdvisor(deps: {
       for (const m of orderedMatches) {
         const machine = deps.machines.get(m.deviceId);
         if (!machine || !machine.online) continue;
-        const candidate = selectCrossFamilyReadonlyAgent(machine, worker.agent);
+        const candidate = selectCrossFamilyReadonlyAgent(machine, lineageSet);
         if (!candidate) continue;
-        if (candidate !== worker.agent) {
+        if (!lineageSet.has(candidate)) {
           targetDeviceId = m.deviceId;
           targetRepoId = m.repoId;
           selectedAgent = candidate;
@@ -629,10 +665,18 @@ export function createCommitteesAndAdvisor(deps: {
           fallbackSameAgent = { deviceId: m.deviceId, repoId: m.repoId, agent: candidate };
         }
       }
-      if (!targetDeviceId && fallbackSameAgent) {
-        targetDeviceId = fallbackSameAgent.deviceId;
-        targetRepoId = fallbackSameAgent.repoId;
-        selectedAgent = fallbackSameAgent.agent;
+      if (!targetDeviceId) {
+        if (inLineageAdvisorProfile) {
+          targetDeviceId = inLineageAdvisorProfile.deviceId;
+          targetRepoId = inLineageAdvisorProfile.repoId;
+          selectedAgent = inLineageAdvisorProfile.agent;
+          selectedProfileId = inLineageAdvisorProfile.profileId;
+          selectedAccountHint = inLineageAdvisorProfile.accountHint;
+        } else if (fallbackSameAgent) {
+          targetDeviceId = fallbackSameAgent.deviceId;
+          targetRepoId = fallbackSameAgent.repoId;
+          selectedAgent = fallbackSameAgent.agent;
+        }
       }
     }
 

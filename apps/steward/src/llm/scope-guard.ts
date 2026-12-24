@@ -151,7 +151,7 @@ export function defineRelayToThreadTool(
 const THREAD_SCOPED_WRITE_TOOLS = new Set([
   "start_worker", "spawn_committee", "dispatch_plan",
   "update_thread", "archive_thread",
-  "send_to_worker", "interrupt_worker", "answer_worker",
+  "send_to_worker", "interrupt_worker", "handoff_worker", "answer_worker",
   "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
   "create_pr_watch", "cancel_pr_watch",
   "notify_user", "ask_user",
@@ -169,7 +169,7 @@ const THREAD_AUTO_FILL_TOOLS = new Set([
 const HOME_BLOCKED_ON_ACTIVE_THREAD_SESSION = new Set([
   "start_worker", "spawn_committee", "dispatch_plan",
   "update_thread", "archive_thread",
-  "send_to_worker", "interrupt_worker", "answer_worker",
+  "send_to_worker", "interrupt_worker", "handoff_worker", "answer_worker",
   "set_followup", "create_routine", "suggest_routine", "cancel_schedule", "pause_schedule",
   "create_pr_watch", "cancel_pr_watch",
   "project_attach_thread", "thread_dep_add",
@@ -188,7 +188,12 @@ function resolveToolTargetThreadId(
   ) {
     return typeof toolArgs.threadId === "string" && toolArgs.threadId.length > 0 ? toolArgs.threadId : null;
   }
-  if (toolName === "send_to_worker" || toolName === "interrupt_worker" || toolName === "answer_worker") {
+  if (
+    toolName === "send_to_worker" ||
+    toolName === "interrupt_worker" ||
+    toolName === "handoff_worker" ||
+    toolName === "answer_worker"
+  ) {
     return typeof toolArgs.workerId === "string" ? (ctx.ledger.workers.get(toolArgs.workerId)?.threadId ?? null) : null;
   }
   if (toolName === "cancel_pr_watch") {

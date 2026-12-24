@@ -323,6 +323,7 @@ export class ConnectorApp {
         return this.manager.exportWorkerPatch(request);
       },
       qualityGates: true,
+      inPlaceHandoff: true,
       premergeVerify: (args) => {
         this.log?.("premerge_verify_requested", { repoId: args.repoId, groupId: args.groupId, legs: args.legs.length });
         return this.manager.premergeVerify(args);

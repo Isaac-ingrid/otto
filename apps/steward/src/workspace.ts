@@ -2,7 +2,10 @@
 // browser draws — the continuous conversation, Threads, machines, and the decisions waiting
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
 // ledger keeps private (run text, wake text, worker transcripts, command ids) is exposed.
-import type { SurfaceScope, ThreadDepStatus } from "@isaac2ingrid/protocol";
+import {
+  type SurfaceScope,
+  type ThreadDepStatus,
+} from "@isaac2ingrid/protocol";
 import type { AccountLoginChallengeView } from "./account-ops.ts";
 import {
   buildMachineAccountGroups,
@@ -11,6 +14,7 @@ import {
   type MachineAccountSlotView,
   type MachineAgentAccountGroupView,
 } from "./account-slots.ts";
+import { listInPlaceHandoffTargets } from "./in-place-handoff-targets.ts";
 import type { BudgetState } from "./budget.ts";
 import { buildControlPlaneSummary } from "./control-plane.ts";
 import {
@@ -757,6 +761,7 @@ export function workspaceSnapshot(input: {
   now: number;
   includeArchived?: boolean;
   isDeviceOnline?: (deviceId: string) => boolean;
+  hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   accountLogins?: (deviceId: string) => AccountLoginChallengeView[];
 }) {
   const { ledger, budget, devices, now } = input;
@@ -801,6 +806,8 @@ export function workspaceSnapshot(input: {
   const { byDevice: cooldownsByDevice, keysByDevice: cooldownKeysByDevice } = indexActiveCooldowns(
     ledger.cooldowns.listActive(undefined, now),
   );
+  const autoHandoffPolicy = ledger.autoHandoffPolicy.get();
+  const enabledProfiles = ledger.profiles.list({ enabledOnly: true });
   const projectSummaries =
     typeof ledger.projects?.list === "function"
       ? readProjectsControlPlane(ledger, undefined, now).projects
@@ -956,6 +963,8 @@ export function workspaceSnapshot(input: {
         dailyTokenCap: r.dailyTokenCap,
         autoFanout: r.autoFanout,
         maxConcurrentWorkers: r.maxConcurrentWorkers,
+        sessionGeneration: r.sessionGeneration ?? 1,
+        sessionRotatedAt: r.sessionRotatedAt ?? null,
         lastActiveAt: r.lastActiveAt,
         updatedAt: r.updatedAt,
         pendingSuggestions: rolePendingSuggestions.get(r.roleId) ?? 0,
@@ -997,6 +1006,17 @@ export function workspaceSnapshot(input: {
       ownerRoleName: ownerRole?.name ?? null,
       externalRef: thread.externalRef ?? null,
       piSessionId: thread.piSessionId ?? null,
+      sessionGeneration: thread.sessionGeneration ?? 1,
+      sessionRotatedAt: thread.sessionRotatedAt ?? null,
+      openFollowups: ledger.followups
+        .listByThread(thread.threadId)
+        .filter((f) => f.status === "open")
+        .map((f) => ({
+          followupId: f.followupId,
+          dueAt: f.dueAt,
+          reason: f.reason,
+          createdBy: f.createdBy,
+        })),
       unread: thread.unread,
       archived: thread.archived,
       createdAt: thread.createdAt,
@@ -1038,12 +1058,33 @@ export function workspaceSnapshot(input: {
               };
             })()
           : null;
+        const workerMachine = ledgerMachines.get(worker.deviceId);
+        const workerMachineOnline =
+          Boolean(workerMachine?.online) &&
+          (input.isDeviceOnline ? input.isDeviceOnline(worker.deviceId) : true);
+        const handoff = listInPlaceHandoffTargets({
+          ledger,
+          thread,
+          worker,
+          machine: workerMachine,
+          machineOnline: workerMachineOnline,
+          canCrossEngine: input.hasInPlaceHandoffCapability
+            ? input.hasInPlaceHandoffCapability(worker.deviceId)
+            : false,
+          enabledProfiles,
+          activeCooldownKeys: cooldownKeysByDevice.get(worker.deviceId) ?? EMPTY_COOLDOWN_KEYS,
+          activeCooldownLookup: (devId, sk) => cooldownsByDevice.get(devId)?.get(sk) ?? null,
+          activeSlotCountsByAgent: slotCounts.active,
+          nowMs: now,
+        });
         return {
           id: worker.workerId,
           deviceId: worker.deviceId,
           agent: worker.agent,
           account: worker.account ?? null,
+          lineageEngines: worker.lineageEngines,
           cooldownHold,
+          handoff,
           requestedModel: worker.requestedModel ?? null,
           modelSource: worker.modelSource ?? 'agent-default',
           launchObservedModel: worker.launchObservedModel ?? null,
@@ -1224,6 +1265,12 @@ export function workspaceSnapshot(input: {
         return { committees, parallelGroups };
       })(),
       plans: thread.plans,
+      autoHandoffs: ledger.workers.listAutoHandoffsForThread(thread.threadId, 10),
+      autoHandoffBudget: (() => {
+        const used24h = ledger.workers.countAutoEngineHandoffs24h(thread.threadId, now);
+        const limit24h = autoHandoffPolicy.maxEngineSwitchesPer24h;
+        return { used24h, limit24h, remaining24h: Math.max(0, limit24h - used24h) };
+      })(),
       artifacts: (thread.artifacts ?? []).map((a) => ({
         id: a.artifactId,
         workerId: a.workerId,
@@ -1270,6 +1317,7 @@ export function workspaceSnapshot(input: {
         id: device.deviceId,
         name: machine?.name ?? device.name,
         online: !device.revoked && (machine?.online ?? false),
+        inPlaceHandoff: !device.revoked && Boolean(input.hasInPlaceHandoffCapability?.(device.deviceId)),
         revoked: device.revoked,
         lastSeen: machine?.lastSeen ?? null,
         agents: machine?.agents ?? [],
@@ -1298,6 +1346,7 @@ export function workspaceSnapshot(input: {
       text: entry.text,
       ...(projectAttrFor(entry.threadId) ?? {}),
     })),
+    autoHandoffPolicy,
     budget: {
       costUsd: budget.costUsd,
       tokens: budget.tokens,

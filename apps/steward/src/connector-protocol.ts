@@ -164,6 +164,17 @@ export interface ConnectorProtocolDeps {
   onGateVerifierSettled?: (verifierWorkerId: string) => Promise<unknown> | void;
   onParallelGroupWorkerSettled?: (workerId: string) => Promise<unknown> | void;
   onWorkerStartFailed?: (workerId: string) => Promise<unknown> | void;
+  /** ADR-0030 Decision 2 (Tier A): fires when a worker settles into `error:rate_limited`. */
+  onWorkerRateLimited?: (info: {
+    workerId: string;
+    deviceId: string;
+    limitedUntil: number;
+    scopeKey: string;
+    scopeLabel: string;
+    reason: string | null;
+  }) => Promise<unknown> | void;
+  /** ADR-0030 Decision 4 step 4: fires when a handoff `start_worker` fails with `handoff_source_missing`. */
+  onHandoffSourceMissing?: (workerId: string) => Promise<unknown> | void;
   onMachineOnline?: () => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
@@ -327,6 +338,7 @@ export class ConnectorProtocol {
       qualityGates: hello.capabilities?.qualityGates === true,
       premergeVerify: hello.capabilities?.premergeVerify === true,
       accountOps: hello.capabilities?.accountOps === true,
+      inPlaceHandoff: hello.capabilities?.inPlaceHandoff === true,
     } satisfies ConnState);
     // hello is the machine/repo snapshot's source of truth (protocol §6.1, steward.md §2.2):
     // name, agents, limits, and the full repo list — removals included — land in the ledger.
@@ -374,14 +386,23 @@ export class ConnectorProtocol {
         // any delivery failure — except start_worker, whose worker-break event (emitted by
         // the connector's own §9.1 reconciliation) already tells the user.
         this.sql`
-          UPDATE outbox SET state = ${pending.state}
+          UPDATE outbox
+          SET state = ${pending.state},
+              result = COALESCE(result, ${pending.code ? JSON.stringify({ code: pending.code }) : null})
           WHERE cmdId = ${pending.cmdId} AND state NOT IN ('done', 'failed', 'expired', 'ambiguous')
         `;
         const changed = this.sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
         if (changed) {
           this.settleCleanupWorktree(pending.cmdId, pending.state === "done", pending.code ?? null, null);
         }
-        if (changed && pending.state === "failed" && pending.code === "not_delivered") {
+        if (changed && pending.state === "failed" && pending.code === "handoff_source_missing") {
+          const row = this.sql<{ workerId: string | null; kind: string }>`
+            SELECT workerId, kind FROM outbox WHERE cmdId = ${pending.cmdId}
+          `[0];
+          if (row?.kind === "start_worker" && row.workerId) {
+            void this.deps.onHandoffSourceMissing?.(row.workerId);
+          }
+        } else if (changed && pending.state === "failed" && pending.code === "not_delivered") {
           const row = this.sql<{ workerId: string | null; kind: string }>`
             SELECT workerId, kind FROM outbox WHERE cmdId = ${pending.cmdId}
           `[0];
@@ -466,12 +487,16 @@ export class ConnectorProtocol {
           WHERE cmdId = ${ack.re}
         `;
         const dupErr = (ack.result.error ?? {}) as { code?: unknown; message?: unknown };
+        const dupCode = typeof dupErr.code === "string" ? dupErr.code : null;
         this.settleCleanupWorktree(
           ack.re,
           ack.result.ok,
-          typeof dupErr.code === "string" ? dupErr.code : null,
+          dupCode,
           typeof dupErr.message === "string" ? dupErr.message : null,
         );
+        if (!ack.result.ok && row.kind === "start_worker" && row.workerId && dupCode === "handoff_source_missing") {
+          void this.deps.onHandoffSourceMissing?.(row.workerId);
+        }
         this.deps.relayWebCmd(ack.re, ack, true);
       } else {
         this.sql`UPDATE outbox SET state = 'accepted' WHERE cmdId = ${ack.re} AND state IN ('sent', 'queued')`;
@@ -484,7 +509,11 @@ export class ConnectorProtocol {
         WHERE cmdId = ${ack.re}
       `;
       this.settleCleanupWorktree(ack.re, false, ack.code ?? null, null);
-      this.noteCommandFailure(ack.re, `连接器拒绝（${ack.code ?? "未知原因"}）`);
+      if (row.kind === "start_worker" && row.workerId && ack.code === "handoff_source_missing") {
+        void this.deps.onHandoffSourceMissing?.(row.workerId);
+      } else {
+        this.noteCommandFailure(ack.re, `连接器拒绝（${ack.code ?? "未知原因"}）`);
+      }
       this.deps.relayWebCmd(ack.re, ack, true);
     } else if (ack.status === "ambiguous") {
       // protocol §4.2: a crash during `sending`, undecidable — no automatic re-send. The row
@@ -527,23 +556,27 @@ export class ConnectorProtocol {
     }
     if (!wasFailed) {
       const error = (result.error ?? {}) as { code?: unknown; message?: unknown };
+      const code = typeof error.code === "string" ? error.code : null;
       this.settleCleanupWorktree(
         result.re,
         false,
-        typeof error.code === "string" ? error.code : null,
+        code,
         typeof error.message === "string" ? error.message : null,
       );
-      const reason = [typeof error.code === "string" ? error.code : null, typeof error.message === "string" ? error.message : null]
-        .filter((part): part is string => part !== null)
-        .join("：") || "未知原因";
-      this.noteCommandFailure(result.re, reason);
-      // Issue #15: two failure classes carry their own user-facing story — a session the
-      // owner is using at the keyboard (§10), and an instruction the connector provably
-      // never delivered (§6.3 recovery). Both land on the timeline and wake the steward;
-      // the ordinary tool says the delivery happened, so silence would mislead.
-      const code = typeof error.code === "string" ? error.code : null;
-      if (code === "session_in_use" || code === "not_delivered") {
-        this.noteCommandAttention(result.re, code, typeof error.message === "string" ? error.message : "");
+      if (command.kind === "start_worker" && command.workerId && code === "handoff_source_missing") {
+        void this.deps.onHandoffSourceMissing?.(command.workerId);
+      } else {
+        const reason = [code, typeof error.message === "string" ? error.message : null]
+          .filter((part): part is string => part !== null)
+          .join("：") || "未知原因";
+        this.noteCommandFailure(result.re, reason);
+        // Issue #15: two failure classes carry their own user-facing story — a session the
+        // owner is using at the keyboard (§10), and an instruction the connector provably
+        // never delivered (§6.3 recovery). Both land on the timeline and wake the steward;
+        // the ordinary tool says the delivery happened, so silence would mislead.
+        if (code === "session_in_use" || code === "not_delivered") {
+          this.noteCommandAttention(result.re, code, typeof error.message === "string" ? error.message : "");
+        }
       }
     }
   }
@@ -977,6 +1010,8 @@ export class ConnectorProtocol {
         completedGatedBuilders,
         completedGateVerifiers,
         settledParallelGroupWorkers,
+        handoffSourceMissingWorkers,
+        parkedRateLimitedWorkers,
       } = this.deps.ledger.applyPendingEvents();
       for (const gap of skippedEventGaps) {
         const upTo = this.sql<{ upTo: number }>`
@@ -1002,7 +1037,19 @@ export class ConnectorProtocol {
         for (const verifierId of completedGateVerifiers) {
           void this.deps.onGateVerifierSettled?.(verifierId);
         }
+        for (const missingWorkerId of handoffSourceMissingWorkers) {
+          void this.deps.onHandoffSourceMissing?.(missingWorkerId);
+        }
+        // ADR-0030 Decision 2 (Tier A) & MF-3: run rate-limit auto-handoff BEFORE parallel-group
+        // settlement so a rate-limited leg can be replaced atomically before any barrier marks the
+        // group failed/completed. Parallel settlement for parked rate-limited legs runs inside
+        // `onWorkerRateLimited` only if Tier A does not dispatch a replacement.
+        const parkedRateLimitIds = new Set(parkedRateLimitedWorkers.map((p) => p.workerId));
+        for (const parked of parkedRateLimitedWorkers) {
+          void this.deps.onWorkerRateLimited?.(parked);
+        }
         for (const pgWorkerId of settledParallelGroupWorkers) {
+          if (parkedRateLimitIds.has(pgWorkerId)) continue;
           void this.deps.onParallelGroupWorkerSettled?.(pgWorkerId);
         }
         // Any applied event can start a run (started/resumed) or end one (settled/lost) —

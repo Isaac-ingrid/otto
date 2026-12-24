@@ -436,7 +436,7 @@ describe("follow-ups: set_followup with sourceRef; due ones submit ⟦followup F
     const threadId = outcome.threadId;
 
     await scriptModel(
-      fauxAssistantMessage([fauxToolCall("set_followup", { threadId, afterMinutes: 0.03, reason: "看看修好没有" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("set_followup", { threadId, afterMinutes: 2, reason: "看看修好没有" })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxText("好的，一会儿我再看一眼。")]),
       // The ⟦followup⟧ run's step: nothing to do yet.
       fauxAssistantMessage([fauxToolCall("no_action", { reason: "worker 还在跑" })], { stopReason: "toolUse" }),
@@ -453,7 +453,9 @@ describe("follow-ups: set_followup with sourceRef; due ones submit ⟦followup F
       status: "open",
     });
 
-    // The SDK one-shot fires (~2s); the wake becomes a followup run.
+    // Fire the scheduled one-shot callback directly (ADR-0029 enforces >= 2 min delay);
+    // the wake becomes a followup run.
+    await ownerStub().fireFollowup({ followupId: snap.followups[0]!.followupId });
     snap = await waitFor(
       () => ownerStub().debugSnapshot(),
       (s) => s.followups[0]?.status === "fired" && (s.runs.some((r) => r.kind === "followup" && r.status === "settled")),
@@ -502,6 +504,69 @@ describe("follow-ups: set_followup with sourceRef; due ones submit ⟦followup F
     expect(snap.followups[0]).toMatchObject({ createdBy: "steward", sourceRef: "user:om_fu_src", threadId });
     fake.close();
   }, 25_000);
+
+  it("ADR-0029: enforces afterMinutes bounds, ±5m normalized dedup, per-Thread/24h caps, and routine: provenance fallback", async () => {
+    await connectedMachine();
+    const outcome = await ownerStub().dispatchForTest({ prompt: "修构建", repoRef: "repo-a", newTitle: "修构建" });
+    if (outcome.kind !== "dispatched") throw new Error(JSON.stringify(outcome));
+    const threadId = outcome.threadId;
+
+    const { runInDurableObject } = await import("cloudflare:test");
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const svc = (instance as unknown as { routineService: import("../src/routines.ts").RoutineService }).routineService;
+      // Bounds: < 2m and > 7d rejected.
+      const tooSoon = await svc.setFollowup({
+        followupId: "f_soon", threadId, afterMinutes: 1, reason: "太快", createdBy: "user", sourceRef: "user:om_1",
+      });
+      expect(tooSoon.ok).toBe(false);
+      const tooLate = await svc.setFollowup({
+        followupId: "f_late", threadId, afterMinutes: 10_081, reason: "太久", createdBy: "user", sourceRef: "user:om_1",
+      });
+      expect(tooLate.ok).toBe(false);
+
+      // Dedup within ±5m with normalized reason.
+      const first = await svc.setFollowup({
+        followupId: "f_a", threadId, afterMinutes: 30, reason: "  Check CI  ", createdBy: "user", sourceRef: "user:om_1",
+      });
+      expect(first.ok).toBe(true);
+      const dup = await svc.setFollowup({
+        followupId: "f_a_dup", threadId, afterMinutes: 33, reason: "check   ci", createdBy: "user", sourceRef: "user:om_1",
+      });
+      expect(dup.ok).toBe(true);
+      if (dup.ok) {
+        expect(dup.deduped).toBe(true);
+        expect(dup.followup.followupId).toBe("f_a");
+      }
+
+      // Per-Thread cap = 3 open follow-ups.
+      const second = await svc.setFollowup({
+        followupId: "f_b", threadId, afterMinutes: 60, reason: "看部署", createdBy: "user", sourceRef: "user:om_1",
+      });
+      const third = await svc.setFollowup({
+        followupId: "f_c", threadId, afterMinutes: 90, reason: "看日志", createdBy: "user", sourceRef: "user:om_1",
+      });
+      const fourth = await svc.setFollowup({
+        followupId: "f_d", threadId, afterMinutes: 120, reason: "看监控", createdBy: "user", sourceRef: "user:om_1",
+      });
+      expect(second.ok).toBe(true);
+      expect(third.ok).toBe(true);
+      expect(fourth.ok).toBe(false);
+
+      // Cancel open ones and test 24h steward chain cap = 12.
+      for (const id of ["f_a", "f_b", "f_c"]) await svc.cancel(id);
+      for (let i = 0; i < 12; i++) {
+        const r = await svc.setFollowup({
+          followupId: `f_st_${i}`, threadId, afterMinutes: 10 + i * 10, reason: `自动检查 ${i}`, createdBy: "steward", sourceRef: "user:om_1",
+        });
+        expect(r.ok).toBe(true);
+        await svc.cancel(`f_st_${i}`);
+      }
+      const thirteenth = await svc.setFollowup({
+        followupId: "f_st_12", threadId, afterMinutes: 200, reason: "自动检查 12", createdBy: "steward", sourceRef: "user:om_1",
+      });
+      expect(thirteenth.ok).toBe(false);
+    });
+  }, 20_000);
 });
 
 describe("routine suggestions: a button, nothing else (spec §8.3, steward.md §8.5)", () => {
@@ -674,5 +739,118 @@ describe("onStart reconciliation (§11: rows ↔ SDK schedules survive crashes)"
     // It fired as a real ⟦followup⟧ wake (the model has no steps → the faux default reply
     // settles it harmlessly; beforeEach resets the script either way).
     expect(snap.followups.find((f) => f.followupId === "f_stranded")!.firedAt).not.toBeNull();
+  }, 20_000);
+});
+
+describe("ADR-0029 follow-up guardrails: bounds, dedup, caps, routine provenance fallback & get_thread openFollowups", () => {
+  it("enforces afterMinutes bounds, ±5m normalized dedup, per-Thread 3 cap, global 30 cap, and 24h steward 12 cap", async () => {
+    await connectedMachine();
+    const out1 = await ownerStub().dispatchForTest({ prompt: "任务一", repoRef: "repo-a", newTitle: "任务一" });
+    if (out1.kind !== "dispatched") throw new Error(JSON.stringify(out1));
+    const t1 = out1.threadId;
+
+    const { runInDurableObject } = await import("cloudflare:test");
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const svc = (instance as unknown as {
+        routineService: {
+          setFollowup: (input: {
+            followupId: string;
+            threadId: string;
+            afterMinutes: number;
+            reason: string;
+            createdBy: "user" | "steward";
+            sourceRef: string;
+          }) => Promise<{ ok: true; followup: { followupId: string }; deduped?: boolean } | { ok: false; reason: string }>;
+        };
+      }).routineService;
+      const sql = (instance as unknown as { sql: (s: TemplateStringsArray, ...v: unknown[]) => unknown[] }).sql.bind(instance);
+
+      // Bounds: < 2 min or > 7 days rejected.
+      const tooShort = await svc.setFollowup({ followupId: "f_short", threadId: t1, afterMinutes: 1, reason: "太短", createdBy: "user", sourceRef: "user:om_1" });
+      expect(tooShort.ok).toBe(false);
+      const tooLong = await svc.setFollowup({ followupId: "f_long", threadId: t1, afterMinutes: 10_081, reason: "太长", createdBy: "user", sourceRef: "user:om_1" });
+      expect(tooLong.ok).toBe(false);
+
+      // Dedup within ±5m with normalized reason.
+      const first = await svc.setFollowup({ followupId: "f_a1", threadId: t1, afterMinutes: 30, reason: "Check   CI", createdBy: "steward", sourceRef: "user:om_1" });
+      expect(first.ok).toBe(true);
+      const dup = await svc.setFollowup({ followupId: "f_a2", threadId: t1, afterMinutes: 33, reason: "check ci", createdBy: "steward", sourceRef: "user:om_1" });
+      expect(dup).toMatchObject({ ok: true, deduped: true });
+      if (dup.ok) expect(dup.followup.followupId).toBe("f_a1");
+
+      // Per-Thread cap = 3.
+      expect((await svc.setFollowup({ followupId: "f_b", threadId: t1, afterMinutes: 40, reason: "B", createdBy: "user", sourceRef: "user:om_1" })).ok).toBe(true);
+      expect((await svc.setFollowup({ followupId: "f_c", threadId: t1, afterMinutes: 50, reason: "C", createdBy: "user", sourceRef: "user:om_1" })).ok).toBe(true);
+      const fourth = await svc.setFollowup({ followupId: "f_d", threadId: t1, afterMinutes: 60, reason: "D", createdBy: "user", sourceRef: "user:om_1" });
+      expect(fourth.ok).toBe(false);
+      if (!fourth.ok) expect(fourth.reason).toContain("3");
+
+      // 24h steward cap = 12 (even when older ones are fired/cancelled).
+      const nowMs = Date.now();
+      sql`UPDATE sh_followup SET status = 'fired' WHERE threadId = ${t1}`;
+      for (let i = 0; i < 11; i++) {
+        sql`
+          INSERT INTO sh_followup (followupId, threadId, dueAt, reason, createdBy, sourceRef, status, createdAt)
+          VALUES (${`f_hist_${i}`}, ${t1}, ${nowMs + 60_000}, ${`hist-${i}`}, 'steward', 'user:om_1', 'fired', ${nowMs - 1000})
+        `;
+      }
+      // Already have 1 (f_a1) + 11 = 12 steward follow-ups in the last 24h -> 13th must fail.
+      const chain13 = await svc.setFollowup({ followupId: "f_chain13", threadId: t1, afterMinutes: 15, reason: "chain-13", createdBy: "steward", sourceRef: "user:om_1" });
+      expect(chain13.ok).toBe(false);
+      if (!chain13.ok) expect(chain13.reason).toContain("12");
+
+      // Global cap = 30.
+      sql`DELETE FROM sh_followup`;
+      for (let i = 0; i < 30; i++) {
+        sql`
+          INSERT INTO sh_followup (followupId, threadId, dueAt, reason, createdBy, sourceRef, status, createdAt)
+          VALUES (${`f_glob_${i}`}, ${`t_other_${i}`}, ${nowMs + 60_000}, ${`g-${i}`}, 'user', 'user:om_1', 'open', ${nowMs})
+        `;
+      }
+      const global31 = await svc.setFollowup({ followupId: "f_glob_31", threadId: t1, afterMinutes: 20, reason: "over-global", createdBy: "user", sourceRef: "user:om_1" });
+      expect(global31.ok).toBe(false);
+      if (!global31.ok) expect(global31.reason).toContain("30");
+    });
+  });
+
+  it("routine run set_followup falls back to routine:<id> provenance when thread has no createdFromMsg, and get_thread lists openFollowups", async () => {
+    await connectedMachine();
+    const out = await ownerStub().dispatchForTest({ prompt: "例行关联任务", repoRef: "repo-a", newTitle: "例行关联任务" });
+    if (out.kind !== "dispatched") throw new Error(JSON.stringify(out));
+    const threadId = out.threadId;
+
+    // Clear createdFromMsg so only the routine:<id> fallback can authorize set_followup.
+    const { runInDurableObject } = await import("cloudflare:test");
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const sql = (instance as unknown as { sql: (s: TemplateStringsArray, ...v: unknown[]) => unknown[] }).sql.bind(instance);
+      sql`UPDATE sh_thread SET createdFromMsg = NULL WHERE threadId = ${threadId}`;
+    });
+
+    const created = await ownerStub().createRoutineForTest({
+      instruction: "检查并设回看",
+      kind: "instruction",
+      cron: "0 9 * * *",
+      threadId,
+    });
+    if (!created.ok) throw new Error(created.reason);
+
+    await scriptModel(
+      fauxAssistantMessage(
+        [
+          fauxToolCall("set_followup", { threadId, afterMinutes: 30, reason: "例行后复查" }),
+          fauxToolCall("get_thread", { threadId }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage([fauxToolCall("no_action", { reason: "已设回看" })], { stopReason: "toolUse" }),
+    );
+    await ownerStub().fireRoutine({ routineId: created.routineId }, { time: Math.floor(Date.now() / 1000) });
+    await waitRunsSettled();
+
+    const snap = await snapshot();
+    const fu = snap.followups.find((f) => f.threadId === threadId && f.reason === "例行后复查");
+    expect(fu).toBeTruthy();
+    expect(fu!.sourceRef).toBe(`routine:${created.routineId}`);
+    expect(fu!.createdBy).toBe("steward");
   }, 20_000);
 });

@@ -30,6 +30,7 @@ export const ACCOUNT_SLOTS_I18N_KEYS = [
   'acctOpFailed',
   'outcome_error:rate_limited',
   'outcome_superseded:account_handoff',
+  'outcome_superseded:engine_handoff',
   'outcome_account_missing',
   'acctLoginStatus_completed',
   'acctLoginStatus_failed',
@@ -346,6 +347,14 @@ export function renderWorkerCooldownHoldBox({
   const minutes = computeCoolingMinutes(hold.limitedUntil, nowMs, hold.coolingRemainingMs);
   const scopeLabel = hold.scopeLabel || (worker.account ? `${worker.agent} (${worker.account})` : worker.agent);
   const effectiveSelected = selectedSlot === 'auto' || alts.includes(selectedSlot) ? selectedSlot : 'auto';
+  // ADR-0030 Decision 8 / WF-1: on upgraded connectors with unified cross-engine handoff targets,
+  // keep the hold box as a pure status banner and let `renderWorkerHandoffBox` own the single picker.
+  const unifiedHandoffActive = Boolean(
+    worker?.handoff?.eligible
+    && worker.handoff.canCrossEngine
+    && worker.handoff.machineOnline
+    && buildHandoffTargetOptions(worker.handoff).length > 0,
+  );
 
   return h('div', { class: 'worker-cooldown-box', role: 'status', dataset: { cooldownHold: worker.id } },
     h('div', { class: 'worker-cooldown-head' },
@@ -353,29 +362,145 @@ export function renderWorkerCooldownHoldBox({
       h('strong', null, t('acctHoldTitle', { scope: scopeLabel }))),
     h('p', { class: 'worker-cooldown-copy' },
       minutes !== null ? t('acctHoldRemaining', { minutes }) : t('acctHoldPaused')),
-    alts.length > 0
-      ? h('div', { class: 'worker-cooldown-actions' },
-        alts.length > 1
-          ? h('select', {
-            class: 'cp-select worker-cooldown-select',
-            disabled: busy ? true : null,
-            'aria-label': t('acctHandoffTargetLabel'),
-            dataset: { focus: `handoff-target:${worker.id}` },
-            onchange: (e) => {
-              if (typeof onSelectSlot === 'function') onSelectSlot(e.target.value);
+    unifiedHandoffActive
+      ? null
+      : alts.length > 0
+        ? h('div', { class: 'worker-cooldown-actions' },
+          alts.length > 1
+            ? h('select', {
+              class: 'cp-select worker-cooldown-select',
+              disabled: busy ? true : null,
+              'aria-label': t('acctHandoffTargetLabel'),
+              dataset: { focus: `handoff-target:${worker.id}` },
+              onchange: (e) => {
+                if (typeof onSelectSlot === 'function') onSelectSlot(e.target.value);
+              },
             },
-          },
-          h('option', { value: 'auto', selected: effectiveSelected === 'auto' },
-            t('acctHandoffAutoOption', { slot: alts[0] })),
-          alts.map((slot) =>
-            h('option', { value: slot, selected: effectiveSelected === slot }, [worker.agent, ' @ ', slot])))
-          : null,
-        h('button', {
+            h('option', { value: 'auto', selected: effectiveSelected === 'auto' },
+              t('acctHandoffAutoOption', { slot: alts[0] })),
+            alts.map((slot) =>
+              h('option', { value: slot, selected: effectiveSelected === slot }, [worker.agent, ' @ ', slot])))
+            : null,
+          h('button', {
+            type: 'button',
+            class: 'cp-action-btn primary',
+            disabled: busy ? true : null,
+            dataset: { action: 'cold-handoff-worker', worker: worker.id, focus: `cold-handoff:${worker.id}` },
+          }, icon('repeat'), t(busy ? 'acctColdHandoffBusyBtn' : 'acctColdHandoffBtn')))
+        : h('p', { class: 'worker-cooldown-hint' },
+          t(hold.machineOnline === false ? 'acctHoldOfflineHint' : 'acctHoldNoAlternateHint')));
+}
+
+export function buildHandoffTargetOptions(handoff) {
+  if (!handoff || !handoff.eligible || !handoff.machineOnline) return [];
+  const options = [];
+  const profiles = Array.isArray(handoff.profiles) ? handoff.profiles : [];
+  for (const p of profiles) {
+    if (!p?.profileId || !p?.agent) continue;
+    options.push({
+      value: `profile:${p.profileId}`,
+      label: t('handoffProfileOption', { label: p.label || p.profileId, agent: p.agent }),
+    });
+  }
+  const agentSlots = Array.isArray(handoff.agentSlots) ? handoff.agentSlots : [];
+  for (const s of agentSlots) {
+    if (!s?.agent || !s?.slot) continue;
+    options.push({
+      value: `agent:${s.agent}:${s.slot}`,
+      label: t('handoffAgentSlotOption', { agent: s.agent, slot: s.slot }),
+    });
+  }
+  return options;
+}
+
+export function renderWorkerHandoffBox({
+  worker,
+  selectedTarget = null,
+  instruction = '',
+  warmConfirming = false,
+  busy = false,
+  onSelectTarget,
+  onInstructionChange,
+}) {
+  const handoff = worker?.handoff;
+  if (!handoff || !handoff.eligible || !handoff.machineOnline) return null;
+  // On legacy connectors without inPlaceHandoff, the cooldownHold box already renders same-agent cold handoff.
+  if (worker.cooldownHold && !handoff.canCrossEngine) return null;
+  const options = buildHandoffTargetOptions(handoff);
+  if (options.length === 0) return null;
+  const defaultTarget = options[0].value;
+  const effectiveTarget = selectedTarget && options.some((o) => o.value === selectedTarget)
+    ? selectedTarget
+    : defaultTarget;
+  const warm = Boolean(handoff.warmRequired);
+  const inputId = `handoff-instr-${worker.id}`;
+  const btnKey = busy ? 'handoffBusyBtn' : (warm ? 'handoffWarmBtn' : 'handoffBtn');
+
+  return h('div', { class: 'worker-handoff-box', dataset: { workerHandoff: worker.id } },
+    h('div', { class: 'worker-handoff-head' },
+      icon('repeat'),
+      h('strong', null, t('handoffTitle'))),
+    h('div', { class: 'worker-handoff-controls' },
+      h('select', {
+        class: 'cp-select worker-handoff-select',
+        disabled: busy ? true : null,
+        'aria-label': t('handoffTargetLabel'),
+        dataset: { focus: `handoff-picker:${worker.id}` },
+        onchange: (e) => {
+          if (typeof onSelectTarget === 'function') onSelectTarget(e.target.value);
+        },
+      }, options.map((opt) =>
+        h('option', { value: opt.value, selected: opt.value === effectiveTarget ? true : null }, opt.label))),
+      h('input', {
+        id: inputId,
+        type: 'text',
+        class: 'worker-handoff-instruction',
+        value: instruction,
+        maxlength: 500,
+        placeholder: t('handoffInstructionPlaceholder'),
+        'aria-label': t('handoffInstructionLabel'),
+        autocomplete: 'off',
+        disabled: busy ? true : null,
+        dataset: { focus: `handoff-instr:${worker.id}` },
+        oninput: (e) => {
+          if (typeof onInstructionChange === 'function') onInstructionChange(e.target.value);
+        },
+      }),
+      warm && warmConfirming
+        ? h('div', { class: 'worker-handoff-confirm', role: 'alert' },
+          h('p', { class: 'dialog-hint' }, t('handoffWarmConfirm', { worker: worker.id, agent: worker.agent })),
+          h('div', { class: 'worker-handoff-confirm-actions' },
+            h('button', {
+              type: 'button',
+              class: 'cp-action-btn danger',
+              disabled: busy ? true : null,
+              dataset: {
+                action: 'handoff-worker-confirm',
+                worker: worker.id,
+                defaultTarget: effectiveTarget,
+                focus: `handoff-confirm:${worker.id}`,
+              },
+            }, icon('stop'), t(busy ? 'handoffBusyBtn' : 'handoffWarmConfirmYes')),
+            h('button', {
+              type: 'button',
+              class: 'cp-mini-btn',
+              disabled: busy ? true : null,
+              dataset: {
+                action: 'handoff-worker-cancel',
+                worker: worker.id,
+                focus: `handoff-cancel:${worker.id}`,
+              },
+            }, t('handoffWarmConfirmNo'))))
+        : h('button', {
           type: 'button',
-          class: 'cp-action-btn primary',
+          class: warm ? 'cp-action-btn danger' : 'cp-action-btn primary',
           disabled: busy ? true : null,
-          dataset: { action: 'cold-handoff-worker', worker: worker.id, focus: `cold-handoff:${worker.id}` },
-        }, icon('repeat'), t(busy ? 'acctColdHandoffBusyBtn' : 'acctColdHandoffBtn')))
-      : h('p', { class: 'worker-cooldown-hint' },
-        t(hold.machineOnline === false ? 'acctHoldOfflineHint' : 'acctHoldNoAlternateHint')));
+          dataset: {
+            action: 'handoff-worker',
+            worker: worker.id,
+            warm: warm ? 'true' : 'false',
+            defaultTarget: effectiveTarget,
+            focus: `handoff-go:${worker.id}`,
+          },
+        }, icon('repeat'), t(btnKey))));
 }

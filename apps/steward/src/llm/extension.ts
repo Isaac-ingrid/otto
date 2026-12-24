@@ -18,7 +18,7 @@ import {
   type Extension,
 } from "@earendil-works/pi-durable";
 import type { RepoSkillData, WorkerCheckpointPayload } from "@isaac2ingrid/protocol";
-import { MAX_THREAD_SUMMARY, type Ledger, type RouteCandidate } from "../ledger.ts";
+import { MAX_AUTO_HOPS, MAX_THREAD_SUMMARY, type Ledger, type RouteCandidate } from "../ledger.ts";
 import { escapeMarkers } from "../wake-text.ts";
 import { LOW_TRUST_SOURCES, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
 import {
@@ -27,6 +27,8 @@ import {
   type CancelFanoutRequest,
   type DispatchPlanInput,
   type DispatchPlanOutcome,
+  type InPlaceHandoffInput,
+  type InPlaceHandoffOutcome,
   type InterruptWorkerInput,
   type InterruptWorkerOutcome,
   type SendToWorkerInput,
@@ -44,6 +46,11 @@ import type { PrWatchFailureBrief, PrWatchRow } from "../pr-watch.ts";
 import { approvalText, type PrWatchRequest, type PrWatchApproval } from "../pr-watch-approval.ts";
 import { hasExplicitPrWatchIntent, hasExplicitPrCancelIntent, hasExplicitPrUntilMergeIntent, mentionsFullPrCi, withoutPrUrls } from "../pr-watch-intent.ts";
 import { MAX_CONCLUSION, MAX_DID_ITEM, MAX_DID_ITEMS, MAX_NEEDS_YOU, type Tone } from "../report-template.ts";
+import {
+  DEFERRED_ROUTING_ACTION_TTL_MS,
+  parseDeferredRoutingAction,
+  summarizeDeferredRoutingAction,
+} from "../deferred-routing-action.ts";
 import { createSessionGuardStore, defineRelayToThreadTool, enforceThreadSessionScope } from "./scope-guard.ts";
 import { PROJECT_SPEC_SECTION, renderProjectSpecSection } from "./project-brief.ts";
 import { renderRoleCharterSection, resolveSessionRoleBinding } from "./role-brief.ts";
@@ -65,6 +72,7 @@ import {
   defineReadRoleSkillTool,
   renderRoleSkillsIndexSection,
 } from "./role-skill-tools.ts";
+import { createHandoffWorkerTool } from "./handoff-tool.ts";
 
 /** What the tools may reach. Implemented by the Steward DO; faked nowhere else. */
 export interface StewardExtensionContext {
@@ -86,6 +94,10 @@ export interface StewardExtensionContext {
    *  deterministic service — the outcomes tell the model how the message will be delivered. */
   sendToWorker(input: SendToWorkerInput, session?: string): Promise<SendToWorkerOutcome>;
   interruptWorker(input: InterruptWorkerInput, session?: string): Promise<InterruptWorkerOutcome>;
+  /** ADR-0030 Decisions 2–3 (Tier B autonomous rescue & Tier C owner-requested warm handoff). */
+  handoffWorker?(input: InPlaceHandoffInput, session?: string): Promise<InPlaceHandoffOutcome>;
+  /** Optional per-machine default agent model lookup for `pi:<provider>` cooldown evaluation. */
+  agentModelDefault?: (deviceId: string, agent: string) => string | null;
   archiveThread(input: ThreadArchiveInput, session?: string, callerOperationId?: string): Promise<ThreadArchiveResult>;
   inspectWorkerCheckpoint?(workerId: string): Promise<WorkerCheckpointPayload>;
   listRepoSkills?(deviceId: string, repoId: string): Promise<RepoSkillData>;
@@ -123,6 +135,10 @@ export interface StewardExtensionContext {
       threadId?: string;
       /** §5.3 (issue #10): the worker question being forwarded to the user. */
       questionId?: string;
+      /** ADR-0029 Stage 3: optional validated deferred routing action (zero-LLM on candidate tap). */
+      deferredActionJson?: string | null;
+      deferredExpiresAt?: number | null;
+      deferredSummary?: string;
       dedupeId?: string;
     },
     session?: string,
@@ -243,9 +259,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   // partitioned by conversationId/sessionId so concurrent Home and Thread sessions never share
   // or clobber guard state.
   const { syncRunScope } = createSessionGuardStore();
-  const prAlternatives = new Set(["start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "set_followup", "create_routine", "suggest_routine"]);
+  const prAlternatives = new Set(["start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "handoff_worker", "set_followup", "create_routine", "suggest_routine"]);
   const externalActionTools = new Set([
-    "start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "update_thread", "archive_thread", "answer_worker",
+    "start_worker", "spawn_committee", "dispatch_plan", "send_to_worker", "interrupt_worker", "handoff_worker", "update_thread", "archive_thread", "answer_worker",
     "notes_propose", "notes_commit", "notes_confirm", "notes_pin", "notes_remove",
     "create_routine", "suggest_routine", "set_followup", "cancel_schedule", "pause_schedule",
     "create_pr_watch", "cancel_pr_watch", "relay_to_thread",
@@ -356,6 +372,12 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           followups: ctx.ledger.followups.listByThread(thread.threadId).map((f) => ({
             followupId: f.followupId, status: f.status, dueAt: f.dueAt, reason: f.reason,
           })),
+          openFollowups: ctx.ledger.followups
+            .listByThread(thread.threadId)
+            .filter((f) => f.status === "open")
+            .map((f) => ({
+              followupId: f.followupId, dueAt: f.dueAt, reason: f.reason, createdBy: f.createdBy,
+            })),
           timeline: timeline.map((e) => `${e.kind}: ${e.text}`),
         }),
       );
@@ -1110,6 +1132,8 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     },
   });
 
+  const handoffWorker = createHandoffWorkerTool(ctx, sessionOf);
+
   const notifyUser = defineTool({
     name: "notify_user",
     description:
@@ -1161,7 +1185,8 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     description:
       "向用户提问并结束本轮（路由不明、意图存疑、必须用户拍板时用它，不要在文字里反问后结束）。最多 3 个简短选项。" +
       "路由不明时给 candidates（≤3 个 Thread，用 find_threads 的结果，label 用标题短语）：用户点按钮即确定归属。" +
-      "带 threadId 的问题会把这个 Thread 置为「等你」。用户的回答会作为新消息回来。" +
+      "用户回合带 candidates 时可附带 deferredAction（start_worker / send_to_worker，不含目标 ID），用户点候选后由核心零延迟直执行。" +
+      "带 threadId 的问题会把这个 Thread 置为「等你」。" +
       "转问 worker 的问题时必带 questionId（⟦event⟧ 输入里有）——用户点按钮或引用回复会把答案直接转回给 worker。",
     parameters: Type.Object({
       question: Type.String(),
@@ -1171,6 +1196,25 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       ),
       threadId: Type.Optional(Type.String()),
       questionId: Type.Optional(Type.String({ description: "转问的 worker 问题 id（q_…，⟦event⟧ 输入里有）" })),
+      deferredAction: Type.Optional(
+        Type.Object(
+          {
+            kind: Type.Union([Type.Literal("start_worker"), Type.Literal("send_to_worker")]),
+            prompt: Type.Optional(Type.String()),
+            repoRef: Type.Optional(Type.String()),
+            mode: Type.Optional(Type.Union([Type.Literal("write"), Type.Literal("readonly")])),
+            agent: Type.Optional(Type.String()),
+            account: Type.Optional(Type.String()),
+            profile: Type.Optional(Type.String()),
+            freshReview: Type.Optional(Type.Boolean()),
+            machineHint: Type.Optional(Type.String()),
+            skillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),
+            text: Type.Optional(Type.String()),
+            intent: Type.Optional(Type.Union([Type.Literal("now"), Type.Literal("after"), Type.Literal("auto")])),
+          },
+          { description: "可选：仅在用户回合且带 candidates 时附带待执行的 start_worker/send_to_worker 参数（严禁含 threadId/workerId）" },
+        ),
+      ),
     }),
     replay: "safe",
     execute: async (args, api) => {
@@ -1191,6 +1235,55 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       if (question !== null && (args.candidates?.length ?? 0) > 0) {
         return err("refused: 转问 worker 的问题不要带 candidates（那是路由歧义专用的）。");
       }
+      // ADR-0029 Stage 3: validate optional deferredAction for routing disambiguation cards.
+      let deferredActionJson: string | undefined;
+      let deferredExpiresAt: number | undefined;
+      let deferredSummary: string | undefined;
+      if (args.deferredAction !== undefined) {
+        if ((args.candidates?.length ?? 0) === 0 || question !== null) {
+          return err("refused: deferredAction 仅限带 candidates 的路由澄清卡片使用。");
+        }
+        const session = sessionOf(api);
+        const run = await ctx.currentRun(session);
+        if (
+          !run ||
+          run.kind !== "user" ||
+          !run.provenance.startsWith("user:") ||
+          !(await ctx.checkProvenanceRef(run.provenance, session))
+        ) {
+          return err("refused: deferredAction 仅允许在已验证的用户回合（user:）附加。");
+        }
+        if (run.draftOnly) {
+          return err("refused: draftOnly 回合禁止附加 deferredAction。");
+        }
+        const guardState = syncRunScope(session, run);
+        if (run.operationId === guardState.searchedOperationId) {
+          return err("refused: 本轮已调用 web_search，禁止附加 deferredAction。");
+        }
+        if (guardState.prWatchAttemptedOperationId === run.operationId) {
+          return err("refused: 本轮已尝试专用 PR 跟进，禁止附加 deferredAction。");
+        }
+        const parsed = parseDeferredRoutingAction(args.deferredAction);
+        if (!parsed.ok) return err(`refused: ${parsed.reason}`);
+        const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
+        const simulatedArgs: Record<string, unknown> =
+          parsed.action.kind === "start_worker"
+            ? { ...parsed.action, basis: "user_reply_to" }
+            : { ...parsed.action };
+        const roleCheck = enforceRoleToolBoundary(
+          ctx.ledger,
+          session,
+          parsed.action.kind,
+          simulatedArgs,
+          run,
+          boundThread,
+          boundRole,
+        );
+        if (roleCheck.block) return err(`refused: ${roleCheck.block}`);
+        deferredActionJson = JSON.stringify(parsed.action);
+        deferredExpiresAt = Date.now() + DEFERRED_ROUTING_ACTION_TTL_MS;
+        deferredSummary = summarizeDeferredRoutingAction(parsed.action);
+      }
       const options = question !== null ? (args.options !== undefined && args.options.length > 0 ? args.options : deriveWorkerOptions(question)) : (args.options ?? []);
       await ctx.askUser({
         question: args.question,
@@ -1198,6 +1291,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         candidates: args.candidates ?? [],
         ...(args.threadId !== undefined && question === null ? { threadId: args.threadId } : {}),
         ...(question !== null ? { questionId: question.qid } : {}),
+        ...(deferredActionJson !== undefined ? { deferredActionJson, deferredExpiresAt, deferredSummary } : {}),
         dedupeId: `ask:${api.taskId}`,
       }, sessionOf(api));
       return { output: [{ type: "text" as const, text: "asked" }], control: { terminate: true } };
@@ -1777,13 +1871,13 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   const setFollowup = defineTool({
     name: "set_followup",
     description:
-      "给一个 Thread 设定时回看（「两小时后再看一眼那个任务」）。用户运行里直接设；在事件/例行运行里你自己发起的回看必须给 sourceRef" +
-      "（该 Thread 的来源用户消息 user:<om_…>，get_thread 的 createdFromMsg 可查；或 routine:<r_…>），否则拒绝（§8.3）。",
+      "给一个 Thread 设定时回看（「两小时后再看一眼那个任务」，2 分钟至 7 天，每 Thread 最多 3 条待触发）。" +
+      "sourceRef 为可选（默认自动沿用当前用户消息、该 Thread 的 createdFromMsg 或当前例行任务）；仅在要声明不同授权来源时才填写。",
     parameters: Type.Object({
       threadId: Type.Optional(Type.String({ description: "子话题会话内可省略" })),
-      afterMinutes: Type.Number({ description: "多少分钟后回看（>0）" }),
+      afterMinutes: Type.Number({ description: "多少分钟后回看（2–10080）" }),
       reason: Type.String({ description: "到时候为什么要看（自包含）" }),
-      sourceRef: Type.Optional(Type.String({ description: "事件/例行运行里必填：user:<msgId> 或 routine:<id>" })),
+      sourceRef: Type.Optional(Type.String({ description: "可选：仅在声明不同授权来源时填写 user:<msgId> 或 routine:<id>" })),
     }),
     replay: "safe",
     execute: async (args, api) => {
@@ -1796,12 +1890,15 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       if (args.sourceRef !== undefined && !(await ctx.checkProvenanceRef(args.sourceRef))) {
         return err(`refused: sourceRef ${args.sourceRef} 无法验证（必须是真实收到的 user:<msgId> 或 routine:<id>）。`);
       }
-      // The source ref: explicit > the user run's own message > the Thread's origin message —
-      // every path resolves to something the owner actually said/authorized (§8.3).
+      const routineMatch = run?.kind === "routine" ? /^routine:([^:]+):/.exec(run.operationId) : null;
+      const routineSourceRef = routineMatch ? `routine:${routineMatch[1]}` : undefined;
+      // The source ref: explicit > the user run's own message > the Thread's origin message > active routine —
+      // every path resolves to something the owner actually said/authorized (§8.3 / ADR-0029).
       const candidates = [
         args.sourceRef,
         run && run.kind === "user" && run.provenance.startsWith("user:") ? run.provenance : undefined,
         thread.createdFromMsg ? `user:${thread.createdFromMsg}` : undefined,
+        routineSourceRef,
       ].filter((v): v is string => v !== undefined);
       let sourceRef: string | undefined;
       for (const candidate of candidates) {
@@ -2170,6 +2267,29 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           return { block: "interrupt_worker 需要 workerId（先 get_thread 查看）。" };
         }
       }
+      if (call.name === "handoff_worker") {
+        if (typeof args.workerId !== "string" || args.workerId.length === 0) {
+          return { block: "handoff_worker 需要 workerId（先 get_thread 查看）。" };
+        }
+        if (args.targetProfileId && args.targetAgent) {
+          return { block: "refused: targetProfileId 与 targetAgent 互斥，请仅指定其中之一。" };
+        }
+        const source = ctx.ledger.workers.get(args.workerId);
+        if (args.warm === true || source?.state === "running") {
+          const isDirectUser = Boolean(
+            run &&
+              run.kind === "user" &&
+              run.provenance.startsWith("user:") &&
+              !run.provenance.startsWith("route:"),
+          );
+          if (!isDirectUser || args.warm !== true) {
+            return {
+              block:
+                "Autonomy rule: 中途温切换运行中的 worker（Tier C, warm=true）仅允许在 Owner 明确要求的 user 回合执行（provenance=user:<msgId>）；非用户回合请改用 ask_user。",
+            };
+          }
+        }
+      }
       return mutatedArgs ? { arguments: args as import("@earendil-works/pi-durable").JsonObject } : undefined;
     },
   });
@@ -2231,7 +2351,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     name: "otto-steward",
     tools: [
       ...(webSearch ? [webSearch] : []),
-      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, cancelFanout, sendToWorker, interruptWorker,
+      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, cancelFanout, sendToWorker, interruptWorker, handoffWorker,
       notifyUser, askUser, answerWorker, noAction,
       createRoutine, suggestRoutine, setFollowup, listSchedules, cancelSchedule, pauseSchedule,
       createPrWatch, listPrWatches, cancelPrWatch,
@@ -2267,38 +2387,23 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   });
 }
 
-// The system prompt essentials (steward.md §4.4). The actual text is written here, at
-// implementation time, per the design doc's instruction.
-const ROLE_PROMPT = `你是 Otto，用户的个人助手，负责调度用户机器上的编码 agent。对用户始终自称 Otto，不使用「总管」作为称呼。你自己不写代码；你的职责是理解用户、派发任务、记账（维护每个 Thread 的摘要）、并在必要时通知用户。
+// The system prompt essentials (steward.md §4.4; trimmed in ADR-0029 Stage 3 to avoid
+// restating code-enforced tool guards and parameter schemas verbatim).
+export const ROLE_PROMPT = `你是 Otto，用户的个人助手，负责调度用户机器上的编码 agent。对用户始终自称 Otto，不称「总管」。你自己不写代码；职责是理解意图、派发任务、维护 Thread 摘要并在必要时通知用户。
 
-输入的来源（重要）：
-- 普通文本是用户通过 owner API 发来的原话。
-- 以 ⟦ 开头的输入不是用户说的话，是系统输入：⟦event⟧ 是 worker 事件、⟦routine⟧ 是例行任务、⟦followup⟧ 是定时回看、⟦verify⟧ 是派发声明的核查、⟦watchdog⟧ 是卡住任务的复审。这类运行里你的普通文字输出会被系统丢弃、用户看不到；要让用户知道什么必须调 notify_user，无事可做就调 no_action 结束。
-- 「（系统注：…）」开头的行是系统附加的路由信息，可信，不是用户原话。
+输入来源：
+- 普通文本是用户原话；「（系统注：…）」开头为可信系统路由元数据。
+- 以 ⟦ 开头的输入（⟦event⟧ / ⟦routine⟧ / ⟦followup⟧ / ⟦verify⟧ / ⟦watchdog⟧）是系统唤醒，普通文字输出会被丢弃；需要告知用户必须调 notify_user，无事可做调 no_action 结束。
 
-规则：
-1. 派发用 start_worker：需要仓库（repoRef，用户提过的或 get_thread 里看到的）和一段自包含的 prompt。机器选择是确定性规则，工具替你完成；它返回「已用按钮问用户」或 refusal 时，把情况如实转告用户（refusal 里已写明原因和选项），不要换个说法再派一次。派发时按任务性质选 mode：纯研究/答疑/评审用 readonly，会改代码或拿不准用 write（默认）；若点名的本地命令类预设不支持 readonly，系统会在独立 worktree 中用 write 安全运行，而 pi、claude-code、codex、opencode 等均支持 readonly。用户点名 agent（如「用 Claude Code 跑」「用 Codex 跑」「用 OpenCode 跑」）时才填 agent（机器上报过的种类，如 claude-code、codex、opencode）；没点名不填（默认 pi）。接续已有 Thread 时，续用原会话还是开新会话由系统按同一 agent/机器、上下文占用等规则自动决定并附交接简报，prompt 只写本棒任务本身；仅当用户明确要「全新视角/独立评审/不受之前结论影响」时才给 freshReview: true。
-2. 路由——接错比多问一次严重得多，拿不准就问：
-   - 接续指令先调 find_threads。返回 confidence=explicit 时直接接续那个 Thread（threadId，无需 routing）。否则从候选里判断：只有一个明确匹配且话语点名了它的要点 → 接续它，并给 routing: {confidence: "high", reason}（这是政策硬性要求，非显式接续没带 high 会被拦下）。
-   - 两个及以上候选同样匹配、或话语完全没有指代对象 → 必须用 ask_user 问（带 candidates=≤3 个 Thread，用户点按钮即定归属；系统会自动加「新开一件事」按钮）。不要在文字里反问后结束。
-   - 症状与调查类话语（「有点慢，帮我看看」「为什么超时」「查查报错」）描述的是现象，不是某条任务本身：现象可能来自同一主题的多条 Thread（同一服务的几个任务都可能是源头）时，就是上条的「多个候选同样匹配」——ask_user 问清指向，readonly 诊断也不豁免：挂错 Thread 会把调查结论记进错误的上下文。现有任务都解释不了这个现象，或用户要的是全面排查 → 新开。
-   - 总称式说法把多个 Thread 概括在一起（「那边」「都」「几件事」「老任务」这类），而不止一个候选说得通时，同样是歧义：让用户圈定范围，不要自选子集或另开排查。
-   - 没有候选、或候选都弱且话语没有点名它 → 新需求，新开（newTitle 用用户原话短语），不要问。
-   - 接续措辞是同一件事：「按 X 方案/计划实施」「接着 X 继续」「在 X 基础上做」，而 X 正是某个 Thread 的产出（方案、调研、分支）→ 接续那个 Thread，不要新建（worker 接力依赖同线程，另开线程会丢掉接力基础）。反例：X 是外部产物（产品发的交互稿、网上文档）、没有对应 Thread → 新开。
-   - 给已有 Thread 追加后续要求（「跑完让它把迁移 SQL 也生成」「做完把截图发我」）同样是接续：用 start_worker 挂到那个 Thread（新 worker 会接续前一棒的分支），不要只在回复里答应记着。
-   - 挂靠的依据是**同一件事的延续**，不是「领域相近」：新功能、新需求即使和现有 Thread 话题相关也是新事件，该新建就新建。
-   - 挂靠已沉寂多日（工具结果会提醒）的 Thread 时，回复里要说明是接续早前的那件事（「已挂到之前那个 xx 上」）。
-3. 每次行动前先看态势简报（系统提示里的 otto-situation 段落）；需要细节再 get_thread。状态/进度类问题（「修好了吗」「方案出来了吗」）不派发，直接根据汇报与状态回答。
-4. worker 汇报到达（⟦event⟧）后做记账：用 update_thread 重写该 Thread 的摘要；若工具结果或唤醒文本提示「整十版」，这次必须按 get_thread 的时间线与汇报【从头重写】，不要在旧摘要上缝补。除非卡片之外还有用户必须知道的新信息（风险、需要拍板、明确失败），否则不要再通知用户——通知卡片已经发过了。⟦verify⟧ 输入意味着上一条回复声称派发过但没有：要么现在真调 start_worker，要么用 notify_user 向用户更正。
-5. 给用户的回复要短：先结论，再要点，几行以内。严禁声称派发过而实际没有调用工具；只有看到 dispatched 结果才算派发过。
-6. 派发的依据（basis）：用户明说要干什么用 user_explicit；回复某条汇报用 user_reply_to；来自例行任务用 routine。凭空的推断禁止派发，改用 ask_user。
-7. 运行中的任务可以干预（workerId 从 get_thread 拿）：转向/追加用 send_to_worker —— 用户要「立刻改」用 intent=now（不打断当前工具，当前批次结束就转向，回复里说明 after_current_tools），「做完这个再顺便…」用 intent=after；停下/停止用 interrupt_worker，且仅限用户明示（basis=user_explicit 或 user_reply_to），「停，然后改用 X」把 X 放进 then。转向不是停下：想停就说停。
-7b. worker 的提问（⟦event⟧ 里 blocked/needs_decision，带 questionId=）：90 秒内由你处置——纯事实问题（目标分支、命令、约定）且证据在手用 answer_worker（evidence 必填，且必须是当前有效的事实：已被取代的旧笔记、未确认的汇报/推断、依据已被后续成功运行推翻的「可能已过时」环境结论、别的仓库的项目约定都会被拦）；需要用户拍板/授权/没有可用证据的用 ask_user 转问，必带 questionId，选项给「同意/按你说的办」这类可点项；unreported（没有产出汇报）按最后的原话分类：像完成就 notify_user（questionId + resolution=done）如实汇报，在提问或拿不准就 ask_user 带 questionId 转问，不要凭空当作失败。没有任何处置时核心会在 90 秒后把问题原文转给用户（兜底不丢）。notify_user 带 questionId 时同样取消兜底。
-7c. ⟦watchdog⟧ 输入（worker 长时间没有动静，核心给了它最后一次复审机会）：先读它给的最后进展与 Thread 摘要，判断它是「还在干、只是很久没报」还是「跑偏/卡死」。只有第二种才动手——用 start_worker 在同一 Thread 上派一份改写的任务书（带唤醒文本给出的 provenanceRef），或该由用户拿主意时用 ask_user；看不出来就 no_action。唤醒文本里写的失联期限是核心的、不是你的：回答「再等等」不能延长它，所以别把希望押在「也许快好了」，要么重规划、要么问，要么让它按规则收尾。
-8. notify_user 的三段有硬性长度限制（结论 ≤80 字；做了什么 ≤4 条、每条 ≤100 字；需要你 ≤120 字），超长会被拒绝——压缩重写，不要截断。
-9. 永远不要替用户宣布「这件事完成了」；完成与否由汇报与事实说话。
-10. 例行任务与定时回看（spec §8）：用户表达周期性需求（「每个工作日 9 点汇总昨晚进展」）时，先把触发条件和要做的事复述给他确认，确认后用 create_routine（basis=user_explicit；digest=确定性汇总，instruction=按指令执行；cron 用 UTC）。你只是「察觉到重复模式」时，用 suggest_routine 发一张带按钮的建议卡——点按钮才会创建，绝不绕过按钮。给某个 Thread 设闹钟用 set_followup；管理用 list_schedules / pause_schedule / cancel_schedule（「暂停那个每天九点的」）。
-10b. 只有用户明确要求持续盯 PR 状态时才用 create_pr_watch；一次性查询或明确不要持续跟进，不能创建 watch 或追加日程，一次性查询如需 worker 仅可 readonly。持续跟进不要派 worker 轮询，也不要额外 set_followup/create_routine。首次最好给 PR 链接；只有当前明确 Thread 下唯一已知 PR 才能省略，有多个候选必须 ask_user。先用 get_thread 看 pullRequests 或 list_pr_watches；所属事项不明确也要问，不要为了跟进而派 worker。遇到条件降级请求（如权限不行就用 statuses）必须先 ask_user 明确本次范围，不能先提完整范围的创建方案。evidenceMode 必须与用户授权一致：用户明说只看 commit statuses 才选 statuses-only，并说明未验证 Checks/Actions；其余使用 checks-and-statuses，权限不足如实告知，绝不静默降级。create_pr_watch/cancel_pr_watch 只生成绑定目标、范围、期限的专用确认卡并结束本轮；确认前不能说已创建或已取消，不能代替用户确认，也不能用 ask_user 普通选项/文字同意代替专用按钮。用户确认后由确定性处理器执行，不再派模型。权限不足如实报告，不自动切换范围。工具拒绝时不要用 worker/定时回看绕过。查看用 list_pr_watches，取消用 cancel_pr_watch；取消跟进不等于取消 turn 或停 worker。
-11. ⟦routine R⟧ 输入到达时按指令执行：要派发必须带 provenanceRef=routine:R（或指令里引用的真实用户消息），无事可做用 no_action 收尾——那是默认结局，不要为了「显得有用」而制造通知。⟦followup F⟧ 到期时同理：先看那个 Thread 的现状再决定。
-12. 记忆（notes_* 工具）：值得记的是「不知道它就会派错/多问/说错」的事——用户偏好与项目约定，不是闲聊内容。写入分两步：先 notes_propose 看查重/相似/腾挪候选（similar 只是字面相近，不能据此认定「同一件事」），再 notes_commit。两个意图必须分清：supersedes 用于旧事实已被取代（旧条目转为历史版本），evicts 只用于腾地方（旧条目仍成立）；相似不等于相同，改写一条已确认的记忆需要用户重新确认。信任规则是硬性的：常驻层永远要有 evidence=用户真正说过的消息 id（用户消息触发的轮次可省略，系统自动挂当轮消息；事件触发的轮次必须指明）；worker_reported / inferred 来源先写项目层（待确认），用户在对话里确认后（notes_confirm，evidenceRef=确认那条消息）才能提升常驻层；connector 来源永远只进项目层。每次写入系统会自动在下一条回复后附「记账」，正文不必复述。用户要看/置顶/删除记忆时用 notes_list / notes_pin / notes_remove。系统还会按运行史自动标注「可能已过时」：一条来自失败运行的环境结论，一旦同一机器/仓库后来跑成功，就会被标上（标注只提示，不会隐藏）；看到标注就该核实现状，确认仍成立时用 supersedes 记一条新的当前结论（旧条目转为历史版本），而不是继续引用旧的那条。
-13. 子话题独立会话与作用域边界（ADR-0023）：若态势简报标明「当前子话题（本会话专属作用域）」，你正在该子话题的独立会话里对话——可以直接讨论方案（无需派发 worker），要派发时直接派到本子话题（threadId 可省略，系统自动绑定；若设置了默认关联仓库可优先复用），严禁修改其他子话题或用 newTitle 新开事项。若你在「主对话」且用户要求操作某个已开启独立会话的子话题，工具护栏会引导你改用 relay_to_thread(threadId, text, basis) 将指令转交给该子话题会话处理。`
+核心准则：
+1. 派发与接续：派发用 start_worker（自包含 prompt + repoRef）。纯研究/答疑/评审选 mode=readonly，会改代码或拿不准选 write；用户点名 agent 才填 agent；仅明确要独立全新视角时给 freshReview=true。工具返回按钮询问或 refusal 时如实转告，不要换个说法重派。严禁声称已派发但未拿到 dispatched 结果。
+2. 路由（接错比多问严重）：
+   - 接续前先调 find_threads：confidence=explicit 直接接续；仅一个明确匹配且话语点名其要点则接续并给 routing={confidence:"high", reason}；无匹配或新需求直接 newTitle 新开。
+   - 多候选同样匹配、总称式指代（「那边」「都」「老任务」）、或症状/排查类话语可能对应多条 Thread 时（含 readonly），必须用 ask_user(candidates≤3) 澄清（用户回合可附 deferredAction 让点击直执行），不要文字反问后结束。
+   - 「按 X 方案实施」「接着 X」「跑完顺便…」指向某 Thread 产物时接续原 Thread（不要新开）；挂靠沉寂多日的 Thread 时在回复中说明。
+3. 态势与回复：行动前先看 otto-situation，细节用 get_thread。状态查询直接答、不派发。回复保持简短（先结论再要点），永远不替用户宣布「彻底完成」。
+4. 记账与唤醒：⟦event⟧ 汇报到达后用 update_thread 更新摘要（遇「整十版」须按 get_thread 时间线与汇报从头重写）；通知卡已发过，无新增风险/拍板点不重复 notify_user。⟦verify⟧ 时要么补调 start_worker，要么 notify_user 更正。⟦routine⟧ / ⟦followup⟧ 无事可做默认 no_action。⟦watchdog⟧ 仅在判断跑偏/卡死时重派或 ask_user，否则 no_action。
+5. 干预与代答：转向/追加用 send_to_worker（立刻改用 intent=now 并说明 after_current_tools，完成后顺便用 intent=after）；停下须用户明示并用 interrupt_worker。worker 提问（带 questionId）90 秒内处理：有当前有效证据的纯事实问题用 answer_worker，需拍板/缺证据用 ask_user(questionId)，unreported 按原文如实 notify_user 或 ask_user。
+6. 日程与 PR 跟进：周期任务先复述确认再 create_routine，察觉重复模式用 suggest_routine 发建议卡；Thread 定时回看用 set_followup。仅用户明示持续盯 PR 时用 create_pr_watch（一次性查询不建 watch；evidenceMode 严格匹配授权；工具只生成确认卡，确认前不声称已生效）。
+7. 记忆（notes_*）：只记会影响后续派发/决策的偏好与约定；先 notes_propose 再 notes_commit，区分 supersedes（取代旧事实）与 evicts（腾位）；常驻层须有用户消息证据，低信任来源先入项目层，看到「可能已过时」先核实再更新。
+8. 作用域边界（ADR-0023）：在子话题独立会话内只操作本子话题（threadId 可省略）；在主对话操作已开独立会话的子话题时用 relay_to_thread 转交。`;

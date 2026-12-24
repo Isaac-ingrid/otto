@@ -14,8 +14,8 @@
 //   process, same semantics as before this runner) — used for single-file debugging.
 // - STEWARD_TEST_GROUPS=n                           → force the group count (default: scales
 //   with CPUs; these tests wait on real-time alarms more than they burn CPU).
-// - STEWARD_TEST_RUNTIME=node                       → run the same suite against the Node host
-//   (vitest.node.config.ts + node-host/testing/) instead of workerd.
+// - STEWARD_TEST_RUNTIME=node / --runtime=node      → run the same suite against the Node host
+//   (vitest.node.config.ts + node-host/testing/) instead of workerd (cross-platform on Windows & macOS/Linux).
 import { spawn } from "node:child_process";
 import { readdirSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -90,6 +90,7 @@ const COST = {
   "accounts-stage4.test.ts": 10,
   "ops-gates-manifest.test.ts": 8,
   "ui-account-slots.test.ts": 4,
+  "in-place-handoff.test.ts": 12,
 };
 const DEFAULT_COST = 3;
 
@@ -108,7 +109,28 @@ function pipe(tag, stream, out) {
   rl.on("line", (line) => out.write(`${tag} ${line}\n`));
 }
 
-const runtime = process.env.STEWARD_TEST_RUNTIME === "node" ? "node" : "workerd";
+const rawArgs = process.argv.slice(2);
+const passthrough = [];
+let cliRuntime;
+let sawSeparator = false;
+for (let i = 0; i < rawArgs.length; i += 1) {
+  const arg = rawArgs[i];
+  if (!sawSeparator && arg === "--") {
+    // Strip the pnpm/npm script separator `--` so Vitest treats following paths/flags as real filters.
+    sawSeparator = true;
+    continue;
+  }
+  if (!sawSeparator && (arg === "--runtime=node" || arg === "--runtime=workerd")) {
+    cliRuntime = arg.slice("--runtime=".length);
+  } else if (!sawSeparator && arg === "--runtime" && (rawArgs[i + 1] === "node" || rawArgs[i + 1] === "workerd")) {
+    cliRuntime = rawArgs[i + 1];
+    i += 1;
+  } else {
+    passthrough.push(arg);
+  }
+}
+
+const runtime = (cliRuntime ?? process.env.STEWARD_TEST_RUNTIME) === "node" ? "node" : "workerd";
 // The Node host is not workerd: its suite answers `cloudflare:test` from node-host/testing/ and
 // gets bindings per profile from OTTO_TEST_PROFILE (see node-host/testing/harness.ts).
 const configArgs = runtime === "node" ? ["--config", "vitest.node.config.ts"] : [];
@@ -116,8 +138,24 @@ const generatedAuthConfig = runtime === "node" ? "vitest.node.config.ts" : "vite
 
 function runVitest(args, tag, env = {}) {
   const started = Date.now();
-  const extra = args.includes("--config") ? [] : configArgs;
-  const child = spawn(process.execPath, [vitestBin, ...args, ...extra], { cwd: root, env: { ...process.env, CI: "1", ...env } });
+  const hasExplicitConfig = args.some((a) => a === "--config" || a.startsWith("--config="));
+  const extra = hasExplicitConfig ? [] : configArgs;
+  // Place `--config` right after the `run` subcommand (BEFORE any passthrough args or `--` separator)
+  // so `pnpm test:node -- test/foo.test.ts` never treats `--config` as a positional filter (WF-6).
+  const finalArgs =
+    extra.length > 0 && args[0] === "run"
+      ? [args[0], ...extra, ...args.slice(1)]
+      : [...extra, ...args];
+  const childEnv = { ...process.env, CI: "1", ...env };
+  if (runtime === "node") {
+    childEnv.STEWARD_TEST_RUNTIME = "node";
+  } else {
+    delete childEnv.STEWARD_TEST_RUNTIME;
+  }
+  const child = spawn(process.execPath, [vitestBin, ...finalArgs], {
+    cwd: root,
+    env: childEnv,
+  });
   if (tag) {
     pipe(tag, child.stdout, process.stdout);
     pipe(tag, child.stderr, process.stderr);
@@ -134,7 +172,6 @@ function runVitest(args, tag, env = {}) {
   });
 }
 
-const passthrough = process.argv.slice(2);
 if (passthrough.length > 0) {
   // Single serial run — one process, one workerd, exactly the pre-group-runner behavior.
   const { code } = await runVitest(["run", ...passthrough]);
@@ -172,7 +209,7 @@ for (const g of groups) g.files.sort();
 
 console.log(
   `running ${files.length} test files in ${groupCount} parallel vitest processes on ${runtime} ` +
-    `(groups: ${groups.map((g) => `~${g.cost}s/${g.files.length}f`).join("  ")}; per-process workerd, serial within)`,
+    `(groups: ${groups.map((g) => `~${g.cost}s/${g.files.length}f`).join("  ")}; per-process ${runtime}, serial within)`,
 );
 
 const generatedAuthRun = generatedAuthFiles.length === 0

@@ -1609,6 +1609,18 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .worker-cooldown-hint { color: var(--muted); }
 .worker-cooldown-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 .worker-cooldown-select { max-width: 100%; }
+.worker-handoff-box { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--inset); }
+.worker-handoff-head { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-strong); }
+.worker-handoff-head svg { width: 14px; height: 14px; color: var(--green); flex-shrink: 0; }
+.worker-handoff-controls { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.worker-handoff-select { width: 100%; max-width: 100%; min-width: 0; }
+.worker-handoff-instruction { width: 100%; box-sizing: border-box; min-width: 0; padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--page); color: var(--ink-strong); font-size: 12px; line-height: 1.4; }
+.worker-handoff-instruction::placeholder { color: var(--muted-dim); }
+.worker-handoff-instruction:focus-visible { outline: 2px solid var(--green); outline-offset: 1px; }
+.worker-handoff-confirm { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid rgba(245, 180, 85, 0.48); background: var(--amber-soft); }
+.worker-handoff-confirm .dialog-hint { margin: 0; color: var(--ink); }
+.worker-handoff-confirm-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.auto-handoff-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .acct-slot-rows { display: flex; flex-direction: column; gap: 6px; width: 100%; }
 .acct-slot-row { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border-radius: var(--radius); border: 1px solid var(--line); }
 .acct-slot-row-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -1630,6 +1642,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
   .cp-search input,
   .cp-select,
   .cp-textarea,
+  .worker-handoff-instruction,
   .role-skill-prio-input,
   .subtopic-field input,
   .subtopic-field select,

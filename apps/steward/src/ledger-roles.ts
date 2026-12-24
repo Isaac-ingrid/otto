@@ -30,6 +30,10 @@ export interface ResidentRoleRow {
   status: RoleStatus;
   soulText: string;
   piSessionId: string | null;
+  sessionGeneration: number;
+  sessionRotatedAt: number | null;
+  sessionCompactions: number;
+  sessionEntryCursor: number | null;
   scopeMode: RoleScopeMode;
   scopedRepoIds: string[];
   allowedToolPreset: RoleToolPreset;
@@ -80,6 +84,10 @@ const viewRole = (r: Record<string, unknown>): ResidentRoleRow => ({
   status: (r.status === "paused" || r.status === "archived" ? r.status : "active") as RoleStatus,
   soulText: r.soulText as string,
   piSessionId: (r.piSessionId as string | null) ?? null,
+  sessionGeneration: typeof r.sessionGeneration === "number" ? r.sessionGeneration : 1,
+  sessionRotatedAt: typeof r.sessionRotatedAt === "number" ? r.sessionRotatedAt : null,
+  sessionCompactions: typeof r.sessionCompactions === "number" ? r.sessionCompactions : 0,
+  sessionEntryCursor: typeof r.sessionEntryCursor === "number" ? r.sessionEntryCursor : null,
   scopeMode: r.scopeMode === "selected_repos" ? "selected_repos" : "all_repos",
   scopedRepoIds: jsonOrNull<string[]>(r.scopedRepoIdsJson as string | null) ?? [],
   allowedToolPreset: r.allowedToolPreset === "observer" ? "observer" : "triage_readonly",
@@ -421,6 +429,56 @@ export function createRoleStores(deps: RoleStoresDeps) {
     },
     touchActive(roleId: string): void {
       sql`UPDATE sh_resident_role SET lastActiveAt = ${now()} WHERE roleId = ${roleId}`;
+    },
+    /** ADR-0029: atomically rotate a Role's PiSessionId when idle, retargeting pending wakes. */
+    rotatePiSession(
+      roleId: string,
+      nextSessionId: string,
+      nowMs = now(),
+    ):
+      | { ok: true; role: ResidentRoleRow; previousSessionId: string | null }
+      | { ok: false; code: "role_not_found" | "role_archived" | "run_in_progress" } {
+      return tx(() => {
+        const current = roles.get(roleId);
+        if (!current) return { ok: false as const, code: "role_not_found" as const };
+        if (current.status === "archived") return { ok: false as const, code: "role_archived" as const };
+        const oldSessionId = current.piSessionId;
+        if (oldSessionId) {
+          const openRun = sql`SELECT 1 FROM sh_run WHERE piSessionId = ${oldSessionId} AND status = 'open' LIMIT 1`;
+          if (openRun.length > 0) return { ok: false as const, code: "run_in_progress" as const };
+        }
+        sql`
+          UPDATE sh_resident_role
+          SET piSessionId = ${nextSessionId},
+              sessionGeneration = sessionGeneration + 1,
+              sessionRotatedAt = ${nowMs},
+              sessionCompactions = 0,
+              sessionEntryCursor = NULL,
+              updatedAt = ${nowMs}
+          WHERE roleId = ${roleId} AND status != 'archived'
+        `;
+        sql`
+          INSERT OR IGNORE INTO sh_session_usage_cursor (piSessionId, costUsd, tokens, updatedAt)
+          VALUES (${nextSessionId}, 0, 0, ${nowMs})
+        `;
+        if (oldSessionId) {
+          sql`
+            UPDATE sh_wake
+            SET targetSession = ${nextSessionId}
+            WHERE status = 'pending' AND targetSession = ${oldSessionId}
+          `;
+        }
+        return { ok: true as const, role: roles.get(roleId)!, previousSessionId: oldSessionId };
+      });
+    },
+    /** ADR-0029: persist incremental compaction-scan progress guarded by current piSessionId. */
+    saveCompactionScan(roleId: string, expectedSessionId: string, compactions: number, entryCursor: number | null): void {
+      sql`
+        UPDATE sh_resident_role
+        SET sessionCompactions = ${Math.max(0, Math.trunc(compactions))},
+            sessionEntryCursor = ${entryCursor}
+        WHERE roleId = ${roleId} AND piSessionId = ${expectedSessionId}
+      `;
     },
   };
 

@@ -7,8 +7,8 @@
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { lstat, realpath } from "node:fs/promises";
+import { basename, isAbsolute, join, normalize, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { RepoCapability } from "@isaac2ingrid/protocol";
 
@@ -162,6 +162,82 @@ export class WorktreeManager {
 
     await git(spec.repoPath, ["worktree", "add", "-b", branch, dir, base]);
     return { path: dir, branch, base };
+  }
+
+  /**
+   * ADR-0030 Decision 4 step 2: searches `git worktree list --porcelain` for an existing
+   * worktree checked out on `branch` strictly inside Otto's managed `worktreesRoot`.
+   */
+  async findWorktreeByBranch(repoPath: string, branch: string): Promise<string | null> {
+    if (!branch || branch.startsWith("-") || /[\r\n\0]/.test(branch)) return null;
+    let stdout: string;
+    try {
+      stdout = await git(repoPath, ["worktree", "list", "--porcelain"]);
+    } catch {
+      return null;
+    }
+    const rootReal = await realpath(this.options.worktreesRoot).catch(() => null);
+    if (!rootReal) return null;
+    const normCase = (p: string) => (process.platform === "win32" ? p.toLowerCase() : p);
+    const isUnderRoot = async (candidatePath: string): Promise<boolean> => {
+      const st = await lstat(candidatePath).catch(() => null);
+      if (!st || !st.isDirectory() || st.isSymbolicLink()) return false;
+      const candReal = await realpath(candidatePath).catch(() => null);
+      if (!candReal) return false;
+      const rel = relative(normCase(rootReal), normCase(candReal));
+      return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+    };
+
+    const blocks = stdout.split(/\r?\n\r?\n/);
+    const expectedRef = `refs/heads/${branch}`;
+    for (const block of blocks) {
+      let wtPath: string | null = null;
+      let wtBranch: string | null = null;
+      let skipBlock = false;
+      for (const rawLine of block.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (line.startsWith("worktree ")) wtPath = line.slice("worktree ".length).trim();
+        else if (line.startsWith("branch ")) wtBranch = line.slice("branch ".length).trim();
+        else if (line === "bare" || line === "prunable" || line.startsWith("prunable ")) skipBlock = true;
+      }
+      if (!skipBlock && wtPath && wtBranch === expectedRef && (await isUnderRoot(wtPath))) {
+        return normalize(wtPath);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * ADR-0030 Decision 4 step 3: when the branch exists locally but its worktree directory was
+   * removed, recreate a fresh worktree attached to the existing local `branch` (no `-b`).
+   */
+  async attachExistingBranch(repoPath: string, branch: string, threadId: string): Promise<WorktreeResult | null> {
+    if (!branch || branch.startsWith("-") || /[\r\n\0]/.test(branch)) return null;
+    await git(repoPath, ["worktree", "prune"]).catch(() => {});
+    if (!(await branchExists(repoPath, branch))) return null;
+    const slug = slugify(threadId);
+    const maxTries = this.options.maxBranchTries ?? 999;
+    let dir = "";
+    for (let n = 1; n <= maxTries; n++) {
+      const candidate = joinDir(this.options.worktreesRoot, repoPath, `${slug}-recreated-${n}`);
+      if (!existsSync(candidate)) {
+        dir = candidate;
+        break;
+      }
+    }
+    if (!dir) throw new GitError(`no free recreated worktree dir for ${branch} within ${maxTries} tries`);
+    if (dir.startsWith("-")) throw new GitError(`refused unsafe worktree dir '${dir}'`);
+    await git(repoPath, ["worktree", "add", "--", dir, branch]);
+    const base = await defaultBranch(repoPath).catch(() => "HEAD");
+    return { path: dir, branch, base };
+  }
+
+  /** Removes a worktree directory without deleting its branch (used when rolling back a failed recreated adoption). */
+  async removeWorktreeKeepBranch(repoPath: string, worktreePath: string): Promise<void> {
+    if (!worktreePath || worktreePath.startsWith("-")) {
+      throw new GitError(`refused unsafe worktree path '${worktreePath}'`);
+    }
+    await git(repoPath, ["worktree", "remove", "--force", "--", worktreePath]);
   }
 
   /** cleanup_worktree (§6.1): refuses dirty or unpushed/unmerged worktrees unless force.

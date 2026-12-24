@@ -7,6 +7,8 @@ import type { PrepareBlindReviewOutcome } from "./pr-blind-review.ts";
 import { approvalThread, PR_WATCH_APPROVAL_FAILURE, type PrWatchApprovals } from "./pr-watch-approval.ts";
 import type { PrWatchService } from "./pr-watch.ts";
 import { prCommandArgs } from "./report-template.ts";
+import { parseDeferredRoutingAction } from "./deferred-routing-action.ts";
+import { resolveStartWorkerRepoTarget } from "./role-templates.ts";
 import { OWNER_ID, errorText, type EnqueueOutboundInput, type StewardEnqueueFn } from "./steward-types.ts";
 import { escapeMarkers } from "./wake-text.ts";
 import { WorkspaceError, cardView } from "./workspace.ts";
@@ -644,6 +646,25 @@ export class StewardCardActionsService {
       });
     }
 
+    const cardRow = this.deps.ledger.outbound.rowForProviderMsg(cardMsgId);
+    const rawCardRoleId = cardRow?.roleId ?? null;
+    const cardRoleRow = rawCardRoleId ? this.deps.ledger.roles.get(rawCardRoleId) : null;
+    const activeCardRoleId = cardRoleRow && cardRoleRow.status !== "archived" ? cardRoleRow.roleId : null;
+
+    // ADR-0029 Stage 3: deterministic zero-LLM execution for validated deferred routing actions.
+    let deferredFallbackReason: string | null = null;
+    if (candidate && chosenThread && question.deferredActionJson) {
+      const outcome = await this.tryExecuteDeferredRoutingAction({
+        msgId,
+        cardMsgId,
+        question,
+        chosenThread,
+        cardRoleId: rawCardRoleId,
+      });
+      if (outcome.handled) return;
+      deferredFallbackReason = outcome.fallbackReason;
+    }
+
     const label = candidate?.label ?? option ?? "新开一件事";
     // Review #48 finding 5: every model/user-authored fragment embedded in a system note is
     // marker-escaped (only input.text was before) — a question or option containing ⟦…⟧
@@ -655,19 +676,18 @@ export class StewardCardActionsService {
     // outbound row's threadId already routes. Candidate clicks route to the picked thread;
     // 「新开一件事」 stays unrouted.
     const routedThreadId = candidate ? (chosenThread?.threadId ?? null) : isNew ? null : question.threadId;
+    const deferredNote = deferredFallbackReason
+      ? `（注：预绑定的快捷动作未直执行：${escapeMarkers(deferredFallbackReason)}，已交由你继续处理。）`
+      : "";
     const note = candidate
       ? chosenThread
-        ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——归属已定为 Thread「${escapeMarkers(chosenThread.title)}」（${chosenThread.threadId}），basis=user_reply_to，可直接接续派发。）\n`
+        ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——归属已定为 Thread「${escapeMarkers(chosenThread.title)}」（${chosenThread.threadId}），basis=user_reply_to，可直接接续派发。${deferredNote}）\n`
         : `（系统注：用户在提问卡片上选择的 Thread 已不存在，请如实告知并用 ask_user 重新确认。）\n`
       : isNew
         ? `（系统注：用户在提问卡片「${q}」上选择了「新开一件事」——请按之前的话语新建 Thread 继续处理。）\n`
         : question.threadId
           ? `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答，已确定归属该 Thread（${question.threadId}）。）\n`
           : `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答。）\n`;
-    const cardRow = this.deps.ledger.outbound.rowForProviderMsg(cardMsgId);
-    const rawCardRoleId = cardRow?.roleId ?? null;
-    const cardRoleRow = rawCardRoleId ? this.deps.ledger.roles.get(rawCardRoleId) : null;
-    const activeCardRoleId = cardRoleRow && cardRoleRow.status !== "archived" ? cardRoleRow.roleId : null;
     await this.deps.submitUserMessage({
       msgId: msgId,
       text: label,
@@ -675,5 +695,135 @@ export class StewardCardActionsService {
       routedThreadId,
       ...(!routedThreadId && activeCardRoleId ? { roleId: activeCardRoleId, surfaceScope: "role" as const } : {}),
     });
+  }
+
+  /** ADR-0029 Stage 3: attempt zero-LLM execution of a deferred routing action bound to an ask_user card. */
+  private async tryExecuteDeferredRoutingAction(input: {
+    msgId: string;
+    cardMsgId: string;
+    question: QuestionRow;
+    chosenThread: { threadId: string; title: string; archived: boolean; archiving?: boolean; pinnedRepoId?: string | null; ownerRoleId?: string | null };
+    cardRoleId: string | null;
+  }): Promise<{ handled: true } | { handled: false; fallbackReason: string }> {
+    const { msgId, cardMsgId, question, chosenThread, cardRoleId } = input;
+    if (typeof question.deferredExpiresAt !== "number" || question.deferredExpiresAt <= Date.now()) {
+      return { handled: false, fallbackReason: "预绑定动作已超过 30 分钟有效期" };
+    }
+    if (chosenThread.archived || chosenThread.archiving) {
+      return { handled: false, fallbackReason: "目标事项已归档或正在归档" };
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(question.deferredActionJson!);
+    } catch {
+      return { handled: false, fallbackReason: "预绑定动作载荷无法解析" };
+    }
+    const parsed = parseDeferredRoutingAction(raw);
+    if (!parsed.ok) {
+      return { handled: false, fallbackReason: parsed.reason };
+    }
+    const provenance = this.deps.ownerMessageRef(msgId);
+    if (provenance === null) {
+      return { handled: false, fallbackReason: "无法验证本次点击来源" };
+    }
+    const cmdId = `defer:${question.qid}:${msgId}`;
+    const action = parsed.action;
+
+    if (action.kind === "start_worker") {
+      if (cardRoleId && chosenThread.ownerRoleId && cardRoleId !== chosenThread.ownerRoleId) {
+        return { handled: false, fallbackReason: "目标事项已归属其他岗位" };
+      }
+      const effectiveRoleId = cardRoleId ?? chosenThread.ownerRoleId ?? null;
+      const effectiveRole = effectiveRoleId ? this.deps.ledger.roles.get(effectiveRoleId) : null;
+      if (effectiveRoleId && (!effectiveRole || effectiveRole.status === "archived")) {
+        return { handled: false, fallbackReason: "所属常驻岗位已归档或不存在" };
+      }
+      if (effectiveRole && effectiveRole.allowedToolPreset === "observer") {
+        return { handled: false, fallbackReason: "observer 岗位禁止直接派发任务" };
+      }
+      if ((action.mode ?? "write") !== "readonly") {
+        const depState = this.deps.ledger.deps.statusOf(chosenThread.threadId);
+        if (depState.depStatus === "blocked") {
+          return { handled: false, fallbackReason: "目标事项存在未满足的前置依赖（blocked_by_dependencies）" };
+        }
+      }
+      const repoIds = this.deps.ledger.threads.repoIds(chosenThread.threadId);
+      const latestWorker = this.deps.ledger.workers.listByThread(chosenThread.threadId).at(-1);
+      const repoRef =
+        action.repoRef ??
+        chosenThread.pinnedRepoId ??
+        (repoIds.length === 1 ? repoIds[0] : undefined) ??
+        latestWorker?.repoId ??
+        undefined;
+      if (!repoRef) {
+        return { handled: false, fallbackReason: "目标事项未绑定唯一仓库，无法确定 repoRef" };
+      }
+      let dispatchRepoRef = repoRef;
+      if (effectiveRole) {
+        const resolvedTarget = resolveStartWorkerRepoTarget(this.deps.ledger, effectiveRole, repoRef);
+        if (!resolvedTarget.ok) {
+          return { handled: false, fallbackReason: `仓库 ${repoRef} 超出岗位作用域或存在歧义（${resolvedTarget.code}）` };
+        }
+        dispatchRepoRef = resolvedTarget.dispatchRepoRef;
+      }
+      const outcome = await this.deps.dispatcher.startWorker({
+        threadId: chosenThread.threadId,
+        prompt: action.prompt,
+        repoRef: dispatchRepoRef,
+        ...(action.mode !== undefined ? { mode: action.mode } : {}),
+        ...(action.agent !== undefined ? { agent: action.agent } : {}),
+        ...(action.account !== undefined ? { account: action.account } : {}),
+        ...(action.profile !== undefined ? { profile: action.profile } : {}),
+        ...(action.freshReview !== undefined ? { freshReview: action.freshReview } : {}),
+        ...(action.machineHint !== undefined ? { machineHint: action.machineHint } : {}),
+        ...(action.skillSlugs !== undefined ? { skillSlugs: action.skillSlugs } : {}),
+        ...(effectiveRole ? { ownerRoleId: effectiveRole.roleId, fromRoleSession: true } : {}),
+        provenance,
+        cmdId,
+      });
+      if (outcome.kind === "dispatched") {
+        this.deps.ledger.ownerInputs.record("local", msgId, `选定「${chosenThread.title}」并直派发`, chosenThread.threadId);
+        await this.deps.dispatcher.replyToCard(
+          cardMsgId,
+          `已归属到「${chosenThread.title}」并直接派发任务（${outcome.workerId} @ ${outcome.machineName}）。`,
+          chosenThread.threadId,
+        );
+        return { handled: true };
+      }
+      if (outcome.kind === "asked_offline") {
+        this.deps.ledger.ownerInputs.record("local", msgId, `选定「${chosenThread.title}」（目标机器离线）`, chosenThread.threadId);
+        return { handled: true };
+      }
+      return { handled: false, fallbackReason: outcome.reason };
+    }
+
+    // action.kind === "send_to_worker"
+    const liveWorkers = this.deps.ledger.workers
+      .listByThread(chosenThread.threadId)
+      .filter((w) => w.state === "starting" || w.state === "running" || w.state === "recovering" || w.state === "queued");
+    if (liveWorkers.length !== 1) {
+      return {
+        handled: false,
+        fallbackReason: liveWorkers.length === 0 ? "目标事项当前没有运行中的 worker" : `目标事项有 ${liveWorkers.length} 个运行中 worker，需进一步指定`,
+      };
+    }
+    const targetWorker = liveWorkers[0]!;
+    const sent = await this.deps.dispatcher.sendToWorker({
+      workerId: targetWorker.workerId,
+      text: action.text,
+      intent: action.intent,
+      provenance,
+      cmdId,
+    });
+    if (sent.kind === "sent") {
+      this.deps.ledger.ownerInputs.record("local", msgId, `选定「${chosenThread.title}」并转发给 ${targetWorker.workerId}`, chosenThread.threadId);
+      await this.deps.dispatcher.replyToCard(
+        cardMsgId,
+        `已归属到「${chosenThread.title}」并将指令直接发给运行中的 ${targetWorker.workerId}（${sent.delivery}）。`,
+        chosenThread.threadId,
+      );
+      return { handled: true };
+    }
+    return { handled: false, fallbackReason: sent.reason };
   }
 }

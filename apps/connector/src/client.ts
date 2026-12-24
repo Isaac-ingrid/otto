@@ -116,6 +116,8 @@ export interface ClientOptions {
   qualityGates?: boolean;
   premergeVerify?: (args: Omit<PremergeVerifyMessage, "t" | "id">) => Promise<PremergeVerifyOutcome>;
   accountOp?: (op: AccountOpArgs) => Promise<AccountOpResult>;
+  /** ADR-0030: advertises cross-engine in-place handoff + local L1 checkpoint injection support. */
+  inPlaceHandoff?: boolean;
   /** Honest hello snapshot for the non-worker sections (protocol §6.1): agents, repos, limits, accounts. */
   snapshot?: () => {
     agents: unknown[];
@@ -273,6 +275,7 @@ export class ConnectorClient {
             qualityGates: Boolean(this.options.qualityGates),
             premergeVerify: Boolean(this.options.premergeVerify),
             accountOps: Boolean(this.options.accountOp),
+            inPlaceHandoff: Boolean(this.options.inPlaceHandoff),
           },
           machine: {
             name: this.options.machineName ?? os.hostname(),

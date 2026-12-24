@@ -18,6 +18,7 @@ import type { createCommitteesAndAdvisor } from "./committee.ts";
 import type { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
 import type { createParallelGroups } from "./parallel-groups.ts";
 import { toPersistedAccount } from "./account-slots.ts";
+import { isSupersededOutcome } from "./auto-handoff-policy.ts";
 import type { MachineRepoStores } from "./ledger-machines.ts";
 import { escapeMarkers, eventWakeText, externalActivityWakeText, queueReturnedWakeText } from "./wake-text.ts";
 import {
@@ -226,6 +227,15 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     completedGatedBuilders: Array<{ workerId: string; seq: number }>;
     completedGateVerifiers: string[];
     settledParallelGroupWorkers: string[];
+    handoffSourceMissingWorkers: string[];
+    parkedRateLimitedWorkers: Array<{
+      workerId: string;
+      deviceId: string;
+      limitedUntil: number;
+      scopeKey: string;
+      scopeLabel: string;
+      reason: string | null;
+    }>;
   } {
     let applied = 0;
     let failedCount = 0;
@@ -236,6 +246,18 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     const completedGatedMap = new Map<string, number>();
     const completedVerifierSet = new Set<string>();
     const settledGroupSet = new Set<string>();
+    const handoffSourceMissingSet = new Set<string>();
+    const parkedRateLimitedMap = new Map<
+      string,
+      {
+        workerId: string;
+        deviceId: string;
+        limitedUntil: number;
+        scopeKey: string;
+        scopeLabel: string;
+        reason: string | null;
+      }
+    >();
     // Narrow scan to workers with a ready next-in-order inbox event OR a persisted accepted event_gap.
     const tracked = sql<{ workerId: string }>`
       SELECT DISTINCT wa.workerId
@@ -329,8 +351,12 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             const evType = String(parsedPayload.type ?? "");
             const tag = applyEvent(parsedPayload);
             sql`DELETE FROM event_gap WHERE workerId = ${workerId} AND toSeq <= ${next.seq}`;
+            const currentWorker = workers.get(workerId);
             const isParallelSettled =
-              (evType === "settled" || evType === "broken") && Boolean(parallelGroups.findActiveByWorker(workerId));
+              tag !== "handoff_source_missing" &&
+              !isSupersededOutcome(currentWorker?.lastOutcome) &&
+              (evType === "settled" || evType === "broken") &&
+              Boolean(parallelGroups.findActiveByWorker(workerId));
             return { tag, isParallelSettled };
           });
           applyFailureCounts.delete(failKey);
@@ -340,8 +366,12 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             completedAdvisorSet.add(workerId);
           } else if (outcome.tag === "gate_verifier_settled") {
             completedVerifierSet.add(workerId);
+          } else if (outcome.tag === "handoff_source_missing") {
+            handoffSourceMissingSet.add(workerId);
           } else if (outcome.tag && typeof outcome.tag === "object" && outcome.tag.kind === "gated_builder_done") {
             completedGatedMap.set(workerId, outcome.tag.seq);
+          } else if (outcome.tag && typeof outcome.tag === "object" && outcome.tag.kind === "rate_limit_parked") {
+            parkedRateLimitedMap.set(workerId, outcome.tag.info);
           }
           if (outcome.isParallelSettled) {
             settledGroupSet.add(workerId);
@@ -387,7 +417,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         const rangeText = skippedRanges.map((r) => (r.from === r.to ? `${r.from}` : `${r.from}-${r.to}`)).join(", ");
         skippedEventGaps.push({ workerId, rangeText, from: firstFrom, to: lastTo });
         const w = workers.get(workerId);
-        if (w) {
+        if (w && !isSupersededOutcome(w.lastOutcome)) {
           const mergedFrom = w.lastEventGap ? Math.min(w.lastEventGap.from, firstFrom) : firstFrom;
           const mergedTo = w.lastEventGap ? Math.max(w.lastEventGap.to, lastTo) : lastTo;
           workers.recordEventGap(workerId, { from: mergedFrom, to: mergedTo, at: now() });
@@ -410,6 +440,8 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       completedGatedBuilders: [...completedGatedMap.entries()].map(([workerId, seq]) => ({ workerId, seq })),
       completedGateVerifiers: [...completedVerifierSet],
       settledParallelGroupWorkers: [...settledGroupSet],
+      handoffSourceMissingWorkers: [...handoffSourceMissingSet],
+      parkedRateLimitedWorkers: [...parkedRateLimitedMap.values()],
     };
   }
 
@@ -423,10 +455,65 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     );
   }
 
+  const resolveValidRateLimitUntil = (
+    event: Record<string, unknown>,
+    outcome: string,
+    errorClass: string | null,
+    nowMs: number,
+  ): number | null => {
+    if (outcome !== "error" || errorClass !== "rate_limited") return null;
+    const rawLimitedUntil = typeof event.limitedUntil === "number" ? event.limitedUntil : null;
+    if (rawLimitedUntil === null) return nowMs + 60 * 60_000;
+    return rawLimitedUntil > nowMs && rawLimitedUntil <= nowMs + 8 * 86_400_000
+      ? Math.round(rawLimitedUntil)
+      : null;
+  };
+
+  const recordWorkerRateLimitCooldown = (
+    worker: WorkerRow,
+    event: Record<string, unknown>,
+    limitedUntil: number,
+    parkWorkerId?: string,
+  ) => {
+    const scope = cooldowns.scopeFor({
+      agent: worker.agent,
+      model: worker.requestedModel,
+      observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
+      account: worker.account,
+    });
+    const recorded = cooldowns.record({
+      deviceId: worker.deviceId,
+      agent: worker.agent,
+      provider: scope.provider,
+      scopeKey: scope.scopeKey,
+      limitedUntil,
+      reason: str(event.errorMessage) ?? str(event.lastText),
+      ...(parkWorkerId ? { workerId: parkWorkerId } : {}),
+    });
+    return { scope, ...recorded };
+  };
+
   /** One event, already committed to the inbox. Deterministic; no LLM anywhere in here. */
   function applyEvent(
     event: Record<string, unknown>,
-  ): "relay_done" | "advisor_done" | "gate_verifier_settled" | { kind: "gated_builder_done"; seq: number } | void {
+  ):
+    | "relay_done"
+    | "advisor_done"
+    | "gate_verifier_settled"
+    | "handoff_source_missing"
+    | { kind: "gated_builder_done"; seq: number }
+    | {
+        kind: "rate_limit_parked";
+        info: {
+          workerId: string;
+          deviceId: string;
+          limitedUntil: number;
+          scopeKey: string;
+          scopeLabel: string;
+          reason: string | null;
+        };
+      }
+    | void {
     const workerId = String(event.workerId ?? "");
     const seq = Number(event.seq ?? 0);
     const type = String(event.type ?? "");
@@ -435,6 +522,35 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     if (!worker) {
       // Events for a worker this deployment never dispatched (stale device, other owner):
       // advance the watermark so the row never re-blocks the queue, and touch nothing else.
+      sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+      return;
+    }
+
+    // ADR-0030 Decision 5: terminal fence for superseded workers. Late events advance
+    // `worker_ack.processedUpTo` without mutating worker state/lastOutcome, opening questions,
+    // marking unread, queueing wakes/notifications, or firing gate/parallel/committee/advisor hooks.
+    // Two explicit exceptions: (1) late `report` records a non-authoritative timeline note;
+    // (2) late `settled(error, rate_limited)` updates the source slot's `sh_agent_cooldown` row
+    // without parking the superseded worker.
+    if (isSupersededOutcome(worker.lastOutcome)) {
+      if (type === "report") {
+        const status =
+          event.status === "blocked" || event.status === "needs_decision" ? event.status : "done";
+        const summary = str(event.summary) ?? "";
+        timeline.add(
+          worker.threadId,
+          "note",
+          `已接力会话 ${workerId} 迟到汇报（${status}，未采纳）：${summary.slice(0, 240)}`,
+          { workerId, seq, lateSupersededReport: true, status },
+        );
+      } else if (type === "settled") {
+        const outcome = String(event.outcome ?? "");
+        const errorClass = event.errorClass ? String(event.errorClass) : null;
+        const validCooldownUntil = resolveValidRateLimitUntil(event, outcome, errorClass, now());
+        if (validCooldownUntil !== null) {
+          recordWorkerRateLimitCooldown(worker, event, validCooldownUntil);
+        }
+      }
       sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
       return;
     }
@@ -505,7 +621,23 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           workerId,
           seq,
           ...(refreshedStarted.account ? { account: refreshedStarted.account } : {}),
+          ...(event.adoption === "row" || event.adoption === "branch_lookup" || event.adoption === "recreated"
+            ? { adoption: event.adoption }
+            : {}),
         });
+        if (event.adoption === "recreated") {
+          timeline.add(
+            worker.threadId,
+            "note",
+            `原地接力工作区目录缺失，已从分支 ${str(event.branch) ?? refreshedStarted.branch ?? "unknown"} 重建工作区并接续`,
+            {
+              workerId,
+              seq,
+              adoption: "recreated",
+              branch: str(event.branch) ?? refreshedStarted.branch ?? null,
+            },
+          );
+        }
         break;
       }
       case "progress": {
@@ -711,15 +843,17 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         const outcome = String(event.outcome ?? "");
         const errorClass = event.errorClass ? String(event.errorClass) : null;
         const nowMs = now();
-        const rawLimitedUntil = typeof event.limitedUntil === "number" ? event.limitedUntil : null;
-        const validCooldownUntil =
-          outcome === "error" && errorClass === "rate_limited"
-            ? rawLimitedUntil === null
-              ? nowMs + 60 * 60_000
-              : rawLimitedUntil > nowMs && rawLimitedUntil <= nowMs + 8 * 86_400_000
-                ? Math.round(rawLimitedUntil)
-                : null
-            : null;
+        let parkedRateLimitInfo:
+          | {
+              workerId: string;
+              deviceId: string;
+              limitedUntil: number;
+              scopeKey: string;
+              scopeLabel: string;
+              reason: string | null;
+            }
+          | null = null;
+        const validCooldownUntil = resolveValidRateLimitUntil(event, outcome, errorClass, nowMs);
         if (outcome === "reported" || outcome === "aborted") {
           if (outcome === "reported") {
             const repScope = cooldowns.scopeFor({
@@ -740,21 +874,12 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           // the Thread's point of view — state stays, nothing is sent.
           timeline.add(worker.threadId, "settled", "瞬时错误，连接器将自动重试", { workerId, seq, errorClass });
         } else if (validCooldownUntil !== null) {
-          const scope = cooldowns.scopeFor({
-            agent: worker.agent,
-            model: worker.requestedModel,
-            observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
-            account: worker.account,
-          });
-          const { row: cdRow, shouldNotify } = cooldowns.record({
-            deviceId: worker.deviceId,
-            agent: worker.agent,
-            provider: scope.provider,
-            scopeKey: scope.scopeKey,
-            limitedUntil: validCooldownUntil,
-            reason: str(event.errorMessage) ?? str(event.lastText),
+          const { scope, row: cdRow, shouldNotify } = recordWorkerRateLimitCooldown(
+            worker,
+            event,
+            validCooldownUntil,
             workerId,
-          });
+          );
           sql`
             UPDATE sh_worker SET state = 'idle', lastOutcome = 'error:rate_limited', lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
@@ -810,6 +935,22 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               priority: "normal",
             },
           );
+          parkedRateLimitInfo = {
+            workerId,
+            deviceId: worker.deviceId,
+            limitedUntil: cdRow.limitedUntil,
+            scopeKey: scope.scopeKey,
+            scopeLabel: scope.label,
+            reason: str(event.errorMessage) ?? str(event.lastText),
+          };
+        } else if (
+          event.code === "handoff_source_missing" &&
+          (worker.state === "starting" || worker.state === "queued")
+        ) {
+          // CS-2: queued serial handoff failed with `handoff_source_missing`; route silently to
+          // `onHandoffSourceMissing` without breaking the worker or opening an owner question.
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          return "handoff_source_missing";
         } else {
           const effectiveErrorClass = errorClass === "rate_limited" ? "unknown" : errorClass;
           const isAccountMissing = event.code === "account_missing";
@@ -884,6 +1025,11 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
           recomputeThreadState(worker.threadId);
           return "gate_verifier_settled";
+        }
+        if (parkedRateLimitInfo) {
+          sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
+          recomputeThreadState(worker.threadId);
+          return { kind: "rate_limit_parked", info: parkedRateLimitInfo };
         }
         break;
       }

@@ -42,19 +42,41 @@ export interface StewardSubtopicDeps {
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
+const SESSION_SEED_MAX_CHARS = 2_000;
+
 export function buildThreadSessionSeed(ledger: Ledger, thread: ThreadRow): string {
+  const gen = thread.sessionGeneration ?? 1;
   const parts = [
-    `（系统注：这是子话题「${escapeMarkers(thread.title)}」（${thread.threadId}）的独立会话首轮上下文。本会话只负责该子话题。）`,
+    `（系统注：这是子话题「${escapeMarkers(thread.title)}」（${thread.threadId}，会话代际 Gen ${gen}）的独立会话首轮上下文。本会话只负责该子话题。）`,
   ];
-  if (thread.goal) parts.push(`目标：${escapeMarkers(thread.goal)}`);
+  if (thread.goal) parts.push(`目标：${escapeMarkers(thread.goal.slice(0, 260))}`);
   if (thread.pinnedRepoId) parts.push(`默认关联仓库：${escapeMarkers(thread.pinnedRepoId)}`);
-  if (thread.summary) parts.push(`当前摘要：${escapeMarkers(thread.summary)}`);
-  const latestWorker = ledger.workers.listByThread(thread.threadId).at(-1);
+  if (thread.summary) parts.push(`当前摘要：${escapeMarkers(thread.summary.slice(0, 500))}`);
+  const openQuestion = ledger.questions.openForThread(thread.threadId);
+  if (openQuestion) {
+    parts.push(`未决问题（${openQuestion.qid}）：${escapeMarkers(openQuestion.text.slice(0, 200))}`);
+  }
+  const workers = ledger.workers.listByThread(thread.threadId);
+  const latestWorker = workers.at(-1);
+  const branchWorkers = workers.filter((w) => Boolean(w.branch)).slice(-3);
+  if (branchWorkers.length > 0) {
+    parts.push(
+      `分支指针：${branchWorkers.map((w) => `${w.workerId}(${w.state}/${w.agent}:${escapeMarkers(w.branch!)})`).join("；")}`,
+    );
+  }
   const latestReport = latestWorker ? ledger.workers.reportsForWorker(latestWorker.workerId).at(-1) : null;
   if (latestReport?.summary) {
-    parts.push(`最近进展（${latestWorker!.workerId}，${latestReport.status}）：${escapeMarkers(latestReport.summary.slice(0, 300))}`);
+    parts.push(`最近进展（${latestWorker!.workerId}，${latestReport.status}）：${escapeMarkers(latestReport.summary.slice(0, 240))}`);
   }
-  return `${parts.join("\n")}\n\n`;
+  const recentTimeline = ledger.timeline.list(thread.threadId).slice(-5);
+  if (recentTimeline.length > 0) {
+    parts.push(
+      `最近时间线：\n${recentTimeline.map((e) => `- [${e.kind}] ${escapeMarkers(e.text.slice(0, 120))}`).join("\n")}`,
+    );
+  }
+  const joined = parts.join("\n");
+  const bounded = joined.length <= SESSION_SEED_MAX_CHARS ? joined : `${joined.slice(0, SESSION_SEED_MAX_CHARS - 1)}…`;
+  return `${bounded}\n\n`;
 }
 
 interface InFlightSideAskEntry {
@@ -130,6 +152,35 @@ export class StewardSubtopicService {
     } finally {
       this.#pendingSessionCreates.delete(threadId);
     }
+  }
+
+  /** ADR-0029: allocate a fresh pi-durable conversation and atomically rotate the Thread when idle. */
+  async rotateThreadSession(
+    threadId: string,
+    reason: string,
+  ): Promise<
+    | { ok: true; sessionId: string; previousSessionId: string | null; generation: number }
+    | { ok: false; status: 404 | 409; code: "thread_not_found" | "thread_archived" | "run_in_progress" }
+  > {
+    const pre = this.#deps.ledger.threads.get(threadId);
+    if (!pre) return { ok: false, status: 404, code: "thread_not_found" };
+    if (pre.archived || pre.archiving) return { ok: false, status: 409, code: "thread_archived" };
+    if (pre.piSessionId && this.#deps.ledger.runs.hasOpenForSession(pre.piSessionId)) {
+      return { ok: false, status: 409, code: "run_in_progress" };
+    }
+    const created = await this.#deps.createPiSession();
+    const res = this.#deps.ledger.threads.rotatePiSession(threadId, created.id);
+    if (!res.ok) {
+      return { ok: false, status: res.code === "thread_not_found" ? 404 : 409, code: res.code };
+    }
+    const generation = res.thread.sessionGeneration ?? 1;
+    this.#deps.ledger.timeline.add(
+      threadId,
+      "session_rotated",
+      `子话题会话已轮换至 Gen ${generation}（原因：${reason}）`,
+      { reason, generation, previousSessionId: res.previousSessionId, nextSessionId: created.id },
+    );
+    return { ok: true, sessionId: created.id, previousSessionId: res.previousSessionId, generation };
   }
 
   async relayInstructionToThread(input: {

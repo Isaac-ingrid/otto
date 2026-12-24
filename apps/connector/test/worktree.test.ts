@@ -1,6 +1,6 @@
-import { rmSync, writeFileSync } from "node:fs";
+import { existsSync, rmSync, writeFileSync } from "node:fs";
 import { realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { join, normalize } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WorktreeManager, defaultBranch, identifyWorkspace, repoTopLevel, slugify } from "../src/worktree.ts";
 import { git, makeGitRepo, tmpDir } from "./helpers.ts";
@@ -24,7 +24,11 @@ describe("WorktreeManager (connector-pi.md §8.2)", () => {
     const created = await manager.create({ repoPath: repo, threadId: "Fix the LOGIN bug!" });
     expect(created.branch).toBe("otto/fix-the-login-bug-1");
     expect(created.path).toContain(join(dir, "worktrees"));
-    expect(created.path).toMatch(/repo-a-[0-9a-f]{8}\/fix-the-login-bug-1$/);
+    if (process.platform === "win32") {
+      expect(created.path).toMatch(/repo-a-[0-9a-f]{8}\\fix-the-login-bug-1$/);
+    } else {
+      expect(created.path).toMatch(/repo-a-[0-9a-f]{8}\/fix-the-login-bug-1$/);
+    }
     expect(created.base).toBe("main");
 
     // The worktree is a real checkout on its own branch.
@@ -99,6 +103,37 @@ describe("WorktreeManager (connector-pi.md §8.2)", () => {
       manager.cleanup(repo, committed.path, { base: committed.base, mode: "write", branch: committed.branch, defaultBranch: "main" }),
     ).resolves.toBeUndefined();
     expect((await git(repo, ["branch", "--list", committed.branch])).trim()).toBe("");
+  });
+
+  it("ADR-0030 CS-4: findWorktreeByBranch scopes to worktreesRoot, rejects prunable/outside worktrees, and attachExistingBranch / removeWorktreeKeepBranch preserve branch", async () => {
+    const created = await manager.create({ repoPath: repo, threadId: "t-find-branch" });
+    writeFileSync(join(created.path, "feature.txt"), "keep me\n");
+    await git(created.path, ["add", "feature.txt"]);
+    await git(created.path, ["commit", "-m", "feat: commit on branch"]);
+
+    // 1. Managed worktree under worktreesRoot resolves with native normalized path.
+    const found = await manager.findWorktreeByBranch(repo, created.branch);
+    expect(found).toBe(normalize(created.path));
+
+    // 2. Worktree checked out OUTSIDE worktreesRoot is ignored (root confinement).
+    const outsideDir = join(dir, "outside-wt");
+    await git(repo, ["worktree", "add", "-b", "otto/outside-1", outsideDir, "main"]);
+    expect(await manager.findWorktreeByBranch(repo, "otto/outside-1")).toBeNull();
+    await git(repo, ["worktree", "remove", "--force", "--", outsideDir]);
+
+    // 3. Deleted directory (prunable worktree) returns null, and attachExistingBranch recreates it.
+    rmSync(created.path, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
+    expect(await manager.findWorktreeByBranch(repo, created.branch)).toBeNull();
+
+    const recreated = await manager.attachExistingBranch(repo, created.branch, "t-find-branch");
+    expect(recreated).not.toBeNull();
+    expect(recreated!.branch).toBe(created.branch);
+    expect(existsSync(join(recreated!.path, "feature.txt"))).toBe(true);
+
+    // 4. removeWorktreeKeepBranch removes the recreated dir while keeping the local branch intact.
+    await manager.removeWorktreeKeepBranch(repo, recreated!.path);
+    expect(existsSync(recreated!.path)).toBe(false);
+    expect((await git(repo, ["branch", "--list", created.branch])).trim()).toBe(created.branch);
   });
 });
 

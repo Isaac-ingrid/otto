@@ -371,7 +371,8 @@ describe("ADR-0028 Stage 2 — local agent account slots, cooldowns, scheduling 
       s.ledger.profiles.upsert({ profileId: "cross-family-claude-verifier", label: "Claude Verifier", roleKind: "verifier", notes: "Cross family", agent: "claude-code", defaultMode: "readonly", fallbackProfiles: [], enabled: true });
     });
 
-    const until = Date.now() + 25 * 60_000;
+    // Short cooldown (< default 20m Tier A threshold) stays parked for manual cold handoff & auto-resume.
+    const until = Date.now() + 15 * 60_000;
     for (const [wid, br] of [[wTarget, "otto/handoff-target"], [wKeep, "otto/keep-parked"]] as const) {
       sendEvents(ws, [
         { workerId: wid, seq: 1, ts: Date.now(), type: "started", sessionId: `sess-${wid}`, branch: br },

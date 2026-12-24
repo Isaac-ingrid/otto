@@ -3,10 +3,12 @@
 // facts into a compact, secret-redacted snapshot within WORKER_CHECKPOINT_MAX_BYTES (32 KiB).
 import { existsSync } from "node:fs";
 import {
+  L1_CHECKPOINT_MARKER,
   WORKER_CHECKPOINT_MAX_BYTES,
   WORKER_CHECKPOINT_MAX_COMMANDS,
   WORKER_CHECKPOINT_MAX_FILES,
   WORKER_CHECKPOINT_MAX_NOTES,
+  wrapPeerAgentMessage,
   type HistoryEntry,
   type WorkerCheckpointGit,
   type WorkerCheckpointPayload,
@@ -16,24 +18,228 @@ import {
 import { collectGitFacts } from "./git-facts.ts";
 import { redactText } from "./redact.ts";
 
+export const L1_HANDOFF_CHECKPOINT_MAX_BYTES = 8 * 1024;
+
 const WRITE_TOOL_RE = /^(?:write|edit|multiedit|write_file|write_to_file|replace_file_content|multi_replace_file_content|create_file|patch|apply_patch|str_replace_editor|notebookedit)$/i;
 const READ_TOOL_RE = /^(?:read|view|read_file|view_file|grep|grep_search|glob|find|find_by_name|ls|list_dir|search)$/i;
 const CMD_TOOL_RE = /^(?:bash|sh|shell|exec|run_command|local_shell_call|execute_command|terminal)$/i;
 
+function safeSliceChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = Math.max(0, maxChars);
+  if (end > 0) {
+    const code = text.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
 function cleanText(raw: string, maxChars: number, secrets: readonly string[]): string {
   const redacted = redactText(raw, secrets).replace(/\r\n/g, "\n").trim();
   if (redacted.length <= maxChars) return redacted;
-  return `${redacted.slice(0, Math.max(1, maxChars - 1))}…`;
+  return `${safeSliceChars(redacted, Math.max(1, maxChars - 1))}…`;
 }
 
-function stripHandoffPrefix(prompt: string): string {
-  const marker = "\n本次任务：\n";
-  const idx = prompt.indexOf(marker);
-  if (prompt.startsWith("【交接简报】") && idx !== -1) {
-    const rest = prompt.slice(idx + marker.length).trim();
-    if (rest.length > 0) return rest;
+/**
+ * ADR-0030 Decision 6: strips Steward-injected context/brief/blueprint prefixes AND Connector-injected
+ * wrapped L1 checkpoint blocks so chained handoffs (`A -> B -> C`) never recursively nest prior
+ * checkpoints into `initialGoal` / `lastPrompt`.
+ */
+export function stripHandoffPrefix(prompt: string): string {
+  const original = prompt;
+  let current = prompt.replace(/\r\n/g, "\n").trim();
+
+  for (let pass = 0; pass < 8; pass++) {
+    const before = current;
+
+    // 1. Strip any wrapped `[PEER_AGENT_HANDOFF]`, L1 checkpoint, marker, or `[MANAGED_ROLE_SKILL]` blocks.
+    current = current
+      .replace(
+        /(?:^|\n)【同伴代理回执[^\n]*】[^\n]*\n\[PEER_AGENT_HANDOFF\][\s\S]*?\[\/PEER_AGENT_HANDOFF\]\n*/g,
+        "\n",
+      )
+      .replace(/(?:^|\n)\[PEER_AGENT_HANDOFF\][\s\S]*?\[\/PEER_AGENT_HANDOFF\]\n*/g, "\n")
+      .replace(/(?:^|\n)\[MANAGED_ROLE_SKILL[^\n]*\][\s\S]*?\[\/MANAGED_ROLE_SKILL\]\n*/g, "\n")
+      .replace(/(?:^|\n)【本机交接检查点（L1）】[\s\S]*?(?:【\/本机交接检查点（L1）】|(?=\n\n|$))\n*/g, "\n")
+      .replace(new RegExp(`(?:^|\\n)${L1_CHECKPOINT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*\\n*`, "g"), "\n")
+      .trim();
+
+    // 2. Strip leading repo context block `【项目上下文（...）】...\n\n`.
+    if (current.startsWith("【项目上下文（")) {
+      const sepIdx = current.indexOf("\n\n");
+      if (sepIdx !== -1) {
+        current = current.slice(sepIdx + 2).trim();
+      }
+    }
+
+    // 3. Strip leading `【交接简报】... 本次任务：` prefix.
+    if (current.startsWith("【交接简报】")) {
+      const markerNewline = "\n本次任务：\n";
+      const markerInline = "\n本次任务：";
+      const idxNl = current.indexOf(markerNewline);
+      if (idxNl !== -1) {
+        current = current.slice(idxNl + markerNewline.length).trim();
+      } else {
+        const idxIn = current.indexOf(markerInline);
+        if (idxIn !== -1) {
+          current = current.slice(idxIn + markerInline.length).trim();
+        }
+      }
+    }
+
+    // 4. Strip leading `本次任务：\n` header left after repo context strip.
+    if (current.startsWith("本次任务：\n")) {
+      current = current.slice("本次任务：\n".length).trim();
+    } else if (current.startsWith("本次任务：")) {
+      current = current.slice("本次任务：".length).trim();
+    }
+
+    // 5. Strip blueprint block `【前序架构与调研蓝图...】...【/前序架构与调研蓝图】`.
+    current = current
+      .replace(/(?:^|\n)【前序架构与调研蓝图[^】]*】[\s\S]*?【\/前序架构与调研蓝图】\n*/g, "\n")
+      .trim();
+
+    if (current === before) break;
   }
-  return prompt;
+
+  return current.length > 0 ? current : original;
+}
+
+function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…[已截断]"): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  const budget = Math.max(0, maxBytes - suffixBytes);
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  // Never slice a UTF-16 surrogate pair in half (CS-1).
+  if (lo > 0) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      lo -= 1;
+    }
+  }
+  return `${text.slice(0, lo)}${suffix}`;
+}
+
+/**
+ * ADR-0030 Decision 6: renders a compact, secret-redacted `【本机交接检查点（L1）】` block wrapped
+ * with `wrapPeerAgentMessage({ kind: "handoff" })` and strictly bounded to `<= maxBytes` (default 8 KiB).
+ */
+export function renderL1HandoffCheckpoint(
+  checkpoint: WorkerCheckpointPayload,
+  opts: { fromLabel: string; maxBytes?: number; extraSecrets?: readonly string[] },
+): string {
+  const maxBytes = Math.max(512, opts.maxBytes ?? L1_HANDOFF_CHECKPOINT_MAX_BYTES);
+  const secrets = opts.extraSecrets ?? [];
+
+  const lines: string[] = [
+    "【本机交接检查点（L1）】",
+    `来源：${checkpoint.agent} (${checkpoint.workerId}) · turns=${checkpoint.turnCount}, toolCalls=${checkpoint.toolCallCount}`,
+  ];
+  if (checkpoint.initialGoal) {
+    lines.push(`初始目标：${checkpoint.initialGoal}`);
+  }
+  if (checkpoint.lastPrompt) {
+    lines.push(`最后指令：${checkpoint.lastPrompt}`);
+  }
+  if (checkpoint.lastStep) {
+    lines.push(
+      `最后步骤：${checkpoint.lastStep.tool}${checkpoint.lastStep.args ? ` ${checkpoint.lastStep.args}` : ""}`,
+    );
+  }
+  if (checkpoint.touchedFiles.modified.length > 0) {
+    lines.push(`已修改文件：${checkpoint.touchedFiles.modified.slice(0, 30).join(", ")}`);
+  }
+  if (checkpoint.commandsRun.length > 0) {
+    lines.push(`近期命令：\n${checkpoint.commandsRun.slice(-10).map((c) => `- ${c}`).join("\n")}`);
+  }
+  if (checkpoint.git) {
+    const g = checkpoint.git;
+    lines.push(
+      `Git 状态：branch=${g.branch}, base=${g.base}, ahead=${g.ahead}, dirty=${g.dirty}, filesChanged=${g.filesChanged} (+${g.insertions}/-${g.deletions}), pushed=${g.pushed}`,
+    );
+    if (g.changedFiles && g.changedFiles.length > 0) {
+      lines.push(`变更文件清单：${g.changedFiles.slice(0, 30).join(", ")}`);
+    }
+  }
+  if (checkpoint.recentNotes.length > 0) {
+    lines.push(
+      `近期进展：\n${checkpoint.recentNotes.map((n) => `- ${safeSliceChars(n, 400)}`).join("\n")}`,
+    );
+  }
+  lines.push("【/本机交接检查点（L1）】");
+
+  const redactedBody = redactText(lines.join("\n"), secrets);
+  const wrapped = wrapPeerAgentMessage({
+    kind: "handoff",
+    fromLabel: opts.fromLabel,
+    body: redactedBody,
+  });
+  if (Buffer.byteLength(wrapped, "utf8") <= maxBytes) {
+    return wrapped;
+  }
+
+  // Reserve exact byte overhead of the peer envelope + closing tag, then truncate body to fit strictly <= maxBytes.
+  const emptyEnvelopeBytes = Buffer.byteLength(
+    wrapPeerAgentMessage({ kind: "handoff", fromLabel: opts.fromLabel, body: "" }),
+    "utf8",
+  );
+  const closingTag = "\n【/本机交接检查点（L1）】";
+  const closingBytes = Buffer.byteLength(closingTag, "utf8");
+  let bodyBudget = Math.max(64, maxBytes - emptyEnvelopeBytes - closingBytes - 16);
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const trimmedBody = `${truncateUtf8Bytes(redactedBody, bodyBudget)}${closingTag}`;
+    const candidate = wrapPeerAgentMessage({
+      kind: "handoff",
+      fromLabel: opts.fromLabel,
+      body: trimmedBody,
+    });
+    const candidateBytes = Buffer.byteLength(candidate, "utf8");
+    if (candidateBytes <= maxBytes || bodyBudget <= 32) {
+      return candidate;
+    }
+    bodyBudget = Math.max(32, bodyBudget - (candidateBytes - maxBytes) - 24);
+  }
+  return wrapPeerAgentMessage({
+    kind: "handoff",
+    fromLabel: opts.fromLabel,
+    body: `${truncateUtf8Bytes(redactedBody, 32)}${closingTag}`,
+  });
+}
+
+/**
+ * Replaces the Steward-placed `⟦otto:l1-checkpoint⟧` marker line (last occurrence, stripping any
+ * earlier stray markers as defense-in-depth against spoofed content) with `block`, or prepends
+ * `block` for legacy Steward prompts without a marker. When `block === null` (skipped/failed),
+ * strips all marker lines cleanly without leaving literal markers behind.
+ */
+export function injectL1CheckpointIntoPrompt(prompt: string, block: string | null): string {
+  const escaped = L1_CHECKPOINT_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const markerIdx = prompt.lastIndexOf(L1_CHECKPOINT_MARKER);
+  if (block === null) {
+    if (markerIdx === -1) return prompt;
+    return prompt
+      .replace(new RegExp(`^[ \\t]*${escaped}[ \\t]*\\r?\\n?`, "gm"), "")
+      .replace(new RegExp(escaped, "g"), "")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+  }
+  if (markerIdx !== -1) {
+    const before = prompt
+      .slice(0, markerIdx)
+      .replace(new RegExp(`^[ \\t]*${escaped}[ \\t]*\\r?\\n?`, "gm"), "")
+      .replace(new RegExp(escaped, "g"), "");
+    const after = prompt.slice(markerIdx + L1_CHECKPOINT_MARKER.length);
+    return `${before}${block}${after}`;
+  }
+  return `${block}\n\n${prompt}`;
 }
 
 export interface CollectWorkerCheckpointOptions {

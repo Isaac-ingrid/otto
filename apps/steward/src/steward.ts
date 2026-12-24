@@ -24,7 +24,7 @@
 // (routine:<id>:<fireTime>) dedups duplicate fires; every row traces back to a user message.
 import { Agent, type Connection, type ConnectionContext, type WSMessage } from "agents";
 import { PiHarness } from "agents/harness/pi";
-import { Harness, UsageDoc, createRegistry, type ConversationId, type Extension, type Registry } from "@earendil-works/pi-durable";
+import { CompactionEntry, Harness, UsageDoc, createRegistry, type ConversationId, type Cursor, type EntryId, type Extension, type Registry } from "@earendil-works/pi-durable";
 import type { Api, AssistantMessage, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
   AgentProfileSchema,
@@ -376,6 +376,22 @@ export class Steward extends Agent<Env> {
       onGateVerifierSettled: (verifierWorkerId) => this.dispatcher.adjudicateGateVerifier(verifierWorkerId),
       onParallelGroupWorkerSettled: (workerId) => this.dispatcher.onParallelGroupWorkerSettled(workerId),
       onWorkerStartFailed: () => this.sweepOrchestration(),
+      onWorkerRateLimited: async (info) => {
+        const res = await this.dispatcher.attemptAutoRateLimitHandoff(info);
+        if (res.action === "dispatched" || res.action === "budget_exhausted") {
+          void this.drainNotifications();
+          this.notifyWorkspaces();
+        } else {
+          if (this.ledger.parallelGroups.findActiveByWorker(info.workerId)) {
+            await this.dispatcher.onParallelGroupWorkerSettled(info.workerId);
+          }
+          void this.drainNotifications();
+        }
+      },
+      onHandoffSourceMissing: async (workerId) => {
+        await this.dispatcher.handleHandoffSourceMissing(workerId);
+        this.notifyWorkspaces();
+      },
       onMachineOnline: () => this.sweepOrchestration(),
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
@@ -538,6 +554,7 @@ export class Steward extends Agent<Env> {
     return (this.notificationsSvc_ ??= new StewardNotificationService({
       sql: this.sql.bind(this),
       ledger: this.ledger,
+      tx: (fn) => this.ctx.storage.transactionSync(fn),
       web: this.web,
       push: this.push,
       outboundWebhooks: this.outboundWebhooks,
@@ -1087,6 +1104,20 @@ export class Steward extends Agent<Env> {
       ledger: this.ledger,
       agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
       isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
+      hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
+      onOutboxSuperseded: (cmdId) => {
+        this.historySubs.relayWebCmd(
+          cmdId,
+          { t: "cmd_result", re: cmdId, ok: false, error: { code: "worker_superseded", message: "worker superseded by in-place handoff" } },
+          true,
+        );
+      },
+      sendQuietNotice: async ({ id, threadId, text }) => {
+        const owner = this.ownerOpenIdSync();
+        if (!owner) return;
+        this.ledger.threads.markUnread(threadId);
+        await this.enqueueOutbound({ kind: "text", to: owner, id, threadId, text, urgency: "quiet" });
+      },
       enqueueCommand: (deviceId, kind, args, opts) => this.enqueue(deviceId, kind, args, opts),
       // Withdraw only what never left the DO (still `queued`); a sent command may already be
       // persisted connector-side, and at-most-once beats a maybe-duplicate cancel (§4.2).
@@ -1116,10 +1147,18 @@ export class Steward extends Agent<Env> {
         if (!owner) return;
         await this.enqueueOutbound({ kind: "text", to: owner, text, threadId: threadId ?? null, urgency: "push", ...(opts?.private ? { private: true } : {}) });
       },
-      sendCard: async (card, threadId, id) => {
+      sendCard: async (card, threadId, id, opts) => {
         const owner = this.ownerOpenIdSync();
         if (!owner) return;
-        await this.enqueueOutbound({ kind: "card", to: owner, card, threadId, urgency: "push", ...(id !== undefined ? { id } : {}) });
+        await this.enqueueOutbound({
+          kind: "card",
+          to: owner,
+          card,
+          threadId,
+          urgency: "push",
+          ...(id !== undefined ? { id } : {}),
+          ...(opts?.questionId ? { questionId: opts.questionId } : {}),
+        });
       },
       createPairing: () => this.createPairing(),
       deployOrigin: () => this.web.origin(),
@@ -1310,6 +1349,14 @@ export class Steward extends Agent<Env> {
           }
           return outcome;
         },
+        handoffWorker: async (input) => {
+          const outcome = await this.dispatcher.handoffWorker(input);
+          if (outcome.kind === "dispatched") {
+            this.notifyWorkspaces();
+          }
+          return outcome;
+        },
+        hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
         cancelFanout: async (input) => {
           const outcome = await this.dispatcher.cancelFanout(input);
           if (outcome.kind === "cancelled") {
@@ -1319,6 +1366,26 @@ export class Steward extends Agent<Env> {
         },
         draftPlanFromCommittee: (input) => this.draftPlanFromCommittee(input),
         stopThread: (input) => this.stopThreadByOwner(input),
+        rotateThreadSession: async (threadId, reason) => {
+          const res = await this.subtopicsSvc.rotateThreadSession(threadId, reason);
+          if (res.ok) this.notifyWorkspaces();
+          return res;
+        },
+        rotateRoleSession: async (roleId, reason) => {
+          const res = await this.rolesRuntime.rotateRoleSession(roleId, reason);
+          if (res.ok) this.notifyWorkspaces();
+          return res;
+        },
+        onQuietPolicyChanged: async (turnedOff) => {
+          if (turnedOff) {
+            await this.notificationsSvc.flushHeldQuietOutbound({ force: true });
+          }
+          this.rearmDeliveryAlarm();
+          this.notifyWorkspaces();
+        },
+        onAutoHandoffPolicyChanged: () => {
+          this.notifyWorkspaces();
+        },
         archiveThread: (input) => this.archiveThread(input),
         diagnosePrWatch: (input, signal) => this.diagnosePrWatchForWorkspace(input, signal),
         githubToken: () => this.env.OTTO_GITHUB_READ_TOKEN,
@@ -1544,6 +1611,34 @@ export class Steward extends Agent<Env> {
         if (outcome.kind === "interrupted") await this.backfillRunThread(outcome.threadId, session);
         return outcome;
       },
+      agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
+      handoffWorker: async (input, session) => {
+        const run = await this.currentRunBinding(session);
+        const outcome = await this.dispatcher.handoffWorker(input);
+        if (outcome.kind === "dispatched") {
+          if (input.auto) {
+            const thread = this.ledger.threads.get(outcome.threadId);
+            const owner = this.ownerOpenIdSync();
+            if (owner) {
+              this.ledger.threads.markUnread(outcome.threadId);
+              await this.enqueueOutbound({
+                kind: "text",
+                to: owner,
+                id: `handoff:auto:${outcome.workerId}`,
+                threadId: outcome.threadId,
+                text: `Thread「${thread?.title ?? outcome.threadId}」已自动原地接力（${input.tier ?? "B"}档）：${outcome.fromAgent}@${outcome.fromAccount} → ${outcome.agent}@${outcome.toAccount}${outcome.targetProfileId ? ` (${outcome.targetProfileId})` : ""}。`,
+                urgency: "quiet",
+              });
+            }
+          }
+          await this.backfillRunThread(outcome.threadId, session);
+          // `executeInPlaceHandoff` already incremented `autoHops` atomically inside `ledger.tx()`
+          // when `input.auto === true`; skip duplicate increments here (MF-2).
+          this.recordRunDispatch(run, outcome.threadId, false, { skipAutoHops: input.auto === true });
+          this.notifyWorkspaces();
+        }
+        return outcome;
+      },
       archiveThread: async (input, session, callerOperationId) => {
         const outcome = await this.archiveThread(
           input,
@@ -1671,6 +1766,8 @@ export class Steward extends Agent<Env> {
             text: input.question,
             options: input.options,
             candidates: input.candidates,
+            ...(input.deferredActionJson !== undefined ? { deferredActionJson: input.deferredActionJson } : {}),
+            ...(input.deferredExpiresAt !== undefined ? { deferredExpiresAt: input.deferredExpiresAt } : {}),
           });
         } else {
           this.ledger.questions.setOptions(qid, input.options);
@@ -1702,6 +1799,7 @@ export class Steward extends Agent<Env> {
           card: askUserCard({
             question: input.question,
             ...(thread ? { threadTitle: thread.title } : {}),
+            ...(input.deferredSummary ? { deferredSummary: input.deferredSummary } : {}),
             buttons,
           }),
           threadId: thread?.threadId ?? null,
@@ -1790,6 +1888,7 @@ export class Steward extends Agent<Env> {
     run: { operationId: string; kind: string; routedThreadId: string | null; autoHops: number } | null,
     threadId: string,
     countDispatch: boolean,
+    opts?: { skipAutoHops?: boolean },
   ): void {
     if (!run) return;
     if (run.routedThreadId === null) {
@@ -1803,6 +1902,7 @@ export class Steward extends Agent<Env> {
       this.ledger.threads.resetAutoHops(threadId);
       return;
     }
+    if (opts?.skipAutoHops) return;
     const currentHops = this.ledger.threads.get(threadId)?.autoHops ?? 0;
     this.ledger.threads.setAutoHops(threadId, Math.max(currentHops + 1, run.autoHops ?? 1));
   }
@@ -2023,7 +2123,7 @@ export class Steward extends Agent<Env> {
       const secure = url.protocol === "https:" && url.hostname !== "localhost" && url.hostname !== "127.0.0.1";
       return this.web.webauthnLoginVerify(url.hostname, url.origin, secure, body);
     }
-    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST" || request.method === "PATCH")) {
+    if ((url.pathname === "/app" || url.pathname.startsWith("/app/")) && (request.method === "GET" || request.method === "POST" || request.method === "PATCH" || request.method === "PUT")) {
       await this.deploymentAuth.ready();
       return this.web.handle(request);
     }
@@ -2824,6 +2924,25 @@ export class Steward extends Agent<Env> {
             // lost+reaped is safe for a session worker too (a live event resurrects).
           }
           if (cmd && cmd.kind !== "send" && (cmd.state === "failed" || cmd.state === "expired")) {
+            if (cmd.state === "failed" && cmd.kind === "start_worker" && cmd.result) {
+              try {
+                const parsedRes = JSON.parse(cmd.result) as { code?: unknown; error?: { code?: unknown } };
+                const failCode =
+                  typeof parsedRes?.code === "string"
+                    ? parsedRes.code
+                    : typeof parsedRes?.error?.code === "string"
+                      ? parsedRes.error.code
+                      : null;
+                if (failCode === "handoff_source_missing") {
+                  await this.dispatcher.handleHandoffSourceMissing(worker.workerId);
+                  this.notifyWorkspaces();
+                  reaped += 1;
+                  continue;
+                }
+              } catch {
+                // ignore malformed result JSON
+              }
+            }
             const settled =
               cmd.state === "expired"
                 ? // The user withdrew it (`expired` is the dispatcher's cancel state and its
@@ -2986,10 +3105,10 @@ export class Steward extends Agent<Env> {
     void this.drainWakes();
   }
 
-  /** The outbox row's state/failReason for a worker's start_worker command, if it exists. */
-  private commandState(cmdId: string): { state: string; failReason: string | null; kind: string } | null {
-    return this.sql<{ state: string; failReason: string | null; kind: string }>`
-      SELECT state, failReason, kind FROM outbox WHERE cmdId = ${cmdId}
+  /** The outbox row's state/failReason/result for a worker's start_worker command, if it exists. */
+  private commandState(cmdId: string): { state: string; failReason: string | null; kind: string; result: string | null } | null {
+    return this.sql<{ state: string; failReason: string | null; kind: string; result: string | null }>`
+      SELECT state, failReason, kind, result FROM outbox WHERE cmdId = ${cmdId}
     `[0] ?? null;
   }
 
@@ -3480,13 +3599,14 @@ export class Steward extends Agent<Env> {
       if (!role || role.status === "archived") {
         throw new WorkspaceError("role_archived", 409);
       }
+      await this.maybeAutoRotateSession({ kind: "role", roleId: role.roleId });
       const ensured = await this.rolesRuntime.ensureRoleSession(role.roleId);
       const latestRole = this.ledger.roles.get(role.roleId);
       if (!latestRole || latestRole.status === "archived" || ensured.sessionId === "1") {
         throw new WorkspaceError("role_archived", 409);
       }
-      session = ensured.sessionId;
-      if (ensured.needsSeed) {
+      session = latestRole.piSessionId ?? ensured.sessionId;
+      if (ensured.needsSeed || !this.ledger.threads.hasRunsForSession(session)) {
         seedPrefix = buildRoleSessionSeed(this.ledger, latestRole);
       }
       this.ledger.roles.touchActive(latestRole.roleId);
@@ -3495,24 +3615,26 @@ export class Steward extends Agent<Env> {
       const activeOwnerRole = ownerRole && ownerRole.status !== "archived" ? ownerRole : null;
       if (activeOwnerRole) effectiveRoleId = activeOwnerRole.roleId;
       if (surfaceScope === "thread" || routedThread.piSessionId) {
+        await this.maybeAutoRotateSession({ kind: "thread", threadId: routedThread.threadId });
         const ensured = await this.subtopicsSvc.ensureThreadSession(routedThread.threadId);
         const latestThread = this.ledger.threads.get(routedThread.threadId);
         if (surfaceScope === "thread" && (!latestThread || latestThread.archived || latestThread.archiving || ensured.sessionId === "1")) {
           throw new WorkspaceError("thread_archived", 409);
         }
         if (latestThread && !latestThread.archived && !latestThread.archiving && ensured.sessionId !== "1") {
-          session = ensured.sessionId;
-          if (ensured.needsSeed) {
+          session = latestThread.piSessionId ?? ensured.sessionId;
+          if (ensured.needsSeed || !this.ledger.threads.hasRunsForSession(session)) {
             seedPrefix = buildThreadSessionSeed(this.ledger, latestThread);
           }
         }
       } else if (activeOwnerRole) {
         // §5.2: Thread owned by active/paused Role without its own PiSession routes to the Role session instead of Home "1".
+        await this.maybeAutoRotateSession({ kind: "role", roleId: activeOwnerRole.roleId });
         const ensured = await this.rolesRuntime.ensureRoleSession(activeOwnerRole.roleId);
         const latestRole = this.ledger.roles.get(activeOwnerRole.roleId);
         if (latestRole && latestRole.status !== "archived" && ensured.sessionId !== "1") {
-          session = ensured.sessionId;
-          if (ensured.needsSeed) {
+          session = latestRole.piSessionId ?? ensured.sessionId;
+          if (ensured.needsSeed || !this.ledger.threads.hasRunsForSession(session)) {
             seedPrefix = buildRoleSessionSeed(this.ledger, latestRole);
           }
           this.ledger.roles.touchActive(latestRole.roleId);
@@ -4286,6 +4408,22 @@ export class Steward extends Agent<Env> {
         }
         const result = await this.piHarness.wait(run.operationId, { session });
         if (result.status === "unanswered" && result.reason === "not_found") {
+          // ADR-0029: if this non-user run belongs to a sh_wake row, respect the wake's
+          // lease/backoff/dead-letter state instead of bypassing drainWakes().
+          const wake = run.kind === "user" ? null : this.ledger.wakes.byOperationId(run.operationId);
+          if (wake) {
+            if (wake.status === "dead" || wake.status === "skipped") {
+              const latest = this.ledger.runs.get(run.operationId);
+              if (latest && latest.status === "open") {
+                this.ledger.runs.cancel(run.operationId, wake.status === "dead" ? "wake_dead" : "wake_skipped");
+              }
+              continue;
+            }
+            if (wake.status === "pending") {
+              // drainWakes() owns leased/backed-off submission for pending wakes.
+              continue;
+            }
+          }
           // Crash between the sh_run write and submit (§11), OR deferred pending model switch (M4):
           // check archive/admission first so archived Threads never re-admit cancelled/lost runs (B1).
           try {
@@ -4631,6 +4769,136 @@ export class Steward extends Agent<Env> {
     }
   }
 
+  /** ADR-0029: incrementally scan new pi.compaction entries via conv.entries() ascending from `prevEntryCursor + 1`.
+   *  Never uses piHarness.messages() (which slices from newest head marker and hides earlier compactions). */
+  private async scanSessionCompactions(
+    sessionId: string,
+    prevCompactions: number,
+    prevEntryCursor: number | null,
+    threshold = 2,
+  ): Promise<{ compactions: number; entryCursor: number | null; scannedEntries: number }> {
+    const numericId = Number(sessionId);
+    if (!Number.isFinite(numericId) || numericId <= 1) {
+      return { compactions: prevCompactions, entryCursor: prevEntryCursor, scannedEntries: 0 };
+    }
+    let compactions = Math.max(0, Math.trunc(prevCompactions));
+    let entryCursor = prevEntryCursor;
+    let scannedEntries = 0;
+    if (compactions >= threshold) {
+      return { compactions, entryCursor, scannedEntries: 0 };
+    }
+    try {
+      const pi = await this.piHarness.pi();
+      const conv = await pi.conversation(numericId as ConversationId, BACKGROUND_CONTEXT);
+      if (!conv) return { compactions, entryCursor, scannedEntries: 0 };
+      const minEntryId = prevEntryCursor !== null ? ((prevEntryCursor + 1) as EntryId) : undefined;
+      let cursor: Cursor | undefined;
+      for (let pageIdx = 0; pageIdx < 100; pageIdx++) {
+        const page = await conv.entries(
+          { order: "ascending", ...(minEntryId !== undefined ? { minEntryId } : {}) },
+          100,
+          cursor,
+          BACKGROUND_CONTEXT,
+        );
+        let reachedThreshold = false;
+        for (const entry of page.items) {
+          scannedEntries++;
+          const idNum = Number(entry.id);
+          if (Number.isFinite(idNum) && (entryCursor === null || idNum > entryCursor)) {
+            entryCursor = idNum;
+          }
+          if (CompactionEntry.is(entry)) {
+            compactions++;
+            if (compactions >= threshold) {
+              reachedThreshold = true;
+              break;
+            }
+          }
+        }
+        if (reachedThreshold || !page.next) break;
+        cursor = page.next;
+      }
+      return { compactions, entryCursor, scannedEntries };
+    } catch {
+      return { compactions, entryCursor, scannedEntries };
+    }
+  }
+
+  /** ADR-0029: auto-rotate an idle Thread or Role session on >=2 compactions or (>=5d age && >=25 settled runs). */
+  private async maybeAutoRotateSession(
+    target: { kind: "thread"; threadId: string } | { kind: "role"; roleId: string },
+    nowMs = Date.now(),
+  ): Promise<boolean> {
+    const AUTO_ROTATE_COMPACTIONS = 2;
+    const AUTO_ROTATE_AGE_MS = 5 * 86_400_000;
+    const AUTO_ROTATE_SETTLED_RUNS = 25;
+
+    if (target.kind === "thread") {
+      const thread = this.ledger.threads.get(target.threadId);
+      if (!thread || thread.archived || thread.archiving || !thread.piSessionId || thread.piSessionId === "1") {
+        return false;
+      }
+      if (this.ledger.runs.hasOpenForSession(thread.piSessionId)) return false;
+      const ageMs = nowMs - (thread.sessionRotatedAt ?? thread.createdAt);
+      let reason: string | null = null;
+      if (
+        ageMs >= AUTO_ROTATE_AGE_MS &&
+        this.ledger.runs.settledCountForSession(thread.piSessionId) >= AUTO_ROTATE_SETTLED_RUNS
+      ) {
+        reason = "auto_age_runs";
+      } else {
+        const prevCompactions = thread.sessionCompactions ?? 0;
+        const prevCursor = thread.sessionEntryCursor ?? null;
+        const scan = await this.scanSessionCompactions(thread.piSessionId, prevCompactions, prevCursor, AUTO_ROTATE_COMPACTIONS);
+        if (scan.compactions !== prevCompactions || scan.entryCursor !== prevCursor) {
+          this.ledger.threads.saveCompactionScan(thread.threadId, thread.piSessionId, scan.compactions, scan.entryCursor);
+        }
+        if (scan.compactions >= AUTO_ROTATE_COMPACTIONS) {
+          reason = "auto_compaction_drift";
+        }
+      }
+      if (!reason) return false;
+      const res = await this.subtopicsSvc.rotateThreadSession(thread.threadId, reason);
+      return res.ok;
+    }
+
+    const role = this.ledger.roles.get(target.roleId);
+    if (!role || role.status === "archived" || !role.piSessionId || role.piSessionId === "1") {
+      return false;
+    }
+    if (this.ledger.runs.hasOpenForSession(role.piSessionId)) return false;
+    const ageMs = nowMs - (role.sessionRotatedAt ?? role.createdAt);
+    let reason: string | null = null;
+    if (
+      ageMs >= AUTO_ROTATE_AGE_MS &&
+      this.ledger.runs.settledCountForSession(role.piSessionId) >= AUTO_ROTATE_SETTLED_RUNS
+    ) {
+      reason = "auto_age_runs";
+    } else {
+      const prevCompactions = role.sessionCompactions ?? 0;
+      const prevCursor = role.sessionEntryCursor ?? null;
+      const scan = await this.scanSessionCompactions(role.piSessionId, prevCompactions, prevCursor, AUTO_ROTATE_COMPACTIONS);
+      if (scan.compactions !== prevCompactions || scan.entryCursor !== prevCursor) {
+        this.ledger.roles.saveCompactionScan(role.roleId, role.piSessionId, scan.compactions, scan.entryCursor);
+      }
+      if (scan.compactions >= AUTO_ROTATE_COMPACTIONS) {
+        reason = "auto_compaction_drift";
+      }
+    }
+    if (!reason) return false;
+    const res = await this.rolesRuntime.rotateRoleSession(role.roleId, reason);
+    return res.ok;
+  }
+
+  /** Expose Thread/Role session rotation for tests and Stage 2 control-plane APIs. */
+  async rotateThreadSessionForTest(threadId: string, reason = "manual") {
+    return this.subtopicsSvc.rotateThreadSession(threadId, reason);
+  }
+
+  async rotateRoleSessionForTest(roleId: string, reason = "manual") {
+    return this.rolesRuntime.rotateRoleSession(roleId, reason);
+  }
+
   async drainWakes(_payload?: unknown, schedule?: { id: string }): Promise<void> {
     let submitted = false;
     try {
@@ -4654,17 +4922,22 @@ export class Steward extends Agent<Env> {
       }
       if (llmDue.length > 0) await this.syncUsageQuietly();
       const budget = this.budgetState();
-      for (const wake of llmDue) {
-        if ((wake.autoHops ?? 0) > MAX_AUTO_HOPS) {
-          await this.tripAutoHopsCircuitBreaker(wake);
+      for (const candidateWake of llmDue) {
+        if ((candidateWake.autoHops ?? 0) > MAX_AUTO_HOPS) {
+          await this.tripAutoHopsCircuitBreaker(candidateWake);
           continue;
         }
         if (budget.over) {
-          this.skipWake(wake, budget);
+          this.skipWake(candidateWake, budget);
           continue;
         }
+        // ADR-0029: atomically claim the wake under a timed lease before any await.
+        const claimed = this.ledger.wakes.claim(candidateWake.id, Date.now());
+        if (!claimed) continue;
+        const wake = claimed.row;
+        const leaseToken = claimed.leaseToken;
         const skipTargetWake = (skipReason: string, routineId?: string) => {
-          this.ledger.wakes.markSkipped(wake.id);
+          this.ledger.wakes.markSkipped(wake.id, leaseToken);
           if (routineId) {
             const row = this.ledger.routines.get(routineId);
             this.ledger.routines.recordOutcome(routineId, skipReason);
@@ -4681,25 +4954,47 @@ export class Steward extends Agent<Env> {
           }
         };
         try {
-          let target = await resolveWakeExecutionTarget(this.ledger, wake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
+          // ADR-0029: resolve target -> check auto-rotation (skip root "1") -> re-resolve if rotated.
+          let freshWake: WakeRow = wake;
+          let target = await resolveWakeExecutionTarget(this.ledger, freshWake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
           if (target.kind === "skip") {
             skipTargetWake(target.reason, target.routineId);
             continue;
           }
+          if (target.targetSession !== "1") {
+            const boundThread = this.ledger.threads.byPiSessionId(target.targetSession);
+            let rotated = false;
+            if (boundThread) {
+              rotated = await this.maybeAutoRotateSession({ kind: "thread", threadId: boundThread.threadId });
+            } else if (target.roleId) {
+              const boundRole = this.ledger.roles.get(target.roleId);
+              if (boundRole && boundRole.piSessionId === target.targetSession) {
+                rotated = await this.maybeAutoRotateSession({ kind: "role", roleId: boundRole.roleId });
+              }
+            }
+            if (rotated) {
+              freshWake = this.sql<WakeRow>`SELECT * FROM sh_wake WHERE id = ${wake.id}`[0] ?? wake;
+              target = await resolveWakeExecutionTarget(this.ledger, freshWake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
+              if (target.kind === "skip") {
+                skipTargetWake(target.reason, target.routineId);
+                continue;
+              }
+            }
+          }
           const isAutoRoleWake =
-            wake.operationId.startsWith("routine:") ||
-            wake.operationId.startsWith("webhook:") ||
-            Boolean(wake.relaySource?.startsWith("route:"));
+            freshWake.operationId.startsWith("routine:") ||
+            freshWake.operationId.startsWith("webhook:") ||
+            Boolean(freshWake.relaySource?.startsWith("route:"));
           const checkRoleDailyBudget = (roleId: string | null): boolean => {
             if (!isAutoRoleWake || !roleId) return true;
             const capRole = this.ledger.roles.get(roleId);
             if (!capRole || capRole.dailyTokenCap === null || capRole.dailyTokenCap < 0) return true;
             const roleTokens = this.ledger.telemetry.roleTokensToday(capRole.roleId, Date.now());
             if (roleTokens < capRole.dailyTokenCap) return true;
-            const routineId = wake.operationId.startsWith("routine:") ? wake.operationId.split(":")[1] : undefined;
+            const routineId = freshWake.operationId.startsWith("routine:") ? freshWake.operationId.split(":")[1] : undefined;
             this.logChannel(
               "role_budget_skip_wake",
-              `${capRole.roleId} ${wake.operationId} tokens=${roleTokens}/${capRole.dailyTokenCap}`,
+              `${capRole.roleId} ${freshWake.operationId} tokens=${roleTokens}/${capRole.dailyTokenCap}`,
             );
             skipTargetWake(`skipped:role_daily_budget (${roleTokens}/${capRole.dailyTokenCap})`, routineId);
             return false;
@@ -4707,10 +5002,13 @@ export class Steward extends Agent<Env> {
           if (!checkRoleDailyBudget(target.roleId)) continue;
           const preSession = target.targetSession;
           if (!(await this.ensureSessionModel(preSession))) {
+            this.ledger.wakes.release(wake.id, leaseToken, 15_000, true);
             void this.pollRuns();
             continue;
           }
-          target = await resolveWakeExecutionTarget(this.ledger, wake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
+          const refreshedWakeAfterModel =
+            this.sql<WakeRow>`SELECT * FROM sh_wake WHERE id = ${wake.id}`[0] ?? freshWake;
+          target = await resolveWakeExecutionTarget(this.ledger, refreshedWakeAfterModel, (rid) => this.rolesRuntime.ensureRoleSession(rid));
           if (target.kind === "skip") {
             skipTargetWake(target.reason, target.routineId);
             continue;
@@ -4718,21 +5016,39 @@ export class Steward extends Agent<Env> {
           if (target.targetSession !== preSession) {
             const fallbackSession = target.targetSession;
             if (!(await this.ensureSessionModel(fallbackSession))) {
+              this.ledger.wakes.release(wake.id, leaseToken, 15_000, true);
               void this.pollRuns();
               continue;
             }
-            target = await resolveWakeExecutionTarget(this.ledger, wake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
+            const refreshedWake2 =
+              this.sql<WakeRow>`SELECT * FROM sh_wake WHERE id = ${wake.id}`[0] ?? refreshedWakeAfterModel;
+            target = await resolveWakeExecutionTarget(this.ledger, refreshedWake2, (rid) => this.rolesRuntime.ensureRoleSession(rid));
             if (target.kind === "skip") {
               skipTargetWake(target.reason, target.routineId);
               continue;
             }
             if (target.targetSession !== fallbackSession) {
+              this.ledger.wakes.release(wake.id, leaseToken, 15_000, true);
               void this.pollRuns();
               continue;
             }
           }
           // Re-verify per-Role dailyTokenCap after final target resolution in case target switched to another Role.
           if (!checkRoleDailyBudget(target.roleId)) continue;
+          // ADR-0029: guard against an explicit rotation landing across an await before runs.open().
+          const liveThread = target.routedThreadId ? this.ledger.threads.get(target.routedThreadId) : null;
+          if (liveThread?.piSessionId) {
+            if (liveThread.piSessionId !== target.targetSession) {
+              this.ledger.wakes.release(wake.id, leaseToken, 1_000, true);
+              continue;
+            }
+          } else if (target.roleId) {
+            const liveRole = this.ledger.roles.get(target.roleId);
+            if (liveRole?.piSessionId && liveRole.piSessionId !== target.targetSession) {
+              this.ledger.wakes.release(wake.id, leaseToken, 1_000, true);
+              continue;
+            }
+          }
           let seedPrefix = "";
           if (target.targetSession !== "1" && !this.ledger.threads.hasRunsForSession(target.targetSession)) {
             const boundThread = this.ledger.threads.byPiSessionId(target.targetSession);
@@ -4745,33 +5061,51 @@ export class Steward extends Agent<Env> {
               }
             }
           }
-          const submittedText = `${seedPrefix}${wake.text}`;
-          const opened = this.ledger.runs.open(wake.operationId, wake.kind, submittedText, {
-            autoHops: Math.max(1, wake.autoHops ?? 1),
+          const submittedText = `${seedPrefix}${freshWake.text}`;
+          const opened = this.ledger.runs.open(freshWake.operationId, freshWake.kind, submittedText, {
+            autoHops: Math.max(1, freshWake.autoHops ?? 1),
             routedThreadId: target.routedThreadId,
             piSessionId: target.targetSession,
-            relaySource: wake.relaySource ?? null,
+            relaySource: freshWake.relaySource ?? null,
             roleId: target.roleId,
-            routeRepoId: wake.routeRepoId ?? null,
+            routeRepoId: freshWake.routeRepoId ?? null,
           });
+          let submitText = submittedText;
+          let submitSession = target.targetSession;
           if (!opened) {
-            const existing = this.ledger.runs.get(wake.operationId);
+            const existing = this.ledger.runs.get(freshWake.operationId);
             if (existing && existing.status !== "open") {
-              this.ledger.wakes.markSkipped(wake.id);
+              this.ledger.wakes.markSkipped(wake.id, leaseToken);
               continue;
             }
+            if (existing) {
+              submitText = existing.text;
+              submitSession = existing.piSessionId ?? target.targetSession;
+            }
           }
-          if (!this.canSubmitToSession(target.targetSession, wake.operationId)) {
-            if (opened) this.ledger.runs.cancel(wake.operationId, "session_ineligible");
-            this.ledger.wakes.markSkipped(wake.id);
+          if (!this.canSubmitToSession(submitSession, freshWake.operationId)) {
+            if (opened) this.ledger.runs.cancel(freshWake.operationId, "session_ineligible");
+            this.ledger.wakes.markSkipped(wake.id, leaseToken);
             continue;
           }
-          await this.piHarness.submit(submittedText, { session: target.targetSession, operationId: wake.operationId, whenBusy: "followUp" });
-          this.ledger.wakes.markSubmitted(wake.id);
+          await this.piHarness.submit(submitText, { session: submitSession, operationId: freshWake.operationId, whenBusy: "followUp" });
+          this.ledger.wakes.markSubmitted(wake.id, leaseToken);
           submitted = true;
         } catch (err) {
-          this.logChannel("wake_submit_failed", `${wake.operationId} ${errorText(err)}`);
-          // Leave the row pending: the next drain retries it.
+          const detail = errorText(err);
+          const outcome = this.ledger.wakes.fail(wake.id, leaseToken, detail);
+          if (outcome.dead) {
+            this.ledger.runs.cancel(wake.operationId, "wake_dead");
+            this.logChannel("wake_dead", `${wake.operationId} attempts=${outcome.attempts} ${detail}`);
+            this.ledger.timeline.add(
+              wake.threadId ?? null,
+              "note",
+              `自动唤醒 ${wake.operationId} 连续失败 ${outcome.attempts} 次，已停止重试：${detail.slice(0, 160)}`,
+              { operationId: wake.operationId, attempts: outcome.attempts, lastError: detail.slice(0, 300) },
+            );
+          } else {
+            this.logChannel("wake_submit_failed", `${wake.operationId} attempts=${outcome.attempts} ${detail}`);
+          }
         }
       }
     } catch (err) {
@@ -5199,11 +5533,48 @@ export class Steward extends Agent<Env> {
     this.quietMergeMs = ms;
   }
 
+  /** ADR-0030: whether the currently live connector socket for `deviceId` advertised `inPlaceHandoff: true`. */
+  private hasInPlaceHandoffCapability(deviceId: string): boolean {
+    const conn = this.connFor(deviceId);
+    const state = conn?.state as ConnState | null;
+    return Boolean(conn && state?.inPlaceHandoff === true);
+  }
+
   /** Test entry into the intervention half of the dispatch service (send/interrupt). */
   async interruptForTest(
     input: Omit<import("./dispatch.ts").InterruptWorkerInput, "provenance" | "cmdId"> & { cmdId?: string },
   ): Promise<import("./dispatch.ts").InterruptWorkerOutcome> {
     return this.dispatcher.interruptWorker({ ...input, provenance: "test", cmdId: input.cmdId ?? `test:${ulid()}` });
+  }
+
+  /** Test entry into ADR-0030 in-place handoff. */
+  async handoffWorkerForTest(
+    input: Omit<import("./dispatch.ts").InPlaceHandoffInput, "provenance" | "cmdId"> & { provenance?: string; cmdId?: string },
+  ): Promise<import("./dispatch.ts").InPlaceHandoffOutcome> {
+    return this.dispatcher.handoffWorker({
+      ...input,
+      provenance: input.provenance ?? "test",
+      cmdId: input.cmdId ?? `test:${ulid()}`,
+    });
+  }
+
+  /** Test entry to read/update ADR-0030 auto-handoff policy. */
+  async setAutoHandoffPolicyForTest(
+    input: import("./auto-handoff-policy.ts").AutoHandoffPolicyUpdateInput,
+  ): Promise<import("./auto-handoff-policy.ts").AutoHandoffPolicy> {
+    return this.ledger.autoHandoffPolicy.save(input);
+  }
+
+  /** Test entry to trigger Tier A rate-limit auto-handoff directly. */
+  async attemptAutoRateLimitHandoffForTest(info: {
+    workerId: string;
+    deviceId: string;
+    limitedUntil: number;
+    scopeKey: string;
+    scopeLabel: string;
+    reason: string | null;
+  }) {
+    return this.dispatcher.attemptAutoRateLimitHandoff(info);
   }
 
   /** Test entry into the proactive-behavior service (issue #20): create + arm a routine. */
@@ -5355,13 +5726,31 @@ export class Steward extends Agent<Env> {
     return run;
   }
 
+  async flushHeldQuietOutboundForTest(opts?: { force?: boolean }): Promise<{ flushed: number; digested: number }> {
+    return this.notificationsSvc.flushHeldQuietOutbound(opts);
+  }
+
   private async deliverOutboundPass(): Promise<void> {
     return this.notificationsSvc.deliverOutboundPass();
   }
 
-    private rearmDeliveryAlarm(): void {
-    const at = this.ledger.outbound.nextWake(Date.now());
-    if (at === null) return;
-    void this.schedule(Math.max(1, Math.ceil((at - Date.now()) / 1000)), "deliverOutbound");
+  private deliveryAlarmScheduleId: string | undefined;
+  private deliveryAlarmChain: Promise<void> = Promise.resolve();
+
+  private rearmDeliveryAlarm(): void {
+    this.deliveryAlarmChain = this.deliveryAlarmChain
+      .then(async () => {
+        const at = this.ledger.outbound.nextWake(Date.now());
+        if (this.deliveryAlarmScheduleId !== undefined) {
+          const prevId = this.deliveryAlarmScheduleId;
+          this.deliveryAlarmScheduleId = undefined;
+          await this.cancelSchedule(prevId).catch(() => {});
+        }
+        if (at === null) return;
+        const inS = Math.max(1, Math.ceil((at - Date.now()) / 1000));
+        const scheduled = await this.schedule(inS, "deliverOutbound", "due", { idempotent: true }).catch(() => undefined);
+        this.deliveryAlarmScheduleId = scheduled?.id;
+      })
+      .catch(() => {});
   }
 }

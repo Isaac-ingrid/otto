@@ -14,6 +14,14 @@ import type { FollowupRow, Ledger, RoutineKind, RoutineRow, RoutineSpecStored } 
 import { digestCard, digestIsEmpty, digestSection, routineOfferCard, type DigestData, type QuietSection } from "./report-template.ts";
 import { escapeMarkers, followupWakeText, routineWakeText } from "./wake-text.ts";
 
+/** ADR-0029: follow-up guardrails (bounds, open caps, 24h steward chain cap, near-window dedup). */
+export const MIN_FOLLOWUP_MINUTES = 2;
+export const MAX_FOLLOWUP_MINUTES = 10_080; // 7 days
+export const MAX_OPEN_FOLLOWUPS_PER_THREAD = 3;
+export const MAX_OPEN_FOLLOWUPS_GLOBAL = 30;
+export const MAX_STEWARD_FOLLOWUPS_PER_THREAD_24H = 12;
+export const FOLLOWUP_DEDUP_WINDOW_MS = 5 * 60_000;
+
 /** What a schedule payload carries into the Agents SDK callback. */
 export interface RoutineFirePayload {
   routineId: string;
@@ -221,7 +229,7 @@ export class RoutineService {
     );
   }
 
-  /** set_followup (steward.md §8.3): a Thread alarm; the source ref is already verified. */
+  /** set_followup (steward.md §8.3 / ADR-0029): a bounded Thread alarm; the source ref is already verified. */
   async setFollowup(input: {
     followupId: string;
     threadId: string;
@@ -229,11 +237,49 @@ export class RoutineService {
     reason: string;
     createdBy: "user" | "steward";
     sourceRef: string;
-  }): Promise<{ ok: true; followup: FollowupRow } | { ok: false; reason: string }> {
-    if (!Number.isFinite(input.afterMinutes) || input.afterMinutes <= 0) return { ok: false, reason: "afterMinutes 必须是正数（分钟）。" };
-    if (input.reason.trim().length === 0) return { ok: false, reason: "reason 不能为空。" };
-    const dueAt = this.now() + input.afterMinutes * 60_000;
-    const followup = this.ledger.followups.create({ ...input, dueAt, reason: input.reason.trim() });
+  }): Promise<{ ok: true; followup: FollowupRow; deduped?: boolean } | { ok: false; reason: string }> {
+    if (!Number.isFinite(input.afterMinutes) || input.afterMinutes < MIN_FOLLOWUP_MINUTES || input.afterMinutes > MAX_FOLLOWUP_MINUTES) {
+      return {
+        ok: false,
+        reason: `afterMinutes 必须在 ${MIN_FOLLOWUP_MINUTES} 到 ${MAX_FOLLOWUP_MINUTES} 分钟之间（2 分钟至 7 天）。`,
+      };
+    }
+    const trimmedReason = input.reason.trim();
+    if (trimmedReason.length === 0) return { ok: false, reason: "reason 不能为空。" };
+    const nowMs = this.now();
+    const dueAt = nowMs + input.afterMinutes * 60_000;
+    const created = this.ledger.followups.createGuarded(
+      { ...input, dueAt, reason: trimmedReason },
+      {
+        dedupWindowMs: FOLLOWUP_DEDUP_WINDOW_MS,
+        maxOpenPerThread: MAX_OPEN_FOLLOWUPS_PER_THREAD,
+        maxOpenGlobal: MAX_OPEN_FOLLOWUPS_GLOBAL,
+        maxStewardPerThread24h: MAX_STEWARD_FOLLOWUPS_PER_THREAD_24H,
+        nowMs,
+      },
+    );
+    if (!created.ok) {
+      if (created.code === "thread_cap") {
+        return {
+          ok: false,
+          reason: `该 Thread 待触发定时回看已达上限（${MAX_OPEN_FOLLOWUPS_PER_THREAD} 条）；请先用 cancel_schedule 取消旧回看或合并后再设。`,
+        };
+      }
+      if (created.code === "global_cap") {
+        return {
+          ok: false,
+          reason: `全局待触发定时回看已达上限（${MAX_OPEN_FOLLOWUPS_GLOBAL} 条）；请先用 list_schedules / cancel_schedule 清理后再设。`,
+        };
+      }
+      return {
+        ok: false,
+        reason: `该 Thread 近 24 小时内系统自动设定的回看已达上限（${MAX_STEWARD_FOLLOWUPS_PER_THREAD_24H} 条），已阻止继续链式续设。`,
+      };
+    }
+    if (created.deduped) {
+      return { ok: true, followup: created.followup, deduped: true };
+    }
+    const followup = created.followup;
     try {
       const sched = await this.#deps.schedule(new Date(dueAt), "fireFollowup", { followupId: input.followupId }, { idempotent: true });
       this.ledger.followups.setScheduleId(input.followupId, sched.id);
@@ -247,7 +293,7 @@ export class RoutineService {
       `设定定时回看（${Math.round(input.afterMinutes)} 分钟后）：${followup.reason}`,
       { followupId: followup.followupId, createdBy: input.createdBy, sourceRef: input.sourceRef },
     );
-    return { ok: true, followup };
+    return { ok: true, followup, deduped: false };
   }
 
   // ---- management (conversation: list / pause / pauseUntil / cancel) -----------------------------

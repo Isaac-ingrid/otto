@@ -636,7 +636,8 @@ describe("Stage 2 HTTP API: GET /app/api/search & GET /app/api/messages/around",
     expect(postAround.status).toBe(405);
     expect(await postAround.json()).toEqual({ error: "method_not_allowed" });
 
-    expect((await SELF.fetch(`${APP_ORIGIN}/app/api/search?q=限流`, { method: "PUT", headers: { cookie } })).status).toBe(404);
+    // ADR-0029 added PUT on /app/api/* (quiet-policy), so authenticated PUT on GET-only /app/api/search returns 405.
+    expect((await SELF.fetch(`${APP_ORIGIN}/app/api/search?q=限流`, { method: "PUT", headers: { cookie } })).status).toBe(405);
     expect((await SELF.fetch(`${APP_ORIGIN}/app/api/messages/around?messageId=user:m_1`, { method: "DELETE", headers: { cookie } })).status).toBe(404);
 
     for (const shortQ of ["", "   ", "限", "x"]) {

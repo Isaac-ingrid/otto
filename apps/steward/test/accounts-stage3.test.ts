@@ -214,7 +214,8 @@ describe("ADR-0028 Stage 3 — read-only machine accounts API, profile account s
         type: "settled",
         outcome: "error",
         errorClass: "rate_limited",
-        limitedUntil: Date.now() + 25 * 60_000,
+        // Short cooldown (< default 20m Tier A threshold) stays parked for manual cold handoff test.
+        limitedUntil: Date.now() + 15 * 60_000,
         errorMessage: "plus-a 5h window exhausted",
       },
     ]);

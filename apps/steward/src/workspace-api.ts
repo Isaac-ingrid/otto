@@ -107,6 +107,13 @@ import {
   type RoleSkillsApiDeps,
 } from "./role-skills-api.ts";
 export { isKnownWorkspaceApiRoute } from "./workspace-api-routes.ts";
+import { validateQuietPolicyUpdate } from "./quiet-policy.ts";
+import { validateAutoHandoffPolicyUpdate } from "./auto-handoff-policy.ts";
+import {
+  MAX_HANDOFF_INSTRUCTION_CHARS,
+  type InPlaceHandoffInput,
+  type InPlaceHandoffOutcome,
+} from "./cold-handoff.ts";
 import type { AccountLoginChallengeView } from "./account-ops.ts";
 import { handleMachineAccountsMutation, type AccountOpInFlightMap } from "./account-ops-api.ts";
 import { MAX_BODY_BYTES, readJson } from "./http-json.ts";
@@ -292,7 +299,25 @@ export interface WorkspaceApiDeps {
   cleanupWorktrees?(input: { id: string; deviceId: string; op: WorktreeCleanupArgs }, signal: AbortSignal): Promise<ReconciledWorktreeCleanupResponse>;
   stopWorker?(input: WorkerStopInput): Promise<WorkerStopResult>;
   coldHandoffWorker?(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome>;
+  handoffWorker?(input: InPlaceHandoffInput): Promise<InPlaceHandoffOutcome>;
+  hasInPlaceHandoffCapability?(deviceId: string): boolean;
   stopThread?(input: ThreadStopInput): Promise<ThreadStopResult>;
+  rotateThreadSession?(
+    threadId: string,
+    reason: string,
+  ): Promise<
+    | { ok: true; sessionId: string; previousSessionId: string | null; generation: number }
+    | { ok: false; status: 404 | 409; code: "thread_not_found" | "thread_archived" | "run_in_progress" }
+  >;
+  rotateRoleSession?(
+    roleId: string,
+    reason: string,
+  ): Promise<
+    | { ok: true; sessionId: string; previousSessionId: string | null; generation: number }
+    | { ok: false; status: 404 | 409; code: "role_not_found" | "role_archived" | "run_in_progress" }
+  >;
+  onQuietPolicyChanged?(turnedOff: boolean): Promise<void> | void;
+  onAutoHandoffPolicyChanged?(): Promise<void> | void;
   cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
   draftPlanFromCommittee?(input: { id: string; committeeId: string }): Promise<Record<string, unknown>>;
   archiveThread?(input: ThreadArchiveInput): Promise<ThreadArchiveResult>;
@@ -589,6 +614,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         now: deps.now(),
         includeArchived,
         isDeviceOnline: deps.rolesApi?.isDeviceOnline,
+        hasInPlaceHandoffCapability: deps.hasInPlaceHandoffCapability,
         accountLogins: deps.accountLogins,
       }),
       csrf: session.csrf,
@@ -641,6 +667,18 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
   }
   if (url.pathname === "/app/api/settings" && request.method === "GET" && deps.settings) return json(await deps.settings());
+  if (url.pathname === "/app/api/settings/quiet-policy") {
+    if (request.method === "GET") {
+      return json({ policy: deps.ledger.quietPolicy.get() });
+    }
+    if (request.method !== "PUT") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/settings/auto-handoff") {
+    if (request.method === "GET") {
+      return json({ ok: true, policy: deps.ledger.autoHandoffPolicy.get() });
+    }
+    if (request.method !== "PUT") return json({ error: "method_not_allowed" }, 405);
+  }
   if (url.pathname === "/app/api/sessions") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
     const sessions = deps.listSessions ? await deps.listSessions(session.sid) : [];
@@ -804,16 +842,17 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       throw error;
     }
   }
-  if (request.method !== "POST" && request.method !== "PATCH") return json({ error: "not_found" }, 404);
+  if (request.method !== "POST" && request.method !== "PATCH" && request.method !== "PUT") return json({ error: "not_found" }, 404);
 
   const origin = request.headers.get("origin");
   const requireOrigin =
     deps.requireOrigin ||
+    url.pathname === "/app/api/settings/quiet-policy" ||
+    url.pathname === "/app/api/settings/auto-handoff" ||
     url.pathname === "/app/api/memory" ||
     url.pathname === "/app/api/profiles" ||
     url.pathname === "/app/api/roles" ||
-    /^\/app\/api\/roles\/[\w-]{1,128}\/suggestions$/.test(url.pathname) ||
-    /^\/app\/api\/roles\/[\w-]{1,128}\/skills$/.test(url.pathname) ||
+    /^\/app\/api\/roles\/[\w-]{1,128}\/(?:suggestions|skills|rotate-session)$/.test(url.pathname) ||
     url.pathname === "/app/api/role-skills" ||
     url.pathname === "/app/api/inbound-routes" ||
     url.pathname === "/app/api/projects" ||
@@ -832,7 +871,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname.startsWith("/app/api/repos/skills/") ||
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
-    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop))?$/.test(url.pathname) ||
+    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop|rotate-session))?$/.test(url.pathname) ||
     url.pathname === "/app/api/sessions/revoke" ||
     url.pathname.startsWith("/app/api/push/");
   if (!sameSecret(request.headers.get("x-csrf-token") ?? "", session.csrf) || (requireOrigin ? origin !== url.origin : origin !== null && origin !== url.origin)) {
@@ -841,6 +880,34 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return json({ error: "json_required" }, 415);
 
   try {
+    if (request.method === "PUT") {
+      if (url.pathname === "/app/api/settings/quiet-policy") {
+        const body = await readJson(request);
+        const current = deps.ledger.quietPolicy.get();
+        const validated = validateQuietPolicyUpdate(body, current);
+        if (!validated.ok) return json({ error: validated.error }, 400);
+        const { policy, turnedOff } = deps.ledger.quietPolicy.save(validated.next, deps.now());
+        deps.audit(
+          "quiet_policy_updated",
+          `enabled=${policy.enabled} tz=${policy.timeZone} ${policy.startHour}-${policy.endHour} critPush=${policy.allowCriticalPush} critHook=${policy.allowCriticalWebhook} digest=${policy.morningDigestEnabled}`,
+        );
+        await deps.onQuietPolicyChanged?.(turnedOff);
+        return json({ ok: true, policy });
+      }
+      if (url.pathname === "/app/api/settings/auto-handoff") {
+        const body = await readJson(request);
+        const validated = validateAutoHandoffPolicyUpdate(body);
+        if (!validated.ok) return json({ error: validated.error }, 400);
+        const policy = deps.ledger.autoHandoffPolicy.save(validated.next, deps.now());
+        deps.audit(
+          "auto_handoff_policy_updated",
+          `enabled=${policy.enabled} minWait=${policy.minWaitMinutes} max24h=${policy.maxEngineSwitchesPer24h} order=${policy.agentOrder?.join(",") ?? "-"}`,
+        );
+        await deps.onAutoHandoffPolicyChanged?.();
+        return json({ ok: true, policy });
+      }
+      return json({ error: "method_not_allowed" }, 405);
+    }
     const threadPatchMatch = /^\/app\/api\/threads\/([\w-]{1,128})$/.exec(url.pathname);
     if (request.method === "PATCH" && !threadPatchMatch) {
       return json({ error: "method_not_allowed" }, 405);
@@ -1120,6 +1187,120 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         deps.audit(
           "web_worker_cold_handoff",
           `${outcome.deviceId}:${outcome.agent}:${outcome.supersededWorkerId}:${outcome.fromAccount}->${outcome.toAccount}:${outcome.workerId}`,
+        );
+        deps.controlPlane?.onChanged?.();
+        return { status: 200, body: { ok: true, id, ...outcome } };
+      });
+    }
+    const handoffMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/handoff$/.exec(url.pathname);
+    if (handoffMatch && deps.handoffWorker) {
+      const body = await readJson(request);
+      const id = typeof body.id === "string" ? body.id : "";
+      if (!REQUEST_ID.test(id)) {
+        throw new WorkspaceError("bad_request", 400);
+      }
+      let targetProfileId: string | undefined;
+      if (body.targetProfileId !== undefined && body.targetProfileId !== null && body.targetProfileId !== "") {
+        if (typeof body.targetProfileId !== "string" || body.targetProfileId.trim().length === 0 || body.targetProfileId.trim().length > 64) {
+          return json({ ok: false, error: "invalid_target", message: "targetProfileId 无效。" }, 400);
+        }
+        targetProfileId = body.targetProfileId.trim();
+      }
+      let targetAgent: string | undefined;
+      if (body.targetAgent !== undefined && body.targetAgent !== null && body.targetAgent !== "") {
+        if (typeof body.targetAgent !== "string" || body.targetAgent.trim().length === 0 || body.targetAgent.trim().length > 64) {
+          return json({ ok: false, error: "invalid_target", message: "targetAgent 无效。" }, 400);
+        }
+        targetAgent = body.targetAgent.trim();
+      }
+      if (targetProfileId && targetAgent) {
+        return json({ ok: false, error: "invalid_target", message: "targetProfileId 与 targetAgent 互斥，请仅指定其中一项。" }, 400);
+      }
+      let targetAccount: string | undefined;
+      if (body.targetAccount !== undefined && body.targetAccount !== null && body.targetAccount !== "") {
+        const parsedSlot = ProfileAccountSelectorSchema.safeParse(body.targetAccount);
+        if (!parsedSlot.success) {
+          throw new WorkspaceError("invalid_account", 400);
+        }
+        if (parsedSlot.data !== "auto") {
+          targetAccount = parsedSlot.data;
+        }
+      }
+      let targetModel: string | null | undefined;
+      if (body.targetModel !== undefined) {
+        if (body.targetModel === null) {
+          targetModel = null;
+        } else if (typeof body.targetModel === "string") {
+          const trimmedModel = body.targetModel.trim();
+          if (trimmedModel.length === 0) {
+            targetModel = null;
+          } else if (trimmedModel.length <= 160) {
+            targetModel = trimmedModel;
+          } else {
+            return json({ ok: false, error: "invalid_target", message: "targetModel 无效。" }, 400);
+          }
+        } else {
+          return json({ ok: false, error: "invalid_target", message: "targetModel 无效。" }, 400);
+        }
+      }
+      let instruction: string | undefined;
+      if (body.instruction !== undefined && body.instruction !== null) {
+        if (typeof body.instruction !== "string") {
+          return json({ ok: false, error: "invalid_instruction", message: "instruction 必须为字符串。" }, 400);
+        }
+        const trimmed = body.instruction.trim();
+        if (trimmed.length > MAX_HANDOFF_INSTRUCTION_CHARS) {
+          return json(
+            { ok: false, error: "invalid_instruction", message: `instruction 超过 ${MAX_HANDOFF_INSTRUCTION_CHARS} 字符上限。` },
+            400,
+          );
+        }
+        if (trimmed.length > 0) instruction = trimmed;
+      }
+      let warm = false;
+      if (body.warm !== undefined) {
+        if (typeof body.warm !== "boolean") {
+          throw new WorkspaceError("bad_request", 400);
+        }
+        warm = body.warm;
+      }
+      const workerId = handoffMatch[1]!;
+      const reqKey = `worker:handoff:${id}`;
+      const fingerprint = JSON.stringify({
+        workerId,
+        ...(targetProfileId ? { targetProfileId } : {}),
+        ...(targetAgent ? { targetAgent } : {}),
+        ...(targetAccount ? { targetAccount } : {}),
+        ...(targetModel !== undefined ? { targetModel } : {}),
+        ...(instruction ? { instruction } : {}),
+        ...(warm ? { warm: true } : {}),
+      });
+      return await runIdempotentFanoutRequest(deps, reqKey, fingerprint, async () => {
+        const outcome = await deps.handoffWorker!({
+          workerId,
+          ...(targetProfileId ? { targetProfileId } : {}),
+          ...(targetAgent ? { targetAgent } : {}),
+          ...(targetAccount ? { targetAccount } : {}),
+          ...(targetModel !== undefined ? { targetModel } : {}),
+          ...(instruction ? { instruction } : {}),
+          ...(warm ? { warm: true } : {}),
+          tier: warm ? "C" : "manual",
+          auto: false,
+          provenance: `user:web:${id}`,
+          cmdId: `web:handoff:${id}`,
+        });
+        if (outcome.kind === "refused") {
+          const status =
+            outcome.code === "worker_not_found"
+              ? 404
+              : outcome.code === "invalid_target"
+                ? 400
+                : 409;
+          return { status, body: { ok: false, error: outcome.code, message: outcome.reason } };
+        }
+        deps.audit(
+          "web_worker_handoff",
+          `${outcome.deviceId}:${outcome.fromAgent}@${outcome.fromAccount}->${outcome.agent}@${outcome.toAccount}:${outcome.supersededWorkerId}->${outcome.workerId}:${outcome.handoffReason}`,
         );
         deps.controlPlane?.onChanged?.();
         return { status: 200, body: { ok: true, id, ...outcome } };
@@ -1495,6 +1676,46 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (!deps.ledger.threads.get(read[1]!)) return json({ error: "thread_not_found" }, 404);
       deps.ledger.threads.markRead(read[1]!);
       return json({ ok: true });
+    }
+    const rotateThreadMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/rotate-session$/.exec(url.pathname);
+    if (rotateThreadMatch && deps.rotateThreadSession) {
+      const body = await readJson(request);
+      const reqId = typeof body.id === "string" ? body.id : "";
+      if (!REQUEST_ID.test(reqId)) throw new WorkspaceError("bad_request", 400);
+      const threadId = rotateThreadMatch[1]!;
+      return await runIdempotentFanoutRequest(
+        deps,
+        `rot-thread:${threadId}:${reqId}`,
+        JSON.stringify({ threadId }),
+        async () => {
+          const res = await deps.rotateThreadSession!(threadId, "manual_ui");
+          if (!res.ok) return { status: res.status, body: { error: res.code } };
+          return {
+            status: 200,
+            body: { ok: true, threadId, sessionId: res.sessionId, generation: res.generation },
+          };
+        },
+      );
+    }
+    const rotateRoleMatch = /^\/app\/api\/roles\/([\w-]{1,128})\/rotate-session$/.exec(url.pathname);
+    if (rotateRoleMatch && deps.rotateRoleSession) {
+      const body = await readJson(request);
+      const reqId = typeof body.id === "string" ? body.id : "";
+      if (!REQUEST_ID.test(reqId)) throw new WorkspaceError("bad_request", 400);
+      const roleId = rotateRoleMatch[1]!;
+      return await runIdempotentFanoutRequest(
+        deps,
+        `rot-role:${roleId}:${reqId}`,
+        JSON.stringify({ roleId }),
+        async () => {
+          const res = await deps.rotateRoleSession!(roleId, "manual_ui");
+          if (!res.ok) return { status: res.status, body: { error: res.code } };
+          return {
+            status: 200,
+            body: { ok: true, roleId, sessionId: res.sessionId, generation: res.generation },
+          };
+        },
+      );
     }
     return json({ error: "not_found" }, 404);
   } catch (error) {

@@ -11,6 +11,7 @@ export const OBSERVER_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   "dispatch_plan",
   "send_to_worker",
   "interrupt_worker",
+  "handoff_worker",
   "update_thread",
   "archive_thread",
   "create_pr_watch",
@@ -33,6 +34,7 @@ export const TRIAGE_EVENT_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
   "dispatch_plan",
   "send_to_worker",
   "interrupt_worker",
+  "handoff_worker",
   "archive_thread",
   "create_pr_watch",
   "cancel_pr_watch",
@@ -62,6 +64,11 @@ export function exposedToolRemovalNames(ledger: Ledger, session: string): Readon
     remove.add("read_role_skill");
   } else {
     remove.add("thread_dep_add");
+    // ADR-0029: when a Role has zero bound managed skills, `read_role_skill` is unconditionally
+    // rejected by `enforceRoleToolBoundary` — hide its schema until a skill is bound.
+    if (ledger.roleSkills.forRole(boundRole.roleId).length === 0) {
+      remove.add("read_role_skill");
+    }
   }
   if (!boundRole || boundRole.status === "archived" || boundThread !== null) {
     remove.add("handoff_to_role");
@@ -430,6 +437,14 @@ export function enforceRoleToolBoundary(
             block: `作用域限制：仓库「${rawRepo}」不在岗位 ${boundRole.name}（@${boundRole.slug}）授权作用域内。`,
           };
         }
+      }
+    }
+    if (callName === "handoff_worker" && typeof args.workerId === "string" && args.workerId.trim()) {
+      const targetWorker = ledger.workers.get(args.workerId.trim());
+      if (targetWorker?.repoId && !roleCoversRepo(boundRole, targetWorker.repoId)) {
+        return {
+          block: `作用域限制：worker ${targetWorker.workerId} 所属仓库「${targetWorker.repoId}」不在岗位 ${boundRole.name} 授权作用域内。`,
+        };
       }
     }
     if (callName === "project_attach_thread") {

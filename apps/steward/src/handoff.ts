@@ -20,6 +20,11 @@ import { escapeMarkers } from "./wake-text.ts";
  *  (connector-pi.md §15.5 leaves the exact number to real-world data; 0.8 keeps a resume
  *  only while the session still has headroom after pi's own compaction). */
 export const HIGH_CONTEXT_USAGE = 0.8;
+/** ADR-0029: cumulative adapter compactions at or above this threshold force a fresh worker session. */
+export const COMPACTION_DRIFT_COUNT = 2;
+/** ADR-0029: idle duration + non-trivial context/compaction forces a fresh worker session. */
+export const STALE_SESSION_IDLE_MS = 36 * 3_600_000;
+export const STALE_SESSION_CONTEXT_PERCENT = 50;
 
 /** Why a continuation starts a new session instead of resuming (spec §5.3 case 2). */
 export type NewSessionReason =
@@ -31,6 +36,8 @@ export type NewSessionReason =
   | "repo_switch" // the continuation targets a different repository
   | "mode_switch" // readonly ⇄ write: the session cannot run the task
   | "context_high" // the previous session's context usage ran high
+  | "compaction_drift" // the previous session compacted repeatedly (ADR-0029)
+  | "stale_session" // the previous session sat idle >= 36h with non-trivial context or compaction (ADR-0029)
   | "worktree_cleaned" // the previous worker's worktree directory was cleaned up on archive
   | "skill_changed" // the Role's managed skill set/versions differ from what the previous session received
   | "session_unusable"; // broken session: the connector would refuse to deliver
@@ -52,6 +59,8 @@ export interface ContinuationInput {
   };
   /** The user asked for a fresh perspective (independent review) — always a new session. */
   freshReview: boolean;
+  /** Optional clock injection for deterministic staleness tests. */
+  now?: number;
 }
 
 /**
@@ -91,6 +100,17 @@ export function decideContinuation(input: ContinuationInput): ContinuationDecisi
   if (previous.mode !== input.next.mode) return { action: "new_session", from: previous, reason: "mode_switch" };
   if ((previous.contextPercent ?? 0) >= HIGH_CONTEXT_USAGE * 100) {
     return { action: "new_session", from: previous, reason: "context_high" };
+  }
+  if ((previous.compactionCount ?? 0) >= COMPACTION_DRIFT_COUNT) {
+    return { action: "new_session", from: previous, reason: "compaction_drift" };
+  }
+  const now = input.now ?? Date.now();
+  const idleMs = now - (previous.lastEventAt ?? previous.createdAt);
+  if (
+    idleMs >= STALE_SESSION_IDLE_MS &&
+    ((previous.contextPercent ?? 0) >= STALE_SESSION_CONTEXT_PERCENT || (previous.compactionCount ?? 0) >= 1)
+  ) {
+    return { action: "new_session", from: previous, reason: "stale_session" };
   }
   return { action: "resume", worker: previous };
 }
@@ -175,7 +195,7 @@ export interface BriefSource {
  *  finding 6 — `git diff --name-only -z` preserves newlines in filenames, and an unsanitized
  *  newline could forge a line — even a 本次任务： header — inside the brief). */
 const oneLine = (text: string): string =>
-  text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim().slice(0, ITEM_MAX_CHARS);
+  escapeMarkers(text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim()).slice(0, ITEM_MAX_CHARS);
 
 /** Normalizes a decision for dedup: casing, width, whitespace, trailing punctuation. */
 const decisionKey = (text: string): string =>
@@ -289,7 +309,7 @@ const MAX_THREAD_SUMMARY_RENDER = 400;
 
 /** oneLine with a caller-chosen width (goal, summary). */
 const oneLineWide = (text: string, max: number): string => {
-  const line = text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  const line = escapeMarkers(text.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim());
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 };
 

@@ -37,6 +37,7 @@ export interface ProfileMachineView {
   name: string;
   online: boolean;
   agents: string[];
+  agentCapabilities?: Record<string, Record<string, boolean>>;
   agentAuthStatus?: Record<string, string>;
   accounts?: AgentAccountSummary[];
   modelCatalogs?: Record<string, AgentModelCatalog>;
@@ -54,6 +55,15 @@ export interface FallbackHop {
   toProfileId: string;
   reason: string;
 }
+
+export type ProfileResolutionFailureCode =
+  | "profile_not_found"
+  | "profile_disabled"
+  | "profile_machine_mismatch"
+  | "profile_readonly_locked"
+  | "model_not_accepted"
+  | "agent_unavailable"
+  | "no_alternate_slot";
 
 export type ProfileResolution =
   | {
@@ -74,6 +84,7 @@ export type ProfileResolution =
     }
   | {
       ok: false;
+      code?: ProfileResolutionFailureCode;
       reason: string;
     };
 
@@ -377,31 +388,56 @@ export function createProfilesAndArtifacts(deps: {
       machineHint?: string | null;
       lastMachine?: string | null;
       allowCooldownProbe?: boolean;
+      pinDeviceId?: string | null;
+      strictWriteMode?: boolean;
+      excludeAgents?: ReadonlySet<string>;
+      walkFallbacks?: boolean;
     }): ProfileResolution {
       const root = profiles.get(args.profileId);
       if (!root) {
         return {
           ok: false,
+          code: "profile_not_found",
           reason: `角色画像「${args.profileId}」不存在。可先调 list_profiles 查看已配置的画像。`,
         };
       }
       if (!root.enabled) {
         return {
           ok: false,
+          code: "profile_disabled",
           reason: `角色画像「${args.profileId}」当前已停用。`,
         };
       }
-      const repoRows = deps.repos.machinesHaving(args.repoRef, args.exactRepoId ? { exactRepoId: true } : undefined);
-      if (repoRows.length === 0) {
+      if (args.strictWriteMode && args.requestedMode === "write" && READONLY_LOCKED_ROLE_KINDS.has(root.roleKind)) {
         return {
           ok: false,
+          code: "profile_readonly_locked",
+          reason: `角色画像「${args.profileId}」（${root.roleKind}）为只读锁定角色，不可用于写任务接力。`,
+        };
+      }
+      const allRepoRows = deps.repos.machinesHaving(args.repoRef, args.exactRepoId ? { exactRepoId: true } : undefined);
+      if (allRepoRows.length === 0) {
+        return {
+          ok: false,
+          code: "agent_unavailable",
           reason: `没有机器登记过仓库「${args.repoRef}」。`,
         };
       }
+      const repoRows = args.pinDeviceId
+        ? allRepoRows.filter((r) => r.deviceId === args.pinDeviceId)
+        : allRepoRows;
+      if (repoRows.length === 0) {
+        return {
+          ok: false,
+          code: "profile_machine_mismatch",
+          reason: `目标机器「${args.pinDeviceId}」未登记仓库「${args.repoRef}」，原地接力禁止跨机。`,
+        };
+      }
 
-      const chainIds = [root.profileId, ...root.fallbackProfiles];
+      const chainIds = args.walkFallbacks === false ? [root.profileId] : [root.profileId, ...root.fallbackProfiles];
       const visited = new Set<string>();
       const skipReasons: string[] = [];
+      let rootFailureCode: ProfileResolutionFailureCode | undefined;
       let firstOfflineCandidate:
         | {
             profile: AgentProfile;
@@ -437,6 +473,20 @@ export function createProfilesAndArtifacts(deps: {
         }
 
         const readonlyLocked = READONLY_LOCKED_ROLE_KINDS.has(profile.roleKind);
+        if (args.strictWriteMode && args.requestedMode === "write" && readonlyLocked) {
+          prevId = profile.profileId;
+          prevSkipReason = `${profile.profileId} 为只读锁定角色（${profile.roleKind}）`;
+          skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
+          if (idx === 0) rootFailureCode = "profile_readonly_locked";
+          continue;
+        }
+        if (args.excludeAgents?.has(profile.agent)) {
+          prevId = profile.profileId;
+          prevSkipReason = `${profile.agent} 在本次接力排除列表中`;
+          skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
+          if (idx === 0) rootFailureCode = "agent_unavailable";
+          continue;
+        }
         const effectiveMode: "write" | "readonly" = readonlyLocked
           ? "readonly"
           : (args.requestedMode ?? profile.defaultMode);
@@ -445,6 +495,9 @@ export function createProfilesAndArtifacts(deps: {
         const viableOnline: Array<{ machine: ProfileMachineView; repoId: string; freeSlots: number }> = [];
         const viableOffline: Array<{ machine: ProfileMachineView; repoId: string }> = [];
         const machineFailureNotes: string[] = [];
+        let sawMachineMismatch = false;
+        let sawModelRejected = false;
+        let sawCooling = false;
 
         for (const repoRow of repoRows) {
           const machine = deps.machines.get(repoRow.deviceId);
@@ -452,6 +505,10 @@ export function createProfilesAndArtifacts(deps: {
           if (effectiveHint) {
             const h = effectiveHint.toLowerCase();
             if (machine.deviceId.toLowerCase() !== h && machine.name.toLowerCase() !== h) {
+              if (args.pinDeviceId) {
+                sawMachineMismatch = true;
+                machineFailureNotes.push(`画像绑定机器「${effectiveHint}」，与当前机器「${machine.name}」不匹配`);
+              }
               continue;
             }
           }
@@ -460,7 +517,19 @@ export function createProfilesAndArtifacts(deps: {
             machineFailureNotes.push(`${machine.name} 未安装 ${profile.agent}`);
             continue;
           }
+          const agentCaps = machine.agentCapabilities?.[profile.agent];
+          if (agentCaps) {
+            if (effectiveMode === "write" && agentCaps.write === false) {
+              machineFailureNotes.push(`${machine.name}/${profile.agent} 不支持 write 模式`);
+              continue;
+            }
+            if (effectiveMode === "readonly" && agentCaps.readonly === false) {
+              machineFailureNotes.push(`${machine.name}/${profile.agent} 不支持 readonly 模式`);
+              continue;
+            }
+          }
           if (!acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, profile.agent), profile.model ?? null)) {
+            sawModelRejected = true;
             machineFailureNotes.push(`${machine.name}/${profile.agent} 不支持模型 ${profile.model}`);
             continue;
           }
@@ -475,6 +544,7 @@ export function createProfilesAndArtifacts(deps: {
             activeCooldown: (devId, sk) => deps.cooldowns.activeFor(devId, sk),
           });
           if (!slotCheck.ok) {
+            if (slotCheck.code === "cooling") sawCooling = true;
             machineFailureNotes.push(slotCheck.reason);
             continue;
           }
@@ -529,6 +599,13 @@ export function createProfilesAndArtifacts(deps: {
           continue;
         }
 
+        if (idx === 0) {
+          if (sawMachineMismatch) rootFailureCode = "profile_machine_mismatch";
+          else if (sawModelRejected) rootFailureCode = "model_not_accepted";
+          else if (sawCooling) rootFailureCode = "no_alternate_slot";
+          else rootFailureCode = "agent_unavailable";
+        }
+
         prevId = profile.profileId;
         prevSkipReason = machineFailureNotes.join("；") || (effectiveHint ? `未找到匹配机器「${effectiveHint}」` : "无可用机器");
         skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
@@ -555,6 +632,7 @@ export function createProfilesAndArtifacts(deps: {
 
       return {
         ok: false,
+        code: rootFailureCode ?? "agent_unavailable",
         reason: `角色画像「${args.profileId}」及其备选链均不可用（${skipReasons.join(" -> ")}）。`,
       };
     },

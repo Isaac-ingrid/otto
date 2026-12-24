@@ -99,6 +99,7 @@ export const HelloMessageSchema = z.object({
     qualityGates: z.boolean().optional(),
     premergeVerify: z.boolean().optional(),
     accountOps: z.boolean().optional(),
+    inPlaceHandoff: z.boolean().optional(),
   }).optional(),
   approvedProbes: z.array(z.string().min(1).max(80)).max(64).optional(),
   accounts: z.array(AgentAccountSummarySchema).max(64).optional(),
@@ -111,6 +112,17 @@ export const HelloMessageSchema = z.object({
 });
 
 export type HelloMessage = z.infer<typeof HelloMessageSchema>;
+
+/** ADR-0030: In-place handoff reason carried on `start_worker` and `superseded:<reason>` outcomes. */
+export const HandoffReasonSchema = z.enum(["account_handoff", "engine_handoff"]);
+export type HandoffReason = z.infer<typeof HandoffReasonSchema>;
+
+/** ADR-0030: How the connector adopted the source worktree during an in-place handoff. */
+export const HandoffAdoptionSchema = z.enum(["row", "branch_lookup", "recreated"]);
+export type HandoffAdoption = z.infer<typeof HandoffAdoptionSchema>;
+
+/** ADR-0030: Anti-spoof prompt placeholder replaced locally by Connector L1 checkpoint injection. */
+export const L1_CHECKPOINT_MARKER = "⟦otto:l1-checkpoint⟧";
 
 /** Default maximum WebSocket payload size for Connector ↔ Steward frames (512 KiB, protocol §3.6 / §6.6). */
 export const DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES = 524_288;

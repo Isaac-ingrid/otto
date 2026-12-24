@@ -1,4 +1,4 @@
-// Focused regression suite for Operational Gates, 050–076 Prod Verification Manifest,
+// Focused regression suite for Operational Gates, 050–077 Prod Verification Manifest,
 // 070–074 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -43,13 +43,13 @@ const UI_API_CALLER_MODULES = [
   "session.js",
 ];
 
-describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–077 verify-prod manifest, 070–074 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
   });
 
-  it("verify-prod manifest (050–076) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("verify-prod manifest (050–077) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
@@ -330,7 +330,7 @@ describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /a
         const samplePath = rawExpr
           .replace(/\$\{[^}]+\}/g, "probe_id")
           .split("?")[0]!;
-        const matched = (["GET", "POST", "PATCH"] as const).some((verb) =>
+        const matched = (["GET", "POST", "PATCH", "PUT"] as const).some((verb) =>
           isKnownWorkspaceApiRoute(verb, samplePath),
         );
         expect(matched, `UI module ${scriptName} calls unregistered route: ${rawExpr} -> ${samplePath}`).toBe(true);
@@ -369,7 +369,7 @@ describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /a
         );
         expect(literals.size).toBeGreaterThanOrEqual(35);
         for (const pathname of literals) {
-          const matched = (["GET", "POST", "PATCH"] as const).some((verb) =>
+          const matched = (["GET", "POST", "PATCH", "PUT"] as const).some((verb) =>
             isKnownWorkspaceApiRoute(verb, pathname),
           );
           expect(matched, `workspace-api.ts pathname missing from workspace-api-routes.ts: ${pathname}`).toBe(true);
@@ -386,12 +386,12 @@ describe("Ops gates, 050–076 verify-prod manifest, 070–074 retention, and /a
             .replace(/\(\?:\\?\/\(\?:([^)]+)\)\)\?/g, "")
             .replace(/\(\[[^\]]+\]\{[^}]+\}\)/g, "probe_id")
             .replace(/\[[^\]]+\]\{[^}]+\}/g, "probe_id");
-          const altMatch = /\((?:\?:)?([a-z]+(?:\|[a-z]+)+)\)/.exec(unescaped);
+          const altMatch = /\((?:\?:)?([a-z-]+(?:\|[a-z-]+)+)\)/.exec(unescaped);
           const samples = altMatch
             ? altMatch[1]!.split("|").map((alt) => unescaped.replace(altMatch[0], alt))
             : [unescaped];
           for (const sample of samples) {
-            const matched = (["GET", "POST", "PATCH"] as const).some((verb) =>
+            const matched = (["GET", "POST", "PATCH", "PUT"] as const).some((verb) =>
               isKnownWorkspaceApiRoute(verb, sample),
             );
             expect(matched, `workspace-api.ts dynamic regex missing from workspace-api-routes.ts: ${body} -> ${sample}`).toBe(true);

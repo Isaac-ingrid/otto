@@ -191,4 +191,36 @@ describe("opt-in Web Push", () => {
     expect(written).not.toContain(subscription.keys.p256dh);
     expect(written).not.toContain(subscription.endpoint);
   });
+
+  it("ADR-0029: when unified quiet policy is disabled, per-device quiet push jumps directly to window end instead of +1h polling", async () => {
+    const { config, subscription } = await keys();
+    const utcHour = new Date().getUTCHours();
+    let offset = ((23 - utcHour) % 24 + 24) % 24;
+    if (offset > 12) offset -= 24;
+    const nightTz = offset === 0 ? "UTC" : offset > 0 ? `Etc/GMT-${offset}` : `Etc/GMT+${-offset}`;
+    expect(quietNow(nightTz, Date.now())).toBe(true);
+
+    const sends = vi.fn(async () => new Response(null, { status: 201 }));
+    const scheduledDelays: number[] = [];
+    const deferredDueAt = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance) as SqlExecutor;
+      const service = new PushService(
+        sql,
+        config,
+        async (seconds) => { scheduledDelays.push(seconds); },
+        sends as typeof fetch,
+      );
+      expect(service.subscribe(subscription, nightTz, true)).toBe(true);
+      service.queue("notify:report:night_jump:1", "done");
+      await service.drain();
+      return sql<{ dueAt: number }>`SELECT dueAt FROM sh_push_job WHERE outboundId = 'notify:report:night_jump:1'`[0]!.dueAt;
+    });
+
+    expect(sends).not.toHaveBeenCalled();
+    // At local 23:xx, 08:00 is ~8–9 hours away — must jump past +1h polling directly to window end.
+    const remainingMs = deferredDueAt - Date.now();
+    expect(remainingMs).toBeGreaterThan(7 * 3_600_000);
+    expect(remainingMs).toBeLessThan(10 * 3_600_000);
+    expect(scheduledDelays[0]).toBeGreaterThan(7 * 3_600);
+  });
 });

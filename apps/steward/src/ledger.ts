@@ -12,6 +12,7 @@ import {
   MAX_PROPOSALS_PER_WORKER,
   PROPOSAL_CONFIRM_TTL_MS,
   type AgentModelObservation,
+  type HandoffReason,
   type HelloMessage,
   type ProposalKind,
   type ProposalRejectCode,
@@ -38,6 +39,18 @@ import { createMachineRepoStores } from "./ledger-machines.ts";
 import { createLedgerEventReducer } from "./ledger-events.ts";
 import { createLedgerViews } from "./ledger-views.ts";
 import { createRetentionStore } from "./ledger-retention.ts";
+import {
+  DEFAULT_QUIET_POLICY,
+  type QuietPolicy,
+  type QuietPolicyUpdateInput,
+} from "./quiet-policy.ts";
+import {
+  DEFAULT_AUTO_HANDOFF_POLICY,
+  isSupersededOutcome,
+  normalizeLineageEngines,
+  type AutoHandoffPolicy,
+  type AutoHandoffPolicyUpdateInput,
+} from "./auto-handoff-policy.ts";
 import {
   ROLE_BUILTIN_TEMPLATES,
   RoleStoreError,
@@ -466,6 +479,55 @@ export function createLedger(deps: LedgerDeps) {
       }
       return row.piSessionId ?? null;
     },
+    /** ADR-0029: atomically rotate a Thread's PiSessionId when idle, retargeting pending wakes. */
+    rotatePiSession(
+      threadId: string,
+      nextSessionId: string,
+      nowMs = now(),
+    ):
+      | { ok: true; thread: ThreadRow; previousSessionId: string | null }
+      | { ok: false; code: "thread_not_found" | "thread_archived" | "run_in_progress" } {
+      return tx(() => {
+        const current = threads.get(threadId);
+        if (!current) return { ok: false as const, code: "thread_not_found" as const };
+        if (current.archived || current.archiving) return { ok: false as const, code: "thread_archived" as const };
+        const oldSessionId = current.piSessionId ?? null;
+        if (oldSessionId) {
+          const openRun = sql`SELECT 1 FROM sh_run WHERE piSessionId = ${oldSessionId} AND status = 'open' LIMIT 1`;
+          if (openRun.length > 0) return { ok: false as const, code: "run_in_progress" as const };
+        }
+        sql`
+          UPDATE sh_thread
+          SET piSessionId = ${nextSessionId},
+              sessionGeneration = sessionGeneration + 1,
+              sessionRotatedAt = ${nowMs},
+              sessionCompactions = 0,
+              sessionEntryCursor = NULL
+          WHERE threadId = ${threadId} AND archived = 0 AND archiving = 0
+        `;
+        sql`
+          INSERT OR IGNORE INTO sh_session_usage_cursor (piSessionId, costUsd, tokens, updatedAt)
+          VALUES (${nextSessionId}, 0, 0, ${nowMs})
+        `;
+        if (oldSessionId) {
+          sql`
+            UPDATE sh_wake
+            SET targetSession = ${nextSessionId}
+            WHERE status = 'pending' AND targetSession = ${oldSessionId}
+          `;
+        }
+        return { ok: true as const, thread: threads.get(threadId)!, previousSessionId: oldSessionId };
+      });
+    },
+    /** ADR-0029: persist incremental compaction-scan progress guarded by current piSessionId. */
+    saveCompactionScan(threadId: string, expectedSessionId: string, compactions: number, entryCursor: number | null): void {
+      sql`
+        UPDATE sh_thread
+        SET sessionCompactions = ${Math.max(0, Math.trunc(compactions))},
+            sessionEntryCursor = ${entryCursor}
+        WHERE threadId = ${threadId} AND piSessionId = ${expectedSessionId}
+      `;
+    },
     hasRunsForSession(piSessionId: string): boolean {
       return sql`SELECT 1 FROM sh_run WHERE piSessionId = ${piSessionId} LIMIT 1`.length > 0;
     },
@@ -561,6 +623,9 @@ export function createLedger(deps: LedgerDeps) {
           SELECT payload FROM sh_web_request WHERE id = ${`meta:pinrev:${threadId}`} AND status = 'meta'
         `[0]?.payload ?? "0"
       );
+    },
+    markUnread(threadId: string): void {
+      sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${threadId}`;
     },
     recordPinBinding(bindingKey: string, nonce: string): void {
       sql`
@@ -753,12 +818,16 @@ export function createLedger(deps: LedgerDeps) {
               ? "none"
               : "active";
       const normAccount = toPersistedAccount(input.account);
+      const lineageEnginesJson =
+        input.mode === "write"
+          ? JSON.stringify(normalizeLineageEngines(input.lineageEngines, input.agent))
+          : null;
       sql`
         INSERT INTO sh_worker (
           workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,
           profileId, blueprintArtifactId, gateStatus, repairRound, contractJson, recipe,
           groupId, legRole,
-          workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource
+          workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource, lineageEnginesJson
         )
         VALUES (
           ${input.workerId}, ${input.threadId}, ${input.deviceId}, ${input.repoId ?? null},
@@ -767,7 +836,7 @@ export function createLedger(deps: LedgerDeps) {
           ${input.gateStatus ?? 'none'}, ${input.repairRound ?? 0},
           ${input.contract ? JSON.stringify(input.contract) : null}, ${input.recipe ?? null},
           ${input.groupId ?? null}, ${input.legRole ?? null},
-          ${workerRelation}, ${proposalDepth}, ${ts}, ${ts}, ${input.requestedModel ?? null}, ${input.modelSource ?? 'agent-default'}
+          ${workerRelation}, ${proposalDepth}, ${ts}, ${ts}, ${input.requestedModel ?? null}, ${input.modelSource ?? 'agent-default'}, ${lineageEnginesJson}
         )
       `;
       // A fresh run of this id: any deferred reap-reconcile verdict is void.
@@ -856,18 +925,200 @@ export function createLedger(deps: LedgerDeps) {
     markOutcome(workerId: string, outcome: string): void {
       sql`UPDATE sh_worker SET lastOutcome = ${outcome}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
     },
+    /** Atomically marks a source worker superseded during in-place handoff (ADR-0030 Decision 1). */
+    supersedeForHandoff(
+      workerId: string,
+      reason: HandoffReason,
+      allowedCase: "parked_cold" | "idle_pivot" | "stall_rescue" | "warm",
+    ): boolean {
+      const outcome = `superseded:${reason}`;
+      if (allowedCase === "parked_cold") {
+        sql`
+          UPDATE sh_worker
+          SET state = 'idle',
+              lastOutcome = ${outcome},
+              worktreeStatus = 'none',
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+            AND state = 'idle'
+            AND lastOutcome = 'error:rate_limited'
+        `;
+      } else if (allowedCase === "idle_pivot") {
+        sql`
+          UPDATE sh_worker
+          SET state = 'idle',
+              lastOutcome = ${outcome},
+              worktreeStatus = 'none',
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+            AND state = 'idle'
+            AND sessionId IS NOT NULL
+            AND (
+              lastOutcome IS NULL
+              OR (
+                lastOutcome NOT LIKE 'superseded:%'
+                AND lastOutcome NOT LIKE 'cancelled%'
+                AND lastOutcome NOT LIKE 'start_failed%'
+                AND lastOutcome NOT IN ('account_missing', 'handoff_source_missing')
+              )
+            )
+        `;
+      } else if (allowedCase === "stall_rescue") {
+        sql`
+          UPDATE sh_worker
+          SET state = 'idle',
+              lastOutcome = ${outcome},
+              worktreeStatus = 'none',
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+            AND state = 'broken'
+            AND lastOutcome = 'error:stall'
+            AND sessionId IS NOT NULL
+        `;
+      } else {
+        sql`
+          UPDATE sh_worker
+          SET state = 'idle',
+              lastOutcome = ${outcome},
+              worktreeStatus = 'none',
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+            AND state = 'running'
+            AND sessionId IS NOT NULL
+        `;
+      }
+      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+    },
     /** Atomically marks a rate-limit-parked worker superseded during cold account handoff (ADR-0028 Decision 5). */
     supersedeForAccountHandoff(workerId: string): boolean {
+      return workers.supersedeForHandoff(workerId, "account_handoff", "parked_cold");
+    },
+    /** Settles undelivered `send`/`interrupt`/`resume` outbox rows targeting a superseded worker (ADR-0030 Decision 1). */
+    settleSupersededOutbox(workerId: string): string[] {
+      const rows = sql<{ cmdId: string }>`
+        SELECT cmdId FROM outbox
+        WHERE workerId = ${workerId}
+          AND kind IN ('send', 'interrupt', 'resume')
+          AND (
+            state IN ('queued', 'sent')
+            OR (state = 'failed' AND failReason = 'ack_timeout')
+          )
+      `;
+      if (rows.length === 0) return [];
+      sql`
+        UPDATE outbox
+        SET state = 'failed',
+            failReason = 'worker_superseded',
+            held = 0
+        WHERE workerId = ${workerId}
+          AND kind IN ('send', 'interrupt', 'resume')
+          AND (
+            state IN ('queued', 'sent')
+            OR (state = 'failed' AND failReason = 'ack_timeout')
+          )
+      `;
+      return rows.map((r) => r.cmdId);
+    },
+    /** Quietly settles a failed in-place handoff start when the source worktree/branch was missing (ADR-0030 Decision 4). */
+    markHandoffSourceMissing(workerId: string): boolean {
+      const worker = workers.get(workerId);
+      if (!worker || (worker.state !== "starting" && worker.state !== "queued")) return false;
       sql`
         UPDATE sh_worker
-        SET lastOutcome = 'superseded:account_handoff',
+        SET state = 'idle',
+            lastOutcome = 'handoff_source_missing',
             worktreeStatus = 'none',
             updatedAt = ${now()}
-        WHERE workerId = ${workerId}
-          AND state = 'idle'
-          AND lastOutcome = 'error:rate_limited'
+        WHERE workerId = ${workerId} AND state IN ('starting', 'queued')
       `;
-      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+      const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+      if (changed) recomputeThreadState(worker.threadId);
+      return changed;
+    },
+    /** Counts automatic cross-engine handoffs (`auto: true`, `handoffReason: 'engine_handoff'`) on a Thread in the rolling 24h window. */
+    countAutoEngineHandoffs24h(threadId: string, nowMs = now()): number {
+      const cutoff = nowMs - 86_400_000;
+      const rows = sql<{ refs: string | null }>`
+        SELECT refs FROM sh_timeline
+        WHERE threadId = ${threadId}
+          AND kind = 'dispatch'
+          AND ts >= ${cutoff}
+          AND refs IS NOT NULL
+      `;
+      let count = 0;
+      for (const row of rows) {
+        const parsed = jsonOrNull<Record<string, unknown>>(row.refs);
+        if (parsed && parsed.auto === true && parsed.handoffReason === "engine_handoff") {
+          count += 1;
+        }
+      }
+      return count;
+    },
+    /** Lists recent automatic handoffs recorded in a Thread's timeline (newest first). */
+    listAutoHandoffsForThread(
+      threadId: string,
+      limit = 20,
+    ): Array<{
+      id: number;
+      ts: number;
+      tier: string;
+      handoffReason: string;
+      handoffCase: string | null;
+      reasonText: string | null;
+      fromWorkerId: string | null;
+      toWorkerId: string | null;
+      fromAgent: string | null;
+      toAgent: string | null;
+      fromAccount: string | null;
+      toAccount: string | null;
+      targetProfileId: string | null;
+    }> {
+      const bounded = Math.max(1, Math.min(50, Math.trunc(limit)));
+      const rows = sql<{ id: number; ts: number; refs: string | null }>`
+        SELECT id, ts, refs FROM sh_timeline
+        WHERE threadId = ${threadId}
+          AND kind = 'dispatch'
+          AND refs LIKE '%"handoffReason"%'
+          AND refs LIKE '%"auto":true%'
+        ORDER BY ts DESC, id DESC
+        LIMIT ${bounded * 2}
+      `;
+      const result: Array<{
+        id: number;
+        ts: number;
+        tier: string;
+        handoffReason: string;
+        handoffCase: string | null;
+        reasonText: string | null;
+        fromWorkerId: string | null;
+        toWorkerId: string | null;
+        fromAgent: string | null;
+        toAgent: string | null;
+        fromAccount: string | null;
+        toAccount: string | null;
+        targetProfileId: string | null;
+      }> = [];
+      for (const row of rows) {
+        const refs = jsonOrNull<Record<string, unknown>>(row.refs);
+        if (!refs || refs.auto !== true || typeof refs.handoffReason !== "string") continue;
+        result.push({
+          id: row.id,
+          ts: row.ts,
+          tier: typeof refs.tier === "string" ? refs.tier : "A",
+          handoffReason: refs.handoffReason,
+          handoffCase: typeof refs.handoffCase === "string" ? refs.handoffCase : null,
+          reasonText: typeof refs.reasonText === "string" ? refs.reasonText : null,
+          fromWorkerId: typeof refs.supersededWorkerId === "string" ? refs.supersededWorkerId : null,
+          toWorkerId: typeof refs.workerId === "string" ? refs.workerId : null,
+          fromAgent: typeof refs.fromAgent === "string" ? refs.fromAgent : null,
+          toAgent: typeof refs.agent === "string" ? refs.agent : null,
+          fromAccount: typeof refs.fromAccount === "string" ? refs.fromAccount : null,
+          toAccount: typeof refs.toAccount === "string" ? refs.toAccount : null,
+          targetProfileId: typeof refs.profileId === "string" ? refs.profileId : null,
+        });
+        if (result.length >= bounded) break;
+      }
+      return result;
     },
     setWorktreeStatus(workerId: string, status: WorktreeStatus): boolean {
       sql`UPDATE sh_worker SET worktreeStatus = ${status}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
@@ -978,6 +1229,7 @@ export function createLedger(deps: LedgerDeps) {
         SELECT * FROM sh_worker WHERE deviceId = ${deviceId}
       `.map(viewWorker);
       for (const worker of rows) {
+        if (isSupersededOutcome(worker.lastOutcome)) continue;
         const snap = snapshots.find((s) => s.workerId === worker.workerId);
         if (!snap) continue; // not this deployment's business (pruned / other device)
         if (typeof snap.hasWorktree === "boolean") {
@@ -1745,6 +1997,30 @@ export function createLedger(deps: LedgerDeps) {
       }
       return openRows.length;
     },
+    /** Closes all open questions/pending decision cards attached to a superseded worker (ADR-0030 Decision 1). */
+    closeOpenForWorker(workerId: string, _reason = "superseded_by_handoff"): number {
+      const openRows = sql<{ qid: string; threadId: string | null }>`
+        SELECT qid, threadId FROM sh_question
+        WHERE workerId = ${workerId} AND status = 'open'
+      `;
+      if (openRows.length === 0) return 0;
+      const tsNow = now();
+      sql`
+        UPDATE sh_question
+        SET status = 'answered',
+            answeredAt = ${tsNow},
+            handledAt = COALESCE(handledAt, ${tsNow})
+        WHERE workerId = ${workerId} AND status = 'open'
+      `;
+      const threadsSeen = new Set<string>();
+      for (const r of openRows) {
+        if (r.threadId && !threadsSeen.has(r.threadId)) {
+          threadsSeen.add(r.threadId);
+          recomputeThreadState(r.threadId);
+        }
+      }
+      return openRows.length;
+    },
     get(qid: string): QuestionRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_question WHERE qid = ${qid}`[0];
       return row ? viewQuestion(row) : null;
@@ -1813,13 +2089,24 @@ export function createLedger(deps: LedgerDeps) {
         candidates: jsonOrNull<AskCandidates["candidates"]>(row.candidates) ?? [],
       };
     },
-    /** ask_user's insert (issue #7): threadId null for a threadless routing ask. */
-    insert(input: { qid: string; threadId: string | null; workerId?: string | null; text: string; options?: string[]; candidates?: AskCandidates["candidates"]; kind?: QuestionRow["kind"]; fallbackDueAt?: number }): void {
+    /** ask_user's insert (issue #7 / ADR-0029): threadId null for a threadless routing ask. */
+    insert(input: {
+      qid: string;
+      threadId: string | null;
+      workerId?: string | null;
+      text: string;
+      options?: string[];
+      candidates?: AskCandidates["candidates"];
+      kind?: QuestionRow["kind"];
+      fallbackDueAt?: number;
+      deferredActionJson?: string | null;
+      deferredExpiresAt?: number | null;
+    }): void {
       sql`
-        INSERT OR IGNORE INTO sh_question (qid, threadId, workerId, text, options, candidates, status, askedAt, kind, fallbackDueAt)
+        INSERT OR IGNORE INTO sh_question (qid, threadId, workerId, text, options, candidates, status, askedAt, kind, fallbackDueAt, deferredActionJson, deferredExpiresAt)
         VALUES (${input.qid}, ${input.threadId}, ${input.workerId ?? null}, ${input.text},
                 ${JSON.stringify(input.options ?? [])}, ${JSON.stringify(input.candidates ?? [])}, 'open', ${now()},
-                ${input.kind ?? 'steward'}, ${input.fallbackDueAt ?? null})
+                ${input.kind ?? 'steward'}, ${input.fallbackDueAt ?? null}, ${input.deferredActionJson ?? null}, ${input.deferredExpiresAt ?? null})
       `;
       if (input.threadId) recomputeThreadState(input.threadId);
     },
@@ -1909,6 +2196,20 @@ export function createLedger(deps: LedgerDeps) {
     },
     markSent(id: number): void {
       sql`UPDATE sh_notify SET sentAt = ${now()} WHERE id = ${id} AND sentAt IS NULL`;
+    },
+    /** Cancels still-unsent notification intents for a superseded worker (e.g., stale `quota_hold`). */
+    cancelUnsentForWorker(workerId: string, kinds?: readonly NotifyRow["kind"][]): number {
+      const tsNow = now();
+      if (!kinds || kinds.length === 0) {
+        sql`UPDATE sh_notify SET sentAt = ${tsNow} WHERE workerId = ${workerId} AND sentAt IS NULL`;
+        return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+      }
+      let total = 0;
+      for (const kind of kinds) {
+        sql`UPDATE sh_notify SET sentAt = ${tsNow} WHERE workerId = ${workerId} AND kind = ${kind} AND sentAt IS NULL`;
+        total += sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes;
+      }
+      return total;
     },
     /** A dropped intent (its news evaporated — a healed blip) is REMOVED, not marked sent:
      *  sentAt means "the owner was told", and later notices key off exactly that. */
@@ -2223,8 +2524,168 @@ export function createLedger(deps: LedgerDeps) {
       const nextReclaim = sql<{ at: number | null }>`
         SELECT MIN(claimExpiresAt) AS at FROM sh_outbound WHERE status = 'sending'
       `[0]?.at ?? null;
-      const candidates = [nextDue, nextReclaim].filter((v): v is number => v !== null);
+      const nextHeld = outbound.nextHeldWake();
+      const candidates = [nextDue, nextReclaim, nextHeld].filter((v): v is number => v !== null);
       return candidates.length === 0 ? null : Math.min(...candidates);
+    },
+    /** ADR-0029: mark a settled outbound row's external side-effects as held until quiet window end. */
+    markHeld(id: string, holdReason: "quiet_hours" | "quiet_hours:push" | "quiet_hours:webhook", heldUntil: number): void {
+      sql`UPDATE sh_outbound SET holdReason = ${holdReason}, heldUntil = ${heldUntil} WHERE id = ${id}`;
+    },
+    /** ADR-0029: list held rows (optionally only those whose heldUntil <= nowMs). */
+    listHeld(nowMs?: number): Array<OutboundDeliveryRow & { holdReason: string; heldUntil: number | null }> {
+      const rows =
+        nowMs === undefined
+          ? sql<Record<string, unknown>>`
+              SELECT id, kind, channel, receiveId, attempts, payload, threadId, questionId, roleId, holdReason, heldUntil
+              FROM sh_outbound
+              WHERE holdReason IS NOT NULL
+              ORDER BY createdAt ASC, id ASC
+            `
+          : sql<Record<string, unknown>>`
+              SELECT id, kind, channel, receiveId, attempts, payload, threadId, questionId, roleId, holdReason, heldUntil
+              FROM sh_outbound
+              WHERE holdReason IS NOT NULL AND (heldUntil IS NULL OR heldUntil <= ${nowMs})
+              ORDER BY createdAt ASC, id ASC
+            `;
+      return rows.map((r) => ({
+        id: String(r.id),
+        kind: String(r.kind),
+        channel: String(r.channel),
+        receiveId: String(r.receiveId),
+        attempts: Number(r.attempts ?? 0),
+        payload: String(r.payload),
+        threadId: (r.threadId as string | null) ?? null,
+        questionId: (r.questionId as string | null) ?? null,
+        roleId: (r.roleId as string | null) ?? null,
+        claim: "",
+        holdReason: String(r.holdReason),
+        heldUntil: typeof r.heldUntil === "number" ? r.heldUntil : null,
+      }));
+    },
+    clearHold(ids: readonly string[]): void {
+      for (const id of ids) {
+        sql`UPDATE sh_outbound SET holdReason = NULL, heldUntil = NULL WHERE id = ${id}`;
+      }
+    },
+    nextHeldWake(): number | null {
+      return (
+        sql<{ at: number | null }>`
+          SELECT MIN(heldUntil) AS at FROM sh_outbound WHERE holdReason IS NOT NULL AND heldUntil IS NOT NULL
+        `[0]?.at ?? null
+      );
+    },
+  };
+
+  /** ADR-0029: single-row unified quiet-hours policy (`sh_quiet_policy`). */
+  const quietPolicy = {
+    get(): QuietPolicy {
+      const row = sql<Record<string, unknown>>`SELECT * FROM sh_quiet_policy WHERE id = 1`[0];
+      if (!row) return { ...DEFAULT_QUIET_POLICY };
+      return {
+        enabled: Number(row.enabled ?? 0) === 1,
+        timeZone: typeof row.timeZone === "string" && row.timeZone ? row.timeZone : "UTC",
+        startHour: typeof row.startHour === "number" ? row.startHour : 22,
+        endHour: typeof row.endHour === "number" ? row.endHour : 8,
+        allowCriticalPush: Number(row.allowCriticalPush ?? 1) === 1,
+        allowCriticalWebhook: Number(row.allowCriticalWebhook ?? 1) === 1,
+        morningDigestEnabled: Number(row.morningDigestEnabled ?? 1) === 1,
+        lastDigestFlushedAt: typeof row.lastDigestFlushedAt === "number" ? row.lastDigestFlushedAt : null,
+        updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : 0,
+      };
+    },
+    save(input: QuietPolicyUpdateInput, nowMs = now()): { policy: QuietPolicy; turnedOff: boolean } {
+      return tx(() => {
+        const prev = quietPolicy.get();
+        const next: QuietPolicy = {
+          enabled: input.enabled ?? prev.enabled,
+          timeZone: input.timeZone ?? prev.timeZone,
+          startHour: input.startHour ?? prev.startHour,
+          endHour: input.endHour ?? prev.endHour,
+          allowCriticalPush: input.allowCriticalPush ?? prev.allowCriticalPush,
+          allowCriticalWebhook: input.allowCriticalWebhook ?? prev.allowCriticalWebhook,
+          morningDigestEnabled: input.morningDigestEnabled ?? prev.morningDigestEnabled,
+          lastDigestFlushedAt: prev.lastDigestFlushedAt,
+          updatedAt: nowMs,
+        };
+        sql`
+          INSERT INTO sh_quiet_policy (
+            id, enabled, timeZone, startHour, endHour,
+            allowCriticalPush, allowCriticalWebhook, morningDigestEnabled,
+            lastDigestFlushedAt, updatedAt
+          ) VALUES (
+            1, ${next.enabled ? 1 : 0}, ${next.timeZone}, ${next.startHour}, ${next.endHour},
+            ${next.allowCriticalPush ? 1 : 0}, ${next.allowCriticalWebhook ? 1 : 0}, ${next.morningDigestEnabled ? 1 : 0},
+            ${next.lastDigestFlushedAt}, ${next.updatedAt}
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            enabled = excluded.enabled,
+            timeZone = excluded.timeZone,
+            startHour = excluded.startHour,
+            endHour = excluded.endHour,
+            allowCriticalPush = excluded.allowCriticalPush,
+            allowCriticalWebhook = excluded.allowCriticalWebhook,
+            morningDigestEnabled = excluded.morningDigestEnabled,
+            updatedAt = excluded.updatedAt
+        `;
+        return { policy: quietPolicy.get(), turnedOff: prev.enabled && !next.enabled };
+      });
+    },
+    markDigestFlushed(nowMs = now()): void {
+      sql`UPDATE sh_quiet_policy SET lastDigestFlushedAt = ${nowMs} WHERE id = 1`;
+    },
+  };
+
+  /** ADR-0030: single-row automatic in-place handoff settings (`sh_auto_handoff_policy`). */
+  const autoHandoffPolicy = {
+    get(): AutoHandoffPolicy {
+      const row = sql<Record<string, unknown>>`SELECT * FROM sh_auto_handoff_policy WHERE id = 1`[0];
+      if (!row) return { ...DEFAULT_AUTO_HANDOFF_POLICY };
+      const parsedOrder = jsonOrNull<unknown>(row.agentOrderJson as string | null);
+      const agentOrder = Array.isArray(parsedOrder)
+        ? parsedOrder.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : null;
+      return {
+        enabled: Number(row.enabled ?? 1) === 1,
+        minWaitMinutes:
+          typeof row.minWaitMinutes === "number" && Number.isInteger(row.minWaitMinutes)
+            ? row.minWaitMinutes
+            : DEFAULT_AUTO_HANDOFF_POLICY.minWaitMinutes,
+        maxEngineSwitchesPer24h:
+          typeof row.maxEngineSwitchesPer24h === "number" && Number.isInteger(row.maxEngineSwitchesPer24h)
+            ? row.maxEngineSwitchesPer24h
+            : DEFAULT_AUTO_HANDOFF_POLICY.maxEngineSwitchesPer24h,
+        agentOrder: agentOrder && agentOrder.length > 0 ? agentOrder : null,
+        updatedAt: typeof row.updatedAt === "number" ? row.updatedAt : 0,
+      };
+    },
+    save(input: AutoHandoffPolicyUpdateInput, nowMs = now()): AutoHandoffPolicy {
+      return tx(() => {
+        const prev = autoHandoffPolicy.get();
+        const next: AutoHandoffPolicy = {
+          enabled: input.enabled ?? prev.enabled,
+          minWaitMinutes: input.minWaitMinutes ?? prev.minWaitMinutes,
+          maxEngineSwitchesPer24h: input.maxEngineSwitchesPer24h ?? prev.maxEngineSwitchesPer24h,
+          agentOrder: input.agentOrder !== undefined ? input.agentOrder : prev.agentOrder,
+          updatedAt: nowMs,
+        };
+        const orderJson = next.agentOrder && next.agentOrder.length > 0 ? JSON.stringify(next.agentOrder) : null;
+        sql`
+          INSERT INTO sh_auto_handoff_policy (
+            id, enabled, minWaitMinutes, maxEngineSwitchesPer24h, agentOrderJson, updatedAt
+          )
+          VALUES (
+            1, ${next.enabled ? 1 : 0}, ${next.minWaitMinutes}, ${next.maxEngineSwitchesPer24h}, ${orderJson}, ${next.updatedAt}
+          )
+          ON CONFLICT(id) DO UPDATE SET
+            enabled = excluded.enabled,
+            minWaitMinutes = excluded.minWaitMinutes,
+            maxEngineSwitchesPer24h = excluded.maxEngineSwitchesPer24h,
+            agentOrderJson = excluded.agentOrderJson,
+            updatedAt = excluded.updatedAt
+        `;
+        return autoHandoffPolicy.get();
+      });
     },
   };
 
@@ -2284,12 +2745,13 @@ export function createLedger(deps: LedgerDeps) {
       const mergeMs = opts.mergeMs ?? WAKE_MERGE_MS;
       // Merge only within the same window class AND same (targetSession, targetRoleId) (§5.4 / ADR-0024);
       // for Role-owned wakes, also match threadId so handing off one Thread never drags another Thread's
-      // merged wake along with it (M5).
+      // merged wake along with it (M5). ADR-0029: never fold into a wake holding a live lease.
       const open = sql<{ id: number; text: string }>`
         SELECT id, text FROM sh_wake
         WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession}
           AND COALESCE(targetRoleId, '') = ${resolvedRoleId ?? ""}
           AND (${resolvedRoleId === null ? 1 : 0} = 1 OR COALESCE(threadId, '') = ${wakeThreadId ?? ""})
+          AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= ${ts})
           AND dueAt > ${ts}
           AND dueAt - createdAt >= ${Math.max(mergeMs - 1, 1)} AND dueAt - createdAt <= ${mergeMs + 1}
         ORDER BY id LIMIT 1
@@ -2315,21 +2777,135 @@ export function createLedger(deps: LedgerDeps) {
     },
     due(nowMs: number): WakeRow[] {
       return sql<WakeRow>`
-        SELECT * FROM sh_wake WHERE status = 'pending' AND dueAt <= ${nowMs} ORDER BY CASE priority WHEN 'high' THEN 0 ELSE 1 END, dueAt, id
+        SELECT * FROM sh_wake
+        WHERE status = 'pending'
+          AND dueAt <= ${nowMs}
+          AND nextAttemptAt <= ${nowMs}
+          AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= ${nowMs})
+        ORDER BY CASE priority WHEN 'high' THEN 0 ELSE 1 END, dueAt, id
       `;
     },
-    /** Earliest pending dueAt (the next moment the drain alarm must fire), or null. */
-    earliestDue(nowMs: number): number | null {
-      return sql<{ at: number | null }>`SELECT MIN(dueAt) AS at FROM sh_wake WHERE status = 'pending'`[0]?.at ?? null;
+    byOperationId(operationId: string): WakeRow | null {
+      return sql<WakeRow>`SELECT * FROM sh_wake WHERE operationId = ${operationId} LIMIT 1`[0] ?? null;
     },
-    markSubmitted(id: number): void {
-      sql`UPDATE sh_wake SET status = 'submitted', submittedAt = ${now()} WHERE id = ${id} AND status = 'pending'`;
+    /** ADR-0029: atomically claim a due pending wake under a timed lease, incrementing attempts. */
+    claim(id: number, nowMs: number, leaseMs = 60_000): { row: WakeRow; leaseToken: string } | null {
+      return tx(() => {
+        const leaseToken = ulid();
+        const leaseExpiresAt = nowMs + Math.max(1_000, Math.trunc(leaseMs));
+        sql`
+          UPDATE sh_wake
+          SET leaseToken = ${leaseToken},
+              leaseExpiresAt = ${leaseExpiresAt},
+              attempts = attempts + 1
+          WHERE id = ${id}
+            AND status = 'pending'
+            AND dueAt <= ${nowMs}
+            AND nextAttemptAt <= ${nowMs}
+            AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= ${nowMs})
+        `;
+        const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0;
+        if (changed === 0) return null;
+        const row = sql<WakeRow>`SELECT * FROM sh_wake WHERE id = ${id}`[0];
+        return row ? { row, leaseToken } : null;
+      });
+    },
+    /** Earliest moment a pending wake becomes due, exits backoff, or has its lease expire. */
+    earliestDue(_nowMs?: number): number | null {
+      return (
+        sql<{ at: number | null }>`
+          SELECT MIN(MAX(dueAt, nextAttemptAt, COALESCE(leaseExpiresAt, 0))) AS at
+          FROM sh_wake
+          WHERE status = 'pending'
+        `[0]?.at ?? null
+      );
+    },
+    markSubmitted(id: number, leaseToken?: string): void {
+      if (leaseToken !== undefined) {
+        sql`
+          UPDATE sh_wake
+          SET status = 'submitted', submittedAt = ${now()}, leaseToken = NULL, leaseExpiresAt = NULL
+          WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+        `;
+      } else {
+        sql`
+          UPDATE sh_wake
+          SET status = 'submitted', submittedAt = ${now()}, leaseToken = NULL, leaseExpiresAt = NULL
+          WHERE id = ${id} AND status = 'pending'
+        `;
+      }
     },
     /** Issue #28 (steward.md §12): the daily budget cap kept this wake from the model. The
      *  row is done — 'skipped' never re-drains — and its audit trail stays in sh_channel_log
      *  (plus sh_routine/sh_followup.lastResult for fires, which own an outcome either way). */
-    markSkipped(id: number): void {
-      sql`UPDATE sh_wake SET status = 'skipped', submittedAt = ${now()} WHERE id = ${id} AND status = 'pending'`;
+    markSkipped(id: number, leaseToken?: string): void {
+      if (leaseToken !== undefined) {
+        sql`
+          UPDATE sh_wake
+          SET status = 'skipped', submittedAt = ${now()}, leaseToken = NULL, leaseExpiresAt = NULL
+          WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+        `;
+      } else {
+        sql`
+          UPDATE sh_wake
+          SET status = 'skipped', submittedAt = ${now()}, leaseToken = NULL, leaseExpiresAt = NULL
+          WHERE id = ${id} AND status = 'pending'
+        `;
+      }
+    },
+    /** ADR-0029: release a lease for non-failure readiness exits (optionally refunding the attempt). */
+    release(id: number, leaseToken: string, delayMs: number, refundAttempt: boolean, nowMs = now()): void {
+      const nextAt = nowMs + Math.max(0, Math.trunc(delayMs));
+      const refund = refundAttempt ? 1 : 0;
+      sql`
+        UPDATE sh_wake
+        SET leaseToken = NULL,
+            leaseExpiresAt = NULL,
+            nextAttemptAt = ${nextAt},
+            attempts = CASE WHEN ${refund} = 1 AND attempts > 0 THEN attempts - 1 ELSE attempts END
+        WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+      `;
+    },
+    /** ADR-0029: record a submit failure with exponential backoff (15s, 30s, 60s) or transition to 'dead'. */
+    fail(
+      id: number,
+      leaseToken: string,
+      errorText: string,
+      nowMs = now(),
+      maxAttempts = 4,
+    ): { dead: boolean; attempts: number; nextAttemptAt: number | null } {
+      return tx(() => {
+        const row = sql<{ attempts: number }>`
+          SELECT attempts FROM sh_wake
+          WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+        `[0];
+        if (!row) return { dead: false, attempts: 0, nextAttemptAt: null };
+        const attempts = Number(row.attempts ?? 0);
+        const truncated = errorText.slice(0, 300);
+        if (attempts < maxAttempts) {
+          const backoffMs = 15_000 * 2 ** Math.max(0, attempts - 1);
+          const nextAt = nowMs + backoffMs;
+          sql`
+            UPDATE sh_wake
+            SET leaseToken = NULL,
+                leaseExpiresAt = NULL,
+                nextAttemptAt = ${nextAt},
+                lastError = ${truncated}
+            WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+          `;
+          return { dead: false, attempts, nextAttemptAt: nextAt };
+        }
+        sql`
+          UPDATE sh_wake
+          SET status = 'dead',
+              leaseToken = NULL,
+              leaseExpiresAt = NULL,
+              lastError = ${truncated},
+              submittedAt = ${nowMs}
+          WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
+        `;
+        return { dead: true, attempts, nextAttemptAt: null };
+      });
     },
     /** Reassign pending non-auto Thread-bound wakes after Role handoff so queued reports reach the new owner (M5). */
     reassignThreadWakes(threadId: string, nextRoleId: string | null): void {
@@ -2442,6 +3018,12 @@ export function createLedger(deps: LedgerDeps) {
     },
     get(operationId: string): RunRow | null {
       return (sql<RunRow>`SELECT * FROM sh_run WHERE operationId = ${operationId}`[0] ?? null);
+    },
+    hasOpenForSession(piSessionId: string): boolean {
+      return sql`SELECT 1 FROM sh_run WHERE piSessionId = ${piSessionId} AND status = 'open' LIMIT 1`.length > 0;
+    },
+    settledCountForSession(piSessionId: string): number {
+      return sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_run WHERE piSessionId = ${piSessionId} AND status = 'settled'`[0]?.n ?? 0;
     },
     /** One more real dispatch happened inside this run (settle-time verification, issue #7). */
     countDispatch(operationId: string): void {
@@ -2568,6 +3150,64 @@ export function createLedger(deps: LedgerDeps) {
         VALUES (${input.followupId}, ${input.threadId}, ${input.dueAt}, ${input.reason}, ${input.createdBy}, ${input.sourceRef}, 'open', ${now()})
       `;
       return followups.get(input.followupId)!;
+    },
+    /** ADR-0029: atomic dedup + per-Thread/global/24h-steward cap enforcement inside one tx(). */
+    createGuarded(
+      input: {
+        followupId: string;
+        threadId: string;
+        dueAt: number;
+        reason: string;
+        createdBy: "user" | "steward";
+        sourceRef: string;
+      },
+      limits: {
+        dedupWindowMs: number;
+        maxOpenPerThread: number;
+        maxOpenGlobal: number;
+        maxStewardPerThread24h: number;
+        nowMs: number;
+      },
+    ):
+      | { ok: true; followup: FollowupRow; deduped: boolean }
+      | { ok: false; code: "thread_cap" | "global_cap" | "steward_24h_cap" } {
+      const normalizeReason = (text: string) => text.normalize("NFKC").toLowerCase().replace(/\s+/g, " ").trim();
+      const targetNorm = normalizeReason(input.reason);
+      return tx(() => {
+        const openOnThread = sql<Record<string, unknown>>`
+          SELECT * FROM sh_followup
+          WHERE threadId = ${input.threadId} AND status = 'open'
+          ORDER BY createdAt, followupId
+        `.map(viewFollowup);
+        const dup = openOnThread.find(
+          (f) => Math.abs(f.dueAt - input.dueAt) <= limits.dedupWindowMs && normalizeReason(f.reason) === targetNorm,
+        );
+        if (dup) return { ok: true as const, followup: dup, deduped: true };
+        if (openOnThread.length >= limits.maxOpenPerThread) {
+          return { ok: false as const, code: "thread_cap" as const };
+        }
+        const openGlobal =
+          sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_followup WHERE status = 'open'`[0]?.n ?? 0;
+        if (openGlobal >= limits.maxOpenGlobal) {
+          return { ok: false as const, code: "global_cap" as const };
+        }
+        if (input.createdBy === "steward") {
+          const since = limits.nowMs - 24 * 3_600_000;
+          const steward24h =
+            sql<{ n: number }>`
+              SELECT COUNT(*) AS n FROM sh_followup
+              WHERE threadId = ${input.threadId} AND createdBy = 'steward' AND createdAt >= ${since}
+            `[0]?.n ?? 0;
+          if (steward24h >= limits.maxStewardPerThread24h) {
+            return { ok: false as const, code: "steward_24h_cap" as const };
+          }
+        }
+        sql`
+          INSERT OR IGNORE INTO sh_followup (followupId, threadId, dueAt, reason, createdBy, sourceRef, status, createdAt)
+          VALUES (${input.followupId}, ${input.threadId}, ${input.dueAt}, ${input.reason}, ${input.createdBy}, ${input.sourceRef}, 'open', ${limits.nowMs})
+        `;
+        return { ok: true as const, followup: followups.get(input.followupId)!, deduped: false };
+      });
     },
     get(followupId: string): FollowupRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_followup WHERE followupId = ${followupId}`[0];
@@ -2838,7 +3478,12 @@ export function createLedger(deps: LedgerDeps) {
     },
     replaceLegWorker(groupId: string, oldWorkerId: string, newWorkerId: string): boolean {
       const g = baseParallelGroups.get(groupId);
-      if (!g || !g.legWorkerIds.includes(oldWorkerId)) return false;
+      if (!g) return false;
+      if (g.architectWorkerId === oldWorkerId) {
+        sql`UPDATE sh_parallel_group SET architectWorkerId = ${newWorkerId} WHERE groupId = ${groupId}`;
+        return true;
+      }
+      if (!g.legWorkerIds.includes(oldWorkerId)) return false;
       const next = g.legWorkerIds.map((id) => (id === oldWorkerId ? newWorkerId : id));
       sql`UPDATE sh_parallel_group SET legWorkerIdsJson = ${JSON.stringify(next)} WHERE groupId = ${groupId}`;
       return true;
@@ -2955,6 +3600,8 @@ export function createLedger(deps: LedgerDeps) {
     projects,
     deps: threadDeps,
     roleSkills,
+    quietPolicy,
+    autoHandoffPolicy,
     tx,
   };
 }

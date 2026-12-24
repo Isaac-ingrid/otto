@@ -1,0 +1,215 @@
+// ADR-0029 Stage 2: Unified quiet-hours policy validation and timezone window math.
+// Pure functions with zero external timezone libraries (uses Intl.DateTimeFormat, DST-safe).
+
+export interface QuietPolicy {
+  enabled: boolean;
+  timeZone: string;
+  startHour: number; // 0..23
+  endHour: number; // 0..23
+  allowCriticalPush: boolean;
+  allowCriticalWebhook: boolean;
+  morningDigestEnabled: boolean;
+  lastDigestFlushedAt: number | null;
+  updatedAt: number;
+}
+
+export interface QuietPolicyInput {
+  enabled?: boolean;
+  timeZone?: string;
+  startHour?: number;
+  endHour?: number;
+  allowCriticalPush?: boolean;
+  allowCriticalWebhook?: boolean;
+  morningDigestEnabled?: boolean;
+}
+
+export type QuietPolicyUpdateInput = QuietPolicyInput;
+
+/**
+ * ADR-0029: Explicit allowlist of outbound row id prefixes that require owner action / critical
+ * attention even when `questionId` is null. Verified against actual producers in `quiet-policy.test.ts`.
+ */
+export const CRITICAL_OUTBOUND_PREFIXES = [
+  "proposalapproval:",
+  "prwatchapproval:",
+  "prstuck:",
+  "roleurgent:",
+  "depready:",
+  "depstale:",
+  "offline:",
+  "switch:",
+  "notify:stall:",
+  "notify:resume_failed:",
+  "notify:prfail:",
+  "security:",
+  "autohops:",
+] as const;
+
+export type OutboundTier = "silent" | "critical" | "quiet";
+
+/**
+ * ADR-0029: Three-tier outbound classification (independent of `urgency`).
+ * - `silent`: `private === true` (owner credentials/setup chatter — never leaves local feed)
+ * - `critical`: open owner question (`questionId !== null`) or explicit approval/alert prefix
+ * - `quiet`: everything else (done reports, quota holds, note changes, digests)
+ */
+export function classifyOutboundTier(
+  row: { id: string; questionId: string | null },
+  parsed: { private?: boolean },
+): OutboundTier {
+  if (parsed.private === true) return "silent";
+  if (row.questionId !== null) return "critical";
+  if (CRITICAL_OUTBOUND_PREFIXES.some((prefix) => row.id.startsWith(prefix))) {
+    return "critical";
+  }
+  return "quiet";
+}
+
+export const DEFAULT_QUIET_POLICY: Readonly<QuietPolicy> = Object.freeze({
+  enabled: false,
+  timeZone: "UTC",
+  startHour: 22,
+  endHour: 8,
+  allowCriticalPush: true,
+  allowCriticalWebhook: true,
+  morningDigestEnabled: true,
+  lastDigestFlushedAt: null,
+  updatedAt: 0,
+});
+
+export function isValidTimeZone(timeZone: string): boolean {
+  if (typeof timeZone !== "string" || timeZone.length === 0 || timeZone.length > 100) return false;
+  try {
+    new Intl.DateTimeFormat("en-GB", { timeZone });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function localHourInTimeZone(timeZone: string, atMs: number): { hour: number; fallbackUtc: boolean } {
+  try {
+    const raw = new Intl.DateTimeFormat("en-GB", {
+      hour: "2-digit",
+      hourCycle: "h23",
+      timeZone,
+    }).format(new Date(atMs));
+    const hour = Number(raw);
+    if (Number.isInteger(hour) && hour >= 0 && hour <= 23) {
+      return { hour, fallbackUtc: false };
+    }
+  } catch {
+    // Fall through to UTC fallback.
+  }
+  return { hour: new Date(atMs).getUTCHours(), fallbackUtc: true };
+}
+
+export function isHourInQuietRange(hour: number, startHour: number, endHour: number): boolean {
+  if (startHour === endHour) return false;
+  if (startHour > endHour) {
+    // Overnight window, e.g. 22:00 -> 08:00
+    return hour >= startHour || hour < endHour;
+  }
+  // Same-day window, e.g. 13:00 -> 15:00
+  return hour >= startHour && hour < endHour;
+}
+
+export function isInQuietWindow(
+  policy: Pick<QuietPolicy, "timeZone" | "startHour" | "endHour"> & { enabled?: boolean },
+  nowMs: number,
+  onInvalidTimeZone?: (tz: string) => void,
+): boolean {
+  if (policy.enabled === false) return false;
+  if (policy.startHour === policy.endHour) return false;
+  const { hour, fallbackUtc } = localHourInTimeZone(policy.timeZone, nowMs);
+  if (fallbackUtc) onInvalidTimeZone?.(policy.timeZone);
+  return isHourInQuietRange(hour, policy.startHour, policy.endHour);
+}
+
+/**
+ * Computes the exact UTC epoch ms when the current quiet window ends.
+ * Steps hour-by-hour (up to 26 steps to tolerate DST fall-back days) until outside the window,
+ * then binary-searches to 1-second precision so fractional-hour offsets (+05:30, +05:45) and
+ * DST transitions land exactly at the window boundary.
+ */
+export function nextQuietWindowEndMs(
+  policy: Pick<QuietPolicy, "timeZone" | "startHour" | "endHour">,
+  nowMs: number,
+  onInvalidTimeZone?: (tz: string) => void,
+): number {
+  if (!isInQuietWindow(policy, nowMs, onInvalidTimeZone)) return nowMs;
+  const effectiveTz = isValidTimeZone(policy.timeZone) ? policy.timeZone : "UTC";
+  const check = (ms: number): boolean => {
+    const { hour } = localHourInTimeZone(effectiveTz, ms);
+    return isHourInQuietRange(hour, policy.startHour, policy.endHour);
+  };
+
+  let lo = nowMs;
+  let hi = nowMs;
+  for (let step = 1; step <= 26; step++) {
+    hi = nowMs + step * 3_600_000;
+    if (!check(hi)) break;
+    lo = hi;
+  }
+  if (check(hi)) {
+    // Unreachable for valid startHour !== endHour, safe fallback (+24h).
+    return nowMs + 24 * 3_600_000;
+  }
+  // Binary search down to <= 1_000 ms precision.
+  while (hi - lo > 1_000) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (check(mid)) lo = mid;
+    else hi = mid;
+  }
+  return hi;
+}
+
+export function validateQuietPolicyUpdate(
+  raw: unknown,
+  current: QuietPolicy,
+): { ok: true; next: QuietPolicyInput } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "bad_request" };
+  }
+  const obj = raw as Record<string, unknown>;
+  const next: QuietPolicyInput = {};
+
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== "boolean") return { ok: false, error: "invalid_enabled" };
+    next.enabled = obj.enabled;
+  }
+  if (obj.timeZone !== undefined) {
+    if (typeof obj.timeZone !== "string" || !isValidTimeZone(obj.timeZone.trim())) {
+      return { ok: false, error: "invalid_timezone" };
+    }
+    next.timeZone = obj.timeZone.trim();
+  }
+  if (obj.startHour !== undefined) {
+    if (typeof obj.startHour !== "number" || !Number.isInteger(obj.startHour) || obj.startHour < 0 || obj.startHour > 23) {
+      return { ok: false, error: "invalid_hour" };
+    }
+    next.startHour = obj.startHour;
+  }
+  if (obj.endHour !== undefined) {
+    if (typeof obj.endHour !== "number" || !Number.isInteger(obj.endHour) || obj.endHour < 0 || obj.endHour > 23) {
+      return { ok: false, error: "invalid_hour" };
+    }
+    next.endHour = obj.endHour;
+  }
+  if (obj.allowCriticalPush !== undefined) {
+    if (typeof obj.allowCriticalPush !== "boolean") return { ok: false, error: "invalid_boolean" };
+    next.allowCriticalPush = obj.allowCriticalPush;
+  }
+  if (obj.allowCriticalWebhook !== undefined) {
+    if (typeof obj.allowCriticalWebhook !== "boolean") return { ok: false, error: "invalid_boolean" };
+    next.allowCriticalWebhook = obj.allowCriticalWebhook;
+  }
+  if (obj.morningDigestEnabled !== undefined) {
+    if (typeof obj.morningDigestEnabled !== "boolean") return { ok: false, error: "invalid_boolean" };
+    next.morningDigestEnabled = obj.morningDigestEnabled;
+  }
+  // Ensure merged timezone is valid.
+  const mergedTz = next.timeZone ?? current.timeZone;
+  if (!isValidTimeZone(mergedTz)) return { ok: false, error: "invalid_timezone" };
+  return { ok: true, next };
+}
