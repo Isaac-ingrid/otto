@@ -8,6 +8,7 @@ Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on
 [ADR-0029](0029-always-on-governance-and-quiet-routing.md) (`decideContinuation` session rollover), and
 [docs/plan/worker-checkpoint-and-skill-extraction.md](../plan/worker-checkpoint-and-skill-extraction.md) (`worker-checkpoint.ts`).
 Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 1).
+[ADR-0036](0036-owner-takeover.md) covers manual transfer to the Owner, outside the scope of engine-to-engine handoff.
 
 ## Context
 
