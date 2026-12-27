@@ -29,9 +29,9 @@
 //                          lock is held by this process and the daemon runs as its child, so a
 //                          crash is restarted with backoff (decision 12) — what the Windows
 //                          logon launcher starts, since a Run value cannot restart anything.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeSync } from "node:fs";
 import { hostname, homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
@@ -39,6 +39,7 @@ import { Agent, EnvHttpProxyAgent, fetch as undiciFetch, type Dispatcher } from 
 import { runDaemon } from "./daemon.ts";
 import {
   acquireDaemonLock,
+  clearStaleDaemonLock,
   DAEMON_LOCK_FILE,
   daemonLockStatus,
   releaseDaemonLock,
@@ -87,7 +88,20 @@ import { sendDesktopNotification } from "./desktop-notify.ts";
 import { findPosixExecutableOnPath, isExecutableFile, launchCheck, PI_COMMAND_ENV, piCommandFromEnv, resolveExecutableLaunch } from "./pi-launch.ts";
 import { LocalStore, type Credentials } from "./store.ts";
 import { identifyWorkspace } from "./worktree.ts";
-import { runUpgrade } from "./upgrade.ts";
+import {
+  AUTO_UPGRADE_MODES,
+  collectCurrentActiveWork,
+  DEFAULT_DRAIN_TIMEOUT_MS,
+  formatActiveWorkList,
+  formatDurationMs,
+  isAutoUpgradeMode,
+  isSameMajorNewer,
+  parseDurationMs,
+  preflightPackageVersion,
+  SAFE_NPM_VERSION_RE,
+  waitForDrainZero,
+} from "./drain.ts";
+import { PACKAGE_NAME, runDrainUpgrade, runUpgrade } from "./upgrade.ts";
 import { VERSION } from "./version.ts";
 import { isConcurrency, isIsolation } from "./write-policy.ts";
 import type { RepoCapability } from "@isaac2ingrid/protocol";
@@ -128,7 +142,17 @@ usage:
                                                   machine that is already paired; needs no
                                                   pairing code and starts it
   otto uninstall                              remove the service (keeps ~/.otto data)
-  otto upgrade [--version <version>]          replace the package and restart the service
+  otto drain [--timeout <dur>] [--wait] | --cancel
+                                              enter or leave local drain mode for maintenance
+                                              (default timeout: 15m; rejects new starts while
+                                              active workers/hooks/probes finish)
+  otto upgrade [--version <version>] [--drain [--timeout <dur>] [--restart-on-timeout] | --force]
+                                              replace the package and restart the service
+                                              (default: immediate restart; pass --drain to wait
+                                              for active work to finish before installing)
+  otto config auto-upgrade [off | notify | drain]
+                                              show or set local automatic upgrade policy
+                                              (default: notify; never settable remotely)
   otto repo-config <path> [options]           per-repo local settings (write isolation,
                                                   concurrency, project trust, worktree hooks,
                                                   verify command allowlist); never settable remotely
@@ -264,8 +288,12 @@ async function main(argv: string[]): Promise<void> {
       return installCommand(rest);
     case "uninstall":
       return uninstallCommand();
+    case "drain":
+      return drainCommand(rest);
     case "upgrade":
       return upgradeCommand(rest);
+    case "config":
+      return configCommand(rest);
     case "repo-config":
       return repoConfig(rest);
     case "probe":
@@ -276,6 +304,8 @@ async function main(argv: string[]): Promise<void> {
       return notifyCommand(rest);
     case "daemon":
       return daemonCommand(rest);
+    case "service-upgrade-restart":
+      return serviceUpgradeRestartCommand(rest);
     default:
       usage();
   }
@@ -683,6 +713,22 @@ async function statusCommand(): Promise<void> {
         ? "none (web workspace: Machines > Add directory)"
         : repos.map((r) => `${r.name}[${r.writePolicy.isolation}/${r.writePolicy.concurrency}${r.approved ? ", approved" : ""}]`).join(", ");
     console.log(`repos:    ${repoLine}`);
+    const drain = store.getDrainControl();
+    if (drain && store.isDraining()) {
+      const remainingMs = drain.drainDeadline !== null ? Math.max(0, drain.drainDeadline - Date.now()) : null;
+      const reason = drain.drainReason ? ` (${drain.drainReason})` : "";
+      const deadlineNote = remainingMs !== null ? `, ${formatDurationMs(remainingMs)} remaining` : "";
+      const active = collectCurrentActiveWork(store, lock.held);
+      const idSummary = active.length > 0 ? `: ${active.map((i) => i.id).join(", ")}` : "";
+      console.log(`drain:    ACTIVE${reason}${deadlineNote}; ${active.length} active item(s)${idSummary}`);
+    }
+    const autoMode = store.getAutoUpgradeMode();
+    const autoState = store.getAutoUpgradeState();
+    const availNote =
+      autoState.availableVersion && isSameMajorNewer(VERSION, autoState.availableVersion)
+        ? ` (available: v${autoState.availableVersion})`
+        : "";
+    console.log(`upgrade:  auto-upgrade=${autoMode}${availNote}`);
   } finally {
     store.close();
   }
@@ -797,20 +843,372 @@ async function installCommand(argv: string[]): Promise<void> {
   console.log(`logs:     ${join(dir, "logs", "connector.log")}`);
 }
 
-// --- upgrade ---------------------------------------------------------------------------------
+// --- drain / config / upgrade (ADR-0035) -----------------------------------------------------
+
+function expandFlagEquals(argv: string[]): string[] {
+  const out: string[] = [];
+  for (const token of argv) {
+    const eq = token.indexOf("=");
+    if (token.startsWith("--") && eq !== -1) out.push(token.slice(0, eq), token.slice(eq + 1));
+    else out.push(token);
+  }
+  return out;
+}
+
+async function drainCommand(argv: string[]): Promise<void> {
+  const expanded = expandFlagEquals(argv);
+  const { present: timeoutPresent, value: timeoutRaw, rest: afterTimeout } = takeFlag(expanded, "--timeout");
+  if (timeoutPresent && (!timeoutRaw || timeoutRaw.startsWith("--"))) {
+    fail("--timeout requires a duration, e.g. --timeout 15m");
+  }
+  const cancel = afterTimeout.includes("--cancel");
+  const wait = afterTimeout.includes("--wait");
+  const unknown = afterTimeout.filter((a) => a !== "--cancel" && a !== "--wait");
+  if (unknown.length > 0) usage();
+  if (cancel && (timeoutPresent || wait)) {
+    fail("--cancel cannot be combined with --timeout or --wait");
+  }
+
+  const dir = stateDir();
+  const dbPath = join(dir, "connector.sqlite");
+  if (!existsSync(dbPath)) {
+    fail("not paired yet — pair with `otto connect <url> <code>` first");
+  }
+  const store = new LocalStore(dbPath);
+  try {
+    if (!store.getCredentials()) {
+      fail("not paired yet — pair with `otto connect <url> <code>` first");
+    }
+    if (cancel) {
+      const wasDraining = store.isDraining();
+      store.clearDrain();
+      console.log(wasDraining ? "drain: cancelled" : "drain: not active");
+      return;
+    }
+
+    let timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS;
+    if (timeoutPresent) {
+      const parsed = parseDurationMs(timeoutRaw!);
+      if (parsed === null) {
+        fail(`invalid --timeout '${timeoutRaw}' (expected e.g. 30s, 15m, 1h; range 100ms..24h)`);
+      }
+      timeoutMs = parsed;
+    }
+
+    const now = Date.now();
+    const deadline = now + timeoutMs;
+    const daemonRunning = daemonLockStatus(dir).held;
+    store.requestDrain({ reason: "maintenance", deadline, requestedAt: now });
+    console.log(
+      `drain: active for ${formatDurationMs(timeoutMs)} (until ${new Date(deadline).toLocaleTimeString()}); new starts will be held or routed elsewhere`,
+    );
+    const active = collectCurrentActiveWork(store, daemonRunning);
+    for (const line of formatActiveWorkList(active)) console.log(line);
+
+    if (!wait) {
+      console.log("run `otto drain --cancel` to leave drain mode early");
+      return;
+    }
+
+    const result = await waitForDrainZero({
+      store,
+      drainRequestedAt: now,
+      timeoutMs,
+      daemonRunning,
+      onProgress: (items) => {
+        for (const line of formatActiveWorkList(items)) console.log(line);
+      },
+      onHeartbeat: (items, remainingMs) => {
+        console.log(`drain: still waiting (${items.length} active, ${formatDurationMs(remainingMs)} until timeout)`);
+      },
+    });
+    if (result.cancelled) {
+      console.log("drain: cancelled externally");
+      process.exitCode = 1;
+      return;
+    }
+    if (!result.drained) {
+      console.error(`drain: timed out after ${formatDurationMs(result.elapsedMs)} with ${result.remaining.length} active item(s)`);
+      for (const line of formatActiveWorkList(result.remaining)) console.error(line);
+      console.error("next steps: retry with a longer `--timeout`, or run `otto drain --cancel` to resume accepting work");
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`drain: idle after ${formatDurationMs(result.elapsedMs)} (machine remains draining until deadline or \`otto drain --cancel\`)`);
+  } finally {
+    store.close();
+  }
+}
+
+async function configCommand(argv: string[]): Promise<void> {
+  const [key, value, ...extra] = argv;
+  if (extra.length > 0) usage();
+  if (key && key !== "auto-upgrade") {
+    fail(`unknown config key '${key}' (supported: auto-upgrade)`);
+  }
+  const dbPath = join(stateDir(), "connector.sqlite");
+  // Read-only queries never create an empty connector.sqlite on an unpaired machine (SF-4).
+  if (!key || value === undefined) {
+    if (!existsSync(dbPath)) {
+      console.log("auto-upgrade: notify");
+      return;
+    }
+    const store = new LocalStore(dbPath);
+    try {
+      console.log(`auto-upgrade: ${store.getAutoUpgradeMode()}`);
+    } finally {
+      store.close();
+    }
+    return;
+  }
+  if (!isAutoUpgradeMode(value)) {
+    fail(`invalid auto-upgrade mode '${value}' (expected one of: ${AUTO_UPGRADE_MODES.join(" | ")})`);
+  }
+  const store = new LocalStore(dbPath);
+  try {
+    store.setAutoUpgradeMode(value);
+    console.log(`auto-upgrade: ${value}`);
+    if (value === "drain") {
+      console.log("note: Otto will automatically check npm every 24h and install same-major updates during quiet hours when idle (run `otto config auto-upgrade notify` to disable automatic installs).");
+    }
+  } finally {
+    store.close();
+  }
+}
 
 async function upgradeCommand(argv: string[]): Promise<void> {
-  const { value: version, rest } = takeFlag(argv, "--version");
-  if (rest.length > 0) usage();
+  const expanded = expandFlagEquals(argv);
+  const { present: versionPresent, value: version, rest: r1 } = takeFlag(expanded, "--version");
+  if (versionPresent && (!version || version.startsWith("--"))) {
+    fail("--version requires a version string, e.g. --version 0.4.0");
+  }
+  if (version !== undefined && !SAFE_NPM_VERSION_RE.test(version)) {
+    fail(`invalid --version '${version}' (expected semver or dist-tag like 0.4.0 or latest)`);
+  }
+  const { present: timeoutPresent, value: timeoutRaw, rest: r2 } = takeFlag(r1, "--timeout");
+  if (timeoutPresent && (!timeoutRaw || timeoutRaw.startsWith("--"))) {
+    fail("--timeout requires a duration, e.g. --timeout 15m");
+  }
+  const drain = r2.includes("--drain");
+  const restartOnTimeout = r2.includes("--restart-on-timeout");
+  const force = r2.includes("--force");
+  const unknown = r2.filter((a) => a !== "--drain" && a !== "--restart-on-timeout" && a !== "--force");
+  if (unknown.length > 0) usage();
+  if (force && (drain || timeoutPresent || restartOnTimeout)) {
+    fail("--force cannot be combined with --drain, --timeout, or --restart-on-timeout");
+  }
+
+  const useDrain = drain || timeoutPresent || restartOnTimeout;
+  if (!useDrain) {
+    try {
+      await runUpgrade((line) => console.log(line), {
+        version,
+        currentVersion: VERSION,
+        currentEntry: binEntryPath(),
+        getService: (entryPath) => getServiceInstaller(serviceSpec(entryPath)),
+      });
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+
+  let timeoutMs = DEFAULT_DRAIN_TIMEOUT_MS;
+  if (timeoutPresent) {
+    const parsed = parseDurationMs(timeoutRaw!);
+    if (parsed === null) {
+      fail(`invalid --timeout '${timeoutRaw}' (expected e.g. 30s, 15m, 1h; range 100ms..24h)`);
+    }
+    timeoutMs = parsed;
+  }
+
+  const dir = stateDir();
+  const dbPath = join(dir, "connector.sqlite");
+  if (!existsSync(dbPath)) {
+    // Still run Step 1 Preflight before installing even on an unpaired machine (SF-4).
+    const target = version ? `${PACKAGE_NAME}@${version}` : `${PACKAGE_NAME}@latest`;
+    const preflight = await preflightPackageVersion(target);
+    if (!preflight.ok) fail(preflight.error);
+    try {
+      await runUpgrade((line) => console.log(line), {
+        version: preflight.version,
+        currentVersion: VERSION,
+        currentEntry: binEntryPath(),
+        getService: (entryPath) => getServiceInstaller(serviceSpec(entryPath)),
+      });
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+    }
+    return;
+  }
+
+  const store = new LocalStore(dbPath);
+  const ac = new AbortController();
+  let inInstallPhase = false;
+  const onSignal = () => {
+    ac.abort();
+    // Review S23: NEVER clear drain mid-`npm install -g` (package files may be half-replaced).
+    if (!inInstallPhase) {
+      try {
+        store.clearDrain();
+      } catch {
+        // ignore if already closed
+      }
+      process.exitCode = 130;
+    }
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
   try {
-    await runUpgrade((line) => console.log(line), {
+    await runDrainUpgrade((line) => console.log(line), {
+      store,
       version,
+      timeoutMs,
+      restartOnTimeout,
+      daemonRunning: daemonLockStatus(dir).held,
+      abortSignal: ac.signal,
+      onInstallStart: () => {
+        inInstallPhase = true;
+      },
       currentVersion: VERSION,
       currentEntry: binEntryPath(),
       getService: (entryPath) => getServiceInstaller(serviceSpec(entryPath)),
     });
   } catch (err) {
-    fail(err instanceof Error ? err.message : String(err));
+    if (ac.signal.aborted) {
+      console.error("upgrade: cancelled by signal (exit 130)");
+      process.exitCode = 130;
+    } else {
+      fail(err instanceof Error ? err.message : String(err));
+    }
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    store.close();
+  }
+}
+
+/**
+ * Internal detached helper spawned by in-process `autoUpgrade: "drain"` (ADR-0035 review MF-1).
+ * Runs OUTSIDE the daemon's own lifetime so macOS `launchctl`, Linux `systemd`, and Windows
+ * `--supervise` restarts complete reliably without self-killing or deleting the Run key.
+ */
+async function serviceUpgradeRestartCommand(argv: string[]): Promise<void> {
+  const { value: parentPidRaw } = takeFlag(argv, "--parent-pid");
+  const parentPid = parentPidRaw && /^\d+$/.test(parentPidRaw) ? Number(parentPidRaw) : null;
+  const dir = stateDir();
+  const entryPath = binEntryPath();
+  // Review MF-1: defensively strip inherited supervisor env before launching a fresh service instance.
+  delete process.env[SUPERVISOR_ENV];
+  const clearInstallingDrain = () => {
+    const dbPath = join(dir, "connector.sqlite");
+    if (!existsSync(dbPath)) return;
+    const store = new LocalStore(dbPath);
+    try {
+      if (store.getDrainControl()?.drainReason === "upgrade_installing") {
+        store.clearDrain();
+      }
+    } finally {
+      store.close();
+    }
+  };
+  const installer = getServiceInstaller(serviceSpec(entryPath));
+  if (!installer) {
+    clearInstallingDrain();
+    return;
+  }
+
+  // Give the parent daemon a moment to finish flushing logs and returning from performDrainUpgrade.
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  const ignoreSigterm = () => {};
+  process.on("SIGTERM", ignoreSigterm);
+  try {
+    const status = await installer.status();
+    if (!status.installed) {
+      clearInstallingDrain();
+      return;
+    }
+
+    if (installer.kind === "windows") {
+      // Review M8 + SF-1: Capture ALL pre-upgrade PIDs (supervisor lock PID, supervised childPid,
+      // and --parent-pid) BEFORE updating the launcher unit so we NEVER kill a newly started daemon
+      // and NEVER leave an orphan child holding connector.sqlite.
+      const preLock = daemonLockStatus(dir);
+      const supState = readSupervisorState(dir);
+      const pidsToStop: number[] = [];
+      const addPid = (pid: number | null | undefined) => {
+        if (pid && pid > 0 && pid !== process.pid && !pidsToStop.includes(pid)) {
+          pidsToStop.push(pid);
+        }
+      };
+      addPid(preLock.held ? preLock.pid : null);
+      addPid(supState?.supervisorPid);
+      addPid(supState?.childPid);
+      addPid(parentPid);
+
+      if (typeof installer.prepareUpgrade === "function") {
+        await installer.prepareUpgrade();
+      } else {
+        await installer.install();
+      }
+
+      // Stop each pre-upgrade PID individually (never `/T` so this helper survives).
+      const isPidAlive = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch (err) {
+          return (err as NodeJS.ErrnoException)?.code === "EPERM";
+        }
+      };
+      for (const pid of pidsToStop) {
+        if (!isPidAlive(pid)) continue;
+        try {
+          await exec("taskkill", ["/PID", String(pid), "/F"]);
+        } catch {
+          // Process may have already exited.
+        }
+      }
+      const deadline = Date.now() + 8_000;
+      while (
+        Date.now() < deadline &&
+        (daemonLockStatus(dir).held || pidsToStop.some((pid) => isPidAlive(pid)))
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      clearSupervisorState(dir);
+      clearStaleDaemonLock(dir);
+      await installer.start();
+      return;
+    }
+
+    if (installer.kind === "launchd") {
+      // If plist already points at this node+entryPath AND includes AbandonProcessGroup,
+      // `kickstart -k` restarts atomically inside launchd without any `bootout` race.
+      // Otherwise reinstall the plist to migrate older installs onto AbandonProcessGroup (SF-4).
+      const existingPlist = existsSync(installer.unitPath) ? readFileSync(installer.unitPath, "utf8") : "";
+      const xmlEsc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      if (
+        existingPlist.includes(xmlEsc(entryPath)) &&
+        existingPlist.includes(xmlEsc(process.execPath)) &&
+        existingPlist.includes("<key>AbandonProcessGroup</key>")
+      ) {
+        await installer.restart();
+      } else {
+        await installer.install();
+      }
+      return;
+    }
+
+    // systemd --user handles atomic restart of the unit itself.
+    await installer.install();
+    await installer.restart();
+  } catch (err) {
+    // Clear install-phase drain row if restart failed so the existing/next daemon does not wedge.
+    clearInstallingDrain();
+    throw err;
+  } finally {
+    process.off("SIGTERM", ignoreSigterm);
   }
 }
 
@@ -880,7 +1278,9 @@ async function runDaemonAttached(
   machineName: string,
   options: { supervise?: boolean } = {},
 ): Promise<void> {
-  if (process.env[SUPERVISOR_ENV] !== undefined) {
+  // Review MF-1: an explicit `--supervise` invocation is always the supervisor itself,
+  // never a supervised child — ignore any stray inherited OTTO_SUPERVISED_BY env var.
+  if (!options.supervise && process.env[SUPERVISOR_ENV]) {
     const authorised = authorizeSupervisedChild(dir);
     if (!authorised.ok) fail(authorised.reason!);
     return runSupervisedChild(dir, machineName);
@@ -896,9 +1296,21 @@ async function runDaemonAttached(
     }
     return;
   }
+  // Never let a private OTTO_HOME daemon (e.g. `pnpm local:up`) mutate the shared OS service (SF-4).
+  // Installed service units explicitly pass `OTTO_HOME=~/.otto`, so compare against the default dir.
+  const allowSharedService = resolve(dir) === resolve(join(homedir(), ".otto"));
   let handle;
   try {
-    handle = await runDaemon({ stateDir: dir, machineName });
+    handle = await runDaemon({
+      stateDir: dir,
+      machineName,
+      ...(allowSharedService
+        ? {
+            currentEntry: binEntryPath(),
+            getService: (entryPath) => getServiceInstaller(serviceSpec(entryPath)),
+          }
+        : {}),
+    });
   } catch (err) {
     // Nothing is running, so nothing should still be claimed.
     releaseDaemonLock(dir);
@@ -925,9 +1337,19 @@ async function runDaemonAttached(
  *  supervisor holds it) and minus any signal-time release of it — a child that deleted the
  *  supervisor's lock on its way out would leave a live supervisor unclaimed. */
 async function runSupervisedChild(dir: string, machineName: string): Promise<void> {
+  const allowSharedService = resolve(dir) === resolve(join(homedir(), ".otto"));
   let handle;
   try {
-    handle = await runDaemon({ stateDir: dir, machineName });
+    handle = await runDaemon({
+      stateDir: dir,
+      machineName,
+      ...(allowSharedService
+        ? {
+            currentEntry: binEntryPath(),
+            getService: (entryPath) => getServiceInstaller(serviceSpec(entryPath)),
+          }
+        : {}),
+    });
   } catch (err) {
     // The supervisor decides what to do about it (backoff, then restart); nothing here is claimed.
     fail(err instanceof Error ? err.message : String(err));

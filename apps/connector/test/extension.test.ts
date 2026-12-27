@@ -70,6 +70,10 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
       "next",
       "answer",
       "labels",
+      "htmlPath",
+      "htmlKind",
+      "screenshots",
+      "decisionOptions",
     ]);
   });
 

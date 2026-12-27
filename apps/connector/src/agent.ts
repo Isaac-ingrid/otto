@@ -5,11 +5,14 @@
 import type {
   AgentModelCatalog,
   AgentModelObservation,
+  ArtifactDecisionOption,
+  ArtifactHtmlKind,
   GateReceipt,
   HistoryPage,
   ProposalPayload,
   ReasoningEffort,
   ReportLabel,
+  ReportScreenshotInput,
 } from "@isaac2ingrid/protocol";
 
 export type { ProposalPayload };
@@ -149,6 +152,13 @@ export interface ReportPayload {
   answer?: string;
   /** Bounded categorical tags (ADR-0022 decision 2; max 3, controlled vocabulary). */
   labels?: ReportLabel[];
+  /** ADR-0031: local worktree-relative HTML file path, kind, raster screenshots, and decision options. */
+  htmlPath?: string;
+  htmlKind?: ArtifactHtmlKind;
+  /** Preserves an unrecognized string `htmlKind` from file-based adapters so ingest rejects typos explicitly. */
+  rawHtmlKind?: string;
+  screenshots?: ReportScreenshotInput[];
+  decisionOptions?: ArtifactDecisionOption[];
   /** Stage 3 local deterministic gate receipt attached by Connector when contracted. */
   gateReceipt?: GateReceipt;
 }

@@ -30,6 +30,7 @@ import {
   HandoffReasonSchema,
   InitialPatchSchema,
   L1_CHECKPOINT_MARKER,
+  MACHINE_DRAINING_ERROR_CODE,
   ReasoningEffortSchema,
   WorkerContractSchema,
   type GateReceipt,
@@ -52,6 +53,7 @@ import {
   type WorktreeCleanupResult,
 } from "@isaac2ingrid/protocol";
 import type { LocalStore, RegisteredRepo, WorkerRow } from "./store.ts";
+import type { ActiveWorkItem } from "./drain.ts";
 import {
   AccountError,
   normalizeAccountSlot,
@@ -73,6 +75,12 @@ import {
   resolveHandoffWorktree,
   type AdoptedHandoffWorktree,
 } from "./in-place-handoff.ts";
+import {
+  ingestAndUploadReportArtifacts,
+  replayArtifactUploadBatchDetailed,
+  type ArtifactUploaderFn,
+  type QueuedArtifactUploadBatch,
+} from "./artifact-upload.ts";
 import { collectWorkerCheckpoint } from "./worker-checkpoint.ts";
 import { collectWorkerDiff } from "./worker-diff.ts";
 import { collectWorktreeAudit, executeWorktreeCleanup } from "./worktree-audit.ts";
@@ -249,6 +257,8 @@ export interface WorkerManagerOptions {
    * Tests inject a collector or a real EventLog.
    */
   emit?: (workerId: string, fields: Record<string, unknown>) => void;
+  /** ADR-0031 Decision 2: single-frame upload channel (`artifact_upload` -> `artifact_upload_ack`) before `report`. */
+  uploadArtifact?: ArtifactUploaderFn;
   now?: () => number;
   recovery?: RecoveryOptions;
   /** §6.3: persist a command's write-ahead marker expectation. The app wires this to the
@@ -297,7 +307,13 @@ export class WorkerManager {
   private readonly prOptions: { exec?: PrExec; timeoutMs?: number } | undefined;
   private readonly hookOptions: { timeoutMs?: number } | undefined;
   private readonly hookAborters = new Map<string, AbortController>();
+  private readonly runningHooks = new Map<string, { phase: "setup" | "archive"; workerId: string; repoName: string }>();
+  private readonly runningPremerges = new Map<string, { groupId: string; repoId: string }>();
+  private activeOpSeq = 0;
+  /** Workers whose automatic resume fired while draining and should be re-armed once drain clears (U1). */
+  private readonly deferredAutoResumes = new Map<string, string>();
   private readonly emit?: (workerId: string, fields: Record<string, unknown>) => void;
+  private readonly uploadArtifactFn?: ArtifactUploaderFn;
   private readonly now: () => number;
   private readonly throttles = new Map<string, ProgressThrottle>();
   private readonly pendingTelemetry = new Map<string, WorkerLiveTelemetry>();
@@ -363,6 +379,10 @@ export class WorkerManager {
   private readonly workerContracts = new Map<string, WorkerContract>();
   /** Tracks whether a contracted worker already consumed its single local self-repair turn. */
   private readonly localGateRetried = new Set<string>();
+  /** Bounded in-memory queue for artifact upload batches prepared while offline (e.g. startup recovery). */
+  private readonly pendingArtifactReplayQueue: QueuedArtifactUploadBatch[] = [];
+  /** Single-flight guard for `flushPendingArtifactUploads()` (Review SF-3). */
+  private artifactReplayInFlight: Promise<boolean> | null = null;
 
   constructor(options: WorkerManagerOptions) {
     this.store = options.store;
@@ -375,6 +395,7 @@ export class WorkerManager {
     this.prOptions = options.pr;
     this.hookOptions = options.hooks;
     this.emit = options.emit;
+    this.uploadArtifactFn = options.uploadArtifact;
     this.now = options.now ?? Date.now;
     const recovery = options.recovery ?? {};
     this.snapshotIntervalMs = recovery.snapshotIntervalMs ?? 5000;
@@ -418,6 +439,47 @@ export class WorkerManager {
     const adapter = this.adapterFor(kind);
     if (!adapter.refreshModels) throw new CommandError('unsupported', 'Model discovery is unavailable');
     return adapter.refreshModels();
+  }
+
+  /** ADR-0035 Decision 2: Active work managed by WorkerManager = workers in `starting | running | recovering`,
+   *  plus running worktree hooks and `premerge_verify` trials. Hot-idle processes (`state === "idle"`) are excluded. */
+  listActiveWork(): ActiveWorkItem[] {
+    const items: ActiveWorkItem[] = [];
+    for (const w of this.store.listWorkers()) {
+      if (!IN_FLIGHT_STATES.has(w.state)) continue;
+      items.push({
+        kind: "worker",
+        id: w.workerId,
+        detail: `${w.agent ?? "pi"} (${w.state})`,
+      });
+    }
+    for (const [key, hook] of this.runningHooks) {
+      items.push({
+        kind: "hook",
+        id: key,
+        detail: `${hook.phase}Hook (${hook.repoName} / ${hook.workerId})`,
+      });
+    }
+    for (const [key, pm] of this.runningPremerges) {
+      items.push({
+        kind: "premerge",
+        id: key,
+        detail: `premerge_verify (${pm.groupId})`,
+      });
+    }
+    return items;
+  }
+
+  /** ADR-0035: resumes pumping locally queued serial write workers & deferred auto-resumes once drain clears. */
+  onDrainCleared(): void {
+    this.pumpQueuedWorkers();
+    if (this.deferredAutoResumes.size > 0) {
+      const pending = [...this.deferredAutoResumes.entries()];
+      this.deferredAutoResumes.clear();
+      for (const [workerId, reason] of pending) {
+        this.scheduleAutoResume(workerId, reason);
+      }
+    }
   }
 
   /** The adapter for an agent kind; unknown kinds fail loudly (never silently fall back —
@@ -542,6 +604,15 @@ export class WorkerManager {
   }
 
   async startWorker(commandId: string, args: StartWorkerArgs): Promise<StartWorkerResult> {
+    // ADR-0035 Decision 1 race guard: refuse new `start_worker` commands while draining before
+    // acquiring locks or writing rows; Steward parks the command back to `queued` with `held = 1`.
+    if (this.store.isDraining(this.now())) {
+      throw new CommandError(
+        MACHINE_DRAINING_ERROR_CODE,
+        "machine is draining and not accepting new workers",
+        true,
+      );
+    }
     // Command dedup (§6.3) is the transport's job: ConnectorClient's CommandLog answers
     // redeliveries with `duplicate` and calls this handler only for unseen commandIds.
     if (!WORKER_ID_RE.test(args.workerId)) {
@@ -815,6 +886,8 @@ export class WorkerManager {
         }
         const hookAbort = new AbortController();
         this.hookAborters.set(args.workerId, hookAbort);
+        const setupHookKey = `setup:${args.workerId}`;
+        this.runningHooks.set(setupHookKey, { phase: "setup", workerId: args.workerId, repoName: repo.name });
         try {
           await runWorktreeHook({
             phase: "setup",
@@ -841,6 +914,7 @@ export class WorkerManager {
             hookErr instanceof Error ? hookErr.message : String(hookErr),
           );
         } finally {
+          this.runningHooks.delete(setupHookKey);
           this.hookAborters.delete(args.workerId);
         }
         if (this.stopRequested.has(args.workerId)) {
@@ -1248,6 +1322,7 @@ export class WorkerManager {
    * `pumpingRepos` guard makes re-entrant pumps (settle during a launch) a no-op. */
   private pumpOnce(repoId: string): void {
     if (this.crashed || this.pumpingRepos.has(repoId)) return;
+    if (this.store.isDraining(this.now())) return;
     const workers = this.store.listWorkers().filter((w) => w.repoId === repoId);
     const inFlight = workers.some((w) => w.mode === "write" && IN_FLIGHT_STATES.has(w.state));
     const lost = workers.some((w) => w.mode === "write" && w.state === "lost"); // resume may still bring it back
@@ -1376,19 +1451,26 @@ export class WorkerManager {
         defaultBranch: repoDefaultBranch,
         ...(isWriteWorktree && repo.hooks.archiveHook !== null
           ? {
-              beforeRemove: () =>
-                runWorktreeHook({
-                  phase: "archive",
-                  workerId,
-                  repoName: repo.name,
-                  repoPath: repo.path,
-                  worktreePath: worker.worktree!,
-                  hooks: repo.hooks,
-                  stateDir: this.stateDir,
-                  proxy: this.store.getProxyConfig(),
-                  secrets: this.redactionSecrets(),
-                  timeoutMs: this.hookOptions?.timeoutMs,
-                }),
+              beforeRemove: async () => {
+                const archiveHookKey = `archive:${workerId}:${++this.activeOpSeq}`;
+                this.runningHooks.set(archiveHookKey, { phase: "archive", workerId, repoName: repo.name });
+                try {
+                  await runWorktreeHook({
+                    phase: "archive",
+                    workerId,
+                    repoName: repo.name,
+                    repoPath: repo.path,
+                    worktreePath: worker.worktree!,
+                    hooks: repo.hooks,
+                    stateDir: this.stateDir,
+                    proxy: this.store.getProxyConfig(),
+                    secrets: this.redactionSecrets(),
+                    timeoutMs: this.hookOptions?.timeoutMs,
+                  });
+                } finally {
+                  this.runningHooks.delete(archiveHookKey);
+                }
+              },
             }
           : {}),
       });
@@ -1440,20 +1522,29 @@ export class WorkerManager {
 
   /** Stage 4 temporary detached-HEAD integration premerge trial (`premerge_verify` -> `premerge_verify_result`). */
   async premergeVerify(args: Omit<PremergeVerifyMessage, "t" | "id">): Promise<PremergeVerifyOutcome> {
+    if (this.store.isDraining(this.now())) {
+      return { ok: false, code: "machine_draining", message: "machine is draining and not accepting new premerge trials" };
+    }
     const repo = this.store.getRepo(args.repoId);
     if (!repo) return { ok: false, code: "not_registered_repo", message: `repo ${args.repoId} is not registered` };
     if (repo.capability.kind !== "git") return { ok: false, code: "not_git_repo", message: `repo ${repo.name} is not a git repository` };
-    return runPremergeVerify({
-      repoPath: repo.path,
-      stateDir: this.stateDir,
-      groupId: args.groupId,
-      baseSha: args.baseSha,
-      legs: args.legs,
-      verifyCommands: args.verifyCommands,
-      keepBranchName: args.keepBranchName,
-      extraSecrets: this.redactionSecrets(),
-      allowedVerifyCommands: repo.verifyAllowlist,
-    });
+    const premergeKey = `premerge:${args.groupId}:${++this.activeOpSeq}`;
+    this.runningPremerges.set(premergeKey, { groupId: args.groupId, repoId: args.repoId });
+    try {
+      return await runPremergeVerify({
+        repoPath: repo.path,
+        stateDir: this.stateDir,
+        groupId: args.groupId,
+        baseSha: args.baseSha,
+        legs: args.legs,
+        verifyCommands: args.verifyCommands,
+        keepBranchName: args.keepBranchName,
+        extraSecrets: this.redactionSecrets(),
+        allowedVerifyCommands: repo.verifyAllowlist,
+      });
+    } finally {
+      this.runningPremerges.delete(premergeKey);
+    }
   }
 
   /** On-demand deterministic checkpoint inspection (`worker_checkpoint` -> `worker_checkpoint_result`). */
@@ -1532,18 +1623,24 @@ export class WorkerManager {
           }
         },
         runArchiveHook: async (repo, worker, worktreePath) => {
-          await runWorktreeHook({
-            phase: "archive",
-            workerId: worker.workerId,
-            repoName: repo.name,
-            repoPath: repo.path,
-            worktreePath,
-            hooks: repo.hooks,
-            stateDir: this.stateDir,
-            proxy: this.store.getProxyConfig(),
-            secrets: this.redactionSecrets(),
-            timeoutMs: this.hookOptions?.timeoutMs,
-          });
+          const archiveHookKey = `archive:${worker.workerId}:${++this.activeOpSeq}`;
+          this.runningHooks.set(archiveHookKey, { phase: "archive", workerId: worker.workerId, repoName: repo.name });
+          try {
+            await runWorktreeHook({
+              phase: "archive",
+              workerId: worker.workerId,
+              repoName: repo.name,
+              repoPath: repo.path,
+              worktreePath,
+              hooks: repo.hooks,
+              stateDir: this.stateDir,
+              proxy: this.store.getProxyConfig(),
+              secrets: this.redactionSecrets(),
+              timeoutMs: this.hookOptions?.timeoutMs,
+            });
+          } finally {
+            this.runningHooks.delete(archiveHookKey);
+          }
         },
       },
       args,
@@ -2344,7 +2441,16 @@ export class WorkerManager {
         worker.worktree && worker.base
           ? await collectGitFacts(worker.worktree, worker.base).catch(() => undefined)
           : undefined;
-      await this.emitEvent(worker.workerId, "report", { ...tail.report, ...(git ? { git } : {}) });
+      const reportCwd = worker.worktree ?? this.store.getRepo(worker.repoId)?.path ?? null;
+      const { wireReport } = await ingestAndUploadReportArtifacts({
+        workerId: worker.workerId,
+        cwd: reportCwd,
+        report: tail.report,
+        secrets: this.redactionSecrets(),
+        upload: this.uploadArtifactFn,
+        onOfflineQueue: (batch) => this.enqueuePendingArtifactUpload(batch),
+      });
+      await this.emitEvent(worker.workerId, "report", { ...wireReport, ...(git ? { git } : {}) });
       await this.emitEvent(worker.workerId, "settled", { outcome: "reported" });
       this.store.setWorkerState(worker.workerId, "idle", "reported");
       this.pumpQueuedWorkers(); // §8.2: the serial slot freed
@@ -2392,6 +2498,12 @@ export class WorkerManager {
 
   private async autoResume(workerId: string, reason: string): Promise<void> {
     if (this.crashed) return;
+    // ADR-0035 review U1: pause automatic resumes while draining (especially Step 5 install) so
+    // a lost worker does not spawn against half-upgraded helpers or burn its hourly resume budget.
+    if (this.store.isDraining(this.now())) {
+      this.deferredAutoResumes.set(workerId, reason);
+      return;
+    }
     const worker = this.store.getWorker(workerId);
     if (!worker || isSupersededWorker(worker)) return;
     const resumable =
@@ -3000,7 +3112,21 @@ export class WorkerManager {
             context?.worktree && context.base
               ? await collectGitFacts(context.worktree, context.base).catch(() => undefined)
               : undefined;
-          // CM-3: re-verify superseded fence after async git collection.
+          const workerRowForReport = this.store.getWorker(event.workerId);
+          const reportCwd =
+            context?.worktree ??
+            workerRowForReport?.worktree ??
+            this.store.getRepo(context?.repoId ?? workerRowForReport?.repoId ?? "")?.path ??
+            null;
+          const { wireReport } = await ingestAndUploadReportArtifacts({
+            workerId: event.workerId,
+            cwd: reportCwd,
+            report: event.report,
+            secrets: this.redactionSecrets(),
+            upload: this.uploadArtifactFn,
+            onOfflineQueue: (batch) => this.enqueuePendingArtifactUpload(batch),
+          });
+          // CM-3: re-verify superseded fence after async git collection and artifact upload.
           if (isSupersededWorker(this.store.getWorker(event.workerId))) {
             for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
             this.abortWaiters.delete(event.workerId);
@@ -3011,7 +3137,7 @@ export class WorkerManager {
             return;
           }
           await this.emitEvent(event.workerId, "report", {
-            ...event.report,
+            ...wireReport,
             ...(git ? { git } : {}),
             ...(gateReceipt ? { gateReceipt } : {}),
           });
@@ -3200,6 +3326,52 @@ export class WorkerManager {
     const creds = this.store.getCredentials();
     if (creds?.token) out.push(creds.token);
     return out;
+  }
+
+  private enqueuePendingArtifactUpload(batch: QueuedArtifactUploadBatch): void {
+    const idx = this.pendingArtifactReplayQueue.findIndex((b) => b.artifactId === batch.artifactId);
+    if (idx >= 0) this.pendingArtifactReplayQueue.splice(idx, 1);
+    this.pendingArtifactReplayQueue.push(batch);
+    while (this.pendingArtifactReplayQueue.length > 4) {
+      this.pendingArtifactReplayQueue.shift();
+    }
+  }
+
+  /**
+   * Replays any artifact upload batches queued while offline (e.g. startup crash reconciliation)
+   * right after `welcome` and strictly before `ConnectorClient` flushes `EventLog` batches.
+   * Returns `true` when the replay queue is drained (or permanently settled), `false` when a
+   * retryable transient failure (`offline`/`timeout`) left batches queued and `EventLog` MUST wait.
+   */
+  async flushPendingArtifactUploads(): Promise<boolean> {
+    if (this.artifactReplayInFlight) return this.artifactReplayInFlight;
+    const run = (async (): Promise<boolean> => {
+      if (!this.uploadArtifactFn || this.pendingArtifactReplayQueue.length === 0) return true;
+      while (this.pendingArtifactReplayQueue.length > 0) {
+        const batch = this.pendingArtifactReplayQueue[0]!;
+        const res = await replayArtifactUploadBatchDetailed(batch, this.uploadArtifactFn);
+        if (res.ok) {
+          this.pendingArtifactReplayQueue.shift();
+          continue;
+        }
+        if (res.retryable) {
+          batch.retries = (batch.retries ?? 0) + 1;
+          if (batch.retries < 3) {
+            // Transient disconnect/timeout mid-replay: keep batch queued and hold EventLog flush.
+            return false;
+          }
+        }
+        // Permanent rejection or retries exhausted: drop batch so it cannot head-of-line block newer uploads.
+        this.pendingArtifactReplayQueue.shift();
+      }
+      return true;
+    })();
+    this.artifactReplayInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (this.artifactReplayInFlight === run) this.artifactReplayInFlight = null;
+    }
   }
 
   private requireWorker(workerId: string): WorkerRow {

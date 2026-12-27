@@ -7,6 +7,8 @@ import os from "node:os";
 import WebSocket from "ws";
 import {
   AccountOpMessageSchema,
+  ARTIFACT_UPLOAD_TIMEOUT_MS,
+  ArtifactUploadAckMessageSchema,
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   AgentModelsRequestSchema,
@@ -17,9 +19,12 @@ import {
   type AccountStatusMessage,
   type AgentAccountSummary,
   type AgentModelCatalog,
+  type ArtifactUploadAckMessage,
+  type ArtifactUploadMessage,
   DirectoryListMessageSchema,
   ExportWorkerPatchMessageSchema,
   GitPrDiffMessageSchema,
+  MACHINE_DRAINING_ERROR_CODE,
   PremergeVerifyMessageSchema,
   PROTOCOL_VERSION,
   reconnectOn,
@@ -36,6 +41,7 @@ import {
   type GitPrDiffArgs,
   type GitPrDiffResult,
   type GitPrDiffResultMessage,
+  type MachineStatusMessage,
   type PremergeVerifyMessage,
   type PremergeVerifyOutcome,
   type PremergeVerifyResultMessage,
@@ -45,7 +51,9 @@ import {
   type RepoSkillResult,
   type RepoSkillResultMessage,
   type RunProbeArgs,
+  type WelcomeFeatures,
   type WelcomeMessage,
+  type WelcomeQuietHours,
   type WorkerCheckpointArgs,
   type WorkerCheckpointResult,
   type WorkerCheckpointResultMessage,
@@ -118,6 +126,14 @@ export interface ClientOptions {
   accountOp?: (op: AccountOpArgs) => Promise<AccountOpResult>;
   /** ADR-0030: advertises cross-engine in-place handoff + local L1 checkpoint injection support. */
   inPlaceHandoff?: boolean;
+  /** ADR-0031: advertises single-frame HTML/screenshot `artifact_upload` channel support. */
+  artifactUpload?: boolean;
+  /** ADR-0035: reads current local drain status so mid-drain reconnects announce draining on `hello`. */
+  getDrainStatus?: () => { draining: boolean; drainingSince?: number | null };
+  /** Optional async hook run right after `welcome` strictly before queued `EventLog` batches flush.
+   *  Returning `false` signals a retryable pre-flush block (e.g. artifact upload timeout) and holds
+   *  `EventLog` flushing until a subsequent retry returns `true`/void or the socket reconnects. */
+  beforeEventFlush?: () => Promise<void | boolean>;
   /** Honest hello snapshot for the non-worker sections (protocol §6.1): agents, repos, limits, accounts. */
   snapshot?: () => {
     agents: unknown[];
@@ -172,6 +188,19 @@ export class ConnectorClient {
   private flushTimer?: NodeJS.Timeout;
   private directoryReads = 0;
   private readonly rpcInFlight = new Map<string, number>();
+  private readonly pendingArtifactUploads = new Map<
+    string,
+    {
+      resolve: (
+        res: ArtifactUploadAckMessage | { ok: false; code: "offline" | "timeout" | "unsupported"; message?: string },
+      ) => void;
+      timer: NodeJS.Timeout;
+    }
+  >();
+  private welcomed = false;
+  private stewardFeatures: WelcomeFeatures = {};
+  private flushingBlocked = false;
+  private preFlushRetryTimer?: NodeJS.Timeout;
   private discoveringModels = false;
   private maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES;
   /** §6.6 history streams for the current connection; reset whenever the socket dies. */
@@ -217,6 +246,9 @@ export class ConnectorClient {
 
   stop(): void {
     this.stopped = true;
+    this.welcomed = false;
+    this.stewardFeatures = {};
+    this.flushingBlocked = false;
     this.ws?.close(1000, "stopping");
   }
 
@@ -228,11 +260,78 @@ export class ConnectorClient {
     return stored.seq;
   }
 
+  /** ADR-0035: true only when the active Steward advertised `welcome.features.machineStatus`. */
+  get supportsMachineStatus(): boolean {
+    return this.welcomed && this.stewardFeatures.machineStatus === true;
+  }
+
+  /** True when the WebSocket has completed the current `hello` -> `welcome` handshake. */
+  get isWelcomed(): boolean {
+    return this.welcomed;
+  }
+
+  /** ADR-0035: deployment quiet-hours window advertised on `welcome.features.quietHours`, falling
+   *  back to the persisted cache across transient disconnects (MF-5). */
+  get quietHours(): WelcomeQuietHours | null {
+    return this.stewardFeatures.quietHours ?? (this.store.isOpen ? this.store.getLastKnownQuietHours() : null);
+  }
+
+  /** ADR-0035 Decision 1 & 3: sends `machine_status` ONLY when Steward advertised `features.machineStatus`. */
+  sendMachineStatus(payload: Omit<MachineStatusMessage, "t">): boolean {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== this.WebSocketImpl.OPEN || !this.welcomed || this.stewardFeatures.machineStatus !== true) {
+      return false;
+    }
+    this.send(ws, { t: "machine_status", ...payload });
+    return true;
+  }
+
   /** Sends an online-only `account_status` frame for an async device-code login settlement (ADR-0028). */
   sendAccountStatus(payload: Omit<AccountStatusMessage, "t">): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== this.WebSocketImpl.OPEN) return;
     this.send(ws, { t: "account_status", ...payload });
+  }
+
+  /**
+   * ADR-0031 Decision 2: uploads one HTML document or raster screenshot asset outside the ordered
+   * `events` stream (`artifact_upload` -> `artifact_upload_ack`), strictly bounded under `maxMessageBytes`.
+   */
+  uploadArtifact(
+    item: Omit<ArtifactUploadMessage, "t" | "id">,
+    timeoutMs = ARTIFACT_UPLOAD_TIMEOUT_MS,
+  ): Promise<ArtifactUploadAckMessage | { ok: false; code: "offline" | "timeout" | "unsupported"; message?: string }> {
+    const ws = this.ws;
+    if (!ws || ws.readyState !== this.WebSocketImpl.OPEN || !this.welcomed) {
+      return Promise.resolve({ ok: false, code: "offline", message: "connector session is not ready" });
+    }
+    const id = ulid();
+    const frame: ArtifactUploadMessage = { t: "artifact_upload", id, ...item };
+    const encoded = JSON.stringify(frame);
+    if (Buffer.byteLength(encoded, "utf8") > this.maxMessageBytes) {
+      return Promise.resolve({
+        t: "artifact_upload_ack",
+        re: id,
+        ok: false,
+        code: "too_large",
+        message: `artifact_upload frame exceeds maxMessageBytes (${this.maxMessageBytes})`,
+      });
+    }
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.pendingArtifactUploads.delete(id);
+        resolve({ ok: false, code: "timeout", message: "artifact_upload_ack timed out" });
+      }, timeoutMs);
+      timer.unref?.();
+      this.pendingArtifactUploads.set(id, { resolve, timer });
+      try {
+        ws.send(encoded);
+      } catch {
+        clearTimeout(timer);
+        this.pendingArtifactUploads.delete(id);
+        resolve({ ok: false, code: "offline", message: "failed to write artifact_upload frame" });
+      }
+    });
   }
 
   private connectOnce(): void {
@@ -251,9 +350,13 @@ export class ConnectorClient {
     this.ws = ws;
 
     ws.on("open", () => {
+      this.welcomed = false;
+      this.stewardFeatures = {};
+      this.flushingBlocked = false;
       this.lastFrameAt = Date.now();
       this.pendingPing = undefined;
       const snap = this.options.snapshot?.();
+      const drainStatus = this.options.getDrainStatus?.();
       ws.send(
         JSON.stringify({
           t: "hello",
@@ -276,6 +379,7 @@ export class ConnectorClient {
             premergeVerify: Boolean(this.options.premergeVerify),
             accountOps: Boolean(this.options.accountOp),
             inPlaceHandoff: Boolean(this.options.inPlaceHandoff),
+            artifactUpload: Boolean(this.options.artifactUpload),
           },
           machine: {
             name: this.options.machineName ?? os.hostname(),
@@ -285,6 +389,12 @@ export class ConnectorClient {
           agents: snap?.agents ?? [],
           repos: snap?.repos ?? [],
           limits: snap?.limits ?? { maxWorkers: 1, running: 0 },
+          ...(drainStatus?.draining
+            ? {
+                draining: true,
+                ...(typeof drainStatus.drainingSince === "number" ? { drainingSince: drainStatus.drainingSince } : {}),
+              }
+            : {}),
           ...(snap?.approvedProbes?.length ? { approvedProbes: snap.approvedProbes } : {}),
           ...(snap?.accounts?.length ? { accounts: snap.accounts } : {}),
           workers: this.options.workersSnapshot?.() ?? [],
@@ -308,9 +418,17 @@ export class ConnectorClient {
     });
 
     ws.on("close", (code: number, reasonBuf: unknown) => {
+      this.welcomed = false;
+      this.stewardFeatures = {};
+      this.flushingBlocked = false;
       this.clearConnectionTimers();
       this.sendQueue = []; // unsent events stay in the durable log and are replayed after welcome
       this.history?.reset(); // §6.6: history requests are not re-sent; the browser retries
+      for (const [uploadId, pending] of this.pendingArtifactUploads) {
+        clearTimeout(pending.timer);
+        this.pendingArtifactUploads.delete(uploadId);
+        pending.resolve({ ok: false, code: "offline", message: "socket closed before artifact_upload_ack" });
+      }
       // Intentional stop() closes the socket asynchronously; a trailing TCP close after
       // shutdown (and store.close()) must never invoke onClose or write diagnostics to a closed DB.
       if (this.stopped) return;
@@ -337,6 +455,11 @@ export class ConnectorClient {
         if (Number.isSafeInteger(advertisedMax) && advertisedMax >= 1024) {
           this.maxMessageBytes = Math.min(advertisedMax, DEFAULT_MAX_MESSAGE_BYTES);
         }
+        this.stewardFeatures = welcome.features ?? {};
+        if (this.store.isOpen) {
+          this.store.setLastKnownQuietHours(welcome.features?.quietHours ?? null);
+        }
+        this.welcomed = true;
         // SERVER_KEY rotation (issue #27): a welcome carrying `token` means the connection
         // authenticated with a key the steward is rotating away from; persist the fresh
         // primary-key token so the next reconnect uses it (no re-pairing needed).
@@ -348,10 +471,45 @@ export class ConnectorClient {
         for (const [workerId, upTo] of Object.entries(welcome.acks ?? {})) {
           this.events.truncate(workerId, upTo);
         }
-        for (const workerId of this.events.workers()) {
-          this.enqueue(this.events.pending(workerId));
+        const enqueueAndFlush = () => {
+          if (this.ws !== ws || !this.welcomed) return;
+          for (const workerId of this.events.workers()) {
+            this.enqueue(this.events.pending(workerId));
+          }
+          this.scheduleFlush();
+        };
+        if (this.options.beforeEventFlush) {
+          this.flushingBlocked = true;
+          const runBeforeFlush = () => {
+            if (this.ws !== ws || !this.welcomed) return;
+            void Promise.resolve(this.options.beforeEventFlush!())
+              .then((ready) => {
+                // Review SF-3: ignore completion from a superseded socket so it never clears a newer socket's block.
+                if (this.ws !== ws || !this.welcomed) return;
+                // Review MF-5: if retryable artifact upload is still pending on a live socket, keep EventLog
+                // held and retry shortly instead of flushing `report` before `artifact_upload_ack`.
+                if (ready === false) {
+                  if (this.preFlushRetryTimer) clearTimeout(this.preFlushRetryTimer);
+                  this.preFlushRetryTimer = setTimeout(() => {
+                    this.preFlushRetryTimer = undefined;
+                    runBeforeFlush();
+                  }, 1500);
+                  this.preFlushRetryTimer.unref?.();
+                  return;
+                }
+                this.flushingBlocked = false;
+                enqueueAndFlush();
+              })
+              .catch(() => {
+                if (this.ws !== ws || !this.welcomed) return;
+                this.flushingBlocked = false;
+                enqueueAndFlush();
+              });
+          };
+          runBeforeFlush();
+        } else {
+          enqueueAndFlush();
         }
-        this.scheduleFlush();
         this.options.onWelcome?.(welcome);
         return;
       }
@@ -428,6 +586,16 @@ export class ConnectorClient {
         return this.dispatchBoundedRpc(ws, message, PremergeVerifyMessageSchema, this.options.premergeVerify, ({ t: _t, id: _id, ...args }) => args, "premerge_verify_result", "premerge", 2, "premerge_failed", true);
       case "account_op":
         return this.dispatchBoundedRpc(ws, message, AccountOpMessageSchema, this.options.accountOp, (r) => r.op, "account_op_result", "account", 2, "io_failed", true);
+      case "artifact_upload_ack": {
+        const parsed = ArtifactUploadAckMessageSchema.safeParse(message);
+        if (!parsed.success) return;
+        const pending = this.pendingArtifactUploads.get(parsed.data.re);
+        if (!pending) return;
+        clearTimeout(pending.timer);
+        this.pendingArtifactUploads.delete(parsed.data.re);
+        pending.resolve(parsed.data);
+        return;
+      }
       case "history_req": {
         // §6.6: same wire as cmd but deliberately outside the outbox/command log — a fresh
         // request per browser view, deduped by nothing, re-sent by nobody.
@@ -453,6 +621,30 @@ export class ConnectorClient {
       case "error": {
         const code = typeof message.code === "string" ? message.code : "unknown";
         const msg = typeof message.message === "string" ? message.message : "protocol error";
+        if (typeof message.re === "string") {
+          const pending = this.pendingArtifactUploads.get(message.re);
+          if (pending) {
+            clearTimeout(pending.timer);
+            this.pendingArtifactUploads.delete(message.re);
+            if (code === "unsupported") {
+              pending.resolve({ ok: false, code: "unsupported", message: msg });
+            } else {
+              const mapped =
+                code === "too_large"
+                  ? "too_large"
+                  : code === "bad_request"
+                    ? "bad_request"
+                    : "internal";
+              pending.resolve({
+                t: "artifact_upload_ack",
+                re: message.re,
+                ok: false,
+                code: mapped,
+                message: msg,
+              });
+            }
+          }
+        }
         this.options.onProtocolError?.({
           code,
           message: msg,
@@ -529,6 +721,16 @@ export class ConnectorClient {
       }
       return;
     }
+    // ADR-0035 review MF-3: reject `start_worker` at the door BEFORE writing `command` or sending
+    // `cmd_ack { accepted }`, so a socket drop right after refusal can never strand Steward's outbox
+    // in `'accepted'`. Steward's `handleCmdAck(rejected, machine_draining)` parks the row cleanly.
+    if (
+      cmd.kind === "start_worker" &&
+      (this.options.getDrainStatus?.().draining === true || this.store.isDraining())
+    ) {
+      this.send(ws, { t: "cmd_ack", re: cmd.id, status: "rejected", code: MACHINE_DRAINING_ERROR_CODE });
+      return;
+    }
     this.commands.begin(cmd.id, commandMeta(cmd));
     const handler = this.options.handleCommand;
     if (!handler) {
@@ -551,8 +753,19 @@ export class ConnectorClient {
     // A zombie continuation (the handler outliving a shutdown/crash in tests; a stopping
     // daemon racing its last command in production) must not crash the process on the way
     // out: the restarted connector's recovery already owns the row, and the socket is gone.
+    const errCode =
+      !result.ok && result.error && typeof result.error === "object"
+        ? (result.error as { code?: unknown }).code
+        : undefined;
     try {
-      this.commands.settle(cmd.id, result);
+      // ADR-0035 Decision 1: a `start_worker` refused at the door with `machine_draining`
+      // performed zero local work; drop the dedup record so Steward's retry after drain ends
+      // executes cleanly instead of looping on `duplicate`.
+      if (cmd.kind === "start_worker" && errCode === MACHINE_DRAINING_ERROR_CODE) {
+        this.commands.forget(cmd.id);
+      } else {
+        this.commands.settle(cmd.id, result);
+      }
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "ERR_INVALID_STATE") throw err;
       console.error("[otto] late command settle skipped (store closed):", cmd.id);
@@ -593,6 +806,8 @@ export class ConnectorClient {
     this.pingTimer = undefined;
     if (this.flushTimer) clearTimeout(this.flushTimer);
     this.flushTimer = undefined;
+    if (this.preFlushRetryTimer) clearTimeout(this.preFlushRetryTimer);
+    this.preFlushRetryTimer = undefined;
     this.pendingPing = undefined;
   }
 
@@ -620,7 +835,7 @@ export class ConnectorClient {
 
   private flush(): void {
     const ws = this.ws;
-    if (!ws || ws.readyState !== this.WebSocketImpl.OPEN) return; // stays queued; retried after welcome
+    if (!ws || ws.readyState !== this.WebSocketImpl.OPEN || !this.welcomed || this.flushingBlocked) return; // stays queued; retried after welcome
     const id = ulid();
     const envelopeBytes = Buffer.byteLength(JSON.stringify({ t: "events", id, batch: [] }), "utf8");
     const maxBatchBytes = Math.min(this.batchBytes, this.maxMessageBytes);

@@ -435,7 +435,10 @@ describe("WindowsService", () => {
       exec: reg.exec,
       spawnDetached: async (file, args) => {
         launches.push({ file, args });
-        if (opts.launchWritesLock !== false) writeLock();
+        if (opts.launchWritesLock !== false) {
+          alive.now = true;
+          writeLock();
+        }
       },
       taskkill: (pid) => {
         kills.push(pid);
@@ -532,6 +535,18 @@ describe("WindowsService", () => {
     expect(existsSync(path)).toBe(false);
   });
 
+  it("restart kills and relaunches the daemon without ever deleting the Run value (ADR-0035 MF-1)", async () => {
+    const { installer, reg, kills, launches } = harness({ installed: true });
+    writeLock();
+
+    await installer.restart();
+
+    expect(kills).toEqual([4242]);
+    expect(reg.calls.filter((call) => call.args[0] === "delete")).toEqual([]);
+    expect(reg.value()).toBe(runValue());
+    expect(launches).toEqual([{ file: wscript, args: [launcherPath()] }]);
+  });
+
   it("stop on a machine with nothing installed is not an error", async () => {
     const { installer, reg, kills } = harness();
 
@@ -594,5 +609,13 @@ describe("WindowsService", () => {
 
     const noWscript = withSystemRoot(join(home, "nope"), exec);
     await expect(noWscript.preflight?.()).rejects.toThrow(/needs Windows Script Host[\s\S]*--foreground/);
+  });
+
+  it("prepareUpgrade rewrites launcher and Run key without spawning wscript (Review M8)", async () => {
+    const { installer, reg, launches } = harness({ installed: true });
+    await installer.prepareUpgrade?.();
+    expect(existsSync(launcherPath())).toBe(true);
+    expect(reg.value()).toBe(runValue());
+    expect(launches).toEqual([]);
   });
 });

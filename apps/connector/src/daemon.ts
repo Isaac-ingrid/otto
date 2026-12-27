@@ -11,6 +11,7 @@ import { Logger } from "./logger.ts";
 import { launchCheck, piCommandFromEnv, resolveExecutableLaunch } from "./pi-launch.ts";
 import { applyProxy, proxyLogFields, resolveProxyConfig } from "./proxy.ts";
 import { LocalStore } from "./store.ts";
+import type { ServiceInstaller } from "./service.ts";
 import { VERSION } from "./version.ts";
 
 export interface DaemonOptions {
@@ -24,6 +25,10 @@ export interface DaemonOptions {
   /** Test seam: skip proxy activation (keeps process.env and the global dispatcher clean). */
   noProxy?: boolean;
   logger?: Logger;
+  /** ADR-0035 Decision 3: service installer factory for local `autoUpgrade: "drain"`. */
+  getService?: (entryPath: string) => ServiceInstaller | null;
+  currentEntry?: string;
+  detachedRestart?: NonNullable<import("./connector-app.ts").ConnectorAppOptions["autoUpgrade"]>["detachedRestart"];
 }
 
 export interface DaemonHandle {
@@ -101,6 +106,11 @@ export async function runDaemon(options: DaemonOptions): Promise<DaemonHandle> {
     adapter: options.adapter,
     WebSocketImpl: options.WebSocketImpl,
     wsAgent,
+    autoUpgrade: {
+      ...(options.getService ? { getService: options.getService } : {}),
+      ...(options.currentEntry ? { currentEntry: options.currentEntry } : {}),
+      ...(options.detachedRestart ? { detachedRestart: options.detachedRestart } : {}),
+    },
     log: (event, fields) => logger.info(event, fields),
     onWelcome: () => {
       abnormalCloses = 0; // a clean handshake proves the path works

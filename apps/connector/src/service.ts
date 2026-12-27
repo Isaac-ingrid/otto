@@ -78,6 +78,8 @@ export interface ServiceInstaller {
   restart(): Promise<void>;
   /** Stops and removes the unit. Does not touch ~/.otto data. */
   uninstall(): Promise<void>;
+  /** Optional Windows-only helper (Review M8): rewrites launcher + Run key without spawning. */
+  prepareUpgrade?(): Promise<void>;
   status(): Promise<ServiceStatus>;
   /** Refuses *before* a pairing code is spent when this machine cannot host the service at
    *  all: `connect` redeems the code once (protocol §5.2), so anything that makes `install()`
@@ -204,6 +206,8 @@ ${args}
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
+    <true/>
+    <key>AbandonProcessGroup</key>
     <true/>
     <key>ThrottleInterval</key>
     <integer>10</integer>
@@ -512,8 +516,11 @@ function vbsEscape(text: string): string {
 }
 
 async function spawnDetached(file: string, args: string[]): Promise<void> {
+  const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  // Review MF-1: never pass inherited OTTO_SUPERVISED_BY into wscript.exe / newly spawned supervisor.
+  delete childEnv.OTTO_SUPERVISED_BY;
   await new Promise<void>((resolve, reject) => {
-    const child = spawn(file, args, { detached: true, stdio: "ignore", windowsHide: true });
+    const child = spawn(file, args, { detached: true, stdio: "ignore", windowsHide: true, env: childEnv });
     child.once("error", reject);
     child.once("spawn", () => {
       child.unref();
@@ -655,6 +662,16 @@ sh.Run cmd, 0, False
     }
   }
 
+  /**
+   * Review M8: Updates `otto-daemon.vbs` and ensures the HKCU Run value WITHOUT spawning a new
+   * daemon yet, so `service-upgrade-restart` can cleanly stop the pre-existing PID before `start()`.
+   */
+  async prepareUpgrade(): Promise<void> {
+    mkdirSync(this.spec.logDir, { recursive: true });
+    writeFileSync(this.launcherPath, this.launcherContent(), { mode: 0o600 });
+    await this.writeRunValue();
+  }
+
   async install(): Promise<void> {
     mkdirSync(this.spec.logDir, { recursive: true });
     writeFileSync(this.launcherPath, this.launcherContent(), { mode: 0o600 });
@@ -692,10 +709,8 @@ sh.Run cmd, 0, False
     );
   }
 
-  async stop(): Promise<void> {
-    // Disable the autostart first, like launchd's `disable` before `bootout`: a stopped connector
-    // must stay stopped across the next logon until `otto start`.
-    await this.deleteRunValue();
+  /** Kills the daemon/supervisor process and clears its lock WITHOUT touching the Run value. */
+  private async stopProcessOnly(): Promise<void> {
     const lock = this.lock();
     if (lock.held && lock.pid) {
       terminateProcess(lock.pid, "SIGKILL", { platform: "win32", taskkill: this.taskkill });
@@ -708,6 +723,13 @@ sh.Run cmd, 0, False
     clearStaleDaemonLock(this.spec.stateDir, this.lockDeps);
   }
 
+  async stop(): Promise<void> {
+    // Disable the autostart first, like launchd's `disable` before `bootout`: a stopped connector
+    // must stay stopped across the next logon until `otto start`.
+    await this.deleteRunValue();
+    await this.stopProcessOnly();
+  }
+
   /** The daemon lock, i.e. "is a connector actually running" — the Run key only says it *would*
    *  be started at the next logon, and no Windows facility reports the daemon otherwise. */
   private lock() {
@@ -715,7 +737,9 @@ sh.Run cmd, 0, False
   }
 
   async restart(): Promise<void> {
-    await this.stop();
+    // Never delete the HKCU Run value during restart: a crash or kill mid-restart must not
+    // silently disable autostart across reboots (ADR-0035 review MF-1).
+    await this.stopProcessOnly();
     await this.start();
   }
 

@@ -68,6 +68,46 @@ const REPORT_TOOL = {
         description:
           "Optional bounded outcome tags (max 3; allowed: blocked-by-env | needs-human-verify | flaky-test | needs-migration | scope-creep).",
       },
+      htmlPath: {
+        type: "string",
+        description:
+          "Optional worktree-relative path (e.g. 'report.html' or './report.html') to a self-contained HTML file (<= 128 KiB) for visual evidence or a trade-off decision page. Reference screenshots with normal `<img src='...'>` matching `screenshots[].path` (Otto auto-rewrites them; do NOT inline base64 images).",
+      },
+      htmlKind: {
+        type: "string",
+        enum: ["html_report", "html_decision"],
+        description:
+          "Optional HTML artifact kind (default 'html_report'; 'html_decision' requires status 'needs_decision' and 2..6 decisionOptions).",
+      },
+      screenshots: {
+        type: "array",
+        maxItems: 6,
+        items: {
+          type: "object",
+          properties: {
+            path: { type: "string" },
+            caption: { type: "string" },
+          },
+          required: ["path"],
+        },
+        description:
+          "Optional worktree-relative raster screenshots (PNG/WebP/JPEG only — no SVG; <= 256 KiB each, max 6 per report, 4 MiB per Thread quota).",
+      },
+      decisionOptions: {
+        type: "array",
+        maxItems: 6,
+        items: {
+          type: "object",
+          properties: {
+            id: { type: "string" },
+            label: { type: "string" },
+            summary: { type: "string" },
+          },
+          required: ["id", "label"],
+        },
+        description:
+          "Required when htmlKind is 'html_decision': 2..6 structured choices matching data-otto-option attributes in the HTML.",
+      },
     },
     required: ["status", "summary"],
   },
@@ -142,8 +182,64 @@ function validateReport(args) {
   if (typeof args.summary !== "string" || args.summary.trim().length === 0) {
     return "`summary` (a one-line conclusion) is required.";
   }
-  if ((args.status === "blocked" || args.status === "needs_decision") && typeof args.question !== "string") {
+  if ((args.status === "blocked" || args.status === "needs_decision") && (typeof args.question !== "string" || args.question.trim().length === 0)) {
     return "`question` is required when status is blocked or needs_decision.";
+  }
+  if (args.htmlKind !== undefined && args.htmlKind !== "html_report" && args.htmlKind !== "html_decision") {
+    return "`htmlKind` must be 'html_report' or 'html_decision'.";
+  }
+  if (args.htmlKind === "html_decision") {
+    if (args.status !== "needs_decision") {
+      return "`htmlKind: \"html_decision\"` is only valid when `status` is \"needs_decision\".";
+    }
+    if (typeof args.htmlPath !== "string" || args.htmlPath.trim().length === 0) {
+      return "`htmlPath` is required when `htmlKind` is \"html_decision\".";
+    }
+    if (!Array.isArray(args.decisionOptions) || args.decisionOptions.length < 2 || args.decisionOptions.length > 6) {
+      return "`decisionOptions` (2..6 items with `id` and `label`) is required when `htmlKind` is \"html_decision\".";
+    }
+    const seenIds = new Set();
+    for (const opt of args.decisionOptions) {
+      const id = typeof opt?.id === "string" ? opt.id.trim() : "";
+      const label = typeof opt?.label === "string" ? opt.label.trim() : "";
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/.test(id)) {
+        return "Each `decisionOptions[].id` must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$.";
+      }
+      if (!label || label.length > 120) {
+        return "Each `decisionOptions[].label` must be 1..120 non-whitespace characters.";
+      }
+      if (seenIds.has(id)) {
+        return `Duplicate decision option id '${id}'.`;
+      }
+      if (typeof opt.summary === "string" && opt.summary.trim().length > 400) {
+        return `decisionOptions['${id}'].summary must be at most 400 characters.`;
+      }
+      seenIds.add(id);
+    }
+  }
+  // Review MF-3/MF-4: Pure lexical path/NUL syntax guard only — never read local disk via implicit
+  // process.cwd() or hard-fail report on soft screenshot limits / pre-rewrite HTML size.
+  const checkSafeRelativeSyntax = (rawPath, label) => {
+    if (rawPath.includes("\0")) {
+      return `${label} must not contain NUL bytes.`;
+    }
+    const clean = rawPath.trim().replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+    if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean) || clean.split("/").some((p) => !p || p === "." || p === "..")) {
+      return `${label} '${rawPath}' must be a safe worktree-relative path.`;
+    }
+    return null;
+  };
+  if (typeof args.htmlPath === "string" && args.htmlPath.trim()) {
+    const err = checkSafeRelativeSyntax(args.htmlPath, "htmlPath");
+    if (err) return err;
+  }
+  if (Array.isArray(args.screenshots)) {
+    for (const shot of args.screenshots) {
+      if (typeof shot?.path === "string" && shot.path.trim()) {
+        const err = checkSafeRelativeSyntax(shot.path, "screenshots[].path");
+        if (err) return err;
+      }
+    }
   }
   return null;
 }
@@ -298,7 +394,12 @@ process.stdin.on("data", (chunk) => {
     if (line.endsWith("\r")) line = line.slice(0, -1);
     if (line.trim().length === 0) continue;
     try {
-      void handle(JSON.parse(line));
+      const parsed = JSON.parse(line);
+      void Promise.resolve(handle(parsed)).catch((err) => {
+        if (parsed && typeof parsed === "object" && parsed.id !== undefined) {
+          replyError(parsed.id, -32603, err instanceof Error ? err.message : "internal error");
+        }
+      });
     } catch {
       // An unparseable line is dropped, never fatal (§9.4 tolerance).
     }

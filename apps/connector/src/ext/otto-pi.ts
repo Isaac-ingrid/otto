@@ -71,6 +71,43 @@ const reportParameters = Type.Object({
         "Optional bounded outcome tags (max 3; allowed: blocked-by-env | needs-human-verify | flaky-test | needs-migration | scope-creep).",
     }),
   ),
+  htmlPath: Type.Optional(
+    Type.String({
+      description:
+        "Optional worktree-relative path (e.g. 'report.html' or './report.html') to a self-contained HTML file (<= 128 KiB) for visual evidence or a trade-off decision page. Reference screenshots with normal `<img src='...'>` matching `screenshots[].path` (Otto auto-rewrites them; do NOT inline base64 images).",
+    }),
+  ),
+  htmlKind: Type.Optional(
+    Type.Union([Type.Literal("html_report"), Type.Literal("html_decision")], {
+      description:
+        "Optional HTML artifact kind (default 'html_report'; 'html_decision' requires status 'needs_decision' and 2..6 decisionOptions).",
+    }),
+  ),
+  screenshots: Type.Optional(
+    Type.Array(
+      Type.Object({
+        path: Type.String(),
+        caption: Type.Optional(Type.String()),
+      }),
+      {
+        description:
+          "Optional worktree-relative raster screenshots (PNG/WebP/JPEG only — no SVG; <= 256 KiB each, max 6 per report, 4 MiB per Thread quota).",
+      },
+    ),
+  ),
+  decisionOptions: Type.Optional(
+    Type.Array(
+      Type.Object({
+        id: Type.String(),
+        label: Type.String(),
+        summary: Type.Optional(Type.String()),
+      }),
+      {
+        description:
+          "Required when htmlKind is 'html_decision': 2..6 structured choices matching data-otto-option attributes in the HTML.",
+      },
+    ),
+  ),
 });
 
 const PROPOSAL_KEY_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/;
@@ -140,10 +177,65 @@ export default function ottoExtension(pi: ExtensionAPI): void {
       "for the user in `question` (with status needs_decision); do not ask in plain text.",
     parameters: reportParameters,
     async execute(_toolCallId, params) {
-      window.reportCalled = true;
-      if ((params.status === "blocked" || params.status === "needs_decision") && !params.question) {
+      if ((params.status === "blocked" || params.status === "needs_decision") && (typeof params.question !== "string" || !params.question.trim())) {
         throw new Error("`question` is required when status is blocked or needs_decision");
       }
+      if (params.htmlKind !== undefined && params.htmlKind !== "html_report" && params.htmlKind !== "html_decision") {
+        throw new Error("`htmlKind` must be 'html_report' or 'html_decision'");
+      }
+      if (params.htmlKind === "html_decision") {
+        if (params.status !== "needs_decision") {
+          throw new Error("`htmlKind: 'html_decision'` requires `status: 'needs_decision'`");
+        }
+        if (typeof params.htmlPath !== "string" || !params.htmlPath.trim()) {
+          throw new Error("`htmlPath` is required when `htmlKind` is 'html_decision'");
+        }
+        if (!Array.isArray(params.decisionOptions) || params.decisionOptions.length < 2 || params.decisionOptions.length > 6) {
+          throw new Error("`decisionOptions` (2..6 items) is required when `htmlKind` is 'html_decision'");
+        }
+        const seenIds = new Set<string>();
+        for (const opt of params.decisionOptions) {
+          const id = typeof opt?.id === "string" ? opt.id.trim() : "";
+          const label = typeof opt?.label === "string" ? opt.label.trim() : "";
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$/.test(id)) {
+            throw new Error("Each `decisionOptions[].id` must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,63}$");
+          }
+          if (!label || label.length > 120) {
+            throw new Error("Each `decisionOptions[].label` must be 1..120 non-whitespace characters");
+          }
+          if (seenIds.has(id)) {
+            throw new Error(`Duplicate decision option id '${id}'`);
+          }
+          if (typeof opt.summary === "string" && opt.summary.trim().length > 400) {
+            throw new Error(`decisionOptions['${id}'].summary must be at most 400 characters`);
+          }
+          seenIds.add(id);
+        }
+      }
+      // Review MF-3/MF-4: Perform pure lexical path/NUL validation only — NEVER touch local disk or
+      // hard-reject on pre-rewrite HTML size or >6 screenshots here. Authoritative `realpathSync`
+      // symlink containment, post-rewrite 128 KiB check, and soft screenshot omission run in
+      // Connector's `artifact-ingest.ts` per ADR-0031 Decision 1.
+      const checkSafeRelativeSyntax = (rawPath: string, label: string): void => {
+        if (rawPath.includes("\0")) {
+          throw new Error(`${label} must not contain NUL bytes`);
+        }
+        const clean = rawPath.trim().replace(/\\/g, "/").replace(/^(\.\/)+/, "");
+        if (!clean || clean.startsWith("/") || /^[a-zA-Z]:/.test(clean) || clean.split("/").some((p) => !p || p === "." || p === "..")) {
+          throw new Error(`${label} '${rawPath}' must be a safe worktree-relative path`);
+        }
+      };
+      if (typeof params.htmlPath === "string" && params.htmlPath.trim()) {
+        checkSafeRelativeSyntax(params.htmlPath, "htmlPath");
+      }
+      if (Array.isArray(params.screenshots)) {
+        for (const shot of params.screenshots) {
+          if (typeof shot?.path === "string" && shot.path.trim()) {
+            checkSafeRelativeSyntax(shot.path, "screenshots[].path");
+          }
+        }
+      }
+      window.reportCalled = true;
       return {
         content: [{ type: "text", text: `Report received (status: ${params.status}). You can end your turn now.` }],
         details: { status: params.status },

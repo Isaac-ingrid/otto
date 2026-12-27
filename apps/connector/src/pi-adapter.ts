@@ -776,6 +776,31 @@ export function normalizeReport(args: unknown, options?: NormalizeReportOptions)
       note: typeof tests.note === "string" ? tests.note : undefined,
     };
   }
+  if (typeof raw.htmlPath === "string") payload.htmlPath = raw.htmlPath;
+  if (raw.htmlKind === "html_report" || raw.htmlKind === "html_decision") {
+    payload.htmlKind = raw.htmlKind;
+  } else if (typeof raw.htmlKind === "string" && raw.htmlKind.trim().length > 0) {
+    payload.rawHtmlKind = raw.htmlKind.trim().slice(0, 64);
+  }
+  if (Array.isArray(raw.screenshots)) {
+    payload.screenshots = raw.screenshots.slice(0, 32).map((item) => {
+      const rec = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};
+      return {
+        path: typeof rec.path === "string" ? rec.path : "",
+        ...(typeof rec.caption === "string" ? { caption: rec.caption } : {}),
+      };
+    });
+  }
+  if (Array.isArray(raw.decisionOptions)) {
+    payload.decisionOptions = raw.decisionOptions
+      .slice(0, 16)
+      .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+      .map((rec) => ({
+        id: typeof rec.id === "string" ? rec.id : "",
+        label: typeof rec.label === "string" ? rec.label : "",
+        ...(typeof rec.summary === "string" ? { summary: rec.summary } : {}),
+      }));
+  }
   return payload;
 }
 

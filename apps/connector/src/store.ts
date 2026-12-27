@@ -11,10 +11,18 @@
 import { DatabaseSync } from "node:sqlite";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import type { AgentModelObservation, GitCapability, PlainCapability, RepoCapability } from "@isaac2ingrid/protocol";
+import type { AgentModelObservation, GitCapability, PlainCapability, RepoCapability, WelcomeQuietHours } from "@isaac2ingrid/protocol";
 import type { ProcRef } from "./descendants.ts";
 import type { RepoHooksConfig } from "./hooks.ts";
 import { normalizeProxyConfig, type ProxyConfig } from "./proxy.ts";
+import {
+  isAutoUpgradeMode,
+  type ActiveWorkItem,
+  type AutoUpgradeMode,
+  type AutoUpgradeState,
+  type DaemonDrainControl,
+  type PendingUpgradeReport,
+} from "./drain.ts";
 import {
   DEFAULT_GIT_WRITE_POLICY,
   DEFAULT_PLAIN_WRITE_POLICY,
@@ -45,6 +53,14 @@ export class LocalStore {
     const dir = dirname(path);
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    if (path !== ":memory:") {
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      try {
+        this.db.exec("PRAGMA journal_mode = WAL;");
+      } catch {
+        // Fallback to default journal mode on filesystems that disallow WAL.
+      }
+    }
     this.db.exec(`CREATE TABLE IF NOT EXISTS credentials (
       id INTEGER PRIMARY KEY CHECK (id = 0),
       serverUrl TEXT NOT NULL,
@@ -200,6 +216,17 @@ export class LocalStore {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )`);
+    // ADR-0035 Decision 2: local drain coordination row polled every 1s by the daemon.
+    this.db.exec(`CREATE TABLE IF NOT EXISTS daemon_control (
+      id INTEGER PRIMARY KEY CHECK (id = 0),
+      drainRequestedAt INTEGER,
+      drainDeadline INTEGER,
+      drainReason TEXT,
+      activeWorkJson TEXT,
+      activeWorkUpdatedAt INTEGER
+    )`);
+    this.addColumnIfMissing("daemon_control", "activeWorkJson", "TEXT");
+    this.addColumnIfMissing("daemon_control", "activeWorkUpdatedAt", "INTEGER");
     chmodSync(path, 0o600);
   }
 
@@ -906,6 +933,240 @@ export class LocalStore {
     return n;
   }
 
+  // --- ADR-0035: Local drain coordination & Connector-local autoUpgrade ---------------------
+
+  getDrainControl(): DaemonDrainControl | null {
+    if (this.closed) return null;
+    const row = this.db
+      .prepare(
+        "SELECT drainRequestedAt, drainDeadline, drainReason, activeWorkJson, activeWorkUpdatedAt FROM daemon_control WHERE id = 0",
+      )
+      .get() as
+      | {
+          drainRequestedAt: number | null;
+          drainDeadline: number | null;
+          drainReason: string | null;
+          activeWorkJson: string | null;
+          activeWorkUpdatedAt: number | null;
+        }
+      | undefined;
+    if (!row) return null;
+    let activeWork: ActiveWorkItem[] = [];
+    if (row.activeWorkJson) {
+      try {
+        const parsed = JSON.parse(row.activeWorkJson) as unknown;
+        if (Array.isArray(parsed)) {
+          activeWork = parsed.filter(
+            (i): i is ActiveWorkItem =>
+              Boolean(i && typeof i === "object" && typeof (i as ActiveWorkItem).id === "string" && typeof (i as ActiveWorkItem).kind === "string"),
+          );
+        }
+      } catch {
+        // ignore corrupted snapshot
+      }
+    }
+    return {
+      drainRequestedAt: row.drainRequestedAt ?? null,
+      drainDeadline: row.drainDeadline ?? null,
+      drainReason: row.drainReason ?? null,
+      activeWork,
+      activeWorkUpdatedAt: row.activeWorkUpdatedAt ?? null,
+    };
+  }
+
+  isDraining(now = Date.now()): boolean {
+    if (this.closed) return false;
+    const row = this.getDrainControl();
+    if (!row || row.drainRequestedAt === null) return false;
+    if (row.drainDeadline !== null && row.drainDeadline <= now) return false;
+    return true;
+  }
+
+  requestDrain(opts: { reason?: string; deadline?: number | null; requestedAt?: number } = {}): DaemonDrainControl {
+    const requestedAt = opts.requestedAt ?? Date.now();
+    const deadline = opts.deadline === undefined ? null : opts.deadline;
+    const reason = opts.reason?.trim() ? opts.reason.trim().slice(0, 120) : "manual";
+    if (this.closed) {
+      return {
+        drainRequestedAt: requestedAt,
+        drainDeadline: deadline,
+        drainReason: reason,
+        activeWork: [],
+        activeWorkUpdatedAt: null,
+      };
+    }
+    this.db
+      .prepare(
+        `INSERT INTO daemon_control (id, drainRequestedAt, drainDeadline, drainReason)
+         VALUES (0, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           drainRequestedAt = excluded.drainRequestedAt,
+           drainDeadline = excluded.drainDeadline,
+           drainReason = excluded.drainReason`,
+      )
+      .run(requestedAt, deadline, reason);
+    return this.getDrainControl()!;
+  }
+
+  clearDrain(): void {
+    if (this.closed) return;
+    this.db
+      .prepare("UPDATE daemon_control SET drainRequestedAt = NULL, drainDeadline = NULL, drainReason = NULL WHERE id = 0")
+      .run();
+  }
+
+  updateActiveWorkSnapshot(items: ActiveWorkItem[], updatedAt = Date.now()): void {
+    if (this.closed) return;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO daemon_control (id, activeWorkJson, activeWorkUpdatedAt)
+           VALUES (0, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             activeWorkJson = excluded.activeWorkJson,
+             activeWorkUpdatedAt = excluded.activeWorkUpdatedAt`,
+        )
+        .run(JSON.stringify(items), updatedAt);
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ERR_INVALID_STATE") return;
+      throw err;
+    }
+  }
+
+  getAutoUpgradeMode(): AutoUpgradeMode {
+    if (this.closed) return "notify";
+    const row = this.db.prepare("SELECT value FROM config WHERE key = 'auto_upgrade'").get() as
+      | { value: string }
+      | undefined;
+    if (row && isAutoUpgradeMode(row.value)) return row.value;
+    return "notify";
+  }
+
+  setAutoUpgradeMode(mode: AutoUpgradeMode): void {
+    if (this.closed) return;
+    this.db
+      .prepare("INSERT INTO config (key, value) VALUES ('auto_upgrade', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(mode);
+  }
+
+  getAutoUpgradeState(): AutoUpgradeState {
+    const empty: AutoUpgradeState = {
+      lastCheckAt: null,
+      lastNotifiedVersion: null,
+      availableVersion: null,
+      lastAttemptAt: null,
+    };
+    if (this.closed) return empty;
+    const row = this.db.prepare("SELECT value FROM config WHERE key = 'auto_upgrade_state'").get() as
+      | { value: string }
+      | undefined;
+    if (!row) return empty;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<AutoUpgradeState>;
+      return {
+        lastCheckAt: typeof parsed.lastCheckAt === "number" ? parsed.lastCheckAt : null,
+        lastNotifiedVersion: typeof parsed.lastNotifiedVersion === "string" ? parsed.lastNotifiedVersion : null,
+        availableVersion: typeof parsed.availableVersion === "string" ? parsed.availableVersion : null,
+        lastAttemptAt: typeof parsed.lastAttemptAt === "number" ? parsed.lastAttemptAt : null,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  setAutoUpgradeState(patch: Partial<AutoUpgradeState>): AutoUpgradeState {
+    const next: AutoUpgradeState = { ...this.getAutoUpgradeState(), ...patch };
+    if (this.closed) return next;
+    this.db
+      .prepare(
+        "INSERT INTO config (key, value) VALUES ('auto_upgrade_state', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(JSON.stringify(next));
+    return next;
+  }
+
+  getPendingUpgradeReport(): PendingUpgradeReport | null {
+    if (this.closed) return null;
+    const row = this.db.prepare("SELECT value FROM config WHERE key = 'pending_upgrade_report'").get() as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<PendingUpgradeReport>;
+      if (
+        typeof parsed.from === "string" &&
+        typeof parsed.to === "string" &&
+        typeof parsed.durationMs === "number" &&
+        typeof parsed.drainedWorkers === "number"
+      ) {
+        return {
+          from: parsed.from,
+          to: parsed.to,
+          durationMs: Math.max(0, Math.round(parsed.durationMs)),
+          drainedWorkers: Math.max(0, Math.round(parsed.drainedWorkers)),
+          automatic: parsed.automatic !== false,
+          completedAt: typeof parsed.completedAt === "number" ? parsed.completedAt : Date.now(),
+        };
+      }
+    } catch {
+      // ignore corrupted pending report
+    }
+    return null;
+  }
+
+  setPendingUpgradeReport(report: PendingUpgradeReport | null): void {
+    if (this.closed) return;
+    if (!report) {
+      this.db.prepare("DELETE FROM config WHERE key = 'pending_upgrade_report'").run();
+      return;
+    }
+    this.db
+      .prepare(
+        "INSERT INTO config (key, value) VALUES ('pending_upgrade_report', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(JSON.stringify(report));
+  }
+
+  /** ADR-0035 review MF-5: caches the Steward-advertised quiet-hours policy across transient WS disconnects. */
+  getLastKnownQuietHours(): WelcomeQuietHours | null {
+    if (this.closed) return null;
+    const row = this.db.prepare("SELECT value FROM config WHERE key = 'last_known_quiet_hours'").get() as
+      | { value: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      const parsed = JSON.parse(row.value) as Partial<WelcomeQuietHours>;
+      if (
+        typeof parsed.enabled === "boolean" &&
+        typeof parsed.timeZone === "string" &&
+        typeof parsed.startHour === "number" &&
+        typeof parsed.endHour === "number"
+      ) {
+        return {
+          enabled: parsed.enabled,
+          timeZone: parsed.timeZone,
+          startHour: parsed.startHour,
+          endHour: parsed.endHour,
+        };
+      }
+    } catch {
+      // ignore corrupted cache
+    }
+    return null;
+  }
+
+  setLastKnownQuietHours(qh: WelcomeQuietHours | null): void {
+    if (this.closed) return;
+    if (!qh) {
+      this.db.prepare("DELETE FROM config WHERE key = 'last_known_quiet_hours'").run();
+      return;
+    }
+    this.db
+      .prepare(
+        "INSERT INTO config (key, value) VALUES ('last_known_quiet_hours', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      )
+      .run(JSON.stringify(qh));
+  }
 }
 
 /** The raw `repo` table row shape shared by `getRepo`/`listRepos`'s SELECTs. */

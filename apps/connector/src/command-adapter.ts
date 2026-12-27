@@ -444,7 +444,9 @@ export class CommandAdapter implements AgentAdapter {
 
     const reportInstruction =
       `\n\n[Otto Report Contract]: When finished, write a single JSON object matching ` +
-      `{"status":"done"|"blocked"|"needs_decision","summary":"...","changes":[...],"answer":"..."} ` +
+      `{"status":"done"|"blocked"|"needs_decision","summary":"...","changes":[...],"answer":"...",` +
+      `"htmlPath":"optional/rel.html","htmlKind":"html_report"|"html_decision","screenshots":[{"path":"rel.png","caption":"..."}],` +
+      `"decisionOptions":[{"id":"opt_a","label":"...","summary":"..."}]} ` +
       `to the file path in env OTTO_REPORT_FILE (${reportFile}), or include a final JSON block with "otto_report".`;
 
     const fullPrompt = isResume

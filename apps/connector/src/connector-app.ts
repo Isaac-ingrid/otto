@@ -4,6 +4,7 @@
 // the durable EventLog before the wire (connector-pi.md §11.3, connector-do-protocol.md §7.1).
 // On boot the §9.1 reconciliation runs BEFORE the first hello, so the hello.workers snapshot
 // the DO reconciles against already reflects the crash (issue #12).
+import { spawn } from "node:child_process";
 import os from "node:os";
 import { isAbsolute, join } from "node:path";
 import { ConnectorClient, type ClientOptions } from "./client.ts";
@@ -56,6 +57,14 @@ import {
 import { runApprovedProbe, verifyProbeApproval } from "./probes.ts";
 import { collectZeroCheckoutPrDiff } from "./pr-diff.ts";
 import { sendDesktopNotification, type DesktopExecFn } from "./desktop-notify.ts";
+import {
+  AUTO_UPGRADE_DRAIN_TIMEOUT_MS,
+  runAutoUpgradeTick,
+  type ActiveWorkItem,
+  type AutoUpgradeTickOutcome,
+} from "./drain.ts";
+import { PACKAGE_NAME, runDrainUpgrade } from "./upgrade.ts";
+import type { Exec, ServiceInstaller } from "./service.ts";
 import { VERSION } from "./version.ts";
 import type { PrExec } from "./pr.ts";
 
@@ -84,6 +93,31 @@ export interface ConnectorAppOptions {
   pr?: { exec?: PrExec; timeoutMs?: number };
   /** Stage 5 desktop notification override for tests. */
   desktopNotifyExec?: DesktopExecFn;
+  /** ADR-0035: local drain control poll interval (default 1000 ms). */
+  drainPollMs?: number;
+  /** ADR-0035 Decision 3: autoUpgrade scheduler knobs & test seams. */
+  autoUpgrade?: {
+    enabled?: boolean;
+    tickIntervalMs?: number;
+    checkIntervalMs?: number;
+    retryBackoffMs?: number;
+    drainTimeoutMs?: number;
+    currentVersion?: string;
+    currentEntry?: string;
+    exec?: Exec;
+    getService?: (entryPath: string) => ServiceInstaller | null;
+    /** ADR-0035 review MF-1: detached external restart seam for in-process `autoUpgrade: "drain"`. */
+    detachedRestart?: (meta: {
+      entryPath: string;
+      from: string;
+      to: string;
+      elapsedMs: number;
+      drainedWorkers: number;
+      drained: boolean;
+    }) => Promise<boolean>;
+    readVersion?: (pkgRoot: string) => string | null;
+    now?: () => number;
+  };
   /** Coarse lifecycle logging (daemon): event names and ids only, never session content. */
   log?: (event: string, fields?: Record<string, unknown>) => void;
   /** Connection lifecycle hooks, forwarded to the client (the daemon logs these). */
@@ -190,11 +224,24 @@ export class ConnectorApp {
   private commandLog: CommandLog;
   private stopped = false;
   private readonly accountSlotLocks = new Map<string, Promise<void>>();
+  private readonly runningProbes = new Map<string, { probeName: string; repoId?: string }>();
+  private activeProbeSeq = 0;
+  private readonly drainPollMs: number;
+  private readonly autoUpgradeOpts: ConnectorAppOptions["autoUpgrade"];
+  private readonly now: () => number;
+  private drainPollTimer?: NodeJS.Timeout;
+  private autoUpgradeTimer?: NodeJS.Timeout;
+  private lastAnnouncedDraining: boolean | null = null;
+  private lastActiveWorkSig = "";
+  private autoUpgradeInFlight = false;
 
   constructor(options: ConnectorAppOptions) {
     this.store = options.store;
     this.stateDir = options.stateDir;
     this.log = options.log;
+    this.drainPollMs = Math.max(20, options.drainPollMs ?? 1_000);
+    this.autoUpgradeOpts = options.autoUpgrade;
+    this.now = options.autoUpgrade?.now ?? Date.now;
     const events = new EventLog(options.store.database);
     this.commandLog = new CommandLog(options.store.database);
     const adapters =
@@ -229,6 +276,7 @@ export class ConnectorApp {
         this.client.emit(workerId, fields);
         this.maybeNotifyDesktop(workerId, fields, options.desktopNotifyExec);
       },
+      uploadArtifact: (item) => this.client.uploadArtifact(item),
       onExpectMarker: (cmdId, meta) => this.commandLog.expectMarker(cmdId, meta),
     });
 
@@ -291,6 +339,9 @@ export class ConnectorApp {
       },
       runProbe: async (args) => {
         this.log?.("probe_requested", { probeName: args.probeName, repoId: args.repoId ?? null });
+        if (this.store.isDraining(this.now())) {
+          return { ok: false, code: "machine_draining", message: "machine is draining and not accepting new probes" };
+        }
         let cwd: string | undefined;
         if (args.repoId) {
           const repo = this.store.getRepo(args.repoId);
@@ -298,13 +349,19 @@ export class ConnectorApp {
           cwd = repo.path;
         }
         const cfg = this.store.getProbeConfig(args.probeName);
-        return runApprovedProbe({
-          stateDir: this.stateDir,
-          config: cfg,
-          cwd,
-          proxy: this.store.getProxyConfig(),
-          secrets: this.manager.redactionSecrets(),
-        });
+        const probeKey = `probe:${args.probeName}:${++this.activeProbeSeq}`;
+        this.runningProbes.set(probeKey, { probeName: args.probeName, ...(args.repoId ? { repoId: args.repoId } : {}) });
+        try {
+          return await runApprovedProbe({
+            stateDir: this.stateDir,
+            config: cfg,
+            cwd,
+            proxy: this.store.getProxyConfig(),
+            secrets: this.manager.redactionSecrets(),
+          });
+        } finally {
+          this.runningProbes.delete(probeKey);
+        }
       },
       gitPrDiff: async (args) => {
         this.log?.("git_pr_diff_requested", { repoId: args.repoId, prNumber: args.prNumber ?? null });
@@ -324,6 +381,18 @@ export class ConnectorApp {
       },
       qualityGates: true,
       inPlaceHandoff: true,
+      artifactUpload: true,
+      getDrainStatus: () => {
+        if (!this.store.isOpen) return { draining: false };
+        const nowMs = this.now();
+        const draining = this.store.isDraining(nowMs);
+        const ctrl = draining ? this.store.getDrainControl() : null;
+        return {
+          draining,
+          ...(draining && ctrl?.drainRequestedAt ? { drainingSince: ctrl.drainRequestedAt } : {}),
+        };
+      },
+      beforeEventFlush: () => this.manager.flushPendingArtifactUploads(),
       premergeVerify: (args) => {
         this.log?.("premerge_verify_requested", { repoId: args.repoId, groupId: args.groupId, legs: args.legs.length });
         return this.manager.premergeVerify(args);
@@ -340,7 +409,10 @@ export class ConnectorApp {
         return this.manager.history(workerId, since, maxBytes, format);
       },
       onWelcome: (welcome) => {
-        if (!this.stopped && this.store.isOpen) this.store.setLastConnectionError(null);
+        if (!this.stopped && this.store.isOpen) {
+          this.store.setLastConnectionError(null);
+          this.announceMachineStatusOnWelcome();
+        }
         options.onWelcome?.(welcome);
       },
       onProtocolError: (err) => {
@@ -369,18 +441,34 @@ export class ConnectorApp {
    * care (the daemon) may fire-and-forget, but awaiting keeps startup failures visible.
    */
   async start(): Promise<void> {
+    // Review S21: clear a previous daemon's `upgrade_installing` drain row BEFORE `reconcileStartup()`
+    // so serial-repo `queued` write workers are immediately eligible for `pumpQueuedWorkers()` on boot.
+    let clearedInstallDrain = false;
+    if (this.store.isOpen && this.store.getDrainControl()?.drainReason === "upgrade_installing") {
+      this.store.clearDrain();
+      clearedInstallDrain = true;
+    }
     await this.manager.reconcileStartup();
+    if (clearedInstallDrain && !this.stopped) {
+      this.manager.onDrainCleared();
+    }
     for (const agent of this.manager.agents) {
       if (!this.stopped && agent.modelCatalog?.refreshable) {
         try { await this.manager.refreshAgentModels(agent.kind); }
         catch { this.log?.('model_discovery_failed', { agent: agent.kind }); }
       }
     }
-    if (!this.stopped) this.client.start();
+    if (!this.stopped) {
+      this.pollDrainControl();
+      this.startDrainPollLoop();
+      this.startAutoUpgradeLoop();
+      this.client.start();
+    }
   }
 
   stop(): void {
     this.stopped = true;
+    this.stopDrainLoops();
     this.loginManager.stopAll();
     this.manager.stop();
     this.client.stop();
@@ -389,9 +477,250 @@ export class ConnectorApp {
   /** Test support: emulate a connector crash (issue #12 fault injection). */
   simulateCrash(): void {
     this.stopped = true;
+    this.stopDrainLoops();
     this.loginManager.stopAll();
     this.manager.simulateCrash();
     this.client.stop();
+  }
+
+  /** ADR-0035 Decision 2: active work = `starting|running|recovering` workers + hooks + premerge + probes. */
+  listActiveWork(): ActiveWorkItem[] {
+    const items = this.manager.listActiveWork();
+    for (const [key, probe] of this.runningProbes) {
+      items.push({
+        kind: "probe",
+        id: key,
+        detail: `probe ${probe.probeName}${probe.repoId ? ` (${probe.repoId})` : ""}`,
+      });
+    }
+    return items;
+  }
+
+  /** Runs one local `daemon_control` poll tick (1s cadence in production; callable synchronously in tests). */
+  pollDrainControl(): void {
+    if (this.stopped || !this.store.isOpen) return;
+    const nowMs = this.now();
+    const control = this.store.getDrainControl();
+    let expiredNow = false;
+    if (control && control.drainRequestedAt !== null && control.drainDeadline !== null && control.drainDeadline <= nowMs) {
+      this.store.clearDrain();
+      expiredNow = true;
+      this.log?.("drain_expired", { reason: control.drainReason ?? null });
+    }
+    const draining = this.store.isDraining(nowMs);
+    const active = this.listActiveWork();
+    const sig = active.map((i) => `${i.kind}:${i.id}:${i.detail}`).join("|");
+    // Refresh snapshot while draining OR while active hooks/probes are running (prevents >5s staleness — SF-4).
+    if (draining || active.length > 0 || sig !== this.lastActiveWorkSig || control?.activeWorkUpdatedAt === null) {
+      this.lastActiveWorkSig = sig;
+      this.store.updateActiveWorkSnapshot(active, nowMs);
+    }
+    if (this.lastAnnouncedDraining !== null && this.lastAnnouncedDraining !== draining) {
+      const freshCtrl = draining ? this.store.getDrainControl() : null;
+      if (this.client.supportsMachineStatus) {
+        this.client.sendMachineStatus({
+          draining,
+          ...(draining && freshCtrl?.drainRequestedAt ? { drainingSince: freshCtrl.drainRequestedAt } : {}),
+          ...(draining && freshCtrl?.drainReason ? { reason: freshCtrl.drainReason } : {}),
+        });
+      }
+      this.log?.("drain_state_changed", { draining, activeWorkCount: active.length });
+      if (!draining) {
+        this.manager.onDrainCleared();
+      }
+    }
+    this.lastAnnouncedDraining = draining;
+  }
+
+  /** ADR-0035 Decision 3: executes one Connector-local `autoUpgrade` evaluation cycle. */
+  async runAutoUpgradeCheck(): Promise<AutoUpgradeTickOutcome> {
+    if (this.stopped || !this.store.isOpen) return { action: "off" };
+    if (this.autoUpgradeInFlight) return { action: "deferred", reason: "draining", latest: "" };
+    this.autoUpgradeInFlight = true;
+    try {
+      const currentVersion = this.autoUpgradeOpts?.currentVersion ?? VERSION;
+      return await runAutoUpgradeTick({
+        store: this.store,
+        currentVersion,
+        packageName: PACKAGE_NAME,
+        quietHours: this.client.quietHours,
+        listActiveWork: () => this.listActiveWork(),
+        canRunDrainUpgrade: () => this.client.isWelcomed,
+        exec: this.autoUpgradeOpts?.exec,
+        now: this.now,
+        checkIntervalMs: this.autoUpgradeOpts?.checkIntervalMs,
+        retryBackoffMs: this.autoUpgradeOpts?.retryBackoffMs,
+        log: this.log,
+        notifyStewardUpdate: (info) => {
+          if (!this.client.supportsMachineStatus) return false;
+          const nowMs = this.now();
+          const draining = this.store.isDraining(nowMs);
+          const ctrl = draining ? this.store.getDrainControl() : null;
+          return this.client.sendMachineStatus({
+            draining,
+            ...(draining && ctrl?.drainRequestedAt ? { drainingSince: ctrl.drainRequestedAt } : {}),
+            ...(draining && ctrl?.drainReason ? { reason: ctrl.drainReason } : {}),
+            updateAvailable: info,
+          });
+        },
+        performDrainUpgrade: async (targetVersion) => {
+          const getService = this.autoUpgradeOpts?.getService;
+          const customDetachedRestart = this.autoUpgradeOpts?.detachedRestart;
+          if (!getService && !customDetachedRestart) {
+            return { ok: false, error: "no background service installer wired for automatic upgrade" };
+          }
+          // Pre-check installed & running service before entering drain in `--foreground` mode (SF-1).
+          if (getService && !customDetachedRestart) {
+            const probeInstaller = getService(this.autoUpgradeOpts?.currentEntry ?? "");
+            if (!probeInstaller) {
+              return { ok: false, error: "background service is not supported on this platform" };
+            }
+            const status = await probeInstaller.status();
+            if (!status.installed || !status.running) {
+              return { ok: false, error: "background service is not installed/running; skipping automatic restart" };
+            }
+          }
+          const detachedRestart =
+            customDetachedRestart ??
+            (async ({ entryPath }: { entryPath: string }) => {
+              const installer = getService!(entryPath);
+              if (!installer) return false;
+              const status = await installer.status();
+              if (!status.installed || !status.running) return false;
+              const helperEnv: NodeJS.ProcessEnv = { ...process.env, OTTO_HOME: this.stateDir };
+              // Review MF-1: NEVER leak OTTO_SUPERVISED_BY into the detached upgrade helper / new supervisor,
+              // otherwise Windows `otto-daemon.vbs` -> `otto daemon --supervise` enters authorizeSupervisedChild() and exits 1!
+              delete helperEnv.OTTO_SUPERVISED_BY;
+              const spawned = await new Promise<boolean>((resolve) => {
+                const child = spawn(
+                  process.execPath,
+                  [entryPath, "service-upgrade-restart", "--parent-pid", String(process.pid)],
+                  {
+                    detached: true,
+                    stdio: "ignore",
+                    windowsHide: true,
+                    env: helperEnv,
+                  },
+                );
+                child.once("error", (err) => {
+                  this.log?.("auto_upgrade_helper_spawn_error", { error: String(err) });
+                  resolve(false);
+                });
+                child.once("spawn", () => {
+                  child.unref();
+                  resolve(true);
+                });
+              });
+              return spawned;
+            });
+          try {
+            const res = await runDrainUpgrade(
+              (line) => this.log?.("auto_upgrade_step", { line }),
+              {
+                store: this.store,
+                version: targetVersion,
+                preflightResolvedVersion: targetVersion,
+                currentVersion,
+                currentEntry: this.autoUpgradeOpts?.currentEntry ?? "",
+                exec: this.autoUpgradeOpts?.exec,
+                getService: getService ?? (() => null),
+                detachedRestart,
+                readVersion: this.autoUpgradeOpts?.readVersion,
+                timeoutMs: this.autoUpgradeOpts?.drainTimeoutMs ?? AUTO_UPGRADE_DRAIN_TIMEOUT_MS,
+                restartOnTimeout: false,
+                daemonRunning: true,
+                drainReason: "auto_upgrade",
+                getLiveActiveWork: () => this.listActiveWork(),
+                now: this.now,
+                onBeforeDrainRestart: ({ from, to, elapsedMs, drainedWorkers }) => {
+                  this.store.setPendingUpgradeReport({
+                    from,
+                    to,
+                    durationMs: elapsedMs,
+                    drainedWorkers,
+                    automatic: true,
+                    completedAt: this.now(),
+                  });
+                },
+              },
+            );
+            if (!res.serviceRestarted) {
+              this.store.setPendingUpgradeReport(null);
+              return { ok: false, error: "background service was not restarted" };
+            }
+            return { ok: true, from: res.from, to: res.to };
+          } catch (err) {
+            this.store.setPendingUpgradeReport(null);
+            return { ok: false, error: err instanceof Error ? err.message : String(err) };
+          }
+        },
+      });
+    } finally {
+      this.autoUpgradeInFlight = false;
+    }
+  }
+
+  private announceMachineStatusOnWelcome(): void {
+    const nowMs = this.now();
+    const draining = this.store.isDraining(nowMs);
+    const ctrl = draining ? this.store.getDrainControl() : null;
+    const prevDraining = this.lastAnnouncedDraining;
+    this.lastAnnouncedDraining = draining;
+    if (prevDraining === true && !draining) {
+      // ADR-0035 review SF-2: resume queued serial workers even when welcome beat the 1s poll.
+      this.manager.onDrainCleared();
+    }
+    const rawPendingReport = this.store.getPendingUpgradeReport();
+    const runningVersion = this.autoUpgradeOpts?.currentVersion ?? VERSION;
+    // ADR-0035 review SF-1: only emit an upgrade report once the process running the new version
+    // connects (never let a dying/unrestarted old process falsely report completion).
+    const pendingReport =
+      rawPendingReport && rawPendingReport.to === runningVersion ? rawPendingReport : null;
+    if (!this.client.supportsMachineStatus) return;
+    const sent = this.client.sendMachineStatus({
+      draining,
+      ...(draining && ctrl?.drainRequestedAt ? { drainingSince: ctrl.drainRequestedAt } : {}),
+      ...(draining && ctrl?.drainReason ? { reason: ctrl.drainReason } : {}),
+      ...(pendingReport ? { upgradeReport: pendingReport } : {}),
+    });
+    if (sent && pendingReport) {
+      this.store.setPendingUpgradeReport(null);
+    }
+  }
+
+  private startDrainPollLoop(): void {
+    if (this.drainPollTimer) clearInterval(this.drainPollTimer);
+    this.drainPollTimer = setInterval(() => {
+      try {
+        this.pollDrainControl();
+      } catch (err) {
+        this.log?.("drain_poll_error", { error: err instanceof Error ? err.message : String(err) });
+      }
+    }, this.drainPollMs);
+    this.drainPollTimer.unref?.();
+  }
+
+  private startAutoUpgradeLoop(): void {
+    if (this.autoUpgradeOpts?.enabled === false) return;
+    if (this.autoUpgradeTimer) clearInterval(this.autoUpgradeTimer);
+    const intervalMs = Math.max(60_000, this.autoUpgradeOpts?.tickIntervalMs ?? 15 * 60_000);
+    this.autoUpgradeTimer = setInterval(() => {
+      void this.runAutoUpgradeCheck().catch((err) => {
+        this.log?.("auto_upgrade_tick_error", { error: err instanceof Error ? err.message : String(err) });
+      });
+    }, intervalMs);
+    this.autoUpgradeTimer.unref?.();
+  }
+
+  private stopDrainLoops(): void {
+    if (this.drainPollTimer) {
+      clearInterval(this.drainPollTimer);
+      this.drainPollTimer = undefined;
+    }
+    if (this.autoUpgradeTimer) {
+      clearInterval(this.autoUpgradeTimer);
+      this.autoUpgradeTimer = undefined;
+    }
   }
 
   private async runCommand(cmd: CmdMessage): Promise<CommandResult> {
