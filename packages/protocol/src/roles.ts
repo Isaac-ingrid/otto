@@ -8,7 +8,8 @@ import {
   PROFILE_ID_RE,
   WorkerContractSchema,
 } from "./orchestration.ts";
-import { DepSatisfyOnSchema, resolveCanonicalPrRef } from "./projects.ts";
+import { DepSatisfyOnSchema, resolveCanonicalIssueRef, resolveCanonicalPrRef } from "./projects.ts";
+import { CUSTOM_RECIPE_ID_RE, isValidRecipeId } from "./recipes.ts";
 import { MAX_ATTACHED_SKILLS_PER_WORKER, SkillVersionRefSchema, WorkerSkillSlugsSchema } from "./role-skills.ts";
 import {
   ADDRESSES_FINDING_REF_RE,
@@ -48,9 +49,32 @@ export const INBOUND_THREAD_STRATEGIES = ["by_external_ref", "role_home"] as con
 export const InboundThreadStrategySchema = z.enum(INBOUND_THREAD_STRATEGIES);
 export type InboundThreadStrategy = (typeof INBOUND_THREAD_STRATEGIES)[number];
 
-export const INBOUND_ROUTE_SOURCES = ["github", "gitlab"] as const;
-export const InboundRouteSourceSchema = z.enum(INBOUND_ROUTE_SOURCES);
-export type InboundRouteSource = (typeof INBOUND_ROUTE_SOURCES)[number];
+export const GENERIC_INBOUND_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+export const INBOUND_SOURCE_RE = /^(?:github|gitlab|linear|generic:[a-z0-9][a-z0-9-]{0,31})$/;
+export const INBOUND_ROUTE_SOURCES = ["github", "gitlab", "linear"] as const;
+export type InboundRouteSource = "github" | "gitlab" | "linear" | `generic:${string}`;
+
+export function isValidInboundSource(raw: unknown): raw is InboundRouteSource {
+  return typeof raw === "string" && INBOUND_SOURCE_RE.test(raw);
+}
+
+export function isNonGitInboundSource(source: string): boolean {
+  return source === "linear" || source.startsWith("generic:");
+}
+
+export const InboundRouteSourceSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .regex(INBOUND_SOURCE_RE, "Invalid inbound source (expected github, gitlab, linear, or generic:<slug>)") as unknown as z.ZodType<InboundRouteSource>;
+
+export const InboundRouteFilterSchema = z.strictObject({
+  teams: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+  projects: z.array(z.string().trim().min(1).max(120)).max(16).optional(),
+  labels: z.array(z.string().trim().min(1).max(64)).max(24).optional(),
+  states: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
+});
+export type InboundRouteFilter = z.infer<typeof InboundRouteFilterSchema>;
 
 export const SURFACE_SCOPES = ["both", "thread", "role"] as const;
 export const SurfaceScopeSchema = z.enum(SURFACE_SCOPES);
@@ -84,6 +108,7 @@ export const InboundRouteUpsertSchema = z.strictObject({
   repoId: z.string().trim().min(1).max(512).nullable().optional(),
   repoPattern: z.string().trim().min(1).max(256).default("*"),
   eventTypes: z.array(z.string().trim().min(1).max(64)).min(1).max(32).default(["*"]),
+  filter: InboundRouteFilterSchema.nullable().optional(),
   targetRoleId: z.string().trim().regex(ROLE_ID_RE),
   threadStrategy: InboundThreadStrategySchema.default("by_external_ref"),
   priority: z.number().int().min(0).max(10_000).default(100),
@@ -98,6 +123,12 @@ export const ProposedStartWorkerActionSchema = z.strictObject({
   repoRef: z.string().trim().min(1).max(512),
   prompt: z.string().trim().min(1).max(16_000),
   profileId: z.string().trim().regex(PROFILE_ID_RE).optional(),
+  recipe: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .refine((v) => isValidRecipeId(v), { message: "invalid recipe id" })
+    .optional(),
   mode: z.enum(["readonly", "write"]),
   skillSlugs: WorkerSkillSlugsSchema.optional(),
   skillVersions: z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER).optional(),
@@ -137,7 +168,15 @@ export const ProposedLaunchPlanLegSchema = z.strictObject({
   profile: z.string().trim().regex(PROFILE_ID_RE).optional(),
   machineHint: z.string().trim().min(1).max(128).optional(),
   agent: z.string().trim().min(1).max(64).optional(),
-  recipe: z.enum(["solo-fast", "gated-standard", "blueprint-first"]).optional(),
+  recipe: z
+    .string()
+    .trim()
+    .toLowerCase()
+    .refine(
+      (v) => v === "solo-fast" || v === "gated-standard" || v === "blueprint-first" || CUSTOM_RECIPE_ID_RE.test(v),
+      { message: "Invalid squad recipe id" },
+    )
+    .optional(),
   contract: WorkerContractSchema.optional(),
   skillSlugs: WorkerSkillSlugsSchema.optional(),
   addressesFindings: z.array(z.string().trim().regex(ADDRESSES_FINDING_REF_RE)).max(8).optional(),
@@ -212,6 +251,22 @@ export const ProposedRoleActionSchema = z
           code: z.ZodIssueCode.custom,
           path: [val.prUrl !== undefined ? "prUrl" : "satisfyRef"],
           message: "invalid GitHub PR or GitLab MR URL",
+        });
+      }
+    } else if (val.satisfyOn === "issue_closed") {
+      if (val.prUrl !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["prUrl"],
+          message: "prUrl is not allowed when satisfyOn is issue_closed",
+        });
+        return;
+      }
+      if (!val.satisfyRef || !resolveCanonicalIssueRef(val.satisfyRef)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["satisfyRef"],
+          message: "valid canonical issue satisfyRef is required when satisfyOn is issue_closed",
         });
       }
     } else if (val.prUrl !== undefined || val.satisfyRef !== undefined) {

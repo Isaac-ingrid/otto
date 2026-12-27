@@ -46,10 +46,13 @@ export const ARTIFACT_KINDS = [
   "patch",
   "diagnosis",
   "review_verdict",
+  "html_report",
+  "html_decision",
 ] as const;
 export type ArtifactKind = (typeof ARTIFACT_KINDS)[number];
 
 export const ARTIFACT_BLUEPRINT_MAX_BYTES = 65_536;
+export const ARTIFACT_HTML_MAX_BYTES = 131_072;
 export const ARTIFACT_PATCH_MAX_BYTES = 262_144;
 export const EXPORT_WORKER_PATCH_TIMEOUT_MS = 30_000;
 export const PREMERGE_VERIFY_TIMEOUT_MS = 180_000;
@@ -252,9 +255,11 @@ export const SQUAD_RECIPES = [
   "gated-standard",
   "blueprint-first",
 ] as const;
-export type SquadRecipe = (typeof SQUAD_RECIPES)[number];
+export type BuiltInSquadRecipe = (typeof SQUAD_RECIPES)[number];
+/** Built-in recipe name or custom ledger-backed `sh_squad_recipe.recipeId` (ADR-0034). */
+export type SquadRecipe = BuiltInSquadRecipe | (string & {});
 
-export function normalizeSquadRecipe(raw: string | null | undefined): SquadRecipe | undefined {
+export function normalizeSquadRecipe(raw: string | null | undefined): BuiltInSquadRecipe | undefined {
   if (!raw) return undefined;
   const lower = raw.trim().toLowerCase();
   if (lower === "solo-fast" || lower === "gated-standard" || lower === "blueprint-first") {
@@ -291,6 +296,7 @@ export const WorkerContractSchema = z.strictObject({
   verifyCommands: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
   acceptance: z.array(z.string().trim().min(1).max(400)).max(6).optional(),
   maxRepairRounds: z.number().int().min(0).max(MAX_REPAIR_ROUNDS_CAP).optional(),
+  requireVisualReport: z.boolean().optional(),
 });
 export type WorkerContract = z.infer<typeof WorkerContractSchema>;
 
@@ -497,6 +503,7 @@ export const PremergeVerifyErrorCodeSchema = z.enum([
   "not_git_repo",
   "base_not_found",
   "machine_offline",
+  "machine_draining",
   "unsupported",
   "busy",
   "premerge_timeout",

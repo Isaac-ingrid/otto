@@ -100,6 +100,7 @@ export const HelloMessageSchema = z.object({
     premergeVerify: z.boolean().optional(),
     accountOps: z.boolean().optional(),
     inPlaceHandoff: z.boolean().optional(),
+    artifactUpload: z.boolean().optional(),
   }).optional(),
   approvedProbes: z.array(z.string().min(1).max(80)).max(64).optional(),
   accounts: z.array(AgentAccountSummarySchema).max(64).optional(),
@@ -107,6 +108,9 @@ export const HelloMessageSchema = z.object({
   agents: z.array(AgentCapabilitySchema),
   repos: z.array(RepoSchema),
   limits: z.object({ maxWorkers: z.number().int(), running: z.number().int() }),
+  /** ADR-0035: optional drain indicator when a draining connector reconnects mid-drain. */
+  draining: z.boolean().optional(),
+  drainingSince: z.number().int().optional(),
   workers: z.array(WorkerSnapshotSchema),
   pendingAcks: z.array(PendingAckSchema),
 });
@@ -124,8 +128,27 @@ export type HandoffAdoption = z.infer<typeof HandoffAdoptionSchema>;
 /** ADR-0030: Anti-spoof prompt placeholder replaced locally by Connector L1 checkpoint injection. */
 export const L1_CHECKPOINT_MARKER = "⟦otto:l1-checkpoint⟧";
 
+/** ADR-0035: Error code returned when `start_worker` / probes / premerge hit a draining Connector. */
+export const MACHINE_DRAINING_ERROR_CODE = "machine_draining" as const;
+
 /** Default maximum WebSocket payload size for Connector ↔ Steward frames (512 KiB, protocol §3.6 / §6.6). */
 export const DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES = 524_288;
+
+/** ADR-0035: Optional quiet-hours schedule advertised in `welcome.features` for `autoUpgrade: "drain"`. */
+export const WelcomeQuietHoursSchema = z.object({
+  enabled: z.boolean(),
+  timeZone: z.string().min(1).max(100),
+  startHour: z.number().int().min(0).max(23),
+  endHour: z.number().int().min(0).max(23),
+});
+export type WelcomeQuietHours = z.infer<typeof WelcomeQuietHoursSchema>;
+
+/** ADR-0035: Optional Steward capability flags advertised on `welcome`. */
+export const WelcomeFeaturesSchema = z.object({
+  machineStatus: z.boolean().optional(),
+  quietHours: WelcomeQuietHoursSchema.optional(),
+});
+export type WelcomeFeatures = z.infer<typeof WelcomeFeaturesSchema>;
 
 export const WelcomeMessageSchema = z.object({
   t: z.literal("welcome"),
@@ -139,6 +162,8 @@ export const WelcomeMessageSchema = z.object({
     batchMs: z.number().int(),
     batchEvents: z.number().int(),
   }),
+  /** ADR-0035: optional Steward features (`machineStatus` gates `machine_status` frames). */
+  features: WelcomeFeaturesSchema.optional(),
   // SERVER_KEY rotation (issue #27): when the connection authenticated with a non-primary
   // key, the DO hands the connector a freshly minted primary-key token; the connector
   // persists it and uses it for every future reconnect. Absent on normal welcomes.
@@ -146,6 +171,40 @@ export const WelcomeMessageSchema = z.object({
 });
 
 export type WelcomeMessage = z.infer<typeof WelcomeMessageSchema>;
+
+/** Strict printable version string (no newlines, markdown links, backticks, or control markers). */
+const SAFE_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/;
+const SAFE_DRAIN_REASON_RE = /^[^\r\n\u27e6\u27e7]{1,120}$/;
+
+/** ADR-0035 Decision 3: Same-major update availability notice from Connector daily preflight. */
+export const MachineUpdateAvailableSchema = z.object({
+  current: z.string().regex(SAFE_VERSION_RE),
+  latest: z.string().regex(SAFE_VERSION_RE),
+});
+export type MachineUpdateAvailable = z.infer<typeof MachineUpdateAvailableSchema>;
+
+/** ADR-0035 Decision 3: Post-restart report for an automatic Connector upgrade. */
+export const MachineUpgradeReportSchema = z.object({
+  from: z.string().regex(SAFE_VERSION_RE),
+  to: z.string().regex(SAFE_VERSION_RE),
+  durationMs: z.number().int().min(0),
+  drainedWorkers: z.number().int().min(0),
+  automatic: z.boolean().optional(),
+  completedAt: z.number().int().optional(),
+});
+export type MachineUpgradeReport = z.infer<typeof MachineUpgradeReportSchema>;
+
+/** ADR-0035 Decision 1 & 3: Connector → Steward live drain status & local upgrade notices.
+ *  Sent ONLY when Steward's `welcome` advertises `features.machineStatus: true`. */
+export const MachineStatusMessageSchema = z.object({
+  t: z.literal("machine_status"),
+  draining: z.boolean(),
+  drainingSince: z.number().int().optional(),
+  reason: z.string().regex(SAFE_DRAIN_REASON_RE).optional(),
+  updateAvailable: MachineUpdateAvailableSchema.optional(),
+  upgradeReport: MachineUpgradeReportSchema.optional(),
+});
+export type MachineStatusMessage = z.infer<typeof MachineStatusMessageSchema>;
 
 const ErrorCode = z.enum([
   "bad_request",

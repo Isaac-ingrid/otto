@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { capabilityOf, ErrorMessageSchema, HelloMessageSchema, PROTOCOL_VERSION, RepoSchema, WelcomeMessageSchema } from "../src/messages.ts";
+import {
+  capabilityOf,
+  ErrorMessageSchema,
+  HelloMessageSchema,
+  MACHINE_DRAINING_ERROR_CODE,
+  MachineStatusMessageSchema,
+  PROTOCOL_VERSION,
+  RepoSchema,
+  WelcomeMessageSchema,
+} from "../src/messages.ts";
+import { ProbeErrorCodeSchema } from "../src/probes.ts";
+import { PremergeVerifyErrorCodeSchema } from "../src/orchestration.ts";
+import { PROPOSAL_REJECT_CODES } from "../src/proposal.ts";
 
 const validHello = {
   t: "hello",
@@ -152,5 +164,94 @@ describe("ErrorMessageSchema", () => {
       ErrorMessageSchema.safeParse({ t: "error", re: "01J0000000000000000000000", code: "made_up", message: "nope", retriable: false })
         .success,
     ).toBe(false);
+  });
+});
+
+describe("ADR-0035: machine drain protocol additions", () => {
+  it("accepts optional draining fields on HelloMessageSchema", () => {
+    expect(HelloMessageSchema.safeParse({ ...validHello, draining: true, drainingSince: 1791965696000 }).success).toBe(true);
+    expect(HelloMessageSchema.safeParse({ ...validHello, draining: false }).success).toBe(true);
+  });
+
+  it("accepts optional features.machineStatus and features.quietHours on WelcomeMessageSchema", () => {
+    const base = {
+      t: "welcome",
+      re: "01J0000000000000000000000",
+      protocol: 1,
+      serverTime: 1791965696285,
+      sessionId: "sess_1",
+      acks: {},
+      limits: { maxMessageBytes: 262144, batchMs: 250, batchEvents: 50 },
+    };
+    expect(
+      WelcomeMessageSchema.safeParse({
+        ...base,
+        features: {
+          machineStatus: true,
+          quietHours: { enabled: true, timeZone: "Asia/Shanghai", startHour: 23, endHour: 8 },
+        },
+      }).success,
+    ).toBe(true);
+    expect(
+      WelcomeMessageSchema.safeParse({
+        ...base,
+        features: {
+          machineStatus: true,
+          quietHours: { enabled: true, timeZone: "UTC", startHour: 24, endHour: 8 },
+        },
+      }).success,
+    ).toBe(false);
+  });
+
+  it("validates MachineStatusMessageSchema for drain transitions, updateAvailable, and upgradeReport", () => {
+    expect(
+      MachineStatusMessageSchema.safeParse({
+        t: "machine_status",
+        draining: true,
+        drainingSince: 1791965696000,
+        reason: "upgrade",
+      }).success,
+    ).toBe(true);
+    const parsed = MachineStatusMessageSchema.safeParse({
+      t: "machine_status",
+      draining: false,
+      updateAvailable: { current: "0.2.0", latest: "0.3.0" },
+      upgradeReport: { from: "0.2.0", to: "0.3.0", durationMs: 4200, drainedWorkers: 2, automatic: true },
+    });
+    expect(parsed.success).toBe(true);
+    if (parsed.success) {
+      expect(parsed.data.updateAvailable).toEqual({ current: "0.2.0", latest: "0.3.0" });
+      expect(parsed.data.upgradeReport).toMatchObject({ from: "0.2.0", to: "0.3.0", drainedWorkers: 2 });
+    }
+    expect(MachineStatusMessageSchema.safeParse({ t: "machine_status" }).success).toBe(false);
+    expect(
+      MachineStatusMessageSchema.safeParse({
+        t: "machine_status",
+        draining: false,
+        upgradeReport: { from: "0.2.0", to: "0.3.0", durationMs: -1, drainedWorkers: 0, automatic: true },
+      }).success,
+    ).toBe(false);
+    // SF-8: reject multiline / markdown / marker injection in version strings and reason.
+    expect(
+      MachineStatusMessageSchema.safeParse({
+        t: "machine_status",
+        draining: false,
+        updateAvailable: { current: "0.2.0", latest: "0.3.0\n[evil](https://x)" },
+      }).success,
+    ).toBe(false);
+    expect(
+      MachineStatusMessageSchema.safeParse({
+        t: "machine_status",
+        draining: true,
+        reason: "upgrade\ninjected",
+      }).success,
+    ).toBe(false);
+  });
+
+  it("exposes machine_draining across probe, premerge, and proposal error codes", () => {
+    expect(MACHINE_DRAINING_ERROR_CODE).toBe("machine_draining");
+    expect(ProbeErrorCodeSchema.safeParse("machine_draining").success).toBe(true);
+    expect(PremergeVerifyErrorCodeSchema.safeParse("machine_draining").success).toBe(true);
+    expect((PROPOSAL_REJECT_CODES as readonly string[]).includes("machine_draining")).toBe(true);
   });
 });

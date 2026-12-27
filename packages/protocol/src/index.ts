@@ -25,3 +25,5 @@ export * from "./projects.ts";
 export * from "./role-skills.ts";
 export * from "./fanout.ts";
 export * from "./accounts.ts";
+export * from "./html-artifacts.ts";
+export * from "./recipes.ts";

@@ -16,7 +16,7 @@ export const PROJECT_STATUSES = ["active", "completed", "archived"] as const;
 export const ProjectStatusSchema = z.enum(PROJECT_STATUSES);
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 
-export const DEP_SATISFY_ONS = ["report_done", "pr_merged", "manual"] as const;
+export const DEP_SATISFY_ONS = ["report_done", "pr_merged", "issue_closed", "manual"] as const;
 export const DepSatisfyOnSchema = z.enum(DEP_SATISFY_ONS);
 export type DepSatisfyOn = (typeof DEP_SATISFY_ONS)[number];
 
@@ -30,6 +30,18 @@ export type ThreadDepStatus = (typeof THREAD_DEP_STATUSES)[number];
 
 export const CANONICAL_PR_REF_RE =
   /^(?:github:[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9_.-]{1,100}#pr:[1-9][0-9]{0,8})$/;
+
+export const CANONICAL_ISSUE_REF_RE =
+  /^(?:linear:[a-z0-9_-]{1,32}#issue:[a-z0-9_-]{1,64}|generic:[a-z0-9][a-z0-9-]{0,31}#issue:[a-z0-9_.:-]{1,128}|github:[a-z0-9](?:[a-z0-9-]{0,38})\/[a-z0-9_.-]{1,100}#issue:[1-9][0-9]{0,8})$/;
+
+/** Normalizes a ticket/issue reference (Linear, generic signed source, or GitHub issue) to lowercase canonical form. */
+export function resolveCanonicalIssueRef(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || trimmed.length > 256 || trimmed.includes("\0") || /\s/.test(trimmed)) return null;
+  if (/(?:^|[/:])\.{1,2}(?:$|[/:!#])/.test(trimmed)) return null;
+  return CANONICAL_ISSUE_REF_RE.test(trimmed) ? trimmed : null;
+}
 
 const GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const PATH_SEGMENT_RE = /^[A-Za-z0-9_.-]{1,100}$/;
@@ -183,6 +195,22 @@ export const ThreadDepAddSchema = z
           code: z.ZodIssueCode.custom,
           path: [val.prUrl !== undefined ? "prUrl" : "satisfyRef"],
           message: "invalid GitHub PR or GitLab MR URL",
+        });
+      }
+    } else if (val.satisfyOn === "issue_closed") {
+      if (val.prUrl !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["prUrl"],
+          message: "prUrl is not allowed when satisfyOn is issue_closed; pass satisfyRef",
+        });
+        return;
+      }
+      if (!val.satisfyRef || !resolveCanonicalIssueRef(val.satisfyRef)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["satisfyRef"],
+          message: "valid canonical issue satisfyRef (e.g. linear:ENG#issue:ENG-142) is required when satisfyOn is issue_closed",
         });
       }
     } else if (val.prUrl !== undefined || val.satisfyRef !== undefined) {

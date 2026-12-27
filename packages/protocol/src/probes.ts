@@ -44,6 +44,7 @@ export const ProbeErrorCodeSchema = z.enum([
   "not_registered_repo",
   "unsupported",
   "machine_offline",
+  "machine_draining",
   "busy",
   "probe_timeout",
   "probe_failed",

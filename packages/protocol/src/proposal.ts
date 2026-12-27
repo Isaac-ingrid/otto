@@ -111,6 +111,7 @@ export const PROPOSAL_REJECT_CODES = [
   "repo_not_found",
   "cross_machine_unsupported",
   "machine_offline",
+  "machine_draining",
   "no_readonly_agent",
   "no_advisor_agent",
   "thread_archived",
