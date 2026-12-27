@@ -6,22 +6,22 @@ const NPM_PKG = '@isaac2ingrid/otto';
 
 const COPY = {
   pageTitle: [
-    'Otto · Coordinate local coding agents from one workspace',
-    'Otto · 在一个网页里调度你几台电脑上的 coding agent',
+    'Otto · Build more. Keep control.',
+    'Otto · 一个人，做得更多，依然心中有数',
   ],
   navPreview: ['Workflows', '界面示例'],
   navArch: ['Architecture', '系统结构'],
   navBoundaries: ['Design notes', '设计取舍'],
   navQuickstart: ['Setup', '安装运行'],
   navDocs: ['Docs', '文档'],
-  heroEyebrow: ['Open Source · Self-Hosted', '开源 · 自托管'],
+  heroEyebrow: ['Open Source · Personal Engineering Steward', '开源 · 个人工程管家'],
   heroTitle: [
-    'Coordinate the coding agents on your computers from one web workspace.',
-    '在一个网页里，调度你几台电脑上的 coding agent。',
+    'Build more. Keep control.',
+    '一个人，做得更多，依然心中有数。',
   ],
   heroLead: [
-    'When working across a laptop, a desktop, and a phone, tracking agents across machines gets fragmented. Otto runs a persistent Steward on your server to coordinate conversable Threads, isolated local multi-account slots with cold handoff, Resident Roles (@slug), cross-repo Projects with DAG dependency gates (#slug), Managed Role Skills, bounded heterogeneous committees, and two-tier quality gates — while dispatching code edits over outbound-only WebSockets to pi, Claude Code, Codex CLI, or OpenCode on your own hardware. Code, credentials, and raw session logs stay on local disk.',
-    '在笔记本、台式机和手机之间切换工作时，往往很难集中追踪多台机器上的开发进度。Otto 在你自己的服务器上运行常驻进程（Steward），统一维护可独立对话的事项（Thread）、本地多账号槽位与冷交接、常驻岗位（@slug）、跨仓项目与依赖写闸门（#slug）、跨仓托管技能、有界异构会诊及双层质量门禁；读写代码的任务则经纯出站连接派发给各台电脑上的 pi、Claude Code、Codex CLI 或 OpenCode 执行，代码仓库、本地凭据与原始会话始终留在本机。',
+    'Otto is a self-hosted Personal Engineering Steward above the local coding agents you already use — not an IDE and not an ADE competing for your terminal. Let pi, Claude Code, Codex CLI, or OpenCode finish tightly coupled coding loops on your own hardware while Otto tracks every unfinished Thread across days and machines, guards your confirmed constraints, verifies outcomes through local gates and cross-engine blind review, and wakes you only when judgment is needed. Full repositories, local credentials, and raw sessions stay on local disk. No inbound ports are required. Only when you enable cross-machine patch relay or cloud blueprints does your self-hosted Steward receive bounded, redacted patches or blueprints.',
+    'Otto 是挂在你已有 Coding Agent 之上的自托管个人工程管家（Personal Engineering Steward）——不是 IDE，也不是抢占终端的 ADE。把单次编码闭环交给本机的 pi、Claude Code、Codex CLI 或 OpenCode，由 Otto 以「未了结的事（Thread）」为中心跨天、跨仓、跨机器持续跟进、守住你定过的约束、用本地门禁与异构盲审核验结果，只在真正需要你判断时找你；完整代码仓库、本地凭据与原始会话留在本机磁盘，无需开放入站端口。仅在启用跨机补丁中继或云端蓝图时，才会向你自托管的 Steward 传输经过脱敏且大小受限的补丁或蓝图。',
   ],
   heroCtaStart: ['Setup guide', '安装与运行'],
   heroCtaPreview: ['See workflows', '查看典型场景'],
@@ -567,6 +567,22 @@ const QUICKSTARTS = {
 };
 
 const DOCS_ITEMS = [
+  {
+    path: 'docs/product-charter.md',
+    title: ['Product Charter & Philosophy', '产品宪章与产品哲学'],
+    desc: [
+      'Why Otto is a Personal Engineering Steward above IDEs/ADEs/Harnesses, 8 constitutional principles, and the non-paternalistic 3-source decision loop.',
+      'Otto 作为个人工程管家与 ADE 的分水岭、内层强 Harness × 外层管家分层、八条产品宪法与三源非说教决策闭环。',
+    ],
+  },
+  {
+    path: 'docs/plan/external-launch-roadmap.md',
+    title: ['External Launch Roadmap', '外部推广产品化路线图'],
+    desc: [
+      'Local-first zero-cost onboarding plan, Track 0 bug fixes, Activity/Diff/Council waves, and external release readiness gates.',
+      'Local-First 零成本破冰路径、Track 0 底座扫雷、Activity/Diff/Council 演进波次与面向外部开发者的 10 项验收门槛。',
+    ],
+  },
   {
     path: 'docs/adr/0028-local-agent-account-slots.md',
     title: ['ADR-0028 · Local Agent Account Slots', 'ADR-0028 · 本地多账号槽位'],

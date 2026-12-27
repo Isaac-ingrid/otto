@@ -8,7 +8,9 @@
   <img src="./assets/readme/en/hero.svg" width="100%" alt="Otto — One web workspace for the coding agents running on all your computers, coordinated by a self-hosted Steward over outbound-only WebSockets.">
 </p>
 
-**Otto is a self-hosted coordinator for the coding agents on your computers.** Talk to one Steward in a browser; it routes work across macOS, Linux, and Windows with cross-repo projects, local multi-account slots, standing roles, and quality gates. Your code, credentials, and session records never leave local disk.
+**Build more. Keep control.**
+
+**Otto is a self-hosted Personal Engineering Steward** — not an IDE and not an ADE competing for your terminal, but the durable coordination layer above the local coding agents you already use (`pi`, Claude Code, Codex CLI, OpenCode, and more). Let each strong local harness finish tightly coupled coding loops while Otto tracks every unfinished Thread across days and machines, guards your confirmed constraints, verifies outcomes through local gates and cross-engine blind review, and wakes you only when your judgment is needed. Full repositories, local credentials, and raw sessions stay on local disk. No inbound ports are required. Only when you enable cross-machine patch relay or cloud blueprints does your self-hosted Steward receive bounded, redacted patches or blueprints.
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
@@ -83,8 +85,8 @@ otto status
 
 ## When to use Otto
 
-- **Use Otto when:** you work across multiple computers (for example, a desktop workstation, a laptop, and a Linux box) and want one persistent browser workspace that remembers context, routes across local multi-account slots, gates cross-repo dependencies, and dispatches local coding agents without inbound ports or cloud code uploads.
-- **Look elsewhere when:** you want a multi-tenant team SaaS (each Otto deployment serves a single owner), a cloud-hosted IDE sandbox (agents run strictly on your own hardware), or an unattended auto-merge bot (write starts on unlocked dependencies and PR watches never merge PRs or bypass confirmation cards).
+- **Use Otto when:** you already use coding agents for real engineering and want one persistent Personal Engineering Steward above your local tools — keeping multi-day Threads, confirmed constraints, cross-repo dependencies, local multi-account slots, and independent verification intact across one computer or many. Full repositories, local credentials, and raw sessions stay on local disk. No inbound ports are required. Only when you enable cross-machine patch relay or cloud blueprints does your self-hosted Steward receive bounded, redacted patches or blueprints.
+- **Look elsewhere when:** you want an editor/terminal ADE cockpit, a free-form multi-bot chatroom, a multi-tenant team SaaS (each Otto deployment serves a single owner), a cloud-hosted IDE sandbox (agents run strictly on your own hardware), or an unattended auto-merge bot (dependency-unlocked writes, parallel build plans, starting or cancelling PR watches, and zero-checkout PR blind reviews require confirmation cards. PR watches never merge PRs).
 
 ### Supported local agents & hosts
 
@@ -218,6 +220,8 @@ Otto adopts targeted execution mechanisms while keeping ledger state and approva
 | Guide | What it covers |
 | --- | --- |
 | [Project showcase site](https://isaac-ingrid.github.io/otto/) | Interactive workflow walkthrough, architecture overview, and quickstart commands |
+| [Product Charter](docs/product-charter.md) | Personal Engineering Steward category boundary vs. ADEs, 8 constitutional principles, and decision-leverage philosophy |
+| [External Launch Roadmap](docs/plan/external-launch-roadmap.md) | Local-First onboarding path, unified Track 0–Wave 3 roadmap, and external release readiness gates |
 | [Cloud-server runbook](docs/self-hosted.md) | systemd service, HTTPS/WS reverse proxy, TLS, optional search/Push, upgrades, and backups |
 | [Connector runbook](docs/agent-connect.md) | Pairing, directories, multi-account CLI, repo write policies, probes, desktop notifications, and diagnostics |
 | [Usage & Owner API](docs/usage.md) | Owner API, inbound/outbound webhooks, local agent models, passkey re-auth, and session streaming |
