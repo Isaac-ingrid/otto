@@ -53,6 +53,8 @@ export interface WorkspaceActionInput {
   targetMode?: "pinned" | "selected";
   /** Display-version token proving the client rendered the current target state. */
   targetToken?: string;
+  /** Optional owner annotations attached from an ADR-0031 sandboxed `html_decision` frame (<= 2 KiB). */
+  note?: string;
 }
 
 export class WorkspaceError extends Error {
@@ -422,6 +424,18 @@ export interface WorkspaceSkillOfferMeta {
   failureReason: string | null;
 }
 
+export interface WorkspaceHtmlDecisionOptionMeta {
+  id: string;
+  label: string;
+  summary?: string;
+  action: string;
+}
+
+export interface WorkspaceHtmlDecisionMeta {
+  artifactId: string;
+  options: WorkspaceHtmlDecisionOptionMeta[];
+}
+
 export interface WorkspaceMessage {
   id: string;
   role: "user" | "assistant";
@@ -442,6 +456,8 @@ export interface WorkspaceMessage {
   skillOffer?: WorkspaceSkillOfferMeta;
   /** Live target repository state for open `depready:<threadId>:<edgeId>` cards. */
   depReady?: DepReadyTargetView;
+  /** ADR-0031 Decision 4: sandboxed HTML decision page metadata bound to a `needs_decision` report card. */
+  htmlDecision?: WorkspaceHtmlDecisionMeta;
   /** Assistant delivery state; web rows are always `sent`. */
   status?: string;
 }
@@ -523,6 +539,45 @@ function createProjectAttributionResolver(
   };
 }
 
+function createHtmlDecisionMetaResolver(
+  ledger: Ledger,
+): (questionId: string | null | undefined) => WorkspaceHtmlDecisionMeta | undefined {
+  const cache = new Map<string, WorkspaceHtmlDecisionMeta | null>();
+  return (questionId: string | null | undefined): WorkspaceHtmlDecisionMeta | undefined => {
+    if (!questionId) return undefined;
+    if (cache.has(questionId)) return cache.get(questionId) ?? undefined;
+    const match = /^q_(.+)_(\d+)$/.exec(questionId);
+    if (!match) {
+      cache.set(questionId, null);
+      return undefined;
+    }
+    const report = ledger.workers.reportBySeq(match[1]!, Number(match[2]!));
+    const manifest = report?.artifactManifest;
+    if (
+      !manifest ||
+      manifest.kind !== "html_decision" ||
+      !manifest.sha256 ||
+      manifest.rejectedReason ||
+      !manifest.decisionOptions ||
+      manifest.decisionOptions.length < 2
+    ) {
+      cache.set(questionId, null);
+      return undefined;
+    }
+    const meta: WorkspaceHtmlDecisionMeta = {
+      artifactId: manifest.artifactId,
+      options: manifest.decisionOptions.map((opt, index) => ({
+        id: opt.id,
+        label: opt.label,
+        ...(opt.summary ? { summary: opt.summary } : {}),
+        action: `ask:${questionId}:${index}`,
+      })),
+    };
+    cache.set(questionId, meta);
+    return meta;
+  };
+}
+
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
@@ -540,6 +595,7 @@ function formatWorkspaceMessages(
   isDeviceOnline?: (deviceId: string) => boolean,
 ): WorkspaceMessage[] {
   const depReadyMetaFor = createDepReadyMetaResolver(ledger, isDeviceOnline);
+  const htmlDecisionMetaFor = createHtmlDecisionMetaResolver(ledger);
   return [
     ...inputs.map((row) => {
       const projAttr = projectAttrFor(row.threadId);
@@ -583,12 +639,14 @@ function formatWorkspaceMessages(
           const skillOffer = skillOfferMetaFor(id);
           const isOpen = cardOpen(ledger, ref, card);
           const depReady = depReadyMetaFor(id, isOpen);
+          const htmlDecision = htmlDecisionMetaFor(ref.questionId);
           return {
             ...base,
             card: { ...card, kind },
             open: isOpen,
             ...(skillOffer ? { skillOffer } : {}),
             ...(depReady ? { depReady } : {}),
+            ...(htmlDecision ? { htmlDecision } : {}),
           };
         }
         return { ...base, text: payload.text ?? "" };
@@ -761,6 +819,7 @@ export function workspaceSnapshot(input: {
   now: number;
   includeArchived?: boolean;
   isDeviceOnline?: (deviceId: string) => boolean;
+  getMachineDrainState?: (deviceId: string) => { draining: boolean; drainingSince: number | null };
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   accountLogins?: (deviceId: string) => AccountLoginChallengeView[];
 }) {
@@ -890,6 +949,7 @@ export function workspaceSnapshot(input: {
   const roleById = new Map(roleRows.map((r) => [r.roleId, r]));
 
   const depReadyMetaFor = createDepReadyMetaResolver(ledger, input.isDeviceOnline);
+  const htmlDecisionMetaFor = createHtmlDecisionMetaResolver(ledger);
   const attention = (view.decisionCards as unknown as CardRow[])
     .map((row) => {
       const card = cardView(parsePayload(row).card);
@@ -899,6 +959,7 @@ export function workspaceSnapshot(input: {
     .map(({ row, card }) => {
       const skillOffer = skillOfferMetaFor(row.id);
       const depReady = depReadyMetaFor(row.id, true);
+      const htmlDecision = htmlDecisionMetaFor(row.questionId);
       const roleId = typeof row.roleId === "string" && row.roleId.trim() ? row.roleId.trim() : null;
       const roleRow = roleId ? roleById.get(roleId) ?? null : null;
       const projAttr = projectAttrFor(row.threadId);
@@ -913,6 +974,7 @@ export function workspaceSnapshot(input: {
         at: Number(row.createdAt),
         ...(skillOffer ? { skillOffer } : {}),
         ...(depReady ? { depReady } : {}),
+        ...(htmlDecision ? { htmlDecision } : {}),
         ...card,
       };
     });
@@ -1039,8 +1101,10 @@ export function workspaceSnapshot(input: {
               const machineOnline =
                 Boolean(workerMachine?.online) &&
                 (input.isDeviceOnline ? input.isDeviceOnline(worker.deviceId) : true);
+              const machineDraining =
+                machineOnline && Boolean(input.getMachineDrainState?.(worker.deviceId)?.draining);
               const alternateSlots =
-                !thread.archived && !thread.archiving && machineOnline
+                !thread.archived && !thread.archiving && machineOnline && !machineDraining
                   ? ledger.cooldowns.alternateSlotsFor(worker.deviceId, worker.agent, worker.account, now, {
                       machine: workerMachine ?? null,
                       activeKeys: cooldownKeysByDevice.get(worker.deviceId) ?? EMPTY_COOLDOWN_KEYS,
@@ -1054,6 +1118,7 @@ export function workspaceSnapshot(input: {
                 limitedUntil: activeCd?.limitedUntil ?? null,
                 coolingRemainingMs: activeCd ? Math.max(0, activeCd.limitedUntil - now) : null,
                 machineOnline,
+                machineDraining,
                 alternateSlots,
               };
             })()
@@ -1062,12 +1127,14 @@ export function workspaceSnapshot(input: {
         const workerMachineOnline =
           Boolean(workerMachine?.online) &&
           (input.isDeviceOnline ? input.isDeviceOnline(worker.deviceId) : true);
+        const workerDrainInfo = workerMachineOnline ? input.getMachineDrainState?.(worker.deviceId) : null;
+        const workerMachineDraining = Boolean(workerDrainInfo?.draining);
         const handoff = listInPlaceHandoffTargets({
           ledger,
           thread,
           worker,
           machine: workerMachine,
-          machineOnline: workerMachineOnline,
+          machineOnline: workerMachineOnline && !workerMachineDraining,
           canCrossEngine: input.hasInPlaceHandoffCapability
             ? input.hasInPlaceHandoffCapability(worker.deviceId)
             : false,
@@ -1085,6 +1152,9 @@ export function workspaceSnapshot(input: {
           lineageEngines: worker.lineageEngines,
           cooldownHold,
           handoff,
+          machineDraining: workerMachineDraining,
+          drainingSince: workerMachineDraining ? (workerDrainInfo?.drainingSince ?? null) : null,
+          holdReason: workerMachineDraining && worker.state === "queued" ? "machine_draining" : null,
           requestedModel: worker.requestedModel ?? null,
           modelSource: worker.modelSource ?? 'agent-default',
           launchObservedModel: worker.launchObservedModel ?? null,
@@ -1278,6 +1348,7 @@ export function workspaceSnapshot(input: {
         summary: a.summary,
         byteLength: a.byteLength,
         createdAt: a.createdAt,
+        ...(a.metadata ? { metadata: a.metadata } : {}),
       })),
       timeline: thread.timeline.map((entry) => {
         let skills: Array<{ slug: string; sha256: string }> | undefined;
@@ -1313,10 +1384,17 @@ export function workspaceSnapshot(input: {
           ? []
           : buildAccountGroupsFromPreloaded(ledger, machine, now, slotCounts, cooldownsByDevice);
       const accountLogins = device.revoked ? [] : (input.accountLogins?.(device.deviceId) ?? []);
+      const online =
+        !device.revoked &&
+        (machine?.online ?? false) &&
+        (input.isDeviceOnline ? input.isDeviceOnline(device.deviceId) : true);
+      const drainState = online ? input.getMachineDrainState?.(device.deviceId) : undefined;
       return {
         id: device.deviceId,
         name: machine?.name ?? device.name,
-        online: !device.revoked && (machine?.online ?? false),
+        online,
+        draining: Boolean(online && drainState?.draining),
+        drainingSince: online && drainState?.draining ? (drainState.drainingSince ?? null) : null,
         inPlaceHandoff: !device.revoked && Boolean(input.hasInPlaceHandoffCapability?.(device.deviceId)),
         revoked: device.revoked,
         lastSeen: machine?.lastSeen ?? null,

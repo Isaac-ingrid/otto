@@ -7,7 +7,7 @@ description: Exhaustively verify the steward's worker-maintenance decision (swee
 
 ## What this guards, in one sentence each
 
-**Property (safety):** the maintenance sweep must never close a worker that may still run or be delivered — a `starting` worker whose command is still `queued`/`sent`, a `queued` (serial-park) worker on an online machine, and any active worker inside its silence/offline clocks survive every sweep untouched.
+**Property (safety):** the maintenance sweep must never close a worker that may still run or be delivered — a `starting` or `queued` worker whose `start_worker` command is still `queued`/`sent` (including drain-held starts across offline restarts), a `queued` (serial-park) worker on an online machine, and any active worker inside its silence/offline clocks survive every sweep untouched.
 
 **Property (liveness):** every wedged active worker is closed *some* sweep: machine offline a measured 10 minutes (or online-but-silent 45 min, for `running`/`recovering`/undecidable `starting`) → `lost` quietly; a failed start → `broken` with a push; a failed/expired resume send → back to `idle`.
 

@@ -1,6 +1,7 @@
 // Deterministic worker event reducer (steward.md §5.1-5.3, protocol §4.3).
 import {
   ulid,
+  ArtifactManifestSchema,
   GateReceiptSchema,
   MAX_GLOBAL_AUTO_SIBLINGS,
   MAX_IN_FLIGHT_SIBLINGS_PER_THREAD,
@@ -12,11 +13,13 @@ import {
   ProposalEventSchema,
   type ProposalRejectCode,
 } from "@isaac2ingrid/protocol";
+import type { AppendApiEventInput } from "./api-events.ts";
 import { extractWorkerLiveTelemetry, updateWorkerTelemetryColumns, type createTelemetry } from "./telemetry.ts";
 import { requiresQualityGateHold, type createQualityGates } from "./quality-gates.ts";
 import type { createCommitteesAndAdvisor } from "./committee.ts";
 import type { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
 import type { createParallelGroups } from "./parallel-groups.ts";
+import type { SquadRecipeStore } from "./recipes.ts";
 import { toPersistedAccount } from "./account-slots.ts";
 import { isSupersededOutcome } from "./auto-handoff-policy.ts";
 import type { MachineRepoStores } from "./ledger-machines.ts";
@@ -56,6 +59,7 @@ export interface LedgerEventReducerDeps {
   profilesAndArtifacts: ReturnType<typeof createProfilesAndArtifacts>;
   qualityGates: ReturnType<typeof createQualityGates>;
   parallelGroups: ReturnType<typeof createParallelGroups>;
+  recipes: SquadRecipeStore;
   threads: {
     get: (threadId: string) => ThreadRow | null;
     summaryStatus: (threadId: string) => { updates: number; rewriteDue: boolean };
@@ -122,6 +126,8 @@ export interface LedgerEventReducerDeps {
   recordBrokenQuestion: (worker: WorkerRow, qid: string, text: string) => void;
   recomputeThreadState: (threadId: string) => void;
   satisfyReportDoneDeps?: (upstreamThreadId: string, satisfiedReason: string, eventAt: number) => void;
+  isDeviceDraining?: (deviceId: string) => boolean;
+  appendApiEvent?: (input: AppendApiEventInput) => void;
 }
 
 class MalformedInboxEventError extends Error {
@@ -181,6 +187,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     profilesAndArtifacts,
     qualityGates,
     parallelGroups,
+    recipes,
     threads,
     workers,
     proposals,
@@ -192,7 +199,37 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     recordModelObservations,
     recordBrokenQuestion,
     recomputeThreadState,
+    isDeviceDraining,
+    appendApiEvent,
   } = deps;
+
+  const emitWorkerStateEvent = (
+    w: WorkerRow,
+    eventTsMs: number,
+    toState: string,
+    extra: Record<string, unknown>,
+    summary: string,
+  ): void => {
+    const ownerRoleId = threads.get(w.threadId)?.ownerRoleId ?? null;
+    appendApiEvent?.({
+      kind: "worker.state_changed",
+      threadId: w.threadId,
+      workerId: w.workerId,
+      roleId: ownerRoleId,
+      isPrivate: false,
+      summary,
+      data: {
+        workerId: w.workerId,
+        deviceId: w.deviceId,
+        agent: w.agent,
+        account: w.account ?? null,
+        fromState: w.state,
+        toState,
+        eventTs: eventTsMs,
+        ...extra,
+      },
+    });
+  };
 
   const isWorkerInCancelledFanout = (threadId: string, workerId: string): boolean => {
     if (
@@ -587,6 +624,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           seq,
           behind: event.behind ?? null,
         });
+        emitWorkerStateEvent(
+          worker,
+          ts,
+          "queued",
+          { seq, behind: event.behind ?? null },
+          `Worker ${workerId} queued (${worker.agent})`,
+        );
         break;
       }
       case "started": {
@@ -638,6 +682,20 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             },
           );
         }
+        emitWorkerStateEvent(
+          worker,
+          ts,
+          "running",
+          {
+            seq,
+            account: refreshedStarted.account ?? null,
+            branch: refreshedStarted.branch ?? null,
+            ...(event.adoption === "row" || event.adoption === "branch_lookup" || event.adoption === "recreated"
+              ? { adoption: event.adoption }
+              : {}),
+          },
+          `Worker ${workerId} started (${refreshedStarted.agent})`,
+        );
         break;
       }
       case "progress": {
@@ -651,6 +709,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             WHERE workerId = ${workerId}
           `;
           timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+          emitWorkerStateEvent(
+            worker,
+            ts,
+            "running",
+            { seq, resurrected: true },
+            `Worker ${workerId} resumed from lost state`,
+          );
           recomputeThreadState(worker.threadId);
         } else {
           sql`
@@ -667,6 +732,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           // A report from a worker the DO reaped: it is alive (issue #13 review finding 2).
           sql`UPDATE sh_worker SET state = 'running', lastOutcome = NULL, updatedAt = ${now()} WHERE workerId = ${workerId}`;
           timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+          emitWorkerStateEvent(
+            worker,
+            ts,
+            "running",
+            { seq, resurrected: true },
+            `Worker ${workerId} resumed on report`,
+          );
         }
         const isSibling = worker.workerRelation === "sibling";
         const isParallelLeg = worker.workerRelation === "parallel_leg";
@@ -681,8 +753,36 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         const storedLabels = normalizedLabels.labels;
         const parsedGateReceipt = event.gateReceipt ? GateReceiptSchema.safeParse(event.gateReceipt) : null;
         const gateReceipt = parsedGateReceipt?.success ? parsedGateReceipt.data : null;
+        const parsedManifest = event.artifactManifest ? ArtifactManifestSchema.safeParse(event.artifactManifest) : null;
+        let boundManifest = parsedManifest?.success ? parsedManifest.data : null;
+        if (boundManifest) {
+          const gitObj = (event.git as { head?: string; commit?: string } | null) ?? null;
+          const bound = profilesAndArtifacts.artifacts.bindStagedReportArtifact({
+            workerId,
+            threadId: worker.threadId,
+            status,
+            summary: str(event.summary) ?? "",
+            headSha: gitObj?.head ?? gitObj?.commit ?? null,
+            manifest: boundManifest,
+          });
+          boundManifest = bound.manifest;
+          if (bound.rejected && bound.manifest.rejectedReason) {
+            sql`
+              INSERT INTO sh_channel_log (ts, channel, reason, detail)
+              VALUES (${now()}, 'local', 'html_decision_rejected', ${`${workerId}:${seq} ${bound.manifest.rejectedReason}`})
+            `;
+          }
+          if (bound.artifact) {
+            timeline.add(
+              worker.threadId,
+              "note",
+              `已归档 ${bound.artifact.kind} ${bound.artifact.artifactId}（${bound.artifact.byteLength}B，截图 ${bound.manifest.relKeys.length} 张）`,
+              { workerId, artifactId: bound.artifact.artifactId, kind: bound.artifact.kind },
+            );
+          }
+        }
         sql`
-          INSERT OR IGNORE INTO sh_report (workerId, seq, threadId, status, summary, changes, decisions, leftovers, labels, tests, question, next, git, answer, gateReceiptJson, receivedAt)
+          INSERT OR IGNORE INTO sh_report (workerId, seq, threadId, status, summary, changes, decisions, leftovers, labels, tests, question, next, git, answer, gateReceiptJson, artifactManifestJson, receivedAt)
           VALUES (${workerId}, ${seq}, ${worker.threadId}, ${status}, ${str(event.summary) ?? ""},
                   ${event.changes ? JSON.stringify(event.changes) : null},
                   ${event.decisions ? JSON.stringify(event.decisions) : null},
@@ -691,7 +791,8 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                   ${event.tests ? JSON.stringify(event.tests) : null},
                   ${str(event.question)}, ${str(event.next)},
                   ${event.git ? JSON.stringify(event.git) : null}, ${str(event.answer)},
-                  ${gateReceipt ? JSON.stringify(gateReceipt) : null}, ${now()})
+                  ${gateReceipt ? JSON.stringify(gateReceipt) : null},
+                  ${boundManifest ? JSON.stringify(boundManifest) : null}, ${now()})
         `;
         sql`
           UPDATE sh_worker SET lastOutcome = ${`reported:${status}`}, lastEventAt = ${ts}, updatedAt = ${now()}
@@ -700,12 +801,15 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         const gateReviewRow = qualityGates.getByVerifier(workerId);
         const freshWorker = workers.get(workerId)!;
         const inCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
+        const freshWorkerRecipeSpec =
+          freshWorker.recipeSpec ??
+          (freshWorker.recipe ? recipes.resolveSpec(freshWorker.recipe, { includeDisabled: true }) : null);
         const holdForGate =
           status === "done" &&
           !isSibling &&
           !inCancelledFanout &&
           gateReviewRow === null &&
-          requiresQualityGateHold(freshWorker, gateReceipt);
+          requiresQualityGateHold(freshWorker, gateReceipt, freshWorkerRecipeSpec);
         if (!inCancelledFanout) {
           if (!isSibling && !holdForGate) {
             sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
@@ -756,6 +860,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               `汇报已进入质量门禁待审状态（pending_review），保留温备会话等待独立裁决`,
               { workerId, seq, gateReceiptPassed: gateReceipt?.passed ?? null },
             );
+            emitWorkerStateEvent(
+              resurrectable ? { ...worker, state: "running" } : worker,
+              ts,
+              freshWorker.state,
+              { seq, gateStatus: "pending_review", lastOutcome: `reported:${status}` },
+              `Worker ${workerId} entered gate pending_review`,
+            );
             sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
             recomputeThreadState(worker.threadId);
             return { kind: "gated_builder_done", seq };
@@ -779,9 +890,18 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             sql`UPDATE sh_worker SET gateStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
           }
           if (gateReviewRow === null && !inCancelledFanout) {
+            const decisionOptions =
+              status === "needs_decision" &&
+              boundManifest?.kind === "html_decision" &&
+              !boundManifest.rejectedReason &&
+              Array.isArray(boundManifest.decisionOptions) &&
+              boundManifest.decisionOptions.length >= 2
+                ? boundManifest.decisionOptions.map((o) => o.label)
+                : undefined;
             questions.insert({
               qid: `q_${workerId}_${seq}`, threadId: worker.threadId, workerId,
               text: str(event.question) ?? str(event.summary) ?? '', kind: 'report',
+              ...(decisionOptions ? { options: decisionOptions } : {}),
               fallbackDueAt: now() + QUESTION_WINDOW_MS,
             });
           }
@@ -819,6 +939,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                 question: str(event.question),
                 answer: str(event.answer),
                 git: (event.git as ReportRow["git"]) ?? null,
+                ...(boundManifest ? { artifactManifest: boundManifest } : {}),
               },
               notified: status === "done" && !isSibling,
               ...(status === "done" && !isSibling && threads.summaryStatus(worker.threadId).rewriteDue ? { summaryRewriteDue: true } : {}),
@@ -864,11 +985,19 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             });
             cooldowns.clear(worker.deviceId, repScope.scopeKey);
           }
+          const nextOutcome = worker.lastOutcome ?? `settled:${outcome}`;
           sql`
-            UPDATE sh_worker SET state = 'idle', lastOutcome = ${worker.lastOutcome ?? `settled:${outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
+            UPDATE sh_worker SET state = 'idle', lastOutcome = ${nextOutcome}, lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
           timeline.add(worker.threadId, "settled", outcome === "aborted" ? "运行被中断" : "运行结束", { workerId, seq });
+          emitWorkerStateEvent(
+            worker,
+            ts,
+            "idle",
+            { seq, outcome, lastOutcome: nextOutcome },
+            `Worker ${workerId} settled (${outcome})`,
+          );
         } else if (outcome === "error" && errorClass === "transient") {
           // The connector auto-resumes (connector-pi §9.2): the run is still in flight from
           // the Thread's point of view — state stays, nothing is sent.
@@ -884,6 +1013,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             UPDATE sh_worker SET state = 'idle', lastOutcome = 'error:rate_limited', lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
+          emitWorkerStateEvent(
+            worker,
+            ts,
+            "idle",
+            { seq, outcome, errorClass: "rate_limited", lastOutcome: "error:rate_limited", limitedUntil: cdRow.limitedUntil, scopeKey: scope.scopeKey },
+            `Worker ${workerId} parked on rate limit (${scope.label})`,
+          );
           const machine = machines.get(worker.deviceId);
           const bucket = Math.floor(cdRow.limitedUntil / 60_000);
           if (shouldNotify) {
@@ -960,11 +1096,24 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           const qid = `q_${workerId}_${seq}`;
           const unreported = outcome === 'unreported';
           const settledInCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
+          const nextState = unreported || effectiveErrorClass === "context" ? "idle" : "broken";
+          const nextOutcome = isAccountMissing
+            ? "account_missing"
+            : unreported
+              ? "unreported"
+              : `error:${effectiveErrorClass ?? outcome}`;
           sql`
-            UPDATE sh_worker SET state = ${unreported || effectiveErrorClass === 'context' ? 'idle' : 'broken'},
-              lastOutcome = ${isAccountMissing ? 'account_missing' : unreported ? 'unreported' : `error:${effectiveErrorClass ?? outcome}`}, lastEventAt = ${ts}, updatedAt = ${nowMs}
+            UPDATE sh_worker SET state = ${nextState},
+              lastOutcome = ${nextOutcome}, lastEventAt = ${ts}, updatedAt = ${nowMs}
             WHERE workerId = ${workerId}
           `;
+          emitWorkerStateEvent(
+            worker,
+            ts,
+            nextState,
+            { seq, outcome, errorClass: effectiveErrorClass, lastOutcome: nextOutcome },
+            `Worker ${workerId} settled to ${nextState} (${nextOutcome})`,
+          );
           if (!settledInCancelledFanout) {
             questions.insert({ qid, threadId: worker.threadId, workerId, text, kind: unreported ? 'unreported' : 'failure' });
             sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
@@ -1035,6 +1184,13 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       }
       case "broken": {
         sql`UPDATE sh_worker SET state = 'broken', lastOutcome = 'broken', lastEventAt = ${ts}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        emitWorkerStateEvent(
+          worker,
+          ts,
+          "broken",
+          { seq, lastOutcome: "broken", reason: str(event.reason) },
+          `Worker ${workerId} marked broken`,
+        );
         if (qualityGates.getByVerifier(workerId)?.status === "running") {
           sql`UPDATE worker_ack SET processedUpTo = ${seq} WHERE workerId = ${workerId}`;
           recomputeThreadState(worker.threadId);
@@ -1059,13 +1215,21 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       case "resumed": {
         // lost: not failed — the steward waits (spec §9). resumed: back to running (and a
         // resumed worker is by definition no longer reaped).
+        const nextState = type === "lost" ? "lost" : "running";
         sql`
-          UPDATE sh_worker SET state = ${type === "lost" ? "lost" : "running"},
+          UPDATE sh_worker SET state = ${nextState},
                               lastOutcome = CASE WHEN lastOutcome = 'reaped' THEN NULL ELSE lastOutcome END,
                               lastEventAt = ${ts}, updatedAt = ${now()}
           WHERE workerId = ${workerId}
         `;
         timeline.add(worker.threadId, type, lostResumedText(type, event), { workerId, seq });
+        emitWorkerStateEvent(
+          worker,
+          ts,
+          nextState,
+          { seq },
+          `Worker ${workerId} ${type}`,
+        );
         break;
       }
       case "queue_returned": {
@@ -1171,6 +1335,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         if (resurrectable) {
           sql`UPDATE sh_worker SET state = 'running', lastOutcome = NULL, updatedAt = ${now()} WHERE workerId = ${workerId}`;
           timeline.add(worker.threadId, "resumed", "重新收到事件，恢复运行（回收后自动纠正）", { workerId, seq, resurrected: true });
+          emitWorkerStateEvent(worker, ts, "running", { seq, resurrected: true }, `Worker ${workerId} resumed after reap`);
         }
         sql`UPDATE sh_worker SET lastEventAt = ${ts}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
         const parsedProposal = ProposalEventSchema.safeParse(event);
@@ -1262,23 +1427,35 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           break;
         }
         const sameMachineRepo = matches.find((m) => m.deviceId === worker.deviceId);
-        if (!sameMachineRepo) {
-          // ADR-0022 Stage 4 (v2): cross-machine `readonly_probe` NEVER auto-approves; verify an
-          // online remote machine with a `readonly: true` agent exists, then enter `pending_owner`
-          // and deliver a bound owner confirmation card to Needs you.
+        const sameMachineDraining = sameMachineRepo ? Boolean(isDeviceDraining?.(worker.deviceId)) : false;
+        if (!sameMachineRepo || sameMachineDraining) {
+          // ADR-0022 Stage 4 (v2) + ADR-0035: cross-machine `readonly_probe` NEVER auto-approves;
+          // verify an online non-draining remote machine with a `readonly: true` agent exists, then
+          // enter `pending_owner` and deliver a bound owner confirmation card to Needs you.
           const remoteMatches = matches.filter((m) => m.deviceId !== worker.deviceId);
-          const onlineCandidates = remoteMatches
+          const remoteOnlineAll = remoteMatches
             .map((rm) => ({ repo: rm, machine: machines.get(rm.deviceId) }))
             .filter((c): c is { repo: (typeof remoteMatches)[number]; machine: MachineRow } =>
               c.machine !== null && c.machine.online,
             );
+          const onlineCandidates = remoteOnlineAll.filter((c) => !isDeviceDraining?.(c.machine.deviceId));
           if (onlineCandidates.length === 0) {
-            recordRejected(
-              "machine_offline",
-              `拒绝跨机只读探针提案（machine_offline）：目标仓库「${safeTarget}」所在远端机器不在线`,
-              remoteMatches[0]!.deviceId,
-              remoteMatches[0]!.repoId,
-            );
+            if (sameMachineDraining || remoteOnlineAll.length > 0) {
+              const targetRef = sameMachineRepo ?? remoteOnlineAll[0]!.repo;
+              recordRejected(
+                "machine_draining",
+                `拒绝只读探针提案（machine_draining）：目标仓库「${safeTarget}」所在在线机器正在排水维护中`,
+                targetRef.deviceId,
+                targetRef.repoId,
+              );
+            } else {
+              recordRejected(
+                "machine_offline",
+                `拒绝跨机只读探针提案（machine_offline）：目标仓库「${safeTarget}」所在远端机器不在线`,
+                remoteMatches[0]!.deviceId,
+                remoteMatches[0]!.repoId,
+              );
+            }
             break;
           }
           const readonlyCandidates = onlineCandidates

@@ -367,6 +367,7 @@ async function executeAcceptSuggestion(
         ...(act.threadId ? { threadId: act.threadId } : {}),
         ...(act.newTitle ? { newTitle: act.newTitle } : {}),
         ...(act.profileId ? { profile: act.profileId } : {}),
+        ...(act.recipe ? { recipe: act.recipe } : {}),
         ...(act.skillSlugs ? { skillSlugs: act.skillSlugs } : {}),
         ...(act.skillVersions !== undefined ? { expectedSkillVersions: act.skillVersions } : {}),
         ownerRoleId: role.roleId,

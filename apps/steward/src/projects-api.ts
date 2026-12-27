@@ -88,7 +88,7 @@ export interface ProjectControlPlaneEdge {
   upstreamState: string;
   upstreamArchived: boolean;
   upstreamProjectId: string | null;
-  satisfyOn: "report_done" | "pr_merged" | "manual";
+  satisfyOn: "report_done" | "pr_merged" | "issue_closed" | "manual";
   satisfyRef: string | null;
   status: "blocking" | "satisfied";
   createdAt: number;

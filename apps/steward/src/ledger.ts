@@ -19,9 +19,18 @@ import {
   type ProposalStatus,
   type RepoSkillTarget,
   type SquadRecipe,
+  type SquadRecipeSpec,
   type WorkerContract,
   type WorkerGateStatus,
 } from "@isaac2ingrid/protocol";
+import { createApiEventStore, type ApiEventRecord, type ApiEventStore } from "./api-events.ts";
+import { createApiTokenStore, type ApiTokenScope, type ApiTokenStore, type ApiTokenView } from "./api-tokens.ts";
+import {
+  createArtifactShareStore,
+  type ArtifactShareRow,
+  type ArtifactShareStore,
+} from "./artifact-shares.ts";
+import type { AutoSharePolicy, AutoSharePolicyUpdateInput } from "./artifact-share-scan.ts";
 import { createBudget } from "./budget.ts";
 import { createTelemetry } from "./telemetry.ts";
 import { createCommitteesAndAdvisor } from "./committee.ts";
@@ -29,6 +38,7 @@ import { createNotes } from "./notes.ts";
 import { createParallelGroups } from "./parallel-groups.ts";
 import { createProfilesAndArtifacts } from "./profiles-artifacts.ts";
 import { createQualityGates } from "./quality-gates.ts";
+import { createSquadRecipeStore } from "./recipes.ts";
 import { createWorkspaceSearch } from "./search.ts";
 import { assembleBrief } from "./handoff.ts";
 import { escapeMarkers, eventWakeText } from "./wake-text.ts";
@@ -247,22 +257,92 @@ export type {
   ManagedSkillSummaryRow,
   RoleBoundSkillRow,
   RoleSkillBindingUsageRow,
+  ApiEventRecord,
+  ApiEventStore,
+  ApiTokenScope,
+  ApiTokenStore,
+  ApiTokenView,
+  ArtifactShareRow,
+  ArtifactShareStore,
+  AutoSharePolicy,
+  AutoSharePolicyUpdateInput,
 };
 
 export function createLedger(deps: LedgerDeps) {
   const { sql } = deps;
+  const now = deps.now ?? Date.now;
   let txDepth = 0;
+  const apiTokens = createApiTokenStore({ sql, now });
+  const apiEvents = createApiEventStore({ sql, now, isInTx: () => txDepth > 0 });
+  const artifactStoredListeners = new Set<(artifactId: string) => void>();
+  let pendingStoredArtifactIds: string[] = [];
+  const flushStoredArtifacts = (): void => {
+    if (pendingStoredArtifactIds.length === 0) return;
+    const ids = pendingStoredArtifactIds;
+    pendingStoredArtifactIds = [];
+    if (artifactStoredListeners.size === 0) return;
+    queueMicrotask(() => {
+      for (const id of ids) {
+        for (const listener of [...artifactStoredListeners]) {
+          try {
+            listener(id);
+          } catch {
+            // Never allow one post-commit artifact listener to fail others.
+          }
+        }
+      }
+    });
+  };
   const tx = <T>(fn: () => T): T => {
     if (txDepth > 0) return fn();
     txDepth += 1;
+    let committed = false;
     try {
-      return deps.tx(fn);
+      const result = deps.tx(fn);
+      committed = true;
+      return result;
     } finally {
       txDepth -= 1;
+      if (committed) {
+        apiEvents.flushPendingNotify();
+        flushStoredArtifacts();
+      } else {
+        apiEvents.discardPendingNotify();
+        pendingStoredArtifactIds = [];
+      }
     }
   };
-  const now = deps.now ?? Date.now;
+  const artifactShares = createArtifactShareStore({ sql, tx, now });
   const quietWindowMs = deps.quietWindowMs ?? (() => QUIET_MERGE_MS);
+
+  const emitWorkerStateChange = (
+    w: Pick<WorkerRow, "workerId" | "threadId" | "deviceId" | "agent" | "account">,
+    fromState: string | null,
+    toState: string,
+    extra: Record<string, unknown>,
+    summary: string,
+  ): void => {
+    const ownerRoleId =
+      sql<{ ownerRoleId: string | null }>`SELECT ownerRoleId FROM sh_thread WHERE threadId = ${w.threadId}`[0]
+        ?.ownerRoleId ?? null;
+    apiEvents.append({
+      kind: "worker.state_changed",
+      threadId: w.threadId,
+      workerId: w.workerId,
+      roleId: ownerRoleId,
+      isPrivate: false,
+      summary,
+      data: {
+        workerId: w.workerId,
+        deviceId: w.deviceId,
+        agent: w.agent,
+        account: w.account ?? null,
+        fromState,
+        toState,
+        ...extra,
+      },
+    });
+  };
 
   // The notes half of the memory module (issue #18, steward.md §2.3-§2.5): layered
   // knowledge with a two-phase write. Same SQL handle, same transaction wrapper.
@@ -326,6 +406,7 @@ export function createLedger(deps: LedgerDeps) {
     getWorker: (workerId) => workers.get(workerId),
     recordModelObservations,
     timelineAdd: (threadId, kind, text, refs) => timeline.add(threadId, kind, text, refs),
+    appendApiEvent: (ev) => { apiEvents.append(ev); },
   });
 
   const { roles, roleSuggestions, inboundRoutes } = createRoleStores({
@@ -347,6 +428,10 @@ export function createLedger(deps: LedgerDeps) {
       const ownerRoleId = input.ownerRoleId ?? null;
       const projectId = input.projectId ?? null;
       const externalRef = input.externalRef ?? null;
+      const cleanLabels = input.labels
+        ? [...new Set(input.labels.map((l) => l.trim()).filter(Boolean))].slice(0, 24)
+        : [];
+      const labelsJson = cleanLabels.length > 0 ? JSON.stringify(cleanLabels) : null;
       return tx(() => {
         let supersededArchivedIds: string[] = [];
         if (externalRef) {
@@ -359,8 +444,8 @@ export function createLedger(deps: LedgerDeps) {
           }
         }
         sql`
-          INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, ownerRoleId, projectId, externalRef, unread, lastActivityAt, createdFromMsg, createdAt)
-          VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, ${ownerRoleId}, ${projectId}, ${externalRef}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
+          INSERT INTO sh_thread (threadId, title, goal, state, kind, pinnedRepoId, ownerRoleId, projectId, externalRef, labelsJson, unread, lastActivityAt, createdFromMsg, createdAt)
+          VALUES (${threadId}, ${input.title}, ${input.goal}, 'idle', ${kind}, ${pinnedRepoId}, ${ownerRoleId}, ${projectId}, ${externalRef}, ${labelsJson}, 0, ${ts}, ${input.createdFromMsg ?? null}, ${ts})
         `;
         const allRepos = new Set<string>(input.repoIds ?? []);
         if (pinnedRepoId) allRepos.add(pinnedRepoId);
@@ -417,6 +502,7 @@ export function createLedger(deps: LedgerDeps) {
       sql`
         UPDATE sh_thread
         SET archived = ${flag},
+            archivedAt = CASE WHEN ${flag} = 1 THEN COALESCE(archivedAt, ${now()}) ELSE NULL END,
             archiving = 0,
             unread = CASE WHEN ${flag} = 1 THEN 0 ELSE unread END,
             lastActivityAt = ${now()}
@@ -577,17 +663,27 @@ export function createLedger(deps: LedgerDeps) {
      *  landed summary is versioned (last 5 kept) and the Nth-bounded updates trigger the
      *  from-scratch rewrite prompt. A blank or unchanged summary does not count as an
      *  update — only real rewrites move the counter. */
-    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind; ownerRoleId?: string | null; projectId?: string | null; externalRef?: string | null }): boolean {
+    update(threadId: string, patch: { title?: string; goal?: string | null; summary?: string; pinnedRepoId?: string | null; kind?: ThreadKind; ownerRoleId?: string | null; projectId?: string | null; externalRef?: string | null; labels?: string[] | null }): boolean {
       if (patch.summary !== undefined && patch.summary.length > MAX_THREAD_SUMMARY) return false;
       if (patch.summary !== undefined && patch.summary.trim().length === 0) return false;
-      const before = sql<ThreadRow>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
+      const before = sql<Record<string, unknown>>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
       if (!before) return false;
-      const changedSummary = patch.summary !== undefined && patch.summary !== before.summary;
-      const nextGoal = patch.goal !== undefined ? patch.goal : (before.goal ?? null);
-      const nextPinnedRepoId = patch.pinnedRepoId !== undefined ? patch.pinnedRepoId : (before.pinnedRepoId ?? null);
-      const nextOwnerRoleId = patch.ownerRoleId !== undefined ? patch.ownerRoleId : (before.ownerRoleId ?? null);
-      const nextProjectId = patch.projectId !== undefined ? patch.projectId : (before.projectId ?? null);
-      const nextExternalRef = patch.externalRef !== undefined ? patch.externalRef : (before.externalRef ?? null);
+      const beforeSummary = typeof before.summary === "string" ? before.summary : null;
+      const changedSummary = patch.summary !== undefined && patch.summary !== beforeSummary;
+      const nextGoal = patch.goal !== undefined ? patch.goal : (typeof before.goal === "string" ? before.goal : null);
+      const nextPinnedRepoId = patch.pinnedRepoId !== undefined ? patch.pinnedRepoId : (typeof before.pinnedRepoId === "string" ? before.pinnedRepoId : null);
+      const nextOwnerRoleId = patch.ownerRoleId !== undefined ? patch.ownerRoleId : (typeof before.ownerRoleId === "string" ? before.ownerRoleId : null);
+      const nextProjectId = patch.projectId !== undefined ? patch.projectId : (typeof before.projectId === "string" ? before.projectId : null);
+      const nextExternalRef = patch.externalRef !== undefined ? patch.externalRef : (typeof before.externalRef === "string" ? before.externalRef : null);
+      const nextLabelsJson =
+        patch.labels !== undefined
+          ? (() => {
+              const cleaned = patch.labels
+                ? [...new Set(patch.labels.map((l) => l.trim()).filter(Boolean))].slice(0, 24)
+                : [];
+              return cleaned.length > 0 ? JSON.stringify(cleaned) : null;
+            })()
+          : (typeof before.labelsJson === "string" ? before.labelsJson : null);
       const nextKind: ThreadKind = patch.kind !== undefined ? patch.kind : (before.kind === "topic" ? "topic" : "matter");
       sql`
         UPDATE sh_thread SET
@@ -599,13 +695,14 @@ export function createLedger(deps: LedgerDeps) {
           ownerRoleId = ${nextOwnerRoleId},
           projectId = ${nextProjectId},
           externalRef = ${nextExternalRef},
+          labelsJson = ${nextLabelsJson},
           kind = ${nextKind}
         WHERE threadId = ${threadId}
       `;
       if (nextPinnedRepoId) {
         sql`INSERT OR IGNORE INTO sh_thread_repo (threadId, repoId) VALUES (${threadId}, ${nextPinnedRepoId})`;
       }
-      if (nextPinnedRepoId !== (before.pinnedRepoId ?? null)) {
+      if (nextPinnedRepoId !== (typeof before.pinnedRepoId === "string" ? before.pinnedRepoId : null)) {
         const pinMetaKey = `meta:pinrev:${threadId}`;
         const nextNonce = ulid();
         sql`
@@ -614,7 +711,7 @@ export function createLedger(deps: LedgerDeps) {
           ON CONFLICT (id) DO UPDATE SET payload = excluded.payload, createdAt = excluded.createdAt
         `;
       }
-      if (changedSummary) recordSummaryVersion(threadId, patch.summary!, before.summary);
+      if (changedSummary) recordSummaryVersion(threadId, patch.summary!, beforeSummary);
       return true;
     },
     pinNonce(threadId: string): string {
@@ -818,31 +915,89 @@ export function createLedger(deps: LedgerDeps) {
               ? "none"
               : "active";
       const normAccount = toPersistedAccount(input.account);
+      const initialState = input.initialState ?? "starting";
       const lineageEnginesJson =
         input.mode === "write"
           ? JSON.stringify(normalizeLineageEngines(input.lineageEngines, input.agent))
           : null;
-      sql`
-        INSERT INTO sh_worker (
-          workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,
-          profileId, blueprintArtifactId, gateStatus, repairRound, contractJson, recipe,
-          groupId, legRole,
-          workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource, lineageEnginesJson
-        )
-        VALUES (
-          ${input.workerId}, ${input.threadId}, ${input.deviceId}, ${input.repoId ?? null},
-          ${input.agent}, ${normAccount}, ${input.branch ?? null}, ${input.mode}, 'starting', ${initialWorktreeStatus}, ${input.cmdId ?? null}, ${input.parentWorker ?? null},
-          ${input.profileId ?? null}, ${input.blueprintArtifactId ?? null},
-          ${input.gateStatus ?? 'none'}, ${input.repairRound ?? 0},
-          ${input.contract ? JSON.stringify(input.contract) : null}, ${input.recipe ?? null},
-          ${input.groupId ?? null}, ${input.legRole ?? null},
-          ${workerRelation}, ${proposalDepth}, ${ts}, ${ts}, ${input.requestedModel ?? null}, ${input.modelSource ?? 'agent-default'}, ${lineageEnginesJson}
-        )
-      `;
-      // A fresh run of this id: any deferred reap-reconcile verdict is void.
-      sql`DELETE FROM sh_reap_pending WHERE workerId = ${input.workerId}`;
-      sql`UPDATE sh_thread SET kind = 'matter' WHERE threadId = ${input.threadId} AND kind = 'topic'`;
-      return workers.get(input.workerId)!;
+      return tx(() => {
+        sql`
+          INSERT INTO sh_worker (
+            workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,
+            profileId, blueprintArtifactId, gateStatus, repairRound, contractJson, recipe, recipeSpecJson,
+            groupId, legRole,
+            workerRelation, proposalDepth, createdAt, updatedAt, requestedModel, modelSource, lineageEnginesJson
+          )
+          VALUES (
+            ${input.workerId}, ${input.threadId}, ${input.deviceId}, ${input.repoId ?? null},
+            ${input.agent}, ${normAccount}, ${input.branch ?? null}, ${input.mode}, ${initialState}, ${initialWorktreeStatus}, ${input.cmdId ?? null}, ${input.parentWorker ?? null},
+            ${input.profileId ?? null}, ${input.blueprintArtifactId ?? null},
+            ${input.gateStatus ?? 'none'}, ${input.repairRound ?? 0},
+            ${input.contract ? JSON.stringify(input.contract) : null}, ${input.recipe ?? null}, ${input.recipeSpec ? JSON.stringify(input.recipeSpec) : null},
+            ${input.groupId ?? null}, ${input.legRole ?? null},
+            ${workerRelation}, ${proposalDepth}, ${ts}, ${ts}, ${input.requestedModel ?? null}, ${input.modelSource ?? 'agent-default'}, ${lineageEnginesJson}
+          )
+        `;
+        // A fresh run of this id: any deferred reap-reconcile verdict is void.
+        sql`DELETE FROM sh_reap_pending WHERE workerId = ${input.workerId}`;
+        sql`UPDATE sh_thread SET kind = 'matter' WHERE threadId = ${input.threadId} AND kind = 'topic'`;
+        const created = workers.get(input.workerId)!;
+        emitWorkerStateChange(
+          created,
+          null,
+          initialState,
+          { mode: input.mode, cmdId: input.cmdId ?? null },
+          `Worker ${created.workerId} ${initialState} (${created.agent})`,
+        );
+        return created;
+      });
+    },
+    /** ADR-0035: parks a `starting` worker back into `queued` when a draining machine refuses `start_worker`. */
+    setQueuedForDrain(workerId: string): boolean {
+      return tx(() => {
+        const existing = workers.get(workerId);
+        if (!existing || (existing.state !== "starting" && existing.state !== "queued")) return false;
+        if (existing.state === "queued") return true;
+        sql`UPDATE sh_worker SET state = 'queued', updatedAt = ${now()} WHERE workerId = ${workerId} AND state = 'starting'`;
+        const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+        if (changed) {
+          emitWorkerStateChange(
+            existing,
+            existing.state,
+            "queued",
+            { reason: "machine_draining" },
+            `Worker ${existing.workerId} queued (machine draining)`,
+          );
+          recomputeThreadState(existing.threadId);
+        }
+        return changed;
+      });
+    },
+    /** ADR-0035 review MF-8: transitions a pre-delivery drain-held `queued` worker back to
+     *  `starting` as soon as its `start_worker` command leaves the outbox over the wire. */
+    markDeliveringStart(workerId: string): boolean {
+      return tx(() => {
+        const existing = workers.get(workerId);
+        if (!existing || existing.state !== "queued" || existing.sessionId !== null || existing.lastEventAt !== null) {
+          return false;
+        }
+        sql`
+          UPDATE sh_worker SET state = 'starting', updatedAt = ${now()}
+          WHERE workerId = ${workerId} AND state = 'queued' AND sessionId IS NULL AND lastEventAt IS NULL
+        `;
+        const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+        if (changed) {
+          emitWorkerStateChange(
+            existing,
+            "queued",
+            "starting",
+            { reason: "drain_released" },
+            `Worker ${existing.workerId} starting (drain released)`,
+          );
+          recomputeThreadState(existing.threadId);
+        }
+        return changed;
+      });
     },
     setGateState(
       workerId: string,
@@ -851,25 +1006,39 @@ export function createLedger(deps: LedgerDeps) {
         repairRound?: number;
         contract?: WorkerContract | null;
         recipe?: SquadRecipe | null;
+        recipeSpec?: SquadRecipeSpec | null;
       },
     ): WorkerRow | null {
-      const existing = workers.get(workerId);
-      if (!existing) return null;
-      const nextGate = patch.gateStatus ?? existing.gateStatus ?? "none";
-      const nextRound = patch.repairRound ?? existing.repairRound ?? 0;
-      const nextContract = patch.contract !== undefined ? patch.contract : (existing.contract ?? null);
-      const nextRecipe = patch.recipe !== undefined ? patch.recipe : (existing.recipe ?? null);
-      sql`
-        UPDATE sh_worker
-        SET gateStatus = ${nextGate},
-            repairRound = ${nextRound},
-            contractJson = ${nextContract ? JSON.stringify(nextContract) : null},
-            recipe = ${nextRecipe},
-            updatedAt = ${now()}
-        WHERE workerId = ${workerId}
-      `;
-      recomputeThreadState(existing.threadId);
-      return workers.get(workerId);
+      return tx(() => {
+        const existing = workers.get(workerId);
+        if (!existing) return null;
+        const nextGate = patch.gateStatus ?? existing.gateStatus ?? "none";
+        const nextRound = patch.repairRound ?? existing.repairRound ?? 0;
+        const nextContract = patch.contract !== undefined ? patch.contract : (existing.contract ?? null);
+        const nextRecipe = patch.recipe !== undefined ? patch.recipe : (existing.recipe ?? null);
+        const nextRecipeSpec = patch.recipeSpec !== undefined ? patch.recipeSpec : (existing.recipeSpec ?? null);
+        sql`
+          UPDATE sh_worker
+          SET gateStatus = ${nextGate},
+              repairRound = ${nextRound},
+              contractJson = ${nextContract ? JSON.stringify(nextContract) : null},
+              recipe = ${nextRecipe},
+              recipeSpecJson = ${nextRecipeSpec ? JSON.stringify(nextRecipeSpec) : null},
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        if (nextGate !== (existing.gateStatus ?? "none")) {
+          emitWorkerStateChange(
+            existing,
+            existing.state,
+            existing.state,
+            { gateStatus: nextGate, repairRound: nextRound },
+            `Worker ${existing.workerId} gate status -> ${nextGate}`,
+          );
+        }
+        recomputeThreadState(existing.threadId);
+        return workers.get(workerId);
+      });
     },
     releaseGatedDoneReport(workerId: string): boolean {
       return tx(() => {
@@ -881,6 +1050,13 @@ export function createLedger(deps: LedgerDeps) {
           SET gateStatus = 'passed', updatedAt = ${now()}
           WHERE workerId = ${workerId}
         `;
+        emitWorkerStateChange(
+          worker,
+          worker.state,
+          worker.state,
+          { gateStatus: "passed" },
+          `Worker ${worker.workerId} gate passed`,
+        );
         if (latest && latest.status === "done" && (worker.workerRelation ?? "relay") === "relay") {
           sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
           notifications.queue(`report:${workerId}:${latest.seq}`, "done_report", worker.threadId, workerId);
@@ -931,63 +1107,76 @@ export function createLedger(deps: LedgerDeps) {
       reason: HandoffReason,
       allowedCase: "parked_cold" | "idle_pivot" | "stall_rescue" | "warm",
     ): boolean {
-      const outcome = `superseded:${reason}`;
-      if (allowedCase === "parked_cold") {
-        sql`
-          UPDATE sh_worker
-          SET state = 'idle',
-              lastOutcome = ${outcome},
-              worktreeStatus = 'none',
-              updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-            AND state = 'idle'
-            AND lastOutcome = 'error:rate_limited'
-        `;
-      } else if (allowedCase === "idle_pivot") {
-        sql`
-          UPDATE sh_worker
-          SET state = 'idle',
-              lastOutcome = ${outcome},
-              worktreeStatus = 'none',
-              updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-            AND state = 'idle'
-            AND sessionId IS NOT NULL
-            AND (
-              lastOutcome IS NULL
-              OR (
-                lastOutcome NOT LIKE 'superseded:%'
-                AND lastOutcome NOT LIKE 'cancelled%'
-                AND lastOutcome NOT LIKE 'start_failed%'
-                AND lastOutcome NOT IN ('account_missing', 'handoff_source_missing')
+      return tx(() => {
+        const before = workers.get(workerId);
+        const outcome = `superseded:${reason}`;
+        if (allowedCase === "parked_cold") {
+          sql`
+            UPDATE sh_worker
+            SET state = 'idle',
+                lastOutcome = ${outcome},
+                worktreeStatus = 'none',
+                updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+              AND state = 'idle'
+              AND lastOutcome = 'error:rate_limited'
+          `;
+        } else if (allowedCase === "idle_pivot") {
+          sql`
+            UPDATE sh_worker
+            SET state = 'idle',
+                lastOutcome = ${outcome},
+                worktreeStatus = 'none',
+                updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+              AND state = 'idle'
+              AND sessionId IS NOT NULL
+              AND (
+                lastOutcome IS NULL
+                OR (
+                  lastOutcome NOT LIKE 'superseded:%'
+                  AND lastOutcome NOT LIKE 'cancelled%'
+                  AND lastOutcome NOT LIKE 'start_failed%'
+                  AND lastOutcome NOT IN ('account_missing', 'handoff_source_missing')
+                )
               )
-            )
-        `;
-      } else if (allowedCase === "stall_rescue") {
-        sql`
-          UPDATE sh_worker
-          SET state = 'idle',
-              lastOutcome = ${outcome},
-              worktreeStatus = 'none',
-              updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-            AND state = 'broken'
-            AND lastOutcome = 'error:stall'
-            AND sessionId IS NOT NULL
-        `;
-      } else {
-        sql`
-          UPDATE sh_worker
-          SET state = 'idle',
-              lastOutcome = ${outcome},
-              worktreeStatus = 'none',
-              updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-            AND state = 'running'
-            AND sessionId IS NOT NULL
-        `;
-      }
-      return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+          `;
+        } else if (allowedCase === "stall_rescue") {
+          sql`
+            UPDATE sh_worker
+            SET state = 'idle',
+                lastOutcome = ${outcome},
+                worktreeStatus = 'none',
+                updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+              AND state = 'broken'
+              AND lastOutcome = 'error:stall'
+              AND sessionId IS NOT NULL
+          `;
+        } else {
+          sql`
+            UPDATE sh_worker
+            SET state = 'idle',
+                lastOutcome = ${outcome},
+                worktreeStatus = 'none',
+                updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+              AND state = 'running'
+              AND sessionId IS NOT NULL
+          `;
+        }
+        const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+        if (changed && before) {
+          emitWorkerStateChange(
+            before,
+            before.state,
+            "idle",
+            { lastOutcome: outcome, handoffReason: reason },
+            `Worker ${before.workerId} superseded (${reason})`,
+          );
+        }
+        return changed;
+      });
     },
     /** Atomically marks a rate-limit-parked worker superseded during cold account handoff (ADR-0028 Decision 5). */
     supersedeForAccountHandoff(workerId: string): boolean {
@@ -1021,19 +1210,30 @@ export function createLedger(deps: LedgerDeps) {
     },
     /** Quietly settles a failed in-place handoff start when the source worktree/branch was missing (ADR-0030 Decision 4). */
     markHandoffSourceMissing(workerId: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker || (worker.state !== "starting" && worker.state !== "queued")) return false;
-      sql`
-        UPDATE sh_worker
-        SET state = 'idle',
-            lastOutcome = 'handoff_source_missing',
-            worktreeStatus = 'none',
-            updatedAt = ${now()}
-        WHERE workerId = ${workerId} AND state IN ('starting', 'queued')
-      `;
-      const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
-      if (changed) recomputeThreadState(worker.threadId);
-      return changed;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        if (!worker || (worker.state !== "starting" && worker.state !== "queued")) return false;
+        sql`
+          UPDATE sh_worker
+          SET state = 'idle',
+              lastOutcome = 'handoff_source_missing',
+              worktreeStatus = 'none',
+              updatedAt = ${now()}
+          WHERE workerId = ${workerId} AND state IN ('starting', 'queued')
+        `;
+        const changed = sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+        if (changed) {
+          emitWorkerStateChange(
+            worker,
+            worker.state,
+            "idle",
+            { lastOutcome: "handoff_source_missing" },
+            `Worker ${worker.workerId} handoff source missing`,
+          );
+          recomputeThreadState(worker.threadId);
+        }
+        return changed;
+      });
     },
     /** Counts automatic cross-engine handoffs (`auto: true`, `handoffReason: 'engine_handoff'`) on a Thread in the rolling 24h window. */
     countAutoEngineHandoffs24h(threadId: string, nowMs = now()): number {
@@ -1049,6 +1249,25 @@ export function createLedger(deps: LedgerDeps) {
       for (const row of rows) {
         const parsed = jsonOrNull<Record<string, unknown>>(row.refs);
         if (parsed && parsed.auto === true && parsed.handoffReason === "engine_handoff") {
+          count += 1;
+        }
+      }
+      return count;
+    },
+    /** Counts all automatic handoffs (`auto: true`) across every Thread in the rolling 24h window. */
+    countAutoHandoffs24h(nowMs = now()): number {
+      const cutoff = nowMs - 86_400_000;
+      const rows = sql<{ refs: string | null }>`
+        SELECT refs FROM sh_timeline
+        WHERE kind = 'dispatch'
+          AND ts >= ${cutoff}
+          AND refs LIKE '%"handoffReason"%'
+          AND refs LIKE '%"auto":true%'
+      `;
+      let count = 0;
+      for (const row of rows) {
+        const parsed = jsonOrNull<Record<string, unknown>>(row.refs);
+        if (parsed && parsed.auto === true && typeof parsed.handoffReason === "string") {
           count += 1;
         }
       }
@@ -1201,6 +1420,12 @@ export function createLedger(deps: LedgerDeps) {
         SELECT * FROM sh_report WHERE workerId = ${workerId} ORDER BY seq
       `.map(viewReport);
     },
+    reportBySeq(workerId: string, seq: number): ReportRow | null {
+      const row = sql<Record<string, unknown>>`
+        SELECT * FROM sh_report WHERE workerId = ${workerId} AND seq = ${seq}
+      `[0];
+      return row ? viewReport(row) : null;
+    },
     byCommand(cmdId: string): WorkerRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_worker WHERE cmdId = ${cmdId}`[0];
       return row ? viewWorker(row) : null;
@@ -1273,6 +1498,7 @@ export function createLedger(deps: LedgerDeps) {
         const snapActive = (ACTIVE_WORKER_STATES as readonly string[]).includes(snap.state);
         if (ledgerActive && !snapActive) {
           sql`UPDATE sh_worker SET state = ${snap.state}, updatedAt = ${now()} WHERE workerId = ${worker.workerId}`;
+          emitWorkerStateChange(worker, worker.state, snap.state, { reconciled: true }, `Worker ${worker.workerId} reconciled -> ${snap.state}`);
           timeline.add(
             worker.threadId,
             snap.state === "lost" ? "lost" : "note",
@@ -1291,6 +1517,7 @@ export function createLedger(deps: LedgerDeps) {
                                 updatedAt = ${now()}
             WHERE workerId = ${worker.workerId}
           `;
+          emitWorkerStateChange(worker, worker.state, snap.state, { reconciled: true }, `Worker ${worker.workerId} reconciled -> ${snap.state}`);
           timeline.add(worker.threadId, "resumed", "已恢复运行（连接器重启后对账）", {
             workerId: worker.workerId,
             reconciled: true,
@@ -1298,6 +1525,7 @@ export function createLedger(deps: LedgerDeps) {
           recomputeThreadState(worker.threadId);
         } else if (worker.state === "lost" && (snap.state === "broken" || snap.state === "idle")) {
           sql`UPDATE sh_worker SET state = ${snap.state}, updatedAt = ${now()} WHERE workerId = ${worker.workerId}`;
+          emitWorkerStateChange(worker, worker.state, snap.state, { reconciled: true }, `Worker ${worker.workerId} reconciled -> ${snap.state}`);
           timeline.add(
             worker.threadId,
             "note",
@@ -1316,11 +1544,17 @@ export function createLedger(deps: LedgerDeps) {
      * pending send queues behind it.
      */
     markResumePending(workerId: string, cmdId: string): void {
-      sql`
-        UPDATE sh_worker SET state = CASE WHEN state = 'idle' THEN 'starting' ELSE state END,
-                            cmdId = ${cmdId}, lastEventAt = ${now()}, updatedAt = ${now()}
-        WHERE workerId = ${workerId}
-      `;
+      tx(() => {
+        const before = workers.get(workerId);
+        sql`
+          UPDATE sh_worker SET state = CASE WHEN state = 'idle' THEN 'starting' ELSE state END,
+                              cmdId = ${cmdId}, lastEventAt = ${now()}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        if (before && before.state === "idle") {
+          emitWorkerStateChange(before, "idle", "starting", { cmdId, resumePending: true }, `Worker ${before.workerId} resuming (${before.agent})`);
+        }
+      });
     },
 
     /**
@@ -1329,12 +1563,15 @@ export function createLedger(deps: LedgerDeps) {
      * report. Same cmdId guard as markResumeFailed.
      */
     markResumeCancelled(workerId: string, cmdId: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker || worker.cmdId !== cmdId || worker.state !== "starting") return false;
-      sql`UPDATE sh_worker SET state = 'idle', updatedAt = ${now()} WHERE workerId = ${workerId}`;
-      timeline.add(worker.threadId, "note", "用户取消：接续指令在送出前撤回，原会话未受影响", { workerId, cmdId });
-      recomputeThreadState(worker.threadId);
-      return true;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        if (!worker || worker.cmdId !== cmdId || worker.state !== "starting") return false;
+        sql`UPDATE sh_worker SET state = 'idle', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        emitWorkerStateChange(worker, "starting", "idle", { cmdId, cancelled: true }, `Worker ${worker.workerId} resume cancelled`);
+        timeline.add(worker.threadId, "note", "用户取消：接续指令在送出前撤回，原会话未受影响", { workerId, cmdId });
+        recomputeThreadState(worker.threadId);
+        return true;
+      });
     },
 
     /**
@@ -1347,56 +1584,60 @@ export function createLedger(deps: LedgerDeps) {
      * command that the worker row still points at may settle it.
      */
     markResumeFailed(workerId: string, cmdId: string, reason: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker || worker.cmdId !== cmdId) return false;
-      if (reason.includes("account_missing")) {
-        if (worker.state !== "starting" && worker.state !== "running" && worker.state !== "recovering") {
-          return false;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        if (!worker || worker.cmdId !== cmdId) return false;
+        if (reason.includes("account_missing")) {
+          if (worker.state !== "starting" && worker.state !== "running" && worker.state !== "recovering") {
+            return false;
+          }
+          sql`
+            UPDATE sh_worker SET state = 'broken', lastOutcome = 'account_missing', updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+          `;
+          emitWorkerStateChange(worker, worker.state, "broken", { cmdId, lastOutcome: "account_missing" }, `Worker ${worker.workerId} broken (account_missing)`);
+          timeline.add(
+            worker.threadId,
+            "note",
+            `接续原会话被拒绝（绑定账号槽位缺失或已停用，未回落至 default）：${reason}`,
+            { workerId, cmdId, code: "account_missing" },
+          );
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
+          recomputeThreadState(worker.threadId);
+          return true;
         }
-        sql`
-          UPDATE sh_worker SET state = 'broken', lastOutcome = 'account_missing', updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-        `;
-        timeline.add(
-          worker.threadId,
-          "note",
-          `接续原会话被拒绝（绑定账号槽位缺失或已停用，未回落至 default）：${reason}`,
-          { workerId, cmdId, code: "account_missing" },
-        );
-        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-        notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
-        recomputeThreadState(worker.threadId);
-        return true;
-      }
-      if (worker.state === "starting") {
-        sql`
-          UPDATE sh_worker SET state = 'idle', lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()}
-          WHERE workerId = ${workerId}
-        `;
-        timeline.add(worker.threadId, "note", `接续原会话失败（${reason}）；原会话未受影响，重新派发即可`, {
-          workerId,
-          cmdId,
-        });
-        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-        notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
-        recomputeThreadState(worker.threadId);
-        return true;
-      }
-      if (worker.state === "running" || worker.state === "recovering") {
-        // The current run is unaffected; only the queued-in task was lost. State stays; the
-        // outcome marker routes the deterministic failure card (and the next report/settled
-        // overwrites it).
-        sql`UPDATE sh_worker SET lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
-        timeline.add(worker.threadId, "note", `接续指令未送达（${reason}）；当前运行不受影响，但新任务没有交给它`, {
-          workerId,
-          cmdId,
-        });
-        sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
-        notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
-        recomputeThreadState(worker.threadId);
-        return true;
-      }
-      return false;
+        if (worker.state === "starting") {
+          sql`
+            UPDATE sh_worker SET state = 'idle', lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()}
+            WHERE workerId = ${workerId}
+          `;
+          emitWorkerStateChange(worker, "starting", "idle", { cmdId, lastOutcome: `resume_failed:${reason}` }, `Worker ${worker.workerId} resume failed`);
+          timeline.add(worker.threadId, "note", `接续原会话失败（${reason}）；原会话未受影响，重新派发即可`, {
+            workerId,
+            cmdId,
+          });
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
+          recomputeThreadState(worker.threadId);
+          return true;
+        }
+        if (worker.state === "running" || worker.state === "recovering") {
+          // The current run is unaffected; only the queued-in task was lost. State stays; the
+          // outcome marker routes the deterministic failure card (and the next report/settled
+          // overwrites it).
+          sql`UPDATE sh_worker SET lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
+          timeline.add(worker.threadId, "note", `接续指令未送达（${reason}）；当前运行不受影响，但新任务没有交给它`, {
+            workerId,
+            cmdId,
+          });
+          sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
+          notifications.queue(`resume_failed:${cmdId}`, "failure_push", worker.threadId, workerId);
+          recomputeThreadState(worker.threadId);
+          return true;
+        }
+        return false;
+      });
     },
 
     /**
@@ -1407,27 +1648,30 @@ export function createLedger(deps: LedgerDeps) {
      * dedupe key then falls back to the workerId.
      */
     markStartFailed(workerId: string, cmdId: string | null, reason: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker || worker.state === "broken") return false;
-      // Issue #14: a start that dies while an offline ask was open settles the ask too —
-      // the offer row must not sit `offered`/`waiting` on top of a broken worker, and the
-      // `offline:` question would otherwise pin the Thread in waiting_you forever.
-      const askCmdId = cmdId ?? worker.cmdId;
-      if (askCmdId !== null && offlineDispatches.transition(askCmdId, "offered", "cancelled")) {
-        questions.close(`offline:${askCmdId}`, "派发未能开始");
-      }
-      if (askCmdId !== null && offlineDispatches.transition(askCmdId, "waiting", "cancelled")) {
-        questions.close(`offline:${askCmdId}`, "派发未能开始");
-      }
-      sql`
-        UPDATE sh_worker SET state = 'broken', lastOutcome = ${`start_failed:${reason}`}, updatedAt = ${now()}
-        WHERE workerId = ${workerId}
-      `;
-      timeline.add(worker.threadId, "note", `派发失败（${reason}）`, { workerId, cmdId });
-      sql`UPDATE sh_thread SET unread = 1, lastActivityAt = ${now()} WHERE threadId = ${worker.threadId}`;
-      recordBrokenQuestion(worker, `q_start_${cmdId ?? workerId}`, `派发失败：${reason}。需要你决定下一步。`);
-      recomputeThreadState(worker.threadId);
-      return true;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        if (!worker || worker.state === "broken") return false;
+        // Issue #14: a start that dies while an offline ask was open settles the ask too —
+        // the offer row must not sit `offered`/`waiting` on top of a broken worker, and the
+        // `offline:` question would otherwise pin the Thread in waiting_you forever.
+        const askCmdId = cmdId ?? worker.cmdId;
+        if (askCmdId !== null && offlineDispatches.transition(askCmdId, "offered", "cancelled")) {
+          questions.close(`offline:${askCmdId}`, "派发未能开始");
+        }
+        if (askCmdId !== null && offlineDispatches.transition(askCmdId, "waiting", "cancelled")) {
+          questions.close(`offline:${askCmdId}`, "派发未能开始");
+        }
+        sql`
+          UPDATE sh_worker SET state = 'broken', lastOutcome = ${`start_failed:${reason}`}, updatedAt = ${now()}
+          WHERE workerId = ${workerId}
+        `;
+        emitWorkerStateChange(worker, worker.state, "broken", { cmdId, lastOutcome: `start_failed:${reason}` }, `Worker ${worker.workerId} start failed (${reason})`);
+        timeline.add(worker.threadId, "note", `派发失败（${reason}）`, { workerId, cmdId });
+        sql`UPDATE sh_thread SET unread = 1, lastActivityAt = ${now()} WHERE threadId = ${worker.threadId}`;
+        recordBrokenQuestion(worker, `q_start_${cmdId ?? workerId}`, `派发失败：${reason}。需要你决定下一步。`);
+        recomputeThreadState(worker.threadId);
+        return true;
+      });
     },
 
     /**
@@ -1478,6 +1722,7 @@ export function createLedger(deps: LedgerDeps) {
       if (!worker || !(ACTIVE_WORKER_STATES as readonly string[]).includes(worker.state)) return false;
       return tx(() => {
         sql`UPDATE sh_worker SET state = 'lost', lastOutcome = 'reaped', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        emitWorkerStateChange(worker, worker.state, "lost", { lastOutcome: "reaped", online }, `Worker ${worker.workerId} reaped (lost)`);
         timeline.add(
           worker.threadId,
           "lost",
@@ -1518,6 +1763,7 @@ export function createLedger(deps: LedgerDeps) {
               UPDATE sh_worker SET state = 'running', lastOutcome = NULL, updatedAt = ${now()}
               WHERE workerId = ${pending.workerId}
             `;
+            emitWorkerStateChange(worker, "lost", "running", { reconciled: true }, `Worker ${worker.workerId} resumed (reap reconciled)`);
             timeline.add(pending.threadId, "resumed", "已恢复运行（回收后按连接器快照对账）", {
               workerId: pending.workerId,
               reconciled: true,
@@ -1528,6 +1774,7 @@ export function createLedger(deps: LedgerDeps) {
               UPDATE sh_worker SET state = ${pending.snapState}, updatedAt = ${now()}
               WHERE workerId = ${pending.workerId}
             `;
+            emitWorkerStateChange(worker, "lost", pending.snapState, { reconciled: true }, `Worker ${worker.workerId} reconciled -> ${pending.snapState}`);
             timeline.add(pending.threadId, "note", `对账：连接器报告运行已结束（${pending.snapState}）`, {
               workerId: pending.workerId,
               reconciled: true,
@@ -1550,12 +1797,19 @@ export function createLedger(deps: LedgerDeps) {
      * through markStartFailed with a push — the owner did NOT ask for that one.)
      */
     settleWithdrawnStart(workerId: string): boolean {
-      const worker = workers.get(workerId);
-      if (!worker || worker.state !== "starting") return false;
-      sql`UPDATE sh_worker SET state = 'idle', lastOutcome = 'cancelled', worktreeStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
-      timeline.add(worker.threadId, "note", "派发命令已撤回，worker 未启动", { workerId, withdrawn: true });
-      recomputeThreadState(worker.threadId);
-      return true;
+      return tx(() => {
+        const worker = workers.get(workerId);
+        // ADR-0035 review MF-8: allow withdrawing both `starting` and pre-delivery drain-held
+        // `queued` workers (`sessionId === null`) so user stop/cancel never wedges the thread.
+        if (!worker || (worker.state !== "starting" && !(worker.state === "queued" && worker.sessionId === null))) {
+          return false;
+        }
+        sql`UPDATE sh_worker SET state = 'idle', lastOutcome = 'cancelled', worktreeStatus = 'none', updatedAt = ${now()} WHERE workerId = ${workerId}`;
+        emitWorkerStateChange(worker, worker.state, "idle", { lastOutcome: "cancelled", withdrawn: true }, `Worker ${worker.workerId} start withdrawn`);
+        timeline.add(worker.threadId, "note", "派发命令已撤回，worker 未启动", { workerId, withdrawn: true });
+        recomputeThreadState(worker.threadId);
+        return true;
+      });
     },
 
     /**
@@ -2141,17 +2395,45 @@ export function createLedger(deps: LedgerDeps) {
     /** A summary event. `threadId` null = a Thread-less record (a routine fire, §8.6) — kept
      *  for audit; thread pages filter by id so it never leaks into a Thread's timeline. */
     add(threadId: string | null, kind: string, text: string, refs: Record<string, unknown> | null): void {
-      sql`
-        INSERT INTO sh_timeline (threadId, ts, kind, text, refs)
-        VALUES (${threadId}, ${now()}, ${kind}, ${text}, ${refs ? JSON.stringify(refs) : null})
-      `;
-      if (threadId !== null) sql`UPDATE sh_thread SET lastActivityAt = ${now()} WHERE threadId = ${threadId}`;
+      tx(() => {
+        const tsNow = now();
+        sql`
+          INSERT INTO sh_timeline (threadId, ts, kind, text, refs)
+          VALUES (${threadId}, ${tsNow}, ${kind}, ${text}, ${refs ? JSON.stringify(refs) : null})
+        `;
+        if (threadId !== null) sql`UPDATE sh_thread SET lastActivityAt = ${tsNow} WHERE threadId = ${threadId}`;
+        const ownerRoleId =
+          threadId !== null
+            ? (sql<{ ownerRoleId: string | null }>`SELECT ownerRoleId FROM sh_thread WHERE threadId = ${threadId}`[0]
+                ?.ownerRoleId ?? null)
+            : null;
+        // Review S10: mark raw user prompts & questions private so `read:status`-only event feeds
+        // never expose owner conversation text without `write:conversations`.
+        const isPrivateTimeline = kind === "user_instruction" || kind === "question";
+        apiEvents.append({
+          kind: `timeline.${kind}`,
+          threadId,
+          workerId: typeof refs?.workerId === "string" ? refs.workerId : null,
+          roleId: ownerRoleId,
+          isPrivate: isPrivateTimeline,
+          summary: text,
+          data: { timelineKind: kind, ...(refs ?? {}) },
+        });
+      });
     },
     list(threadId: string): TimelineRow[] {
       return sql<TimelineRow>`SELECT id, threadId, ts, kind, text, refs FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id`;
     },
     /** The newest `limit` entries, oldest first — the workspace's compact view of a Thread. */
-    recent(threadId: string, limit: number): TimelineRow[] {
+    recent(threadId: string, limit: number, opts?: { includePrivate?: boolean }): TimelineRow[] {
+      if (opts?.includePrivate === false) {
+        return sql<TimelineRow>`
+          SELECT id, threadId, ts, kind, text, refs
+          FROM sh_timeline
+          WHERE threadId = ${threadId} AND kind NOT IN ('user_instruction', 'question')
+          ORDER BY id DESC LIMIT ${limit}
+        `.reverse();
+      }
       return sql<TimelineRow>`
         SELECT id, threadId, ts, kind, text, refs FROM sh_timeline WHERE threadId = ${threadId} ORDER BY id DESC LIMIT ${limit}
       `.reverse();
@@ -2492,29 +2774,136 @@ export function createLedger(deps: LedgerDeps) {
       return sql<{ claimToken: string | null }>`SELECT claimToken FROM sh_outbound WHERE id = ${id}`[0]?.claimToken === claim;
     },
     settleSent(id: string, claim: string, providerMsgId: string, nowMs: number): void {
-      if (!outbound.stillOwns(id, claim)) return;
-      sql`
-        UPDATE sh_outbound SET status = 'sent', providerMsgId = ${providerMsgId}, sentAt = ${nowMs},
-                               attempts = attempts + 1, claimToken = NULL, claimExpiresAt = NULL, lastError = NULL
-        WHERE id = ${id}
-      `;
+      tx(() => {
+        if (!outbound.stillOwns(id, claim)) return;
+        const settled = sql<{
+          kind: string;
+          threadId: string | null;
+          questionId: string | null;
+          roleId: string | null;
+          payload: string;
+        }>`SELECT kind, threadId, questionId, roleId, payload FROM sh_outbound WHERE id = ${id}`[0];
+        sql`
+          UPDATE sh_outbound SET status = 'sent', providerMsgId = ${providerMsgId}, sentAt = ${nowMs},
+                                 attempts = attempts + 1, claimToken = NULL, claimExpiresAt = NULL, lastError = NULL
+          WHERE id = ${id}
+        `;
+        if (settled) {
+          let isCredential = false;
+          let isPrivate = true; // fail-closed on malformed payload
+          let text = "";
+          let hasButtons = false;
+          try {
+            const parsed = JSON.parse(settled.payload) as {
+              text?: unknown;
+              private?: unknown;
+              sideAsk?: unknown;
+              card?: { text?: unknown; title?: unknown; summary?: unknown; buttons?: unknown };
+            };
+            // ADR-0032 security fence: credential/setup chatter (`private: true`, e.g. `/add-machine`
+            // pairing commands and `/login` links) must NEVER be projected into `sh_api_event`.
+            if (parsed.private === true || parsed.private === 1) {
+              isCredential = true;
+            }
+            const isConversationReply =
+              settled.kind === "text" ||
+              parsed.sideAsk === true ||
+              id.startsWith("reply:") ||
+              id.startsWith("relay-notice:") ||
+              id.startsWith("delegate-notice:") ||
+              id.startsWith("handoff-notice:");
+            isPrivate = isConversationReply;
+            if (typeof parsed.card?.text === "string" && parsed.card.text.trim()) text = parsed.card.text;
+            else if (typeof parsed.card?.summary === "string" && parsed.card.summary.trim()) text = parsed.card.summary;
+            else if (typeof parsed.card?.title === "string" && parsed.card.title.trim()) text = parsed.card.title;
+            else if (typeof parsed.text === "string") text = parsed.text;
+            hasButtons = Array.isArray(parsed.card?.buttons) && parsed.card.buttons.length > 0;
+          } catch {
+            // Fail-closed: keep isPrivate = true and omit unparsed text.
+            isPrivate = true;
+            text = "";
+          }
+          if (!isCredential) {
+            apiEvents.append({
+              kind: "outbound.sent",
+              threadId: settled.threadId,
+              workerId: null,
+              roleId: settled.roleId,
+              isPrivate,
+              summary: text || `outbound:${id}`,
+              data: {
+                outboundId: id,
+                providerMsgId,
+                outboundKind: settled.kind,
+                questionId: settled.questionId,
+                hasButtons,
+              },
+            });
+          }
+        }
+      });
     },
     /** `nextAttemptAt: null` settles the row permanently as failed. */
     settleFailure(id: string, claim: string, attempts: number, error: string, nextAttemptAt: number | null, nowMs: number): void {
-      if (!outbound.stillOwns(id, claim)) return;
-      if (nextAttemptAt === null) {
+      tx(() => {
+        if (!outbound.stillOwns(id, claim)) return;
+        if (nextAttemptAt === null) {
+          const failed = sql<{
+            kind: string;
+            threadId: string | null;
+            questionId: string | null;
+            roleId: string | null;
+            payload: string;
+          }>`SELECT kind, threadId, questionId, roleId, payload FROM sh_outbound WHERE id = ${id}`[0];
+          sql`
+            UPDATE sh_outbound SET status = 'failed', attempts = ${attempts}, lastError = ${error},
+                                   claimToken = NULL, claimExpiresAt = NULL
+            WHERE id = ${id}
+          `;
+          if (failed) {
+            let isCredential = false;
+            let isPrivate = true; // fail-closed on malformed payload
+            try {
+              const parsed = JSON.parse(failed.payload) as { private?: unknown; sideAsk?: unknown };
+              if (parsed.private === true || parsed.private === 1) {
+                isCredential = true;
+              }
+              isPrivate =
+                failed.kind === "text" ||
+                parsed.sideAsk === true ||
+                id.startsWith("reply:") ||
+                id.startsWith("relay-notice:") ||
+                id.startsWith("delegate-notice:") ||
+                id.startsWith("handoff-notice:");
+            } catch {
+              isPrivate = true;
+            }
+            if (!isCredential) {
+              apiEvents.append({
+                kind: "outbound.failed",
+                threadId: failed.threadId,
+                workerId: null,
+                roleId: failed.roleId,
+                isPrivate,
+                summary: `Outbound delivery failed (${id}): ${error}`,
+                data: {
+                  outboundId: id,
+                  outboundKind: failed.kind,
+                  questionId: failed.questionId,
+                  attempts,
+                  error,
+                },
+              });
+            }
+          }
+          return;
+        }
         sql`
-          UPDATE sh_outbound SET status = 'failed', attempts = ${attempts}, lastError = ${error},
-                                 claimToken = NULL, claimExpiresAt = NULL
+          UPDATE sh_outbound SET status = 'queued', attempts = ${attempts}, nextAttemptAt = ${nextAttemptAt},
+                                 lastError = ${error}, claimToken = NULL, claimExpiresAt = NULL
           WHERE id = ${id}
         `;
-        return;
-      }
-      sql`
-        UPDATE sh_outbound SET status = 'queued', attempts = ${attempts}, nextAttemptAt = ${nextAttemptAt},
-                               lastError = ${error}, claimToken = NULL, claimExpiresAt = NULL
-        WHERE id = ${id}
-      `;
+      });
     },
     /** Earliest moment the delivery alarm should fire again, or null when nothing is pending. */
     nextWake(nowMs: number): number | null {
@@ -3106,6 +3495,20 @@ export function createLedger(deps: LedgerDeps) {
       sql`UPDATE sh_routine SET pausedUntil = ${pausedUntil} WHERE routineId = ${routineId}`;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
+    /** ADR-0035 review SF-8: re-arms a `once` probe routine that hit `machine_draining` so it
+     *  retries after drain finishes instead of being permanently retired as `done`. */
+    rearmOnce(routineId: string, nextOnceAt: number, resultNote: string): RoutineRow | null {
+      return tx(() => {
+        const existing = routines.get(routineId);
+        if (!existing || existing.scheduleKind !== "once") return null;
+        sql`
+          UPDATE sh_routine
+          SET status = 'active', onceAt = ${nextOnceAt}, lastResult = ${resultNote}
+          WHERE routineId = ${routineId} AND scheduleKind = 'once'
+        `;
+        return routines.get(routineId);
+      });
+    },
     /**
      * The fire-level gate (§8.2/§11): claims this exact fire (`routine:<id>:<fireTime>`)
      * atomically. False = already processed — the SDK re-dispatched the job, or the alarm
@@ -3454,6 +3857,11 @@ export function createLedger(deps: LedgerDeps) {
     machines,
     repos,
     cooldowns,
+    isDeviceDraining: deps.isDeviceDraining,
+    onArtifactStored: (stored) => {
+      pendingStoredArtifactIds.push(stored.artifactId);
+      if (txDepth === 0) flushStoredArtifacts();
+    },
   });
 
   const committeesAndAdvisor = createCommitteesAndAdvisor({
@@ -3463,6 +3871,7 @@ export function createLedger(deps: LedgerDeps) {
     repos,
     cooldowns,
     profiles: profilesAndArtifacts.profiles,
+    isDeviceDraining: deps.isDeviceDraining,
     artifacts: profilesAndArtifacts.artifacts,
     workers,
     threads,
@@ -3516,6 +3925,8 @@ export function createLedger(deps: LedgerDeps) {
   };
 
 
+  const recipes = createSquadRecipeStore({ sql, tx, now });
+
   const { applyPendingEvents } = createLedgerEventReducer({
     sql,
     tx,
@@ -3527,6 +3938,7 @@ export function createLedger(deps: LedgerDeps) {
     committeesAndAdvisor,
     profilesAndArtifacts,
     qualityGates,
+    recipes,
     parallelGroups,
     threads,
     workers,
@@ -3542,6 +3954,8 @@ export function createLedger(deps: LedgerDeps) {
     satisfyReportDoneDeps: (upstreamThreadId, satisfiedReason, eventAt) => {
       threadDeps.satisfyByReportDone({ upstreamThreadId, satisfiedReason, eventAt, inTx: true });
     },
+    isDeviceDraining: deps.isDeviceDraining,
+    appendApiEvent: (ev) => { apiEvents.append(ev); },
   });
 
   const { views, debug } = createLedgerViews({
@@ -3602,6 +4016,16 @@ export function createLedger(deps: LedgerDeps) {
     roleSkills,
     quietPolicy,
     autoHandoffPolicy,
+    apiTokens,
+    apiEvents,
+    artifactShares,
+    recipes,
+    onArtifactStored(listener: (artifactId: string) => void): () => void {
+      artifactStoredListeners.add(listener);
+      return () => {
+        artifactStoredListeners.delete(listener);
+      };
+    },
     tx,
   };
 }

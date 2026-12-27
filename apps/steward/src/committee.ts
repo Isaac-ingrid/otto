@@ -208,10 +208,12 @@ export function createCommitteesAndAdvisor(deps: {
           machineName: string;
           repoId: string;
           online: boolean;
+          draining?: boolean;
           agent: string;
         }
       | { ok: false; reason: string };
   };
+  isDeviceDraining?: (deviceId: string) => boolean;
   artifacts: {
     latestForWorker: (workerId: string, kind?: "blueprint" | "patch" | "diagnosis" | "review_verdict") => StoredArtifact | null;
     captureDiagnosisFromReport: (args: {
@@ -607,7 +609,7 @@ export function createCommitteesAndAdvisor(deps: {
         requestedMode: "readonly",
         excludeAgents: lineageSet,
       });
-      if (res.ok && res.online) {
+      if (res.ok && res.online && !res.draining) {
         const machine = deps.machines.get(res.deviceId);
         const canReadonly =
           machine?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
@@ -627,7 +629,7 @@ export function createCommitteesAndAdvisor(deps: {
           repoRef,
           requestedMode: "readonly",
         });
-        if (fallbackRes.ok && fallbackRes.online) {
+        if (fallbackRes.ok && fallbackRes.online && !fallbackRes.draining) {
           const machine = deps.machines.get(fallbackRes.deviceId);
           const canReadonly =
             machine?.agentCapabilities?.[fallbackRes.agent]?.readonly ?? (fallbackRes.agent !== "command");
@@ -646,23 +648,40 @@ export function createCommitteesAndAdvisor(deps: {
 
     if (!targetDeviceId || !targetRepoId || !selectedAgent) {
       const repoMatches = deps.repos.machinesHaving(repoRef);
-      const orderedMatches = [...repoMatches].sort(
-        (a, b) => Number(b.deviceId === worker.deviceId) - Number(a.deviceId === worker.deviceId),
-      );
+      const isDraining = (deviceId: string) => Boolean(deps.isDeviceDraining?.(deviceId));
+      // ADR-0035 review MF-12: always prefer healthy non-draining online machines over a draining
+      // host (even the builder's own machine), falling back to a draining host only when all
+      // matching online machines are draining.
+      const orderedMatches = [...repoMatches].sort((a, b) => {
+        const drainDiff = Number(isDraining(a.deviceId)) - Number(isDraining(b.deviceId));
+        if (drainDiff !== 0) return drainDiff;
+        return Number(b.deviceId === worker.deviceId) - Number(a.deviceId === worker.deviceId);
+      });
       let fallbackSameAgent: { deviceId: string; repoId: string; agent: string } | null = null;
+      let fallbackDrainingCross: { deviceId: string; repoId: string; agent: string } | null = null;
+      let fallbackDrainingSame: { deviceId: string; repoId: string; agent: string } | null = null;
       for (const m of orderedMatches) {
         const machine = deps.machines.get(m.deviceId);
         if (!machine || !machine.online) continue;
         const candidate = selectCrossFamilyReadonlyAgent(machine, lineageSet);
         if (!candidate) continue;
-        if (!lineageSet.has(candidate)) {
-          targetDeviceId = m.deviceId;
-          targetRepoId = m.repoId;
-          selectedAgent = candidate;
-          break;
-        }
-        if (!fallbackSameAgent) {
-          fallbackSameAgent = { deviceId: m.deviceId, repoId: m.repoId, agent: candidate };
+        const draining = isDraining(m.deviceId);
+        if (!draining) {
+          if (!lineageSet.has(candidate)) {
+            targetDeviceId = m.deviceId;
+            targetRepoId = m.repoId;
+            selectedAgent = candidate;
+            break;
+          }
+          if (!fallbackSameAgent) {
+            fallbackSameAgent = { deviceId: m.deviceId, repoId: m.repoId, agent: candidate };
+          }
+        } else {
+          if (!lineageSet.has(candidate) && !fallbackDrainingCross) {
+            fallbackDrainingCross = { deviceId: m.deviceId, repoId: m.repoId, agent: candidate };
+          } else if (!fallbackDrainingSame) {
+            fallbackDrainingSame = { deviceId: m.deviceId, repoId: m.repoId, agent: candidate };
+          }
         }
       }
       if (!targetDeviceId) {
@@ -676,6 +695,14 @@ export function createCommitteesAndAdvisor(deps: {
           targetDeviceId = fallbackSameAgent.deviceId;
           targetRepoId = fallbackSameAgent.repoId;
           selectedAgent = fallbackSameAgent.agent;
+        } else if (fallbackDrainingCross) {
+          targetDeviceId = fallbackDrainingCross.deviceId;
+          targetRepoId = fallbackDrainingCross.repoId;
+          selectedAgent = fallbackDrainingCross.agent;
+        } else if (fallbackDrainingSame) {
+          targetDeviceId = fallbackDrainingSame.deviceId;
+          targetRepoId = fallbackDrainingSame.repoId;
+          selectedAgent = fallbackDrainingSame.agent;
         }
       }
     }

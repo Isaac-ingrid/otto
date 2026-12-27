@@ -1,3 +1,4 @@
+import { resolveLaunchModelForTarget, validTaskModel } from "./dispatch-model.ts";
 // The deterministic dispatch service (ADR-0001 decision 6, spike bug 4): machine choice,
 // Thread create/attach, worker registration, and the `start_worker` command — everything the
 // steward's `start_worker` tool (issue #6) and the card callbacks drive. The M1 command
@@ -15,7 +16,6 @@ import {
   FANOUT_FINDINGS_PROMPT_HINT,
   MAX_ACTIVE_COMMITTEES_PER_THREAD,
   MAX_REPAIR_ROUNDS_CAP,
-  normalizeSquadRecipe,
   WorkerContractSchema,
   type CommitteeMemberInput,
   type InitialPatch,
@@ -23,6 +23,7 @@ import {
   type ReasoningEffort,
   type SkillVersionRef,
   type SquadRecipe,
+  type SquadRecipeSpec,
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
 import { isSpendQuery } from "./budget.ts";
@@ -51,6 +52,8 @@ import {
   type ResolvedDispatchSkills,
 } from "./dispatch-skills.ts";
 import { verifyRouteForRole } from "./roles-routing.ts";
+import { collectRepoSlugsForMatch, mergeRecipeIntoContract, selectRecipeForDispatch } from "./recipes.ts";
+import { escapeMarkers } from "./wake-text.ts";
 import {
   executeDispatchPlan,
   handleRacePickAction,
@@ -93,21 +96,24 @@ export interface MachineCandidate {
   deviceId: string;
   name: string;
   online: boolean;
+  /** ADR-0035: machine is online but draining for maintenance/upgrade. */
+  draining?: boolean;
   /** maxWorkers minus running workers. */
   freeSlots: number;
 }
 
 export type MachineChoice =
   | { kind: "machine"; deviceId: string; queued: boolean }
+  | { kind: "draining"; deviceId: string }
   | { kind: "ask_offline"; deviceId: string }
   | { kind: "ask_which"; candidates: MachineCandidate[] }
   | { kind: "no_match" };
 
 /**
- * ADR-0001 decision 6: among machines that have the repo, prefer the user-named machine >
- * the Thread's last machine > online > most free worker slots. A unique winner is dispatched;
- * a tie or no online machine goes back to the user. `continuation` runs the bug-4 rule: the
- * Thread's last machine is remembered and the command queues while it is offline.
+ * ADR-0001 decision 6 + ADR-0035 decision 1: among machines that have the repo, prefer the
+ * user-named machine > the Thread's last machine > online (non-draining) > most free worker slots.
+ * While a machine drains, new work avoids it and picks another healthy machine if available;
+ * otherwise returns `draining` so the command queues with `held = 1` and a quiet notice.
  */
 export function chooseMachine(input: {
   candidates: MachineCandidate[];
@@ -117,9 +123,12 @@ export function chooseMachine(input: {
 }): MachineChoice {
   const { machineHint, lastMachine, continuation } = input;
   const candidates = [...new Map(input.candidates.map((c) => [c.deviceId, c])).values()];
-  const selected = (c: MachineCandidate): MachineChoice => c.online
-    ? { kind: "machine", deviceId: c.deviceId, queued: false }
-    : { kind: "ask_offline", deviceId: c.deviceId };
+  const selected = (c: MachineCandidate): MachineChoice =>
+    !c.online
+      ? { kind: "ask_offline", deviceId: c.deviceId }
+      : c.draining
+        ? { kind: "draining", deviceId: c.deviceId }
+        : { kind: "machine", deviceId: c.deviceId, queued: false };
   if (candidates.length === 0) return { kind: "no_match" };
 
   if (machineHint) {
@@ -134,21 +143,32 @@ export function chooseMachine(input: {
     return selected(named[0]!);
   }
 
+  let rememberedDraining: MachineCandidate | undefined;
   if (continuation && lastMachine) {
     const remembered = candidates.find((c) => c.deviceId === lastMachine);
-    if (remembered) return selected(remembered);
+    if (remembered) {
+      if (!remembered.online) return { kind: "ask_offline", deviceId: remembered.deviceId };
+      if (!remembered.draining) return { kind: "machine", deviceId: remembered.deviceId, queued: false };
+      // Remembered machine is draining: prefer another healthy online machine if one exists.
+      rememberedDraining = remembered;
+    }
   }
 
-  const online = candidates.filter((c) => c.online);
-  if (online.length === 0) {
+  const available = candidates.filter((c) => c.online && !c.draining);
+  if (available.length === 0) {
+    const drainingOnline = candidates.filter((c) => c.online && c.draining);
+    if (drainingOnline.length > 0) {
+      const picked = rememberedDraining ?? drainingOnline[0]!;
+      return { kind: "draining", deviceId: picked.deviceId };
+    }
     if (candidates.length === 1) return { kind: "ask_offline", deviceId: candidates[0]!.deviceId };
     return { kind: "ask_which", candidates };
   }
-  if (online.length === 1) return { kind: "machine", deviceId: online[0]!.deviceId, queued: false };
+  if (available.length === 1) return { kind: "machine", deviceId: available[0]!.deviceId, queued: false };
 
-  // Several online machines: most free slots wins; a tie is a question, never a coin flip.
-  const best = Math.max(...online.map((c) => c.freeSlots));
-  const winners = online.filter((c) => c.freeSlots === best);
+  // Several online healthy machines: most free slots wins; a tie is a question, never a coin flip.
+  const best = Math.max(...available.map((c) => c.freeSlots));
+  const winners = available.filter((c) => c.freeSlots === best);
   if (winners.length === 1) return { kind: "machine", deviceId: winners[0]!.deviceId, queued: false };
   return { kind: "ask_which", candidates: winners };
 }
@@ -269,7 +289,13 @@ export type StartWorkerOutcome =
       machineName: string;
       repoId: string;
       queued: boolean;
+      /** ADR-0035: true when queued specifically because the target machine is draining for maintenance/upgrade. */
+      drainingHold?: boolean;
       created: boolean;
+      /** ADR-0034: chosen recipe id (explicit or auto-matched) if any. */
+      recipe?: SquadRecipe;
+      /** ADR-0034: parallel group id when `blueprintStage.enabled` launched a single-leg pipeline. */
+      blueprintPipelineGroupId?: string;
       /** Issue #8 (spec §5.3): how this dispatch continues the Thread. */
       continuation?: StartWorkerContinuation;
     }
@@ -401,6 +427,8 @@ export interface DispatcherDeps {
   ledger: Ledger;
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
   isDeviceOnline?: (deviceId: string) => boolean;
+  /** ADR-0035: ephemeral live drain state reported by the connector. */
+  isDeviceDraining?: (deviceId: string) => boolean;
   /** ADR-0030: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   /** ADR-0030: relay `worker_superseded` to waiting web-direct WS sockets when outbox rows settle atomically. */
@@ -412,7 +440,7 @@ export interface DispatcherDeps {
     deviceId: string,
     kind: string,
     args: Record<string, unknown>,
-    opts: { workerId?: string; notAfter?: number | null; cmdId?: string; held?: boolean },
+    opts: { workerId?: string; notAfter?: number | null; cmdId?: string; held?: boolean; holdReason?: "machine_draining" },
   ) => Promise<{ cmdId: string }>;
   /** Withdraws a still-queued command; false once it has left the DO. */
   cancelQueuedCommand: (cmdId: string) => boolean;
@@ -466,6 +494,7 @@ export class Dispatcher {
       sendToWorker: (inp: Parameters<Dispatcher["sendToWorker"]>[0]) => this.sendToWorker(inp),
       interruptWorker: (inp: Parameters<Dispatcher["interruptWorker"]>[0]) => this.interruptWorker(inp),
       isDeviceOnline: this.#deps.isDeviceOnline,
+      isDeviceDraining: this.#deps.isDeviceDraining,
       exportWorkerPatch: this.#deps.exportWorkerPatch,
       premergeVerify: this.#deps.premergeVerify,
       drainWakesAndNotices: this.#deps.drainWakesAndNotices,
@@ -521,8 +550,45 @@ export class Dispatcher {
         }
         return { kind: "asked_offline", threadId: existing.threadId, machineName };
       }
-      return { kind: "dispatched", workerId: existing.workerId, threadId: existing.threadId,
-        machineName, repoId: existing.repoId!, queued: !this.ledger.machines.get(existing.deviceId)?.online, created: false };
+      const drainingExisting =
+        existing.state === "queued" && Boolean(this.#deps.isDeviceDraining?.(existing.deviceId));
+      return {
+        kind: "dispatched",
+        workerId: existing.workerId,
+        threadId: existing.threadId,
+        machineName,
+        repoId: existing.repoId!,
+        queued: !this.ledger.machines.get(existing.deviceId)?.online || existing.state === "queued" || Boolean(this.#deps.isDeviceDraining?.(existing.deviceId)),
+        ...(drainingExisting ? { drainingHold: true } : {}),
+        created: false,
+      };
+    }
+    // MF-15: Preserve cmdId idempotency across `blueprintStage` pipeline dispatches even after
+    // the architect finishes and writes a blueprint artifact (prevents double write-worker spawn).
+    const existingPlanGroup = this.ledger.parallelGroups.get(
+      `pgrp_${input.cmdId.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+    );
+    if (existingPlanGroup) {
+      const planWorkerId =
+        existingPlanGroup.architectWorkerId ??
+        existingPlanGroup.legWorkerIds[0] ??
+        this.ledger.workers.latestOnThread(existingPlanGroup.threadId)?.workerId;
+      if (planWorkerId) {
+        const planWorker = this.ledger.workers.get(planWorkerId);
+        const planMachineName = planWorker
+          ? (this.ledger.machines.get(planWorker.deviceId)?.name ?? planWorker.deviceId)
+          : (this.ledger.machines.get(existingPlanGroup.integrationDeviceId ?? "")?.name ?? "unknown");
+        return {
+          kind: "dispatched",
+          workerId: planWorkerId,
+          threadId: existingPlanGroup.threadId,
+          machineName: planMachineName,
+          repoId: planWorker?.repoId ?? existingPlanGroup.integrationRepoId ?? input.repoRef,
+          queued: planWorker ? planWorker.state === "queued" : false,
+          created: false,
+          blueprintPipelineGroupId: existingPlanGroup.groupId,
+        };
+      }
     }
     const attach = input.threadId ? this.ledger.threads.get(input.threadId) : null;
     if (input.threadId && !attach) return { kind: "refused", reason: `Thread ${input.threadId} 不存在` };
@@ -593,7 +659,6 @@ export class Dispatcher {
         };
       }
     }
-    const effectiveRecipe = normalizeSquadRecipe(input.recipe);
     let validatedContract: WorkerContract | undefined;
     if (input.contract !== undefined) {
       const parsedContract = WorkerContractSchema.safeParse(input.contract);
@@ -617,6 +682,45 @@ export class Dispatcher {
       };
     }
 
+    let effectiveRecipe: SquadRecipe | undefined;
+    let selectedRecipeSpec: SquadRecipeSpec | null = null;
+    let selectedRecipeSource: "explicit" | "auto" | "default" = "default";
+    let selectedRecipeReason: string | null = null;
+    const hintLower = input.machineHint?.trim().toLowerCase();
+    const hintMatchedRepoRows = hintLower
+      ? repoRows.filter((row) => {
+          const m = this.ledger.machines.get(row.deviceId);
+          return (
+            row.deviceId.toLowerCase() === hintLower ||
+            (m?.name.toLowerCase() ?? "") === hintLower
+          );
+        })
+      : repoRows;
+    const earlyRepoRows = hintMatchedRepoRows.length > 0 ? hintMatchedRepoRows : repoRows;
+    // Early selection runs when recipe is explicit OR when neither profile nor agent is pinned on a
+    // write task (so a matched recipe's `buildStage.builderProfileId` can drive profile resolution).
+    if (input.recipe !== undefined || (!input.profile && !input.agent && input.mode !== "readonly")) {
+      const earlySlugs = collectRepoSlugsForMatch(this.ledger.repos, earlyRepoRows);
+      const recipeSel = selectRecipeForDispatch(this.ledger.recipes, {
+        explicitRecipe: input.recipe,
+        repoId: earlyRepoRows[0]?.repoId ?? null,
+        repoSlugs: earlySlugs,
+        threadLabels: attach?.labels ?? [],
+        externalRef: attach?.externalRef ?? null,
+        inScopePaths: validatedContract?.inScope ?? [],
+      });
+      if (!recipeSel.ok) {
+        return { kind: "refused", reason: recipeSel.error };
+      }
+      effectiveRecipe = recipeSel.recipeId;
+      selectedRecipeSpec = recipeSel.spec;
+      selectedRecipeSource = recipeSel.source;
+      selectedRecipeReason = recipeSel.reason;
+    }
+    const effectiveProfileRequest =
+      input.profile ??
+      (!input.agent && input.mode !== "readonly" ? selectedRecipeSpec?.buildStage.builderProfileId ?? undefined : undefined);
+
     let resolvedProfileId: string | undefined;
     let fallbackFromProfileId: string | undefined;
     let fallbackNotes: string | undefined;
@@ -626,22 +730,26 @@ export class Dispatcher {
     let chosenDeviceId: string;
     let chosenRepoId: string;
     let offline = false;
+    let draining = false;
     let candidates: MachineCandidate[] = [];
     let profileModel: string | null | undefined;
     let profileAccount: string | null | undefined;
     const isOnlineNow = (deviceId: string): boolean =>
       Boolean(this.ledger.machines.get(deviceId)?.online) &&
       (this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : true);
+    const isDrainingNow = (deviceId: string): boolean =>
+      Boolean(this.#deps.isDeviceDraining?.(deviceId));
 
-    if (input.profile) {
+    if (effectiveProfileRequest) {
       const profRes = this.ledger.profiles.resolveForDispatch({
-        profileId: input.profile,
+        profileId: effectiveProfileRequest,
         repoRef: input.repoRef,
         ...(input.exactRepoId ? { exactRepoId: true } : {}),
         requestedMode: input.mode,
         machineHint: input.machineHint ?? null,
         lastMachine: attach?.lastMachine ?? null,
         allowCooldownProbe: input.allowCooldownProbe,
+        isDeviceDraining: isDrainingNow,
       });
       if (!profRes.ok) {
         return { kind: "refused", reason: profRes.reason };
@@ -661,12 +769,14 @@ export class Dispatcher {
       chosenDeviceId = profRes.deviceId;
       chosenRepoId = profRes.repoId;
       offline = !profRes.online || !isOnlineNow(profRes.deviceId);
+      draining = !offline && (profRes.draining === true || isDrainingNow(profRes.deviceId));
       candidates = repoRows.map((row) => {
         const m = this.ledger.machines.get(row.deviceId);
         return {
           deviceId: row.deviceId,
           name: m?.name ?? row.deviceId,
           online: isOnlineNow(row.deviceId),
+          draining: isDrainingNow(row.deviceId),
           freeSlots: Math.max(0, (m?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
       });
@@ -697,6 +807,7 @@ export class Dispatcher {
           deviceId: row.deviceId,
           name: machine?.name ?? row.deviceId,
           online: isOnlineNow(row.deviceId),
+          draining: isDrainingNow(row.deviceId),
           freeSlots: Math.max(0, (machine?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
       });
@@ -725,6 +836,7 @@ export class Dispatcher {
       chosenDeviceId = choice.deviceId;
       chosenRepoId = repoRows.find((r) => r.deviceId === choice.deviceId)!.repoId;
       offline = choice.kind === "ask_offline";
+      draining = choice.kind === "draining" || (!offline && isDrainingNow(choice.deviceId));
     }
 
     const machine = this.ledger.machines.get(chosenDeviceId)!;
@@ -734,13 +846,6 @@ export class Dispatcher {
       if (depGate.blocked) {
         return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
       }
-    }
-    if (attach?.archived) {
-      this.ledger.threads.setArchived(attach.threadId, false);
-      this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
-        provenance: input.provenance,
-        unarchived: true,
-      });
     }
     const agentSupportsReadonly = machine.agentCapabilities?.[agent]?.readonly === true;
     if (input.provenance.startsWith("route:")) {
@@ -768,6 +873,37 @@ export class Dispatcher {
         };
       }
     }
+    // Reconcile recipe against the FINAL resolved `(chosenRepoId, chosenDeviceId, effectiveMode)`
+    // and merge `buildStage.defaultContract` BEFORE `reuses` so session reuse, model selection,
+    // cooldown checks, and cross-machine patch preflight all agree on the final contract.
+    if (effectiveMode === "readonly" && selectedRecipeSource === "auto") {
+      effectiveRecipe = undefined;
+      selectedRecipeSpec = null;
+      selectedRecipeSource = "default";
+      selectedRecipeReason = null;
+    } else if (effectiveMode === "write" && input.recipe === undefined) {
+      const chosenRepoSummary = this.ledger.repos.get(repoId, chosenDeviceId);
+      const chosenSlugs = collectRepoSlugsForMatch(this.ledger.repos, [
+        { repoId, ...(chosenRepoSummary?.name ? { repoName: chosenRepoSummary.name } : {}) },
+      ]);
+      const finalRecipeSel = selectRecipeForDispatch(this.ledger.recipes, {
+        repoId,
+        repoSlugs: chosenSlugs,
+        threadLabels: attach?.labels ?? [],
+        externalRef: attach?.externalRef ?? null,
+        inScopePaths: validatedContract?.inScope ?? [],
+      });
+      if (finalRecipeSel.ok) {
+        effectiveRecipe = finalRecipeSel.recipeId;
+        selectedRecipeSpec = finalRecipeSel.spec;
+        selectedRecipeSource = finalRecipeSel.source;
+        selectedRecipeReason = finalRecipeSel.reason;
+      }
+    }
+    if (effectiveMode === "write" && selectedRecipeSpec) {
+      validatedContract = mergeRecipeIntoContract(selectedRecipeSpec, validatedContract);
+    }
+
     const previous = attach ? this.ledger.workers.latestOnThread(attach.threadId) : null;
     // Known, intentional gap: `reuses` does not consider managed-skill drift (skills resolve after the
     // patch-export await below). When only skills changed, continueThread still opens a new_session on
@@ -919,13 +1055,24 @@ export class Dispatcher {
         };
       }
     }
-    if (input.requireOnlineNow && (offline || !isOnlineNow(chosenDeviceId))) {
+    if (input.requireOnlineNow && (offline || draining || !isOnlineNow(chosenDeviceId))) {
       return {
         kind: "refused",
         error: "machine_offline",
-        reason: `目标机器「${machine.name}」当前离线，未派发或入队写任务。`,
+        reason: draining
+          ? `目标机器「${machine.name}」正在排水维护中，暂未派发新任务。`
+          : `目标机器「${machine.name}」当前离线，未派发或入队写任务。`,
       };
     }
+    // MF-9: Owner-authored recipe `skillSlugs` go through `recipeSlugs` (never silently truncated
+    // to 3, and never injected on pre-approved `expectedSkillVersions` dispatches to avoid 409 deadlocks).
+    const recipeSkillSlugs =
+      effectiveMode === "write" &&
+      input.expectedSkillVersions === undefined &&
+      selectedRecipeSpec?.buildStage.skillSlugs &&
+      selectedRecipeSpec.buildStage.skillSlugs.length > 0
+        ? selectedRecipeSpec.buildStage.skillSlugs
+        : undefined;
     const skillRoleId = resolveEffectiveSkillRoleId(this.ledger, {
       ownerRoleId: input.ownerRoleId,
       threadOwnerRoleId: thread?.ownerRoleId,
@@ -935,6 +1082,7 @@ export class Dispatcher {
       roleId: skillRoleId,
       fromRoleSession: input.fromRoleSession === true,
       explicitSlugs: input.skillSlugs,
+      ...(recipeSkillSlugs ? { recipeSlugs: recipeSkillSlugs } : {}),
     });
     if (!skillRes.ok) {
       return {
@@ -1001,6 +1149,89 @@ export class Dispatcher {
         }
       }
     }
+    // MF-7 (Scheme A) + Review S17 + MF-15: When a write recipe enables `blueprintStage` and the Thread does not yet
+    // hold a `blueprint` artifact, NEVER bypass the blueprint stage for draining OR offline machines —
+    // route through the pipeline (which uses any healthy host or refuses cleanly instead of skipping blueprint).
+    const hasExistingBlueprint =
+      Boolean(explicitBlueprint) ||
+      (attach !== null && this.ledger.artifacts.listByThread(attach.threadId, "blueprint").length > 0);
+    if (
+      effectiveMode === "write" &&
+      selectedRecipeSpec?.blueprintStage?.enabled === true &&
+      !hasExistingBlueprint
+    ) {
+      const bpStage = selectedRecipeSpec.blueprintStage;
+      const bpAddendum = bpStage.promptAddendum?.trim()
+        ? `\n\n【配方蓝图补充说明】\n${escapeMarkers(bpStage.promptAddendum.trim())}`
+        : "";
+      const archPrompt = `请针对以下目标执行只读架构与代码调研，并产出结构化 blueprint 蓝图产物供后续施工分片执行：\n\n${input.prompt}${bpAddendum}`;
+      const planOut = await this.dispatchPlan({
+        topology: "pipeline",
+        repoRef: input.repoRef,
+        ...(attach ? { threadId: attach.threadId } : { newTitle: input.newTitle }),
+        ...(input.goal ? { goal: input.goal } : {}),
+        architectPrompt: archPrompt,
+        ...(bpStage.architectProfileId ? { architectProfile: bpStage.architectProfileId } : {}),
+        legs: [
+          {
+            legId: "build",
+            prompt: input.prompt,
+            ...(resolvedProfileId ? { profile: resolvedProfileId } : {}),
+            ...(input.machineHint ? { machineHint: input.machineHint } : {}),
+            agent,
+            ...(explicitConcreteAccount ? { account: explicitConcreteAccount } : {}),
+            ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
+            ...(validatedContract ? { contract: validatedContract } : {}),
+            ...(input.skillSlugs ? { skillSlugs: input.skillSlugs } : {}),
+          },
+        ],
+        ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
+        ...(input.fromRoleSession ? { fromRoleSession: true } : {}),
+        ...(input.expectedSkillVersions !== undefined ? { skipRecipeSkills: true } : {}),
+        provenance: input.provenance,
+        runKind: input.runKind,
+        operationId: input.operationId,
+        cmdId: input.cmdId,
+        createdFromMsg: input.createdFromMsg ?? null,
+      });
+      if (planOut.kind === "refused") {
+        return { kind: "refused", reason: planOut.reason };
+      }
+      if (attach?.archived) {
+        this.ledger.threads.setArchived(attach.threadId, false);
+        this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
+          provenance: input.provenance,
+          unarchived: true,
+        });
+      }
+      const archWorker = planOut.architectWorkerId
+        ? this.ledger.workers.get(planOut.architectWorkerId)
+        : null;
+      const archMachineName = archWorker
+        ? (this.ledger.machines.get(archWorker.deviceId)?.name ?? machine.name)
+        : machine.name;
+      return {
+        kind: "dispatched",
+        workerId: planOut.architectWorkerId ?? this.ledger.workers.latestOnThread(planOut.threadId)!.workerId,
+        threadId: planOut.threadId,
+        machineName: archMachineName,
+        repoId: archWorker?.repoId ?? repoId,
+        queued: false,
+        created: planOut.created,
+        ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
+        blueprintPipelineGroupId: planOut.groupId,
+      };
+    }
+
+    // MF-15: Only unarchive an attached Thread AFTER all preflight/skill/role/blueprint guards succeed.
+    if (attach?.archived) {
+      this.ledger.threads.setArchived(attach.threadId, false);
+      this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
+        provenance: input.provenance,
+        unarchived: true,
+      });
+    }
+
     let created = false;
     if (!thread) {
       thread = this.ledger.threads.create({
@@ -1015,11 +1246,23 @@ export class Dispatcher {
     }
     if (fallbackNotes) {
       this.ledger.timeline.add(thread.threadId, "note", `角色画像自动回退：${fallbackNotes}`, {
-        requestedProfile: input.profile,
+        requestedProfile: effectiveProfileRequest,
         resolvedProfile: resolvedProfileId,
       });
     }
-    if (offline) this.ledger.offlineDispatches.create({ ...input, ...selection }, thread.threadId, chosenDeviceId);
+    if (offline) {
+      this.ledger.offlineDispatches.create(
+        {
+          ...input,
+          ...(input.model ? selection : {}),
+          ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
+          ...(resolvedProfileId ? { profile: resolvedProfileId } : {}),
+          ...(validatedContract ? { contract: validatedContract } : {}),
+        },
+        thread.threadId,
+        chosenDeviceId,
+      );
+    }
     const dispatchedPrompt = input.provenance.startsWith("route:")
       ? `【route 只读初筛任务：禁止修改文件或输出越权写命令；仅允许只读取证、运行只读检查并汇报】\n\n${input.prompt}`
       : input.prompt;
@@ -1044,8 +1287,12 @@ export class Dispatcher {
         explicitBlueprint,
         initialPatch: preflightInitialPatch,
         recipe: effectiveRecipe,
+        recipeSpec: selectedRecipeSpec,
+        recipeSource: selectedRecipeSource,
+        recipeReason: selectedRecipeReason,
         contract: validatedContract,
         resolvedSkills: skillRes.resolved,
+        drainingHold: draining,
       },
     );
     if (continuation && "refusedReason" in continuation) {
@@ -1072,8 +1319,10 @@ export class Dispatcher {
       threadId: thread.threadId,
       machineName: machine.name,
       repoId,
-      queued: false,
+      queued: draining,
+      ...(draining ? { drainingHold: true } : {}),
       created,
+      ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
       ...(continuation !== undefined ? { continuation } : {}),
     };
   }
@@ -1265,6 +1514,7 @@ export class Dispatcher {
         ledger: this.ledger,
         enqueueCommand: this.#deps.enqueueCommand,
         isDeviceOnline: this.#deps.isDeviceOnline,
+        isDeviceDraining: this.#deps.isDeviceDraining,
         hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
         onOutboxSuperseded: this.#deps.onOutboxSuperseded,
         buildRepoContextPrefix: (repoId, deviceId, opts) => this.buildRepoContextPrefix(repoId, deviceId, opts),
@@ -1282,6 +1532,7 @@ export class Dispatcher {
         ledger: this.ledger,
         enqueueCommand: this.#deps.enqueueCommand,
         isDeviceOnline: this.#deps.isDeviceOnline,
+        isDeviceDraining: this.#deps.isDeviceDraining,
         hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
         onOutboxSuperseded: this.#deps.onOutboxSuperseded,
         buildRepoContextPrefix: (repoId, deviceId, opts) => this.buildRepoContextPrefix(repoId, deviceId, opts),
@@ -1299,6 +1550,7 @@ export class Dispatcher {
       ledger: this.ledger,
       agentModelDefault: this.#deps.agentModelDefault,
       isDeviceOnline: this.#deps.isDeviceOnline,
+      isDeviceDraining: this.#deps.isDeviceDraining,
       hasInPlaceHandoffCapability: this.#deps.hasInPlaceHandoffCapability,
       handoffWorker: (input: InPlaceHandoffInput) => this.handoffWorker(input),
       sendCard: this.#deps.sendCard,
@@ -1330,6 +1582,7 @@ export class Dispatcher {
           workerRelation?: WorkerRow["workerRelation"];
           proposalDepth?: number | null;
           replaceParallelGroupWorkerId?: string | null;
+          drainingHold?: boolean;
         };
       }) =>
         this.startNewSession(
@@ -1344,7 +1597,12 @@ export class Dispatcher {
           args.decision,
           args.agent,
           args.selection,
-          args.orchestration,
+          {
+            ...args.orchestration,
+            ...(args.orchestration.drainingHold || this.#deps.isDeviceDraining?.(args.deviceId)
+              ? { drainingHold: true }
+              : {}),
+          },
         ) as Promise<{ action: "new_session"; workerId?: string } | { refusedReason: string }>,
     };
   }
@@ -1540,7 +1798,15 @@ export class Dispatcher {
       const rows = this.ledger.repos.machinesHaving(offer.input.repoRef).filter((r) => r.deviceId !== offer.deviceId);
       const candidates = [...new Set(rows.map((r) => r.deviceId))].map((id) => {
         const m = this.ledger.machines.get(id)!;
-        return { deviceId: id, name: m.name, online: m.online, freeSlots: Math.max(0, m.maxWorkers - this.ledger.machines.runningCount(id)) };
+        const liveOnline = m.online && (this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(id) : true);
+        const draining = liveOnline && Boolean(this.#deps.isDeviceDraining?.(id));
+        return {
+          deviceId: id,
+          name: m.name,
+          online: liveOnline,
+          draining,
+          freeSlots: Math.max(0, m.maxWorkers - this.ledger.machines.runningCount(id)),
+        };
       });
       if (candidates.length === 0) {
         // Nothing to switch to (protocol §7.3): keep the held command untouched — the
@@ -1566,8 +1832,11 @@ export class Dispatcher {
       }
       this.ledger.questions.insert({ qid: `switch:${cmdId}`, threadId, text: "原派发已撤回，请选择另一台机器。" });
       this.ledger.recomputeThreadState(threadId);
-      await this.#deps.sendCard(askUserCard({ question: "原派发已撤回。要换到哪台机器？离线的机器仍需选择是否等待。",
-        buttons: choices.slice(0, 3).map((c, i) => ({ label: `${c.name}${c.online ? "" : "（离线）"}`, action: `machine:${i}` })),
+      await this.#deps.sendCard(askUserCard({ question: "原派发已撤回。要换到哪台机器？离线或排水中的机器仍需等待。",
+        buttons: choices.slice(0, 3).map((c, i) => ({
+          label: `${c.name}${!c.online ? "（离线）" : c.draining ? "（排水中）" : ""}`,
+          action: `machine:${i}`,
+        })),
       }), threadId, `switch:${cmdId}`);
       return;
     }
@@ -1631,6 +1900,9 @@ export class Dispatcher {
       explicitBlueprint?: StoredArtifact | null;
       initialPatch?: InitialPatch;
       recipe?: SquadRecipe;
+      recipeSpec?: SquadRecipeSpec | null;
+      recipeSource?: "explicit" | "auto" | "default";
+      recipeReason?: string | null;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
       /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
@@ -1643,6 +1915,8 @@ export class Dispatcher {
       workerRelation?: WorkerRow["workerRelation"];
       proposalDepth?: number | null;
       replaceParallelGroupWorkerId?: string | null;
+      /** ADR-0035: target machine is draining and no non-draining fallback was available. */
+      drainingHold?: boolean;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string } | undefined> {
     if (this.#deps.commandExists(cmdId)) return undefined;
@@ -1680,14 +1954,38 @@ export class Dispatcher {
               freshReview,
             });
     if (decision.action === "resume") {
+      if (
+        decision.worker.gateStatus === "checking_local" ||
+        decision.worker.gateStatus === "pending_review"
+      ) {
+        return {
+          refusedReason: `当前任务 ${decision.worker.workerId} 正在门禁验收阶段（${decision.worker.gateStatus}），请等待本轮门禁完成后再续派，或指定 freshReview 新开独立会话。`,
+        };
+      }
       if (orchestration.recipe !== undefined) {
         this.ledger.workers.setGateState(decision.worker.workerId, {
           gateStatus: "none",
           repairRound: 0,
           recipe: orchestration.recipe,
+          recipeSpec: orchestration.recipeSpec ?? null,
         });
       }
-      const resumed = await this.resumeSession(thread, decision.worker.workerId, prompt, queued, provenance, cmdId);
+      const resumed = await this.resumeSession(
+        thread,
+        decision.worker.workerId,
+        prompt,
+        queued,
+        provenance,
+        cmdId,
+        orchestration.recipe
+          ? {
+              recipe: orchestration.recipe,
+              recipeSource: orchestration.recipeSource,
+              recipeReason: orchestration.recipeReason,
+            }
+          : undefined,
+        orchestration.drainingHold === true,
+      );
       return {
         ...resumed,
         account: decision.worker.account ?? "default",
@@ -1713,30 +2011,63 @@ export class Dispatcher {
     queued: boolean,
     provenance: string,
     cmdId: string,
+    recipeMeta?: {
+      recipe: SquadRecipe;
+      recipeSource?: "explicit" | "auto" | "default";
+      recipeReason?: string | null;
+    },
+    drainingHold = false,
   ): Promise<StartWorkerContinuation> {
     const worker = this.ledger.workers.get(workerId)!;
     const machineName = this.ledger.machines.get(worker.deviceId)?.name ?? worker.deviceId;
-    const intent = worker.state === "running" || worker.state === "recovering" ? "after" : "auto";
+    const isAlreadyRunning = worker.state === "running" || worker.state === "recovering";
+    const holdForDrain = !queued && drainingHold && !isAlreadyRunning;
+    const intent = isAlreadyRunning ? "after" : "auto";
     this.ledger.questions.closeOpen(thread.threadId, "用户重新派发");
     const { cmdId: finalCmdId } = await this.#deps.enqueueCommand(
       worker.deviceId,
       "send",
       { workerId, text: prompt, intent },
-      // Held while the offline ask is open (issue #14, protocol §7.3) — the wait tap is
-      // what clears the deadline, exactly like a held start.
-      { workerId, held: queued, cmdId },
+      // Held while the offline ask is open (issue #14, protocol §7.3) or while draining (ADR-0035).
+      {
+        workerId,
+        held: queued || holdForDrain,
+        ...(holdForDrain ? { holdReason: "machine_draining" as const, notAfter: null } : {}),
+        cmdId,
+      },
     );
     // Resume-pending bookkeeping: the Thread reads running-shaped immediately; a failed send
     // reverts through markResumeFailed (the worker row still points at this cmdId).
     this.ledger.workers.markResumePending(workerId, finalCmdId);
     this.ledger.threads.setLastMachine(thread.threadId, worker.deviceId);
     this.ledger.recomputeThreadState(thread.threadId);
+    const recipeText = recipeMeta?.recipe
+      ? `（配方：${recipeMeta.recipe}${recipeMeta.recipeReason ? `，${recipeMeta.recipeSource === "auto" ? `自动匹配 ${recipeMeta.recipeReason}` : recipeMeta.recipeReason}` : ""}）`
+      : "";
     this.ledger.timeline.add(
       thread.threadId,
       "dispatch",
-      `接续原会话 ${workerId}（${machineName}）${queued ? "（离线排队）" : ""}：${prompt}`,
-      { workerId, cmdId: finalCmdId, provenance },
+      `接续原会话 ${workerId}（${machineName}）${recipeText}${queued ? "（离线排队）" : holdForDrain ? "（机器排水维护中：已暂挂，维护结束后自动继续）" : ""}：${prompt}`,
+      {
+        workerId,
+        cmdId: finalCmdId,
+        provenance,
+        ...(recipeMeta?.recipe
+          ? {
+              recipe: recipeMeta.recipe,
+              ...(recipeMeta.recipeSource ? { recipeSource: recipeMeta.recipeSource } : {}),
+              ...(recipeMeta.recipeReason ? { recipeReason: recipeMeta.recipeReason } : {}),
+            }
+          : {}),
+      },
     );
+    if (holdForDrain) {
+      await this.#deps.sendQuietNotice?.({
+        id: `drainhold:${finalCmdId}`,
+        threadId: thread.threadId,
+        text: `机器「${machineName}」正在排水维护中，Thread「${thread.title}」的续跑指令已暂挂排队，维护完成后将自动执行。`,
+      });
+    }
     return { action: "resume", parentWorker: null, crossMachine: false, brief: false };
   }
 
@@ -1778,6 +2109,9 @@ export class Dispatcher {
       explicitBlueprint?: StoredArtifact | null;
       initialPatch?: InitialPatch;
       recipe?: SquadRecipe;
+      recipeSpec?: SquadRecipeSpec | null;
+      recipeSource?: "explicit" | "auto" | "default";
+      recipeReason?: string | null;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
       /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
@@ -1790,8 +2124,11 @@ export class Dispatcher {
       workerRelation?: WorkerRow["workerRelation"];
       proposalDepth?: number | null;
       replaceParallelGroupWorkerId?: string | null;
+      /** ADR-0035: target machine is draining and no non-draining fallback was available. */
+      drainingHold?: boolean;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string }> {
+    const heldForDrain = !queued && orchestration.drainingHold === true;
     const workerId = `w_${ulid()}`;
     const previous = this.ledger.workers.relaySource(thread.threadId, { deviceId, repoId });
     const baseWorker =
@@ -1814,12 +2151,21 @@ export class Dispatcher {
       purpose: "worker",
       resolved: orchestration.resolvedSkills,
     });
+    const visualGuidance =
+      mode === "write" && orchestration.contract?.requireVisualReport
+        ? [
+            "【可视化报告与决策页指引（ADR-0031）】",
+            "- 本任务契约开启了 `requireVisualReport`：必须在 `report` 中附带 `htmlPath`（`html_report`）及截图证据（`screenshots`）。",
+            "- 仅在真正需要 Owner 拍板且超出职责范围时使用 `htmlKind: \"html_decision\"`（需搭配 `status: \"needs_decision\"` 与 2..6 项 `decisionOptions`）；提问窗口内 Steward 可自行作答。",
+          ].join("\n")
+        : "";
+    const visualPrefix = visualGuidance ? `${visualGuidance}\n\n` : "";
     const taskPrompt = brief ? `${renderHandoffBrief(brief)}${blueprintBlock}${prompt}` : `${blueprintBlock}${prompt}`;
     const fullPrompt = repoContext
       ? brief || blueprint
-        ? `${repoContext}\n\n${taskPrompt}`
-        : `${repoContext}\n\n本次任务：\n${prompt}`
-      : taskPrompt;
+        ? `${repoContext}\n\n${visualPrefix}${taskPrompt}`
+        : `${repoContext}\n\n${visualPrefix}本次任务：${prompt}`
+      : `${visualPrefix}${taskPrompt}`;
     const initialPatch = orchestration.initialPatch;
     const useLocalBase = Boolean(baseWorker && !initialPatch && !orchestration.skipLocalBase);
     const inheritedLineage =
@@ -1860,6 +2206,7 @@ export class Dispatcher {
         profileId: orchestration.profileId ?? null,
         blueprintArtifactId: blueprint?.artifactId ?? null,
         recipe: orchestration.recipe ?? null,
+        recipeSpec: orchestration.recipeSpec ?? null,
         contract: orchestration.contract ?? null,
         gateStatus: "none",
         repairRound: 0,
@@ -1868,6 +2215,7 @@ export class Dispatcher {
         ...(orchestration.legRole ? { legRole: orchestration.legRole } : {}),
         ...(orchestration.workerRelation ? { workerRelation: orchestration.workerRelation } : {}),
         ...(typeof orchestration.proposalDepth === "number" ? { proposalDepth: orchestration.proposalDepth } : {}),
+        ...(heldForDrain ? { initialState: "queued" as const } : {}),
       });
       if (orchestration.groupId && orchestration.replaceParallelGroupWorkerId) {
         this.ledger.parallelGroups.replaceLegWorker(
@@ -1901,9 +2249,21 @@ export class Dispatcher {
         ...(orchestration.contract && mode === "write" ? { contract: orchestration.contract } : {}),
         ...(initialPatch ? { initialPatch } : useLocalBase ? { base: baseWorker!.branch! } : {}),
       },
-      { workerId, held: queued, cmdId },
+      {
+        workerId,
+        held: queued || heldForDrain,
+        ...(heldForDrain ? { holdReason: "machine_draining" as const, notAfter: null } : {}),
+        cmdId,
+      },
     );
     this.ledger.workers.setCmdId(workerId, finalCmdId);
+    if (heldForDrain) {
+      await this.#deps.sendQuietNotice?.({
+        id: `drainhold:${finalCmdId}`,
+        threadId: thread.threadId,
+        text: `机器「${machineName}」正在排水维护中，Thread「${thread.title}」的新任务 ${workerId} 已暂挂排队，维护完成后将自动启动。`,
+      });
+    }
     if (initialPatch?.artifactId) {
       this.ledger.timeline.add(
         thread.threadId,
@@ -1936,11 +2296,14 @@ export class Dispatcher {
         : `（接续 ${decision.from.workerId}${reasonLabel ? `，${reasonLabel}` : ""}${brief ? "，已附交接简报" : ""}${bpDesc}${baseDesc}）`;
     const skillRefs = orchestration.resolvedSkills?.refs ?? [];
     const skillText = skillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(skillRefs)}）` : "";
+    const recipeText = orchestration.recipe
+      ? `（配方：${orchestration.recipe}${orchestration.recipeReason ? `，${orchestration.recipeSource === "auto" ? `自动匹配 ${orchestration.recipeReason}` : orchestration.recipeReason}` : ""}）`
+      : "";
     const slotText = agent === "pi" && claimed.slot === "default" ? "" : ` (${agent} @ ${claimed.slot})`;
     this.ledger.timeline.add(
       thread.threadId,
       "dispatch",
-      `派发给 ${machineName}${slotText}${orchestration.profileId ? ` [${orchestration.profileId}]` : ""}${skillText}${queued ? "（离线：命令已扣住，等用户选「等它上线／换台机器／算了」" : ""}${reasonText}：${prompt}`,
+      `派发给 ${machineName}${slotText}${orchestration.profileId ? ` [${orchestration.profileId}]` : ""}${recipeText}${skillText}${queued ? "（离线：命令已扣住，等用户选「等它上线／换台机器／算了」" : heldForDrain ? "（机器正在排水维护：命令已暂挂，维护完成后自动启动）" : ""}${reasonText}：${prompt}`,
       {
         workerId,
         cmdId: finalCmdId,
@@ -1949,6 +2312,13 @@ export class Dispatcher {
         provenance,
         ...(useLocalBase ? { base: baseWorker!.branch } : {}),
         ...(skillRefs.length > 0 ? { skills: skillRefs } : {}),
+        ...(orchestration.recipe
+          ? {
+              recipe: orchestration.recipe,
+              ...(orchestration.recipeSource ? { recipeSource: orchestration.recipeSource } : {}),
+              ...(orchestration.recipeReason ? { recipeReason: orchestration.recipeReason } : {}),
+            }
+          : {}),
       },
     );
     return {
@@ -2011,6 +2381,10 @@ export class Dispatcher {
             ].join("\n");
       const probePrompt = repoContext ? `${repoContext}\n\n${probeBody}` : probeBody;
       const spawnedWorker = this.ledger.workers.get(proposal.spawnedWorkerId);
+      const targetDraining = Boolean(this.#deps.isDeviceDraining?.(proposal.targetDeviceId));
+      if (targetDraining) {
+        this.ledger.workers.setQueuedForDrain(proposal.spawnedWorkerId);
+      }
       await this.#deps.enqueueCommand(
         proposal.targetDeviceId,
         "start_worker",
@@ -2027,8 +2401,17 @@ export class Dispatcher {
         {
           workerId: proposal.spawnedWorkerId,
           cmdId,
+          ...(targetDraining ? { held: true, holdReason: "machine_draining" as const, notAfter: null } : {}),
         },
       );
+      if (targetDraining) {
+        const machineName = machine?.name ?? proposal.targetDeviceId;
+        await this.#deps.sendQuietNotice?.({
+          id: `drainhold:${cmdId}`,
+          threadId: proposal.threadId,
+          text: `机器「${machineName}」正在排水维护中，只读探针 ${proposal.spawnedWorkerId} 已暂挂排队，维护完成后将自动启动。`,
+        });
+      }
       this.ledger.proposals.markDispatched(proposal.id, cmdId);
       dispatched += 1;
     }
@@ -2168,6 +2551,8 @@ export class Dispatcher {
       machineName: string;
       repoId: string;
       agent: string;
+      model?: string | null;
+      modelSource?: "agent-default" | "task-default" | "override";
       requestedAccount?: string | null;
       profileId?: string;
       reasoningEffort?: ReasoningEffort;
@@ -2179,7 +2564,8 @@ export class Dispatcher {
     const agentUsageCount = new Map<string, number>();
 
     const isLiveOnline = (deviceId: string, dbOnline: boolean): boolean =>
-      this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : dbOnline;
+      (this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(deviceId) : dbOnline) &&
+      !this.#deps.isDeviceDraining?.(deviceId);
 
     const lookupCooldown = this.ledger.cooldowns.activeLookup();
     // ADR-0030 Decision 7: exclude every engine in the thread's latest write lineage before
@@ -2207,7 +2593,8 @@ export class Dispatcher {
         for (const ag of m.agents) {
           const canRo = m.agentCapabilities?.[ag]?.readonly === true;
           if (!canRo) continue;
-          if (!this.ledger.cooldowns.hasAvailableSlotOnMachine(m, ag, { activeCooldown: lookupCooldown }).ok) continue;
+          const model = validTaskModel(m, ag, this.#deps.agentModelDefault);
+          if (!this.ledger.cooldowns.hasAvailableSlotOnMachine(m, ag, { model, activeCooldown: lookupCooldown }).ok) continue;
           candidates.push({ deviceId: r.deviceId, machineName: m.name, repoId: r.repoId, agent: ag });
         }
       }
@@ -2266,6 +2653,8 @@ export class Dispatcher {
           machineName: string;
           repoId: string;
           agent: string;
+          model?: string | null;
+          modelSource?: "agent-default" | "task-default" | "override";
           requestedAccount?: string | null;
           profileId?: string;
           reasoningEffort?: ReasoningEffort;
@@ -2277,8 +2666,8 @@ export class Dispatcher {
             requestedMode: "readonly",
           });
           if (!res.ok) return { kind: "refused", reason: `成员「${mem.memberId}」画像解析失败：${res.reason}` };
-          if (!isLiveOnline(res.deviceId, res.online)) {
-            return { kind: "refused", reason: `成员「${mem.memberId}」画像「${mem.profile}」对应机器当前离线，无法并发会诊` };
+          if (!isLiveOnline(res.deviceId, res.online) || res.draining) {
+            return { kind: "refused", reason: `成员「${mem.memberId}」画像「${mem.profile}」对应机器当前离线或正在排水维护，无法并发会诊` };
           }
           const memberMachine = this.ledger.machines.get(res.deviceId);
           const memberCanRo = memberMachine?.agentCapabilities?.[res.agent]?.readonly === true;
@@ -2294,6 +2683,7 @@ export class Dispatcher {
             machineName: res.machineName,
             repoId: res.repoId,
             agent: res.agent,
+            ...(res.model ? { model: res.model, modelSource: "override" as const } : {}),
             ...(res.profile.account ? { requestedAccount: res.profile.account } : {}),
             profileId: res.profile.profileId,
             ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
@@ -2352,7 +2742,7 @@ export class Dispatcher {
             requestedMode: "readonly",
           });
           if (!res.ok) return { kind: "refused", reason: res.reason };
-          if (!isLiveOnline(res.deviceId, res.online)) return { kind: "refused", reason: `角色画像「${pid}」对应机器当前离线，无法并发会诊` };
+          if (!isLiveOnline(res.deviceId, res.online) || res.draining) return { kind: "refused", reason: `角色画像「${pid}」对应机器当前离线或正在排水维护，无法并发会诊` };
           const memberMachine = this.ledger.machines.get(res.deviceId);
           const memberCanRo = memberMachine?.agentCapabilities?.[res.agent]?.readonly === true;
           if (res.mode !== "readonly" || !memberCanRo || res.profile.defaultMode !== "readonly") {
@@ -2368,6 +2758,7 @@ export class Dispatcher {
             machineName: res.machineName,
             repoId: res.repoId,
             agent: res.agent,
+            ...(res.model ? { model: res.model, modelSource: "override" as const } : {}),
             ...(res.profile.account ? { requestedAccount: res.profile.account } : {}),
             profileId: res.profile.profileId,
             ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
@@ -2383,7 +2774,8 @@ export class Dispatcher {
             if (seenAgents.has(ag)) continue;
             const canRo = m.agentCapabilities?.[ag]?.readonly === true;
             if (!canRo) continue;
-            if (!this.ledger.cooldowns.hasAvailableSlotOnMachine(m, ag, { activeCooldown: lookupCooldown }).ok) continue;
+            const model = validTaskModel(m, ag, this.#deps.agentModelDefault);
+            if (!this.ledger.cooldowns.hasAvailableSlotOnMachine(m, ag, { model, activeCooldown: lookupCooldown }).ok) continue;
             seenAgents.add(ag);
             resolvedMembers.push({
               memberId: `member-${resolvedMembers.length + 1}`,
@@ -2445,34 +2837,16 @@ export class Dispatcher {
       return { kind: "refused", code: finalGuard.code, reason: finalGuard.reason };
     }
 
-    let thread = attach;
-    let created = false;
-    if (!thread) {
-      // ADR-0027 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
-      thread = this.ledger.threads.create({
-        title: input.newTitle!,
-        goal: input.topic,
-        createdFromMsg: input.createdFromMsg ?? undefined,
-        ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
-      });
-      this.ledger.timeline.add(thread.threadId, "user_instruction", input.prompt, { provenance: input.provenance });
-      created = true;
-    } else if (thread.archived) {
-      if (fanoutOrigin === "route" || fanoutOrigin === "routine") {
-        return {
-          kind: "refused",
-          reason: `Thread ${thread.threadId} 已归档，自动回合禁止复活归档事项发起会诊。`,
-        };
-      }
-      this.ledger.threads.setArchived(thread.threadId, false);
+    const created = !attach;
+    if (attach?.archived && (fanoutOrigin === "route" || fanoutOrigin === "routine")) {
+      return { kind: "refused", reason: `Thread ${attach.threadId} 已归档，自动回合禁止复活归档事项发起会诊。` };
     }
-
     // Re-check single-active-committee & role concurrency right before synchronous registration.
-    if (this.ledger.committees.activeForThread(thread.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
+    if (attach && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
       return {
         kind: "refused",
         code: "committee_in_progress",
-        reason: `Thread ${thread.threadId} 已有运行中的并行会诊（committee_in_progress），请等待结束或先调用 cancel_fanout 停止。`,
+        reason: `Thread ${attach.threadId} 已有运行中的并行会诊（committee_in_progress），请等待结束或先调用 cancel_fanout 停止。`,
       };
     }
 
@@ -2491,6 +2865,8 @@ export class Dispatcher {
       deviceId: string;
       repoId: string;
       agent: string;
+      model: string | null;
+      modelSource: "agent-default" | "task-default" | "override";
       chosenAccount: string | null;
       slotLabel: string;
       reasoningEffort?: ReasoningEffort;
@@ -2503,18 +2879,45 @@ export class Dispatcher {
     // `spawnCommittee` cannot double-open or collide on the same idle account slot.
     const registered = this.ledger.tx(() => {
       const batch = this.ledger.cooldowns.createBatchPicker();
-      const chosenSlots: string[] = [];
+      const memberSelections: Array<{
+        slot: string;
+        model: string | null;
+        modelSource: "agent-default" | "task-default" | "override";
+      }> = [];
       for (const m of resolvedMembers) {
         const machine = batch.getMachine(m.deviceId);
-        const slotPick = machine
-          ? batch.pick(machine, { agent: m.agent, requestedAccount: m.requestedAccount ?? "auto" })
-          : { ok: true as const, slot: "default" };
+        if (!machine) return { ok: false as const, reason: `成员「${m.memberId}」目标机器已不存在。` };
+        const selection = resolveLaunchModelForTarget(machine, m, this.#deps.agentModelDefault);
+        if (!selection.ok) return selection;
+        const { model: effectiveModel, modelSource: effectiveModelSource } = selection;
+        const slotPick = batch.pick(machine, {
+          agent: m.agent,
+          model: effectiveModel,
+          requestedAccount: m.requestedAccount ?? "auto",
+        });
         if (!slotPick.ok) {
           return { ok: false as const, reason: `成员「${m.memberId}」：${slotPick.reason}` };
         }
-        chosenSlots.push(slotPick.slot);
+        memberSelections.push({
+          slot: slotPick.slot,
+          model: effectiveModel,
+          modelSource: effectiveModelSource,
+        });
       }
 
+      let thread = attach;
+      if (!thread) {
+        // ADR-0027 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
+        thread = this.ledger.threads.create({
+          title: input.newTitle!,
+          goal: input.topic,
+          createdFromMsg: input.createdFromMsg ?? undefined,
+          ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
+        });
+        this.ledger.timeline.add(thread.threadId, "user_instruction", input.prompt, { provenance: input.provenance });
+      } else if (thread.archived) {
+        this.ledger.threads.setArchived(thread.threadId, false);
+      }
       const registeredMembers: Array<{
         index: number;
         member: (typeof resolvedMembers)[number];
@@ -2522,10 +2925,13 @@ export class Dispatcher {
         memberCmdId: string;
         chosenSlot: string;
         chosenAccount: string | null;
+        model: string | null;
+        modelSource: "agent-default" | "task-default" | "override";
       }> = [];
       for (let i = 0; i < resolvedMembers.length; i += 1) {
         const m = resolvedMembers[i]!;
-        const chosenSlot = chosenSlots[i]!;
+        const sel = memberSelections[i]!;
+        const chosenSlot = sel.slot;
         const chosenAccount = toPersistedAccount(chosenSlot);
         const workerId = `w_${ulid()}`;
         const memberCmdId = `${input.cmdId}:m${i}`;
@@ -2541,11 +2947,22 @@ export class Dispatcher {
           account: chosenAccount,
           mode: "readonly",
           cmdId: memberCmdId,
+          requestedModel: sel.model,
+          modelSource: sel.modelSource,
           profileId: m.profileId ?? null,
           workerRelation: "sibling",
           proposalDepth: 1,
         });
-        registeredMembers.push({ index: i, member: m, workerId, memberCmdId, chosenSlot, chosenAccount });
+        registeredMembers.push({
+          index: i,
+          member: m,
+          workerId,
+          memberCmdId,
+          chosenSlot,
+          chosenAccount,
+          model: sel.model,
+          modelSource: sel.modelSource,
+        });
         spawned.push({
           memberId: m.memberId,
           workerId,
@@ -2575,15 +2992,15 @@ export class Dispatcher {
         members: membersMeta,
         provenance: input.provenance,
       });
-      return { ok: true as const, committee: createdCommittee, registeredMembers };
+      return { ok: true as const, committee: createdCommittee, thread, registeredMembers };
     });
 
     if (!registered.ok) {
       return { kind: "refused", reason: registered.reason };
     }
-    const committee = registered.committee;
+    const { committee, thread } = registered;
     // Assemble member prompts outside the SQLite write lock (zero `await` in between).
-    for (const { index: i, member: m, workerId, memberCmdId, chosenSlot, chosenAccount } of registered.registeredMembers) {
+    for (const { index: i, member: m, workerId, memberCmdId, chosenSlot, chosenAccount, model, modelSource } of registered.registeredMembers) {
       const repoContext = this.buildRepoContextPrefix(m.repoId, m.deviceId, {
         purpose: "committee",
         resolved: m.resolvedSkills,
@@ -2610,6 +3027,8 @@ export class Dispatcher {
         deviceId: m.deviceId,
         repoId: m.repoId,
         agent: m.agent,
+        model,
+        modelSource,
         chosenAccount,
         slotLabel: chosenSlot,
         ...(m.reasoningEffort ? { reasoningEffort: m.reasoningEffort } : {}),
@@ -2662,6 +3081,7 @@ export class Dispatcher {
             prompt: cmd.memberPrompt,
             ...(cmd.agent !== DEFAULT_AGENT ? { agent: cmd.agent } : {}),
             ...(cmd.chosenAccount ? { account: cmd.chosenAccount } : {}),
+            ...(cmd.model ? { model: cmd.model, modelSource: cmd.modelSource } : {}),
             ...(cmd.reasoningEffort ? { reasoningEffort: cmd.reasoningEffort } : {}),
           },
           { workerId: cmd.workerId, cmdId: cmd.memberCmdId },
@@ -2842,26 +3262,44 @@ export class Dispatcher {
 
   // ---- Stage 3: Quality Gates, Blind Verifier & Warm Repair Loop --------------------------------
 
-  private resolveBlindVerifierTarget(builder: WorkerRow): {
+  private resolveBlindVerifierTarget(builder: WorkerRow, recipeSpec?: SquadRecipeSpec | null): {
     deviceId: string;
     machineName: string;
     repoId: string;
     agent: string;
+    model?: string;
+    modelSource?: "override" | "task-default";
     requestedAccount?: string | null;
     profileId?: string;
     reasoningEffort?: ReasoningEffort;
-  } | null {
+  } | { refused: string } | null {
     if (!builder.repoId) return null;
+    const selection = (deviceId: string, agent: string, model?: string | null) => {
+      if (model) return { model, modelSource: "override" as const };
+      const machine = this.ledger.machines.get(deviceId);
+      const preferred = machine && validTaskModel(machine, agent, this.#deps.agentModelDefault);
+      return preferred ? { model: preferred, modelSource: "task-default" as const } : {};
+    };
     const repoRow = this.ledger.repos.get(builder.repoId, builder.deviceId);
     const repoRef = repoRow?.name ?? builder.repoId;
     // ADR-0030 Decision 7: exclude every engine in the builder's write lineage before falling back
     // to same-engine clean-session review when no external engine is available.
     const lineageSet = new Set(normalizeLineageEngines(builder.lineageEngines, builder.agent));
 
-    // 1. Prefer enabled `verifier` profiles outside the write lineage (keep in-lineage as fallback).
-    const verifierProfiles = this.ledger.profiles
+    // 1. Prefer recipe-specified `verifyStage.verifierProfileId` (if enabled), then enabled `verifier`
+    // profiles outside the write lineage (keep in-lineage as fallback).
+    const defaultVerifierProfiles = this.ledger.profiles
       .list({ enabledOnly: true, roleKind: "verifier" })
       .sort((a, b) => Number(lineageSet.has(a.agent)) - Number(lineageSet.has(b.agent)));
+    const preferredProfileId = recipeSpec?.verifyStage?.verifierProfileId ?? null;
+    const preferredProfile = preferredProfileId ? this.ledger.profiles.get(preferredProfileId) : null;
+    const preferredEligible =
+      preferredProfile !== null &&
+      preferredProfile.enabled &&
+      (preferredProfile.roleKind === "verifier" || preferredProfile.defaultMode === "readonly");
+    const verifierProfiles = preferredEligible
+      ? [preferredProfile, ...defaultVerifierProfiles.filter((p) => p.profileId !== preferredProfile.profileId)]
+      : defaultVerifierProfiles;
     let inLineageProfileFallback: {
       deviceId: string;
       machineName: string;
@@ -2878,8 +3316,11 @@ export class Dispatcher {
         repoRef,
         requestedMode: "readonly",
         excludeAgents: lineageSet,
+        isDeviceDraining: this.#deps.isDeviceDraining,
       });
-      if (res.ok && res.online) {
+      // Do not bypass an incompatible verifier profile through automatic discovery.
+      if (!res.ok && res.code === "model_not_accepted") return { refused: res.reason };
+      if (res.ok && res.online && !res.draining && !this.#deps.isDeviceDraining?.(res.deviceId)) {
         const m = this.ledger.machines.get(res.deviceId);
         const canReadonly = m?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
         if (canReadonly && !lineageSet.has(res.agent)) {
@@ -2888,6 +3329,7 @@ export class Dispatcher {
             machineName: res.machineName,
             repoId: res.repoId,
             agent: res.agent,
+            ...selection(res.deviceId, res.agent, res.model),
             ...(res.profile.account ? { requestedAccount: res.profile.account } : {}),
             profileId: res.profile.profileId,
             ...(res.reasoningEffort ? { reasoningEffort: res.reasoningEffort } : {}),
@@ -2900,8 +3342,10 @@ export class Dispatcher {
           profileId: prof.profileId,
           repoRef,
           requestedMode: "readonly",
+          isDeviceDraining: this.#deps.isDeviceDraining,
         });
-        if (fallbackRes.ok && fallbackRes.online) {
+        if (!fallbackRes.ok && fallbackRes.code === "model_not_accepted") return { refused: fallbackRes.reason };
+        if (fallbackRes.ok && fallbackRes.online && !fallbackRes.draining && !this.#deps.isDeviceDraining?.(fallbackRes.deviceId)) {
           const m = this.ledger.machines.get(fallbackRes.deviceId);
           const canReadonly = m?.agentCapabilities?.[fallbackRes.agent]?.readonly ?? (fallbackRes.agent !== "command");
           if (canReadonly) {
@@ -2910,6 +3354,7 @@ export class Dispatcher {
               machineName: fallbackRes.machineName,
               repoId: fallbackRes.repoId,
               agent: fallbackRes.agent,
+              ...selection(fallbackRes.deviceId, fallbackRes.agent, fallbackRes.model),
               ...(fallbackRes.profile.account ? { requestedAccount: fallbackRes.profile.account } : {}),
               profileId: fallbackRes.profile.profileId,
               ...(fallbackRes.reasoningEffort ? { reasoningEffort: fallbackRes.reasoningEffort } : {}),
@@ -2919,7 +3364,7 @@ export class Dispatcher {
       }
     }
 
-    // 2. Otherwise pick an online machine having `repoRef` (same machine first) with a readonly agent outside lineageSet.
+    // 2. Otherwise pick an online non-draining machine having `repoRef` (same machine first) with a readonly agent outside lineageSet.
     const preferredOrder = ["codex", "claude-code", "pi", "opencode", "agentica", "dsh", "zcode"];
     const matches = this.ledger.repos
       .machinesHaving(repoRef)
@@ -2935,12 +3380,13 @@ export class Dispatcher {
 
     for (const match of matches) {
       const m = this.ledger.machines.get(match.deviceId);
-      if (!m || !m.online) continue;
+      if (!m || !m.online || this.#deps.isDeviceDraining?.(m.deviceId)) continue;
       const supportsReadonly = (kind: string): boolean => {
         const cap = m.agentCapabilities?.[kind]?.readonly;
         const canRo = typeof cap === "boolean" ? cap : kind !== "command";
         if (!canRo) return false;
-        return this.ledger.cooldowns.hasAvailableSlotOnMachine(m, kind, { activeCooldown: lookupCooldown }).ok;
+        const model = validTaskModel(m, kind, this.#deps.agentModelDefault);
+        return this.ledger.cooldowns.hasAvailableSlotOnMachine(m, kind, { model, activeCooldown: lookupCooldown }).ok;
       };
       const cross =
         preferredOrder.find((a) => !lineageSet.has(a) && m.agents.includes(a) && supportsReadonly(a)) ??
@@ -2951,6 +3397,7 @@ export class Dispatcher {
           machineName: m.name,
           repoId: match.repoId,
           agent: cross,
+          ...selection(m.deviceId, cross),
         };
       }
       if (!sameAgentFallback) {
@@ -2961,6 +3408,7 @@ export class Dispatcher {
             machineName: m.name,
             repoId: match.repoId,
             agent: same,
+            ...selection(m.deviceId, same),
           };
         }
       }
@@ -2977,9 +3425,13 @@ export class Dispatcher {
     if (report.gateReceipt && !report.gateReceipt.passed) {
       return this.ledger.machines.get(builder.deviceId)?.online === true;
     }
-    if (!requiresBlindVerifier(builder)) return true;
-    const target = this.resolveBlindVerifierTarget(builder);
+    const builderRecipeSpec =
+      builder.recipeSpec ??
+      (builder.recipe ? this.ledger.recipes.resolveSpec(builder.recipe, { includeDisabled: true }) : null);
+    if (!requiresBlindVerifier(builder, builderRecipeSpec)) return true;
+    const target = this.resolveBlindVerifierTarget(builder, builderRecipeSpec);
     if (!target) return false;
+    if ("refused" in target) return true; // Ready to escalate, no patch export required.
     const crossMachine = target.deviceId !== builder.deviceId;
     const hasDirtyEdits = (report.git?.dirty ?? 0) > 0;
     const needsPatch = crossMachine || hasDirtyEdits || !builder.branch;
@@ -3126,16 +3578,57 @@ export class Dispatcher {
       return;
     }
 
+    const builderRecipeSpec =
+      builder.recipeSpec ??
+      (builder.recipe ? this.ledger.recipes.resolveSpec(builder.recipe, { includeDisabled: true }) : null);
+    const rubricAddendum = builderRecipeSpec?.verifyStage?.rubricAddendum ?? null;
+
     // 2. If blind verifier is not enabled on this worker, release held done_report immediately
-    if (!requiresBlindVerifier(builder)) {
+    if (!requiresBlindVerifier(builder, builderRecipeSpec)) {
       this.ledger.workers.releaseGatedDoneReport(builderWorkerId);
       this.#deps.onGatedBuilderPassed?.(builderWorkerId);
       return;
     }
 
     // 3. Spawn cross-engine context-blind `verifier` sibling
-    const target = this.resolveBlindVerifierTarget(builder);
+    const target = this.resolveBlindVerifierTarget(builder, builderRecipeSpec);
+    if (target && "refused" in target) {
+      await this.escalateQualityGate(builder, target.refused, curRound);
+      return;
+    }
     if (!target) {
+      // ADR-0035 review MF-11: if at least one online machine holding this repo is currently
+      // draining (e.g. solo host in `otto upgrade --drain` while the gated builder finished),
+      // keep `gateStatus = 'pending_review'` instead of prematurely escalating to the owner;
+      // drain-end / reconnect `sweepOrchestration` will automatically resume the blind review.
+      const repoRef =
+        (builder.repoId ? this.ledger.repos.get(builder.repoId, builder.deviceId)?.name : null) ??
+        builder.repoId ??
+        "";
+      const hasDrainingCandidate =
+        Boolean(repoRef) &&
+        this.ledger.repos.machinesHaving(repoRef).some((r) => {
+          const m = this.ledger.machines.get(r.deviceId);
+          const liveOnline = Boolean(m?.online) && (this.#deps.isDeviceOnline ? this.#deps.isDeviceOnline(r.deviceId) : true);
+          return liveOnline && Boolean(this.#deps.isDeviceDraining?.(r.deviceId));
+        });
+      if (hasDrainingCandidate) {
+        // Review S24: avoid appending duplicate draining deferral notes on repeated orchestration sweeps.
+        const latestNote = this.ledger.timeline.recent(builder.threadId, 1)[0];
+        const alreadyNoted =
+          latestNote?.kind === "note" &&
+          latestNote.text.includes(builder.workerId) &&
+          latestNote.text.includes("排水维护");
+        if (!alreadyNoted) {
+          this.ledger.timeline.add(
+            builder.threadId,
+            "note",
+            `质量门禁验收节点当前正在排水维护中，builder ${builder.workerId} 保持待验收状态（pending_review），维护完成后自动恢复盲审`,
+            { builderWorkerId: builder.workerId, code: "machine_draining" },
+          );
+        }
+        return;
+      }
       await this.escalateQualityGate(
         builder,
         "没有在线且可用的只读验收引擎（verifier），无法执行自动盲审",
@@ -3213,12 +3706,34 @@ export class Dispatcher {
     const previousFindings = previousReview?.verdict?.findings ?? [];
     const nextReviewRound = curRound + 1;
 
+    // Review S4: scope visual report strictly to this builder (preferring the current round's report)
+    // so Round >= 2 never silently grades against another worker's old `html_report`, and flag stale SHAs.
+    const threadArtifacts = this.ledger.artifacts.listByThread(builder.threadId);
+    const roundArtId = report.artifactManifest?.kind === "html_report" ? report.artifactManifest.artifactId : null;
+    const latestHtmlReport =
+      (roundArtId ? threadArtifacts.find((a) => a.artifactId === roundArtId && a.kind === "html_report") : null) ??
+      [...threadArtifacts].reverse().find((a) => a.kind === "html_report" && a.workerId === builderWorkerId) ??
+      null;
+    const latestHtmlReportFull = latestHtmlReport ? this.ledger.artifacts.get(latestHtmlReport.artifactId) : null;
+    const latestManifest =
+      (roundArtId ? report.artifactManifest : null) ??
+      ((latestHtmlReportFull?.metadata as import("@isaac2ingrid/protocol").ArtifactManifest | undefined) ?? null);
+    const visualReportStale = Boolean(
+      latestHtmlReportFull &&
+        roundArtId !== latestHtmlReportFull.artifactId &&
+        report.git?.head &&
+        latestHtmlReportFull.headSha &&
+        latestHtmlReportFull.headSha !== report.git.head,
+    );
+
     // Feature F8 + N4 + N5: on round >= 2 (same machine, clean committed branch with !needsPatch),
     // try reusing the warm verifier session to check off prior findings incrementally;
     // when builder has dirty edits or requires initialPatch (needsPatch === true), NEVER reuse
     // the stale Round-1 worktree — cold-start a fresh verifier with initialPatch instead.
     if (!needsPatch && !crossMachine && previousReview && previousFindings.length > 0) {
       const prevVerifier = this.ledger.workers.get(previousReview.verifierWorkerId);
+      const machine = this.ledger.machines.get(target.deviceId);
+      const expected = machine && resolveLaunchModelForTarget(machine, target, this.#deps.agentModelDefault);
       if (
         prevVerifier &&
         prevVerifier.state === "idle" &&
@@ -3226,6 +3741,7 @@ export class Dispatcher {
         prevVerifier.deviceId === target.deviceId &&
         prevVerifier.repoId === target.repoId &&
         prevVerifier.agent === target.agent &&
+        expected?.ok && (prevVerifier.requestedModel ?? null) === expected.model &&
         prevVerifier.worktreeStatus !== "cleaned"
       ) {
         // N4: snapshot the verifier's current max report seq so round 2 can NEVER adjudicate
@@ -3244,11 +3760,18 @@ export class Dispatcher {
         const incrementalPrompt = formatIncrementalBlindReReviewPrompt({
           round: nextReviewRound,
           previousFindings,
+          contract: builder.contract,
           gateReceipt: report.gateReceipt,
           changedFiles: report.changes,
           baseSha: reviewBaseSha,
           builderBranch: builder.branch,
           patchExcerpt: reviewPatchExcerpt,
+          visualReportSummary: latestHtmlReport?.summary ?? null,
+          visualReportWorkerId: latestHtmlReport?.workerId ?? null,
+          visualReportHeadSha: latestHtmlReportFull?.headSha ?? null,
+          visualReportStale,
+          artifactManifest: latestManifest,
+          rubricAddendum,
         });
         const reuseRes = await this.sendToWorker({
           workerId: prevVerifier.workerId,
@@ -3293,18 +3816,27 @@ export class Dispatcher {
       patchExcerpt: reviewPatchExcerpt,
       previousFindings,
       round: nextReviewRound,
+      visualReportSummary: latestHtmlReport?.summary ?? null,
+      visualReportWorkerId: latestHtmlReport?.workerId ?? null,
+      visualReportHeadSha: latestHtmlReportFull?.headSha ?? null,
+      visualReportStale,
+      artifactManifest: latestManifest,
+      rubricAddendum,
     });
     const verifierPrompt = repoContext ? `${repoContext}\n\n${rawVerifierPrompt}` : rawVerifierPrompt;
 
     const verifierWorkerId = `w_${ulid()}`;
-    const targetMachine = this.ledger.machines.get(target.deviceId);
     const claimedVerifier = this.ledger.tx(() => {
-      const slotPick = targetMachine
-        ? this.ledger.cooldowns.pickSlot(targetMachine, {
-            agent: target.agent,
-            requestedAccount: target.requestedAccount ?? "auto",
-          })
-        : { ok: true as const, slot: "default" };
+      const targetMachine = this.ledger.machines.get(target.deviceId);
+      if (!targetMachine) return { ok: false as const, reason: "盲审目标机器已不存在。" };
+      const selection = resolveLaunchModelForTarget(targetMachine, target, this.#deps.agentModelDefault);
+      if (!selection.ok) return selection;
+      const { model, modelSource } = selection;
+      const slotPick = this.ledger.cooldowns.pickSlot(targetMachine, {
+        agent: target.agent,
+        model,
+        requestedAccount: target.requestedAccount ?? "auto",
+      });
       if (!slotPick.ok) {
         return { ok: false as const, reason: slotPick.reason };
       }
@@ -3329,11 +3861,13 @@ export class Dispatcher {
         cmdId: verifierCmdId,
         parentWorker: builderWorkerId,
         profileId: target.profileId ?? null,
+        requestedModel: model,
+        modelSource,
         workerRelation: "sibling",
         proposalDepth: 1,
         hasWorktree: Boolean(initialPatch || builder.branch),
       });
-      return { ok: true as const, reviewRow, verifierCmdId, slot: slotPick.slot, chosenAccount };
+      return { ok: true as const, reviewRow, verifierCmdId, slot: slotPick.slot, chosenAccount, model, modelSource };
     });
     if (!claimedVerifier.ok) {
       await this.escalateQualityGate(
@@ -3353,6 +3887,7 @@ export class Dispatcher {
         mode: "readonly",
         prompt: verifierPrompt,
         ...(target.agent !== DEFAULT_AGENT ? { agent: target.agent } : {}),
+        ...(claimedVerifier.model ? { model: claimedVerifier.model, modelSource: claimedVerifier.modelSource } : {}),
         ...(claimedVerifier.chosenAccount ? { account: claimedVerifier.chosenAccount } : {}),
         ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
         ...(initialPatch ? { initialPatch } : builder.branch ? { base: builder.branch } : {}),

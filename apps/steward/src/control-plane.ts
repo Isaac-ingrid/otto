@@ -480,6 +480,7 @@ export interface ProfilesControlPlaneView {
     deviceId: string;
     name: string;
     online: boolean;
+    draining: boolean;
     agents: string[];
     agentAuthStatus: Record<string, string>;
     modelsByAgent: Record<string, Array<{ id: string; name: string }>>;
@@ -496,7 +497,7 @@ export interface ProfilesControlPlaneView {
   }>;
 }
 
-export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneView {
+export function readProfilesControlPlane(ledger: Ledger, opts?: { isDeviceDraining?: (deviceId: string) => boolean }): ProfilesControlPlaneView {
   const profiles = ledger.profiles.list();
   const machines = ledger.machines.list().map((m) => {
     const modelsByAgent: Record<string, Array<{ id: string; name: string }>> = {};
@@ -522,6 +523,7 @@ export function readProfilesControlPlane(ledger: Ledger): ProfilesControlPlaneVi
       deviceId: m.deviceId,
       name: m.name,
       online: m.online,
+      draining: Boolean(m.online && opts?.isDeviceDraining?.(m.deviceId)),
       agents: m.agents,
       agentAuthStatus: m.agentAuthStatus ?? {},
       modelsByAgent,

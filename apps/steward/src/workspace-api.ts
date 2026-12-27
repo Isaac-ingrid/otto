@@ -11,6 +11,7 @@ import {
   CancelFanoutInputSchema,
   DirectoryBrowseArgsSchema,
   isSafeRelativeGitPath,
+  isValidInboundSource,
   isValidSkillSlug,
   ProfileAccountSelectorSchema,
   REPO_SKILL_MAX_BYTES,
@@ -37,6 +38,8 @@ import type {
   ColdHandoffWorkerInput,
   ColdHandoffWorkerOutcome,
 } from "./dispatch.ts";
+import { readRecipesControlPlane, mutateRecipesControlPlane } from "./recipes-api.ts";
+import type { InboundWebhookSource } from "./inbound-sources.ts";
 import { checkReplay, saveReplay } from "./control-plane-replay.ts";
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
@@ -109,6 +112,14 @@ import {
 export { isKnownWorkspaceApiRoute } from "./workspace-api-routes.ts";
 import { validateQuietPolicyUpdate } from "./quiet-policy.ts";
 import { validateAutoHandoffPolicyUpdate } from "./auto-handoff-policy.ts";
+import { AUTO_SHARE_MAX_ACTIVE, validateAutoSharePolicyUpdate } from "./artifact-share-scan.ts";
+import type { ArtifactShareView, CreateOwnerShareResult } from "./artifact-share-service.ts";
+import {
+  API_TOKEN_ID_RE,
+  API_TOKEN_SCOPES,
+  AUTOMATION_TOKEN_PRESET,
+  ApiTokenInputError,
+} from "./api-tokens.ts";
 import {
   MAX_HANDOFF_INSTRUCTION_CHARS,
   type InPlaceHandoffInput,
@@ -259,6 +270,7 @@ export interface WorkspaceApiDeps {
   revokeSession?(publicId: string, currentSid: string): Promise<{ revoked: boolean; wasCurrent: boolean }>;
   revokeOtherSessions?(currentSid: string): number;
   audit(reason: string, detail: string): void;
+  mintArtifactFrameUrl?(artifactId: string, origin: string): Promise<{ artifactId: string; url: string; expiresAt: number } | null>;
   requireOrigin?: boolean;
   settings?(): Promise<unknown>;
   /** Issues #70/#74: the Settings page's runtime model switch — provider + modelId (+
@@ -301,6 +313,7 @@ export interface WorkspaceApiDeps {
   coldHandoffWorker?(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome>;
   handoffWorker?(input: InPlaceHandoffInput): Promise<InPlaceHandoffOutcome>;
   hasInPlaceHandoffCapability?(deviceId: string): boolean;
+  getMachineDrainState?(deviceId: string): { draining: boolean; drainingSince: number | null };
   stopThread?(input: ThreadStopInput): Promise<ThreadStopResult>;
   rotateThreadSession?(
     threadId: string,
@@ -318,6 +331,35 @@ export interface WorkspaceApiDeps {
   >;
   onQuietPolicyChanged?(turnedOff: boolean): Promise<void> | void;
   onAutoHandoffPolicyChanged?(): Promise<void> | void;
+  onAutoSharePolicyChanged?(): Promise<void> | void;
+  onApiTokenRevoked?(tokenId: string): void;
+  inboundSourcesApi?: {
+    configure(source: InboundWebhookSource, secret: string, pausedUntil?: number | null): Promise<void> | void;
+    pause(source: InboundWebhookSource, pausedUntil: number | null): boolean;
+    replay(opts?: { source?: InboundWebhookSource; limit?: number }): Promise<{ replayed: number; eventKeys: string[] }>;
+  };
+  artifactShares?: {
+    createOwnerShare(args: {
+      artifactId: string;
+      ttl?: unknown;
+      titleOverride?: unknown;
+      includeAssets?: unknown;
+      confirmHighRiskRedaction?: unknown;
+      recentAuth: boolean;
+      requestOrigin: string;
+    }): Promise<CreateOwnerShareResult>;
+    listShares(args: {
+      artifactId?: string;
+      threadId?: string;
+      requestOrigin: string;
+    }): Promise<{ shares: ArtifactShareView[]; activeAutoCount: number; maxAutoActive: number }>;
+    revokeShare(shareId: string, requestOrigin: string): Promise<{
+      found: boolean;
+      revoked: boolean;
+      alreadyRevoked: boolean;
+      share: ArtifactShareView | null;
+    }>;
+  };
   cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
   draftPlanFromCommittee?(input: { id: string; committeeId: string }): Promise<Record<string, unknown>>;
   archiveThread?(input: ThreadArchiveInput): Promise<ThreadArchiveResult>;
@@ -393,10 +435,17 @@ function parseMessage(body: Record<string, unknown>): WorkspaceInput {
 }
 
 function parseAction(body: Record<string, unknown>): WorkspaceActionInput {
-  const { id, cardId, action, repoId, targetMode, targetToken } = body;
+  const { id, cardId, action, repoId, targetMode, targetToken, note } = body;
   if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request");
   if (typeof cardId !== "string" || !CARD_ID.test(cardId)) throw new WorkspaceError("bad_request");
   if (typeof action !== "string" || action === "" || action.length > 256) throw new WorkspaceError("bad_request");
+  let cleanNote: string | undefined;
+  if (note !== undefined && note !== null && note !== "") {
+    if (typeof note !== "string" || new TextEncoder().encode(note).byteLength > 2048) {
+      throw new WorkspaceError("bad_request");
+    }
+    cleanNote = note.trim();
+  }
   let cleanRepoId: string | undefined;
   if (repoId !== undefined && repoId !== null && repoId !== "") {
     if (typeof repoId !== "string" || !repoId.trim() || repoId.length > 512) {
@@ -428,6 +477,7 @@ function parseAction(body: Record<string, unknown>): WorkspaceActionInput {
     ...(cleanRepoId ? { repoId: cleanRepoId } : {}),
     ...(cleanTargetMode ? { targetMode: cleanTargetMode } : {}),
     ...(cleanTargetToken ? { targetToken: cleanTargetToken } : {}),
+    ...(cleanNote ? { note: cleanNote } : {}),
   };
 }
 
@@ -614,6 +664,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         now: deps.now(),
         includeArchived,
         isDeviceOnline: deps.rolesApi?.isDeviceOnline,
+        getMachineDrainState: deps.getMachineDrainState,
         hasInPlaceHandoffCapability: deps.hasInPlaceHandoffCapability,
         accountLogins: deps.accountLogins,
       }),
@@ -679,6 +730,27 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if (request.method !== "PUT") return json({ error: "method_not_allowed" }, 405);
   }
+  if (url.pathname === "/app/api/settings/auto-share") {
+    if (request.method === "GET") {
+      return json({
+        ok: true,
+        policy: deps.ledger.artifactShares.getAutoSharePolicy(),
+        activeAutoCount: deps.ledger.artifactShares.countActiveAuto(deps.now()),
+        maxAutoActive: AUTO_SHARE_MAX_ACTIVE,
+      });
+    }
+    if (request.method !== "PUT") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/settings/api-tokens") {
+    if (request.method === "GET") {
+      return json({
+        tokens: deps.ledger.apiTokens.list(deps.now()),
+        scopes: [...API_TOKEN_SCOPES],
+        automationPreset: AUTOMATION_TOKEN_PRESET,
+      });
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
   if (url.pathname === "/app/api/sessions") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
     const sessions = deps.listSessions ? await deps.listSessions(session.sid) : [];
@@ -697,7 +769,17 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   }
   if (url.pathname === "/app/api/profiles") {
     if (request.method === "GET") {
-      return json(readProfilesControlPlane(deps.ledger));
+      return json(
+        readProfilesControlPlane(deps.ledger, {
+          isDeviceDraining: (id) => Boolean(deps.getMachineDrainState?.(id)?.draining),
+        }),
+      );
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/recipes") {
+    if (request.method === "GET") {
+      return json(readRecipesControlPlane(deps.ledger));
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
@@ -739,6 +821,21 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (url.pathname === "/app/api/inbound-routes") {
     if (request.method === "GET") {
       return json(readInboundRoutesControlPlane(deps.ledger));
+    }
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/inbound-sources") {
+    if (request.method === "GET") {
+      return json({
+        sources: deps.ledger.inboundSources.list(),
+        skippedPending: deps.ledger.skippedEvents.listPending(undefined, 50).map(({ id, source, eventKey, summary, receivedAt }) => ({
+          id,
+          source,
+          eventKey,
+          summary,
+          receivedAt,
+        })),
+      });
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
@@ -786,11 +883,35 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (artifactId) {
       const artifact = deps.ledger.artifacts.get(artifactId);
       if (!artifact) return json({ error: "not_found" }, 404);
-      return json({ artifact });
+      const assets = deps.ledger.artifacts.listAssets(artifactId);
+      return json({ artifact, assets });
     }
     const threadId = url.searchParams.get("threadId")?.trim();
     if (!threadId) return json({ error: "bad_request" }, 400);
     return json({ artifacts: deps.ledger.artifacts.listByThread(threadId) });
+  }
+  if (url.pathname === "/app/api/artifacts/shares" && deps.artifactShares) {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    const artifactId = url.searchParams.get("artifactId")?.trim() || undefined;
+    const threadId = url.searchParams.get("threadId")?.trim() || undefined;
+    const result = await deps.artifactShares.listShares({
+      ...(artifactId ? { artifactId } : {}),
+      ...(threadId ? { threadId } : {}),
+      requestOrigin: url.origin,
+    });
+    return json({ ok: true, ...result });
+  }
+  const frameUrlMatch = /^\/app\/api\/artifacts\/([A-Za-z0-9_-]{1,128})\/frame-url$/.exec(url.pathname);
+  if (frameUrlMatch && deps.mintArtifactFrameUrl) {
+    if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
+    const artifactId = frameUrlMatch[1]!;
+    const artifact = deps.ledger.artifacts.get(artifactId);
+    if (!artifact || (artifact.kind !== "html_report" && artifact.kind !== "html_decision")) {
+      return json({ error: "not_found" }, 404);
+    }
+    const signed = await deps.mintArtifactFrameUrl(artifactId, url.origin);
+    if (!signed) return json({ error: "unavailable" }, 503);
+    return json(signed, 200);
   }
   if (url.pathname === "/app/api/schedules" && deps.controlPlane) {
     if (request.method === "GET") {
@@ -849,12 +970,17 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     deps.requireOrigin ||
     url.pathname === "/app/api/settings/quiet-policy" ||
     url.pathname === "/app/api/settings/auto-handoff" ||
+    url.pathname === "/app/api/settings/auto-share" ||
+    url.pathname === "/app/api/settings/api-tokens" ||
+    url.pathname.startsWith("/app/api/artifacts/") ||
     url.pathname === "/app/api/memory" ||
     url.pathname === "/app/api/profiles" ||
+    url.pathname === "/app/api/recipes" ||
     url.pathname === "/app/api/roles" ||
     /^\/app\/api\/roles\/[\w-]{1,128}\/(?:suggestions|skills|rotate-session)$/.test(url.pathname) ||
     url.pathname === "/app/api/role-skills" ||
     url.pathname === "/app/api/inbound-routes" ||
+    url.pathname === "/app/api/inbound-sources" ||
     url.pathname === "/app/api/projects" ||
     /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/.test(url.pathname) ||
     url.pathname === "/app/api/thread-deps" ||
@@ -906,6 +1032,22 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         await deps.onAutoHandoffPolicyChanged?.();
         return json({ ok: true, policy });
       }
+      if (url.pathname === "/app/api/settings/auto-share") {
+        // Review M3: enabling or modifying auto-share publishes artifacts externally, so require recent strong auth.
+        if (!session.recent) {
+          return json({ error: "reauth_required" }, 403);
+        }
+        const body = await readJson(request);
+        const validated = validateAutoSharePolicyUpdate(body);
+        if (!validated.ok) return json({ error: validated.error }, 400);
+        const policy = deps.ledger.artifactShares.saveAutoSharePolicy(validated.next, deps.now());
+        deps.audit(
+          "auto_share_policy_updated",
+          `enabled=${policy.enabled} ttl=${policy.ttl} kinds=${policy.kinds.join(",")} targets=${policy.targets.join(",")}`,
+        );
+        await deps.onAutoSharePolicyChanged?.();
+        return json({ ok: true, policy });
+      }
       return json({ error: "method_not_allowed" }, 405);
     }
     const threadPatchMatch = /^\/app\/api\/threads\/([\w-]{1,128})$/.exec(url.pathname);
@@ -922,7 +1064,10 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     }
     if ((url.pathname === "/app/api/settings/webauthn/register/options" ||
          url.pathname === "/app/api/settings/webauthn/register/verify" ||
-         url.pathname === "/app/api/settings/webauthn/remove") && !session.recent) {
+         url.pathname === "/app/api/settings/webauthn/remove" ||
+         url.pathname === "/app/api/settings/api-tokens" ||
+         url.pathname === "/app/api/recipes" ||
+         url.pathname === "/app/api/inbound-sources") && !session.recent) {
       return json({ error: "reauth_required" }, 403);
     }
     if (url.pathname === "/app/api/push/subscribe" && deps.pushSubscribe) {
@@ -1032,6 +1177,101 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (typeof credentialId !== "string" || !credentialId) return json({ error: "bad_request" }, 400);
       await deps.webauthnRemove(credentialId);
       return json({ ok: true });
+    }
+    if (url.pathname === "/app/api/settings/api-tokens") {
+      const body = await readJson(request);
+      if (body.action !== undefined && typeof body.action !== "string") {
+        return json({ error: "bad_request" }, 400);
+      }
+      const action = body.action ?? "create";
+      if (action === "revoke") {
+        const tokenId = typeof body.tokenId === "string" ? body.tokenId.trim() : "";
+        if (!API_TOKEN_ID_RE.test(tokenId)) {
+          return json({ error: "bad_request" }, 400);
+        }
+        const outcome = deps.ledger.apiTokens.revoke(tokenId, deps.now());
+        if (!outcome.found) return json({ error: "not_found" }, 404);
+        deps.onApiTokenRevoked?.(tokenId);
+        deps.audit("api_token_revoked", tokenId);
+        return json({
+          ok: true,
+          revoked: outcome.revoked,
+          alreadyRevoked: outcome.alreadyRevoked,
+          record: outcome.record,
+        });
+      }
+      if (action !== "create") {
+        return json({ error: "bad_request" }, 400);
+      }
+      if (body.preset !== undefined && body.preset !== "automation") {
+        return json({ error: "bad_request" }, 400);
+      }
+      const isAutomationPreset = body.preset === "automation";
+      const label = isAutomationPreset
+        ? (typeof body.label === "string" && body.label.trim() ? body.label.trim() : AUTOMATION_TOKEN_PRESET.defaultLabel)
+        : (typeof body.label === "string" ? body.label : "");
+      let scopes: string[];
+      if (isAutomationPreset) {
+        scopes = [...AUTOMATION_TOKEN_PRESET.scopes];
+      } else {
+        if (!Array.isArray(body.scopes) || body.scopes.some((s) => typeof s !== "string")) {
+          return json({ error: "invalid_scopes" }, 400);
+        }
+        scopes = body.scopes as string[];
+      }
+      const expiresInDays = isAutomationPreset
+        ? AUTOMATION_TOKEN_PRESET.expiresInDays
+        : (body.expiresInDays === undefined ? undefined : (body.expiresInDays as number | null));
+      try {
+        const created = deps.ledger.apiTokens.create({ label, scopes, expiresInDays }, deps.now());
+        deps.audit("api_token_created", `${created.record.tokenId} scopes=${created.record.scopes.join(",")}`);
+        return json({ ok: true, token: created.token, record: created.record }, 201);
+      } catch (err) {
+        if (err instanceof ApiTokenInputError) {
+          return json({ error: err.code }, 400);
+        }
+        throw err;
+      }
+    }
+    const shareCreateMatch = /^\/app\/api\/artifacts\/([A-Za-z0-9_-]{1,128})\/share$/.exec(url.pathname);
+    if (shareCreateMatch && deps.artifactShares) {
+      const body = await readJson(request);
+      const outcome = await deps.artifactShares.createOwnerShare({
+        artifactId: shareCreateMatch[1]!,
+        ttl: body.ttl,
+        titleOverride: body.titleOverride,
+        includeAssets: body.includeAssets,
+        confirmHighRiskRedaction: body.confirmHighRiskRedaction,
+        recentAuth: session.recent,
+        requestOrigin: url.origin,
+      });
+      if (!outcome.ok) {
+        return json(
+          {
+            ok: false,
+            error: "redaction_confirmation_required",
+            status: outcome.status,
+            requiresConfirmation: true,
+            requiresReauth: outcome.requiresReauth,
+            findings: outcome.findings,
+            preview: outcome.preview,
+          },
+          409,
+        );
+      }
+      return json(outcome, 201);
+    }
+    const shareRevokeMatch = /^\/app\/api\/artifacts\/shares\/([A-Za-z0-9_-]{1,128})\/revoke$/.exec(url.pathname);
+    if (shareRevokeMatch && deps.artifactShares) {
+      await readJson(request);
+      const outcome = await deps.artifactShares.revokeShare(shareRevokeMatch[1]!, url.origin);
+      if (!outcome.found) return json({ error: "not_found" }, 404);
+      return json({
+        ok: true,
+        revoked: outcome.revoked,
+        alreadyRevoked: outcome.alreadyRevoked,
+        share: outcome.share,
+      });
     }
     if (url.pathname === "/app/api/sessions/revoke" && (deps.revokeSession || deps.revokeOtherSessions)) {
       const body = await readJson(request);
@@ -1542,6 +1782,20 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         ),
       );
     }
+    if (url.pathname === "/app/api/recipes") {
+      const body = await readJson(request);
+      return json(
+        mutateRecipesControlPlane(
+          {
+            ledger: deps.ledger,
+            tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
+            ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
+            audit: deps.audit,
+          },
+          body,
+        ),
+      );
+    }
     const buildRolesDeps = (): RolesApiDeps => ({
       ledger: deps.ledger,
       tx: deps.controlPlane?.tx ?? (<T>(fn: () => T) => fn()),
@@ -1577,6 +1831,55 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (url.pathname === "/app/api/inbound-routes") {
       const body = await readJson(request);
       return json(mutateInboundRoutesControlPlane(buildRolesDeps(), body));
+    }
+    if (url.pathname === "/app/api/inbound-sources") {
+      if (!deps.inboundSourcesApi) return json({ error: "unsupported" }, 501);
+      const body = await readJson(request);
+      const action = typeof body.action === "string" ? body.action : "";
+      const hasSourceInput = body.source !== undefined && body.source !== null && body.source !== "";
+      const rawSource = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
+      const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) ? rawSource : undefined;
+      if (action === "configure") {
+        if (!source || typeof body.secret !== "string" || body.secret.trim().length < 8) {
+          return json({ error: "invalid_source_or_secret" }, 400);
+        }
+        let pausedUntil: number | null | undefined;
+        if (body.pausedUntil === null) {
+          pausedUntil = null;
+        } else if (body.pausedUntil !== undefined) {
+          if (typeof body.pausedUntil !== "number" || !Number.isFinite(body.pausedUntil) || body.pausedUntil <= deps.now()) {
+            return json({ error: "invalid_paused_until" }, 400);
+          }
+          pausedUntil = body.pausedUntil;
+        }
+        await deps.inboundSourcesApi.configure(source, body.secret, pausedUntil);
+        deps.audit("web_inbound_source_configured", source);
+        deps.controlPlane?.onChanged?.();
+        return json({ ok: true, source });
+      }
+      if (action === "pause") {
+        if (!source) return json({ error: "invalid_source" }, 400);
+        const pausedUntil = body.pausedUntil === null ? null : typeof body.pausedUntil === "number" ? body.pausedUntil : NaN;
+        if (pausedUntil !== null && (!Number.isFinite(pausedUntil) || pausedUntil <= deps.now())) {
+          return json({ error: "invalid_paused_until" }, 400);
+        }
+        const ok = deps.inboundSourcesApi.pause(source, pausedUntil);
+        if (!ok) return json({ error: "not_found" }, 404);
+        deps.audit("web_inbound_source_paused", `${source}:${pausedUntil ?? "resumed"}`);
+        deps.controlPlane?.onChanged?.();
+        return json({ ok: true, source, pausedUntil });
+      }
+      if (action === "replay") {
+        if (hasSourceInput && !source) {
+          return json({ error: "invalid_source" }, 400);
+        }
+        const limit = typeof body.limit === "number" ? Math.max(1, Math.min(200, Math.trunc(body.limit))) : 50;
+        const res = await deps.inboundSourcesApi.replay({ ...(source ? { source } : {}), limit });
+        deps.audit("web_inbound_source_replayed", `${source ?? "all"}:${res.replayed}`);
+        deps.controlPlane?.onChanged?.();
+        return json({ ok: true, ...res });
+      }
+      return json({ error: "unknown_action" }, 400);
     }
     const buildProjectsDeps = (): ProjectsApiDeps => ({
       ledger: deps.ledger,

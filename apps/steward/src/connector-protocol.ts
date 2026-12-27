@@ -10,6 +10,7 @@
 import type { Connection } from "agents";
 import type { ServerKey } from "@isaac2ingrid/protocol";
 import {
+  ArtifactUploadMessageSchema,
   CloseCode,
   AgentModelsResultSchema,
   agentModelCatalogFor,
@@ -24,6 +25,8 @@ import {
   PROTOCOL_VERSION,
   RegisterRepoResultSchema,
   HelloMessageSchema,
+  MACHINE_DRAINING_ERROR_CODE,
+  MachineStatusMessageSchema,
   PingMessageSchema,
   REPO_SKILL_TIMEOUT_MS,
   RepoSkillResultMessageSchema,
@@ -74,6 +77,8 @@ import {
   type DirectoryListMessage,
   type EventsAckMessage,
   type ErrorMessage,
+  type MachineUpdateAvailable,
+  type MachineUpgradeReport,
   type PongMessage,
   type ResyncMessage,
   type WelcomeMessage,
@@ -101,10 +106,10 @@ type WorkerCheckpointReadResult = WorkerCheckpointResult | { ok: false; code: "m
 type RepoSkillReadResult = RepoSkillResult | { ok: false; code: "machine_offline" | "skill_timeout" };
 type WorktreeAuditReadResult = WorktreeAuditResult | { ok: false; code: "machine_offline" | "audit_timeout" };
 type WorktreeCleanupReadResult = WorktreeCleanupResult | { ok: false; code: "machine_offline" | "cleanup_timeout" };
-type ProbeReadResult = ProbeResultMessage | { ok: false; code: "machine_offline" | "probe_timeout" | "unsupported" | "probe_failed" };
+type ProbeReadResult = ProbeResultMessage | { ok: false; code: "machine_offline" | "machine_draining" | "probe_timeout" | "unsupported" | "probe_failed" };
 type GitPrDiffReadResult = GitPrDiffResultMessage | { ok: false; code: "machine_offline" | "diff_timeout" | "unsupported" | "git_failed" };
 export type ExportWorkerPatchReadResult = ExportWorkerPatchResultMessage | { ok: false; code: "machine_offline" | "diff_timeout" | "unsupported" | "diff_failed" | "busy"; message?: string };
-export type PremergeVerifyReadResult = PremergeVerifyResultMessage | { ok: false; code: "machine_offline" | "premerge_timeout" | "unsupported" | "premerge_failed" | "busy"; message?: string };
+export type PremergeVerifyReadResult = PremergeVerifyResultMessage | { ok: false; code: "machine_offline" | "machine_draining" | "premerge_timeout" | "unsupported" | "premerge_failed" | "busy"; message?: string };
 
 /** The pr_worker error codes (worker-manager.ts) → the failure card's stages (review
  *  finding 3): lets the failed-cmd_result path keep the stage-specific fix text even when it
@@ -149,7 +154,7 @@ export interface ConnectorProtocolDeps {
   connFor: (deviceId: string) => Connection | undefined;
   sendError: (connection: Connection, code: ErrorMessage["code"], message: string, re?: string) => void;
   deliver: (cmdId: string, ackTimeoutMs?: number) => boolean;
-  enqueue: (deviceId: string, kind: string, args: unknown, opts?: { workerId?: string; notAfter?: number | null; ackTimeoutMs?: number; cmdId?: string; held?: boolean }) => Promise<{ cmdId: string; cseq: number; state: string }>;
+  enqueue: (deviceId: string, kind: string, args: unknown, opts?: { workerId?: string; notAfter?: number | null; ackTimeoutMs?: number; cmdId?: string; held?: boolean; holdReason?: "machine_draining" }) => Promise<{ cmdId: string; cseq: number; state: string }>;
   relayWebCmd: (cmdId: string, payload: unknown, terminal: boolean) => void;
   logChannel: (reason: string, detail: string) => void;
   rearmNoticeDrain: () => void;
@@ -176,6 +181,14 @@ export interface ConnectorProtocolDeps {
   /** ADR-0030 Decision 4 step 4: fires when a handoff `start_worker` fails with `handoff_source_missing`. */
   onHandoffSourceMissing?: (workerId: string) => Promise<unknown> | void;
   onMachineOnline?: () => Promise<unknown> | void;
+  /** ADR-0035: fires when a machine's draining state changes or a start is held for drain. */
+  onMachineStatusChanged?: (deviceId: string, draining: boolean) => void;
+  /** ADR-0035 Decision 1: quiet notice when a racing `start_worker` is parked for `machine_draining`. */
+  onStartHeldForDrain?: (info: { cmdId: string; deviceId: string; workerId: string | null; threadId: string | null }) => Promise<unknown> | void;
+  /** ADR-0035 Decision 3: daily same-major update notice from Connector. */
+  onMachineUpdateAvailable?: (deviceId: string, info: MachineUpdateAvailable) => Promise<unknown> | void;
+  /** ADR-0035 Decision 3: post-restart report from an automatic Connector upgrade. */
+  onMachineUpgradeReport?: (deviceId: string, report: MachineUpgradeReport) => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
 }
@@ -270,6 +283,190 @@ export class ConnectorProtocol {
     connection.send(JSON.stringify({ t: "pong", re: parsed.data.id } satisfies PongMessage));
   }
 
+  /** ADR-0035: live drain view read from the active connector connection state (survives DO hibernation). */
+  getMachineDrainState(deviceId: string): { draining: boolean; drainingSince: number | null; reason: string | null } {
+    const conn = this.deps.connFor(deviceId);
+    const st = conn?.state as unknown as ConnState | null;
+    if (!st || st.role === "web" || !st.draining) {
+      return { draining: false, drainingSince: null, reason: null };
+    }
+    return {
+      draining: true,
+      drainingSince: typeof st.drainingSince === "number" ? st.drainingSince : null,
+      reason: typeof st.drainingReason === "string" ? st.drainingReason : null,
+    };
+  }
+
+  isDeviceDraining(deviceId: string): boolean {
+    return this.getMachineDrainState(deviceId).draining;
+  }
+
+  /** ADR-0035 Decision 1 & 3: handles Connector → Steward `machine_status` frames. */
+  handleMachineStatus(connection: Connection, raw: unknown): void {
+    const auth = connection.state as unknown as ConnState | null;
+    if (!auth?.deviceId || auth.role === "web") {
+      this.deps.sendError(connection, "unauthorized", "unauthenticated machine_status frame");
+      return;
+    }
+    // ADR-0035 review SF-6: require completed handshake (`connEpoch`) and active device connection
+    // so pre-handshake or superseded sockets cannot mutate draining state or forge upgrade notices.
+    if (auth.connEpoch === undefined || this.deps.connFor(auth.deviceId)?.id !== connection.id) {
+      this.deps.sendError(connection, "unauthorized", "stale or pre-handshake machine_status frame");
+      return;
+    }
+    const parsed = MachineStatusMessageSchema.safeParse(raw);
+    if (!parsed.success) {
+      this.deps.sendError(connection, "bad_request", "invalid machine_status");
+      return;
+    }
+    const msg = parsed.data;
+    const wasDraining = auth.draining === true;
+    const nextDrainingSince = msg.draining
+      ? (msg.drainingSince ?? (wasDraining ? auth.drainingSince ?? Date.now() : Date.now()))
+      : null;
+    const nextReason = msg.draining ? (msg.reason ?? (wasDraining ? auth.drainingReason ?? null : null)) : null;
+    connection.setState({
+      ...auth,
+      draining: msg.draining,
+      drainingSince: nextDrainingSince,
+      drainingReason: nextReason,
+    } satisfies ConnState);
+
+    if (!msg.draining) {
+      const released = this.releaseDrainHeldCommands(auth.deviceId, { wasDraining });
+      if (wasDraining || released > 0) {
+        void this.deps.onMachineOnline?.();
+      }
+    }
+    if (wasDraining !== msg.draining) {
+      this.deps.logChannel(
+        "machine_drain_changed",
+        `${auth.deviceId} draining=${msg.draining}${nextReason ? ` reason=${nextReason}` : ""}`,
+      );
+      this.deps.onMachineStatusChanged?.(auth.deviceId, msg.draining);
+    }
+    if (msg.updateAvailable) {
+      void this.deps.onMachineUpdateAvailable?.(auth.deviceId, msg.updateAvailable);
+    }
+    if (msg.upgradeReport) {
+      void this.deps.onMachineUpgradeReport?.(auth.deviceId, msg.upgradeReport);
+    }
+  }
+
+  /** Clears `held` on commands held specifically for draining and kicks queued delivery for `deviceId`. */
+  private releaseDrainHeldCommands(
+    deviceId: string,
+    opts: { deliverNow?: boolean; wasDraining?: boolean } = {},
+  ): number {
+    if (this.isDeviceDraining(deviceId)) return 0;
+    const drainHeld = this.sql<{ cmdId: string }>`
+      SELECT cmdId FROM outbox
+      WHERE deviceId = ${deviceId} AND state = 'queued' AND held = 1 AND failReason = ${MACHINE_DRAINING_ERROR_CODE}
+      ORDER BY cseq
+    `;
+    if (drainHeld.length > 0) {
+      this.sql`
+        UPDATE outbox
+        SET held = 0, failReason = NULL
+        WHERE deviceId = ${deviceId} AND state = 'queued' AND held = 1 AND failReason = ${MACHINE_DRAINING_ERROR_CODE}
+      `;
+    }
+    if (opts.deliverNow === false) {
+      return drainHeld.length;
+    }
+    // Review M9: Only reset/re-deliver unheld `sent` start_worker rows when transitioning OUT of drain
+    // (`wasDraining === true`); routine online `draining: false` frames (e.g. daily updateAvailable)
+    // must NOT clear MAX_SEND_ATTEMPTS / ack_timeout accounting on normal in-flight commands.
+    const includeSent = opts.wasDraining === true ? 1 : 0;
+    const deliverable = this.sql<{ cmdId: string; state: string; kind: string }>`
+      SELECT cmdId, state, kind FROM outbox
+      WHERE deviceId = ${deviceId} AND held = 0
+        AND (state = 'queued' OR (${includeSent} = 1 AND state = 'sent' AND kind = 'start_worker'))
+      ORDER BY cseq
+    `;
+    for (const row of deliverable) {
+      if (row.state === "sent") {
+        this.sql`UPDATE outbox SET state = 'queued', attempts = 0, sentAt = NULL, ackDeadline = NULL WHERE cmdId = ${row.cmdId} AND state = 'sent'`;
+      }
+      this.deps.deliver(row.cmdId);
+    }
+    return drainHeld.length;
+  }
+
+  /** ADR-0035 Decision 1 race guard: parks a `start_worker` rejected with `machine_draining` back
+   *  into `queued` with `held = 1` and keeps the worker `queued` instead of `markStartFailed()`.
+   *  Idempotent and strictly guarded against resurrecting terminal (`failed`/`done`/`expired`) rows (MF-10). */
+  private parkStartForDraining(command: OutboxRow, cmdId: string): void {
+    let parked = false;
+    let threadId: string | null = null;
+    this.deps.tx(() => {
+      if (command.workerId) {
+        const workerBefore = this.deps.ledger.workers.get(command.workerId);
+        if (!workerBefore || (workerBefore.state !== "starting" && workerBefore.state !== "queued")) {
+          return;
+        }
+      }
+      this.sql`
+        UPDATE outbox
+        SET state = 'queued',
+            held = 1,
+            failReason = ${MACHINE_DRAINING_ERROR_CODE},
+            notAfter = NULL,
+            attempts = 0,
+            sentAt = NULL,
+            ackDeadline = NULL,
+            result = NULL
+        WHERE cmdId = ${cmdId}
+          AND (
+            state IN ('sent', 'accepted')
+            OR (state = 'queued' AND (held = 0 OR COALESCE(failReason, '') != ${MACHINE_DRAINING_ERROR_CODE}))
+          )
+      `;
+      parked = this.sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
+      if (!parked) return;
+      if (command.workerId) {
+        if (!this.deps.ledger.workers.setQueuedForDrain(command.workerId)) {
+          return;
+        }
+        const worker = this.deps.ledger.workers.get(command.workerId);
+        if (worker) {
+          threadId = worker.threadId;
+          const machineName = this.deps.ledger.machines.get(command.deviceId)?.name ?? command.deviceId;
+          this.deps.ledger.timeline.add(
+            worker.threadId,
+            "note",
+            `机器「${machineName}」正在排水维护中，新任务 ${worker.workerId} 已暂挂排队，待维护完成后自动启动`,
+            { cmdId, workerId: worker.workerId, deviceId: command.deviceId, code: MACHINE_DRAINING_ERROR_CODE },
+          );
+        }
+      }
+    });
+    if (!parked) return;
+    let transitionedToDraining = false;
+    const conn = this.deps.connFor(command.deviceId);
+    if (conn) {
+      const st = conn.state as unknown as ConnState | null;
+      if (st && st.role !== "web" && !st.draining) {
+        transitionedToDraining = true;
+        conn.setState({
+          ...st,
+          draining: true,
+          drainingSince: Date.now(),
+          drainingReason: st.drainingReason ?? MACHINE_DRAINING_ERROR_CODE,
+        } satisfies ConnState);
+      }
+    }
+    if (transitionedToDraining) {
+      this.deps.onMachineStatusChanged?.(command.deviceId, true);
+    }
+    void this.deps.onStartHeldForDrain?.({
+      cmdId,
+      deviceId: command.deviceId,
+      workerId: command.workerId,
+      threadId,
+    });
+  }
+
   async handleHello(connection: Connection, raw: unknown): Promise<void> {
     const parsedHello = HelloMessageSchema.safeParse(raw);
     if (!parsedHello.success) {
@@ -339,6 +536,10 @@ export class ConnectorProtocol {
       premergeVerify: hello.capabilities?.premergeVerify === true,
       accountOps: hello.capabilities?.accountOps === true,
       inPlaceHandoff: hello.capabilities?.inPlaceHandoff === true,
+      artifactUpload: hello.capabilities?.artifactUpload === true,
+      draining: hello.draining === true,
+      drainingSince: hello.draining === true ? (hello.drainingSince ?? Date.now()) : null,
+      drainingReason: hello.draining === true ? "reconnect_draining" : null,
     } satisfies ConnState);
     // hello is the machine/repo snapshot's source of truth (protocol §6.1, steward.md §2.2):
     // name, agents, limits, and the full repo list — removals included — land in the ledger.
@@ -358,6 +559,11 @@ export class ConnectorProtocol {
     // operator can drop SERVER_KEY_PREVIOUS.
     const [primary] = await this.deps.serverKeys();
     const rotatedToken = primary && auth.keyId !== primary.id ? await mintToken(primary, auth.deviceId, auth.epoch) : undefined;
+    // ADR-0035 review SF-6: guard against this socket being superseded or closed during the awaits above.
+    if (connection.readyState !== WebSocket.OPEN || this.deps.connFor(auth.deviceId)?.id !== connection.id) {
+      return;
+    }
+    const quietPolicy = this.deps.ledger.quietPolicy.get();
     const welcome: WelcomeMessage = {
       t: "welcome",
       re: hello.id,
@@ -366,6 +572,19 @@ export class ConnectorProtocol {
       sessionId: ulid(),
       acks,
       limits: { maxMessageBytes: DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES, batchMs: 250, batchEvents: 50 },
+      features: {
+        machineStatus: true,
+        ...(quietPolicy.enabled
+          ? {
+              quietHours: {
+                enabled: true,
+                timeZone: quietPolicy.timeZone,
+                startHour: quietPolicy.startHour,
+                endHour: quietPolicy.endHour,
+              },
+            }
+          : {}),
+      },
       ...(rotatedToken ? { token: rotatedToken } : {}),
     };
     connection.send(JSON.stringify(welcome));
@@ -412,6 +631,11 @@ export class ConnectorProtocol {
         }
       }
     }
+    // ADR-0035 Decision 1: when a machine reconnects without draining, clear `held` on rows that
+    // were held for draining BEFORE queued-start replay so they deliver cleanly on this hello.
+    if (hello.draining !== true) {
+      this.releaseDrainHeldCommands(auth.deviceId, { deliverNow: false });
+    }
     // protocol §6.1: hello re-delivers every queued/sent command; "waited" start_workers
     // (their notAfter cleared by the owner's wait) are queued for exactly this moment.
     const before = new Set(
@@ -448,10 +672,30 @@ export class ConnectorProtocol {
       UPDATE outbox SET state = 'queued', attempts = 0, failReason = NULL
       WHERE deviceId = ${deviceId} AND state = 'failed' AND failReason = 'ack_timeout'
     `;
-    const pending = this.sql<{ cmdId: string }>`
-      SELECT cmdId FROM outbox WHERE deviceId = ${deviceId} AND state IN ('queued', 'sent') ORDER BY cseq
+    const draining = this.isDeviceDraining(deviceId);
+    const pending = this.sql<{ cmdId: string; kind: string; held: number; workerId: string | null }>`
+      SELECT cmdId, kind, held, workerId FROM outbox WHERE deviceId = ${deviceId} AND state IN ('queued', 'sent') ORDER BY cseq
     `;
-    for (const row of pending) this.deps.deliver(row.cmdId);
+    for (const row of pending) {
+      // ADR-0035 Decision 1 + review SF-7: queued-start replay on reconnect skips a draining machine
+      // AND promotes any unheld `start_worker` into standard drain-hold (`notAfter = NULL`) so a
+      // 15–30m drain never kills it with `not_after` or `ack_timeout`.
+      if (draining && row.kind === "start_worker") {
+        if (!row.held) {
+          this.sql`
+            UPDATE outbox
+            SET state = 'queued', held = 1, failReason = ${MACHINE_DRAINING_ERROR_CODE},
+                notAfter = NULL, attempts = 0, sentAt = NULL, ackDeadline = NULL
+            WHERE cmdId = ${row.cmdId} AND state IN ('queued', 'sent') AND held = 0
+          `;
+          if (row.workerId) {
+            this.deps.ledger.workers.setQueuedForDrain(row.workerId);
+          }
+        }
+        continue;
+      }
+      this.deps.deliver(row.cmdId);
+    }
   }
 
   /** The "runs on reconnect with a notice" half of protocol §7.3: a start_worker whose
@@ -482,12 +726,16 @@ export class ConnectorProtocol {
     } else if (ack.status === "duplicate") {
       if (ack.result) {
         if (row.kind === "register_repo") return this.settleDirectoryRegistration(row, ack.result);
+        const dupErr = (ack.result.error ?? {}) as { code?: unknown; message?: unknown };
+        const dupCode = typeof dupErr.code === "string" ? dupErr.code : null;
+        if (!ack.result.ok && row.kind === "start_worker" && dupCode === MACHINE_DRAINING_ERROR_CODE) {
+          this.parkStartForDraining(row, ack.re);
+          return;
+        }
         this.sql`
           UPDATE outbox SET state = ${ack.result.ok ? "done" : "failed"}, result = ${JSON.stringify(ack.result)}
           WHERE cmdId = ${ack.re}
         `;
-        const dupErr = (ack.result.error ?? {}) as { code?: unknown; message?: unknown };
-        const dupCode = typeof dupErr.code === "string" ? dupErr.code : null;
         this.settleCleanupWorktree(
           ack.re,
           ack.result.ok,
@@ -504,6 +752,10 @@ export class ConnectorProtocol {
       }
     } else if (ack.status === "rejected") {
       if (row.kind === "register_repo") return this.settleDirectoryRegistration(row, { ok: false, error: { code: ack.code ?? "registration_failed" } });
+      if (row.kind === "start_worker" && ack.code === MACHINE_DRAINING_ERROR_CODE) {
+        this.parkStartForDraining(row, ack.re);
+        return;
+      }
       this.sql`
         UPDATE outbox SET state = 'failed', failReason = 'rejected', result = ${JSON.stringify({ code: ack.code ?? null })}
         WHERE cmdId = ${ack.re}
@@ -531,6 +783,15 @@ export class ConnectorProtocol {
     const command = this.sql<OutboxRow>`SELECT * FROM outbox WHERE cmdId = ${result.re}`[0];
     if (!command || command.deviceId !== deviceId) return;
     if (command.kind === "register_repo") return this.settleDirectoryRegistration(command, result);
+    // ADR-0035 Decision 1 race guard: a `start_worker` that raced into a draining Connector
+    // returns `machine_draining` — park it back in `queued` with `held = 1` instead of breaking it.
+    if (!result.ok && command.kind === "start_worker") {
+      const errObj = (result.error ?? {}) as { code?: unknown };
+      if (errObj.code === MACHINE_DRAINING_ERROR_CODE) {
+        this.parkStartForDraining(command, result.re);
+        return;
+      }
+    }
     const wasFailed = this.sql<{ state: string }>`SELECT state FROM outbox WHERE cmdId = ${result.re}`[0]?.state === "failed";
     this.sql`
       UPDATE outbox SET state = ${result.ok ? "done" : "failed"}, result = ${JSON.stringify(result.ok ? result.data ?? null : result.error ?? null)}
@@ -1597,6 +1858,7 @@ export class ConnectorProtocol {
     if (!device || device.revoked) return Promise.resolve({ ok: false, code: "machine_offline" });
     const connection = this.deps.connFor(deviceId);
     if (!connection) return Promise.resolve({ ok: false, code: "machine_offline" });
+    if (this.isDeviceDraining(deviceId)) return Promise.resolve({ ok: false, code: "machine_draining" });
     const connectionState = connection.state as ConnState | null;
     if (!connectionState?.localProbes) return Promise.resolve({ ok: false, code: "unsupported" });
     if (this.probeReads.size >= 16) return Promise.resolve({ ok: false, code: "probe_failed" });
@@ -1757,6 +2019,7 @@ export class ConnectorProtocol {
     if (!device || device.revoked) return Promise.resolve({ ok: false, code: "machine_offline" });
     const connection = this.deps.connFor(deviceId);
     if (!connection) return Promise.resolve({ ok: false, code: "machine_offline" });
+    if (this.isDeviceDraining(deviceId)) return Promise.resolve({ ok: false, code: "machine_draining" });
     const connectionState = connection.state as ConnState | null;
     if (!connectionState?.premergeVerify) return Promise.resolve({ ok: false, code: "unsupported" });
     if (this.premergeVerifyReads.size >= 4) return Promise.resolve({ ok: false, code: "busy" });
@@ -1831,5 +2094,111 @@ export class ConnectorProtocol {
     for (const pending of this.premergeVerifyReads.values()) {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }
+  }
+
+  handleArtifactUpload(connection: Connection, deviceId: string | undefined, raw: unknown): void {
+    const parsed = ArtifactUploadMessageSchema.safeParse(raw);
+    if (!parsed.success) {
+      const id =
+        raw && typeof raw === "object" && typeof (raw as { id?: unknown }).id === "string"
+          ? (raw as { id: string }).id
+          : ulid();
+      connection.send(
+        JSON.stringify({
+          t: "artifact_upload_ack",
+          re: id,
+          ok: false,
+          code: "bad_request",
+          message: "invalid artifact_upload payload",
+        }),
+      );
+      return;
+    }
+    const msg = parsed.data;
+    const worker = this.deps.ledger.workers.get(msg.workerId);
+    const thread = worker ? this.deps.ledger.threads.get(worker.threadId) : null;
+    if (
+      !worker ||
+      !deviceId ||
+      worker.deviceId !== deviceId ||
+      (worker.lastOutcome?.startsWith("superseded:") ?? false) ||
+      !thread ||
+      thread.archived
+    ) {
+      connection.send(
+        JSON.stringify({
+          t: "artifact_upload_ack",
+          re: msg.id,
+          ok: false,
+          code: "worker_not_found",
+          message: "worker not eligible for artifact upload",
+        }),
+      );
+      return;
+    }
+    if (this.deps.ledger.artifacts.get(msg.artifactId)) {
+      connection.send(
+        JSON.stringify({
+          t: "artifact_upload_ack",
+          re: msg.id,
+          ok: false,
+          code: "bad_request",
+          message: "artifact is already finalized",
+        }),
+      );
+      return;
+    }
+    let staged: ReturnType<typeof this.deps.ledger.artifacts.stageUpload>;
+    try {
+      staged = this.deps.tx(() =>
+        this.deps.ledger.artifacts.stageUpload({
+          workerId: msg.workerId,
+          artifactId: msg.artifactId,
+          threadId: worker.threadId,
+          itemKind: msg.itemKind,
+          ...(msg.artifactKind ? { artifactKind: msg.artifactKind } : {}),
+          ...(msg.relKey ? { relKey: msg.relKey } : {}),
+          mimeType: msg.mimeType,
+          ...(msg.caption !== undefined ? { caption: msg.caption } : {}),
+          byteLength: msg.byteLength,
+          sha256: msg.sha256,
+          contentBase64: msg.contentBase64,
+        }),
+      );
+    } catch {
+      connection.send(
+        JSON.stringify({
+          t: "artifact_upload_ack",
+          re: msg.id,
+          ok: false,
+          code: "internal",
+          message: "failed to stage artifact upload",
+        }),
+      );
+      return;
+    }
+    if (!staged.ok) {
+      connection.send(
+        JSON.stringify({
+          t: "artifact_upload_ack",
+          re: msg.id,
+          ok: false,
+          code: staged.code,
+          message: staged.message,
+        }),
+      );
+      return;
+    }
+    connection.send(
+      JSON.stringify({
+        t: "artifact_upload_ack",
+        re: msg.id,
+        ok: true,
+        artifactId: msg.artifactId,
+        itemKind: msg.itemKind,
+        ...(msg.relKey ? { relKey: msg.relKey } : {}),
+        storedBytes: staged.storedBytes,
+      }),
+    );
   }
 }

@@ -363,7 +363,11 @@ export function mutateInboundRoutesControlPlane(deps: RolesApiDeps, body: Record
             if (!roleCoversRepo(role, data.repoId)) {
               throw new WorkspaceError("scope_violation", 403, { repoId: data.repoId, roleId: role.roleId });
             }
-          } else if (role.scopeMode === "selected_repos" && !data.repoPattern.includes("*")) {
+          } else if (
+            !(data.source === "linear" || (data.source.startsWith("generic:") && data.repoPattern.trim() === "*")) &&
+            role.scopeMode === "selected_repos" &&
+            !data.repoPattern.includes("*")
+          ) {
             // Exact slug patterns across 1+ machines must cover all matching repos or bind repoId explicitly.
             const matchedRepoIds = deps.ledger.repos.resolveBySlug(data.repoPattern);
             const uncovered = matchedRepoIds.filter((repoId) => !roleCoversRepo(role, repoId));

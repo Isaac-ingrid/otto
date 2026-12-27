@@ -56,15 +56,65 @@ export function draftFromRole(r) {
   };
 }
 
+const ROUTE_DEFAULT_EVENTS = {
+  github: 'pull_request.opened, pull_request.synchronize',
+  gitlab: 'merge_request.open, merge_request.update',
+  linear: 'issue.create, issue.update, comment.create',
+  generic: 'incident.triggered',
+};
+
+const ROUTE_GENERIC_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
+
+function parseCsvList(raw, maxItems = 24) {
+  return String(raw ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .slice(0, maxItems);
+}
+
 export function emptyRouteDraft(defaultRoleId = '') {
   return {
+    isEdit: false,
     routeId: '',
     source: 'github',
+    genericSlug: '',
     repoId: '',
     repoPattern: '*',
-    eventTypesText: 'pull_request.opened, pull_request.synchronize',
+    eventTypesText: ROUTE_DEFAULT_EVENTS.github,
     targetRoleId: defaultRoleId,
     threadStrategy: 'by_external_ref',
+    priority: 100,
+    enabled: true,
+    filterTeamsText: '',
+    filterProjectsText: '',
+    filterLabelsText: '',
+    filterStatesText: '',
+    filter: null,
+    error: null,
+  };
+}
+
+export function routeDraftFromRow(rt) {
+  const rawSrc = String(rt?.source ?? 'github').trim().toLowerCase();
+  const isGeneric = rawSrc.startsWith('generic:');
+  return {
+    isEdit: true,
+    routeId: rt.routeId ?? '',
+    source: isGeneric ? 'generic' : rawSrc,
+    genericSlug: isGeneric ? rawSrc.slice('generic:'.length) : '',
+    repoId: rt.repoId ?? '',
+    repoPattern: rt.repoPattern ?? '*',
+    eventTypesText: Array.isArray(rt.eventTypes) ? rt.eventTypes.join(', ') : '',
+    targetRoleId: rt.targetRoleId ?? '',
+    threadStrategy: rt.threadStrategy === 'role_home' ? 'role_home' : 'by_external_ref',
+    priority: typeof rt.priority === 'number' && Number.isFinite(rt.priority) ? Math.trunc(rt.priority) : 100,
+    enabled: rt.enabled !== false,
+    filterTeamsText: Array.isArray(rt.filter?.teams) ? rt.filter.teams.join(', ') : '',
+    filterProjectsText: Array.isArray(rt.filter?.projects) ? rt.filter.projects.join(', ') : '',
+    filterLabelsText: Array.isArray(rt.filter?.labels) ? rt.filter.labels.join(', ') : '',
+    filterStatesText: Array.isArray(rt.filter?.states) ? rt.filter.states.join(', ') : '',
+    filter: null,
     error: null,
   };
 }
@@ -111,21 +161,64 @@ export function validateRoleDraft(ed) {
 export function validateRouteDraft(ed) {
   const routeId = (String(ed?.routeId ?? '').trim() || `rt_${Date.now().toString(36)}`).toLowerCase();
   const eventTypes = String(ed?.eventTypesText ?? '').split(/[,\s]+/).map((s) => s.trim()).filter(Boolean);
-  if (!ed?.targetRoleId || eventTypes.length === 0) {
-    return { ok: false, errorKey: 'cpRolesInvalidInput' };
+  const rawSource = ed?.source === undefined || ed?.source === null || ed?.source === ''
+    ? 'github'
+    : String(ed.source).trim().toLowerCase();
+  let source = null;
+  if (rawSource === 'github' || rawSource === 'gitlab' || rawSource === 'linear') {
+    source = rawSource;
+  } else if (rawSource === 'generic') {
+    const slug = String(ed?.genericSlug ?? '').trim().toLowerCase();
+    if (ROUTE_GENERIC_SLUG_RE.test(slug)) source = `generic:${slug}`;
+  } else if (rawSource.startsWith('generic:')) {
+    const slug = rawSource.slice('generic:'.length);
+    if (ROUTE_GENERIC_SLUG_RE.test(slug)) source = `generic:${slug}`;
   }
+  if (!source) {
+    return { ok: false, errorKey: 'cpRolesRouteErrSlug' };
+  }
+  if (!ed?.targetRoleId) {
+    return { ok: false, errorKey: 'cpRolesRouteErrTarget' };
+  }
+  if (eventTypes.length === 0) {
+    return { ok: false, errorKey: 'cpRolesRouteErrEvents' };
+  }
+  const isNonGit = source === 'linear' || source.startsWith('generic:');
+  const teams = isNonGit ? parseCsvList(ed.filterTeamsText) : [];
+  const projects = isNonGit ? parseCsvList(ed.filterProjectsText) : [];
+  const labels = isNonGit ? parseCsvList(ed.filterLabelsText) : [];
+  const states = isNonGit ? parseCsvList(ed.filterStatesText) : [];
+  let filter = null;
+  if (isNonGit) {
+    if (teams.length || projects.length || labels.length || states.length) {
+      filter = {
+        ...(teams.length ? { teams } : {}),
+        ...(projects.length ? { projects } : {}),
+        ...(labels.length ? { labels } : {}),
+        ...(states.length ? { states } : {}),
+      };
+    } else if (ed.filter && typeof ed.filter === 'object') {
+      filter = ed.filter;
+    }
+  }
+  const priority =
+    typeof ed.priority === 'number' && Number.isFinite(ed.priority)
+      ? Math.max(0, Math.min(10_000, Math.trunc(ed.priority)))
+      : 100;
   return {
     ok: true,
     payload: {
       action: 'upsert',
       routeId,
-      source: ed.source === 'gitlab' ? 'gitlab' : 'github',
-      repoId: ed.repoId || null,
-      repoPattern: String(ed.repoPattern ?? '').trim() || '*',
+      source,
+      repoId: isNonGit ? (ed.repoId || null) : null,
+      repoPattern: source === 'linear' ? '*' : (String(ed.repoPattern ?? '').trim() || '*'),
       eventTypes,
       targetRoleId: ed.targetRoleId,
       threadStrategy: ed.threadStrategy === 'role_home' ? 'role_home' : 'by_external_ref',
-      enabled: true,
+      priority,
+      ...(filter ? { filter } : {}),
+      enabled: ed.enabled !== false,
     },
   };
 }
@@ -326,8 +419,14 @@ export function renderRoleEditorForm({ ed, repos, managedSkills = [], busy, onSu
       h('button', { type: 'button', class: 'cp-mini-btn', disabled: busy ? true : null, onclick: onCancel }, t('cpCancelEdit'))));
 }
 
-export function renderRouteEditorForm({ ed, activeRoles, busy, onSubmit, onCancel, onTouch }) {
+export function renderRouteEditorForm({ ed, activeRoles, repos = [], busy, onSubmit, onCancel, onTouch }) {
   if (!ed) return null;
+  const rawSrc = String(ed.source ?? 'github');
+  const sourceKind = rawSrc.startsWith('generic:') ? 'generic' : rawSrc;
+  const effectiveGenericSlug = ed.genericSlug || (rawSrc.startsWith('generic:') ? rawSrc.slice('generic:'.length) : '');
+  const isNonGit = sourceKind === 'linear' || sourceKind === 'generic';
+  const defaultEventsValues = Object.values(ROUTE_DEFAULT_EVENTS);
+  const eventsPlaceholder = ROUTE_DEFAULT_EVENTS[sourceKind] ?? ROUTE_DEFAULT_EVENTS.github;
   return h('form', { class: 'cp-create-form', onsubmit: onSubmit },
     h('div', { class: 'cp-form-grid' },
       h('label', { class: 'subtopic-field' },
@@ -336,23 +435,72 @@ export function renderRouteEditorForm({ ed, activeRoles, busy, onSubmit, onCance
           class: 'cp-select',
           disabled: busy ? true : null,
           dataset: { focus: 'route-ed-source' },
-          onchange: (e) => { ed.source = e.target.value; onTouch(); },
-        }, ['github', 'gitlab'].map((src) => h('option', { value: src, selected: ed.source === src }, src)))),
-      h('label', { class: 'subtopic-field' },
-        h('span', null, t('cpRolesRoutePatternLabel')),
-        h('input', {
-          type: 'text',
-          value: ed.repoPattern,
-          placeholder: 'owner/repo or *',
-          disabled: busy ? true : null,
-          dataset: { focus: 'route-ed-pattern' },
-          oninput: (e) => { ed.repoPattern = e.target.value; },
-        })),
+          onchange: (e) => {
+            const nextSrc = e.target.value;
+            ed.source = nextSrc;
+            const curEvents = String(ed.eventTypesText ?? '').trim();
+            if (!curEvents || defaultEventsValues.includes(curEvents)) {
+              ed.eventTypesText = ROUTE_DEFAULT_EVENTS[nextSrc] ?? ROUTE_DEFAULT_EVENTS.github;
+            }
+            if (nextSrc === 'linear') ed.repoPattern = '*';
+            if (nextSrc === 'github' || nextSrc === 'gitlab') {
+              ed.repoId = '';
+              ed.filterTeamsText = '';
+              ed.filterProjectsText = '';
+              ed.filterLabelsText = '';
+              ed.filterStatesText = '';
+              ed.filter = null;
+            }
+            onTouch();
+          },
+        },
+        h('option', { value: 'github', selected: sourceKind === 'github' }, 'GitHub'),
+        h('option', { value: 'gitlab', selected: sourceKind === 'gitlab' }, 'GitLab'),
+        h('option', { value: 'linear', selected: sourceKind === 'linear' }, 'Linear'),
+        h('option', { value: 'generic', selected: sourceKind === 'generic' }, t('cpRolesRouteSourceGeneric')))),
+      sourceKind === 'generic'
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteGenericSlugLabel')),
+          h('input', {
+            type: 'text',
+            value: effectiveGenericSlug,
+            placeholder: 'pagerduty',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-generic-slug' },
+            oninput: (e) => { ed.genericSlug = e.target.value; },
+          }))
+        : null,
+      isNonGit
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteTargetRepoLabel')),
+          h('select', {
+            class: 'cp-select',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-repoid' },
+            onchange: (e) => { ed.repoId = e.target.value; onTouch(); },
+          },
+          h('option', { value: '', selected: !ed.repoId }, t('cpRolesRouteTargetRepoNone')),
+          ...repos.map((r) => h('option', { value: r.repoId, selected: ed.repoId === r.repoId }, `${r.name} (${r.repoId})`))))
+        : null,
+      sourceKind !== 'linear'
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRoutePatternLabel')),
+          h('input', {
+            type: 'text',
+            value: ed.repoPattern,
+            placeholder: 'owner/repo or *',
+            title: sourceKind === 'generic' ? t('cpRolesRouteGenericPatternHint') : null,
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-pattern' },
+            oninput: (e) => { ed.repoPattern = e.target.value; },
+          }))
+        : null,
       h('label', { class: 'subtopic-field' },
         h('span', null, t('cpRolesRouteEventsLabel')),
         h('input', {
           type: 'text',
           value: ed.eventTypesText,
+          placeholder: eventsPlaceholder,
           disabled: busy ? true : null,
           dataset: { focus: 'route-ed-events' },
           oninput: (e) => { ed.eventTypesText = e.target.value; },
@@ -364,7 +512,12 @@ export function renderRouteEditorForm({ ed, activeRoles, busy, onSubmit, onCance
           disabled: busy ? true : null,
           dataset: { focus: 'route-ed-target' },
           onchange: (e) => { ed.targetRoleId = e.target.value; onTouch(); },
-        }, activeRoles.map((r) => h('option', { value: r.roleId, selected: ed.targetRoleId === r.roleId }, `${r.name} (@${r.slug})`)))),
+        }, [
+          ed.targetRoleId && !activeRoles.some((r) => r.roleId === ed.targetRoleId)
+            ? h('option', { value: ed.targetRoleId, selected: true, disabled: true }, `${ed.targetRoleId} (archived)`)
+            : null,
+          ...activeRoles.map((r) => h('option', { value: r.roleId, selected: ed.targetRoleId === r.roleId }, `${r.name} (@${r.slug})`)),
+        ])),
       h('label', { class: 'subtopic-field' },
         h('span', null, t('cpRolesRouteStrategyLabel')),
         h('select', {
@@ -374,7 +527,55 @@ export function renderRouteEditorForm({ ed, activeRoles, busy, onSubmit, onCance
           onchange: (e) => { ed.threadStrategy = e.target.value; onTouch(); },
         },
         h('option', { value: 'by_external_ref', selected: ed.threadStrategy === 'by_external_ref' }, t('cpRolesRouteStrategyRef')),
-        h('option', { value: 'role_home', selected: ed.threadStrategy === 'role_home' }, t('cpRolesRouteStrategyHome'))))),
+        h('option', { value: 'role_home', selected: ed.threadStrategy === 'role_home' }, t('cpRolesRouteStrategyHome')))),
+      isNonGit
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteFilterTeamsLabel')),
+          h('input', {
+            type: 'text',
+            value: ed.filterTeamsText || '',
+            placeholder: 'ENG, OPS',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-filter-teams' },
+            oninput: (e) => { ed.filterTeamsText = e.target.value; },
+          }))
+        : null,
+      isNonGit
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteFilterProjectsLabel')),
+          h('input', {
+            type: 'text',
+            value: ed.filterProjectsText || '',
+            placeholder: 'Platform',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-filter-projects' },
+            oninput: (e) => { ed.filterProjectsText = e.target.value; },
+          }))
+        : null,
+      isNonGit
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteFilterLabelsLabel')),
+          h('input', {
+            type: 'text',
+            value: ed.filterLabelsText || '',
+            placeholder: 'bug, sev1',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-filter-labels' },
+            oninput: (e) => { ed.filterLabelsText = e.target.value; },
+          }))
+        : null,
+      isNonGit
+        ? h('label', { class: 'subtopic-field' },
+          h('span', null, t('cpRolesRouteFilterStatesLabel')),
+          h('input', {
+            type: 'text',
+            value: ed.filterStatesText || '',
+            placeholder: 'Triage, In Progress',
+            disabled: busy ? true : null,
+            dataset: { focus: 'route-ed-filter-states' },
+            oninput: (e) => { ed.filterStatesText = e.target.value; },
+          }))
+        : null),
     ed.error ? h('p', { class: 'cp-error', role: 'alert' }, ed.error) : null,
     h('div', { class: 'cp-form-actions' },
       h('button', { type: 'submit', class: 'cp-primary-btn', disabled: busy ? true : null }, t('cpRolesSaveBtn')),

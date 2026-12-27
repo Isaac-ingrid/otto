@@ -131,3 +131,10 @@ export function providerIcon(provider) {
   svg.append(use);
   return svg;
 }
+
+export function renderMobileCount(root, summary, t) {
+  const mobile = root.querySelector('#mobile-count');
+  mobile.textContent = String(summary.needs);
+  mobile.parentElement.setAttribute('aria-label', t('threadsNeedYou', { count: summary.needs }));
+  mobile.hidden = summary.needs === 0;
+}

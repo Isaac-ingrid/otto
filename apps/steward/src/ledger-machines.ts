@@ -12,6 +12,7 @@ import {
   type RepoSkillBrief,
   type RepoSkillSummary,
 } from "@isaac2ingrid/protocol";
+import type { AppendApiEventInput } from "./api-events.ts";
 import { createCooldownStore } from "./ledger-cooldowns.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
 import type { createMachineStatus } from "./machine-status.ts";
@@ -38,6 +39,7 @@ export interface MachineRepoStoresDeps {
   getWorker: (workerId: string) => WorkerRow | null;
   recordModelObservations: (workerId: string, values: { launchObservedModel?: unknown; lastObservedModel?: unknown }) => void;
   timelineAdd: (threadId: string | null, kind: string, text: string, refs: Record<string, unknown> | null) => void;
+  appendApiEvent?: (input: AppendApiEventInput) => void;
 }
 
 function sanitizeAccountSummaries(accounts: readonly unknown[] | undefined): AgentAccountSummary[] {
@@ -51,7 +53,7 @@ function sanitizeAccountSummaries(accounts: readonly unknown[] | undefined): Age
 }
 
 export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
-  const { sql, tx, now, machineStatus, getWorker, recordModelObservations, timelineAdd } = deps;
+  const { sql, tx, now, machineStatus, getWorker, recordModelObservations, timelineAdd, appendApiEvent } = deps;
 
   function recordRepository(deviceId: string, repo: HelloMessage["repos"][number]): void {
     const capability = capabilityOf(repo);
@@ -402,7 +404,7 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
     },
   };
 
-  const cooldowns = createCooldownStore({ sql, tx, now, machines, getWorker, timelineAdd });
+  const cooldowns = createCooldownStore({ sql, tx, now, machines, getWorker, timelineAdd, appendApiEvent });
 
 
   const inboundSources = {

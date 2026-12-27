@@ -187,4 +187,87 @@ describe("a fresh deployment without SERVER_KEY", () => {
       expect((await SELF.fetch(`${BASE}${path}`)).status).toBe(404);
     }
   });
+
+  it("allows generated-mode deployments to mint scoped API tokens and access /api/v1/* without SERVER_KEY", async () => {
+    expect(env.SERVER_KEY).toBeUndefined();
+    const signedIn = await login(PASSWORD, "203.0.113.40");
+    expect(signedIn.status).toBe(200);
+    const cookie = signedIn.headers.get("set-cookie")!.split(";")[0]!;
+    const ws = (await (await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } })).json()) as {
+      csrf: string;
+    };
+
+    // Legacy /api/* remains 401 when SERVER_KEY is unset.
+    expect((await SELF.fetch(`${BASE}/api/messages`)).status).toBe(401);
+
+    // Malformed /api/v1/* bearer is rejected at the edge with 401.
+    expect(
+      (
+        await SELF.fetch(`${BASE}/api/v1/status`, {
+          headers: { authorization: "Bearer otk_not_valid" },
+        })
+      ).status,
+    ).toBe(401);
+
+    // Mint a scoped token with read:status + write:conversations via strong recent password session.
+    const minted = await SELF.fetch(`${BASE}/app/api/settings/api-tokens`, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: BASE,
+        "content-type": "application/json",
+        "x-csrf-token": ws.csrf,
+      },
+      body: JSON.stringify({
+        action: "create",
+        label: "Generated Mode CLI",
+        scopes: ["read:status", "write:conversations"],
+      }),
+    });
+    expect(minted.status).toBe(201);
+    const { token, record } = (await minted.json()) as {
+      token: string;
+      record: { tokenId: string; scopes: string[] };
+    };
+    expect(token).toMatch(/^otk_tok_[0-9A-HJKMNP-TV-Z]{26}\.[0-9a-f]{64}$/);
+    expect(record.scopes).toEqual(["read:status", "write:conversations"]);
+
+    const statusRes = await SELF.fetch(`${BASE}/api/v1/status`, {
+      headers: { authorization: `Bearer ${token}`, "CF-Connecting-IP": "203.0.113.41" },
+    });
+    expect(statusRes.status).toBe(200);
+    const statusBody = (await statusRes.json()) as { cursor: number; totalMachines: number };
+    expect(typeof statusBody.cursor).toBe("number");
+    expect(statusBody.totalMachines).toBeGreaterThanOrEqual(0);
+
+    const threadRes = await SELF.fetch(`${BASE}/api/v1/threads`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "CF-Connecting-IP": "203.0.113.42",
+      },
+      body: JSON.stringify({ id: "gen_mode_thread_01", title: "Generated Mode Thread" }),
+    });
+    expect(threadRes.status).toBe(201);
+
+    // Revoking immediately blocks the token.
+    const revoked = await SELF.fetch(`${BASE}/app/api/settings/api-tokens`, {
+      method: "POST",
+      headers: {
+        cookie,
+        origin: BASE,
+        "content-type": "application/json",
+        "x-csrf-token": ws.csrf,
+      },
+      body: JSON.stringify({ action: "revoke", tokenId: record.tokenId }),
+    });
+    expect(revoked.status).toBe(200);
+
+    const afterRevoke = await SELF.fetch(`${BASE}/api/v1/status`, {
+      headers: { authorization: `Bearer ${token}`, "CF-Connecting-IP": "203.0.113.43" },
+    });
+    expect(afterRevoke.status).toBe(401);
+    expect(await afterRevoke.json()).toEqual({ error: "token_revoked" });
+  });
 });

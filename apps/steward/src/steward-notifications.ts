@@ -245,8 +245,27 @@ export class StewardNotificationService {
       // pushes as its own card (see drainNotifyPass) and never contributes a merge section
       // (sections carry no buttons). Ordinary completions keep #11's quiet merge.
       const consent = prConsentFor(report, worker);
+      const rawManifest = report.artifactManifest ?? null;
+      let htmlReportLine: string | null = null;
+      if (rawManifest?.kind === "html_report") {
+        if (rawManifest.sha256) {
+          const warnParts: string[] = [];
+          if (rawManifest.omitted.length > 0) warnParts.push(`丢弃 ${rawManifest.omitted.length} 项`);
+          if (rawManifest.missing && rawManifest.missing.length > 0) warnParts.push(`缺失 ${rawManifest.missing.length} 项`);
+          htmlReportLine = `可视化报告已就绪（${rawManifest.artifactId}，截图 ${rawManifest.relKeys.length} 张${warnParts.length ? `，注意：${warnParts.join("、")}` : ""}，可在工作台预览）`;
+        } else {
+          const firstReason =
+            rawManifest.omitted[0]?.reason ?? rawManifest.missing?.[0] ?? rawManifest.rejectedReason ?? "upload_failed";
+          htmlReportLine = `⚠️ 可视化报告未送达（${firstReason}），仅保留文字汇报`;
+        }
+      }
+      // Review S6: place htmlReportLine inside `did` bullets BEFORE footer AND first in quiet-merge
+      // `sectionDid` so MAX_DID_ITEMS truncation never drops the visual report notice.
+      const baseDid = didBullets(report);
+      const mergedDid = htmlReportLine ? [htmlReportLine, ...baseDid] : baseDid;
+      const enrichedCard = reportCardFor(report, worker, machineName, thread.title, detailsUrl ?? undefined, mergedDid);
       return {
-        card: reportCardFor(report, worker, machineName, thread.title, detailsUrl ?? undefined),
+        card: enrichedCard,
         ...(consent
           ? { holdsConsentAsk: true }
           : {
@@ -256,7 +275,7 @@ export class StewardNotificationService {
                 kind: "report",
                 tone: toneOfReport(report.status),
                 conclusion: report.summary,
-                did: didBullets(report),
+                did: mergedDid,
                 ...(report.labels?.length ? { labels: report.labels } : {}),
                 ...(needsYou !== undefined ? { needsYou } : {}),
                 threadTitle: thread.title,
@@ -301,13 +320,27 @@ export class StewardNotificationService {
     if (intent.kind === "attention_report" && intent.questionId !== null) {
       const question = this.deps.ledger.questions.get(intent.questionId);
       if (!question) return null;
-      const report = this.deps.ledger.workers.reportsForWorker(worker.workerId).at(-1);
+      const qSeqMatch = /^q_(.+)_(\d+)$/.exec(question.qid);
+      const report =
+        (qSeqMatch ? this.deps.ledger.workers.reportBySeq(qSeqMatch[1]!, Number(qSeqMatch[2]!)) : null) ??
+        this.deps.ledger.workers.reportsForWorker(worker.workerId).at(-1);
+      const qPayload = this.deps.ledger.questions.payload(question.qid);
+      const decisionButtons =
+        qPayload && qPayload.options.length > 0
+          ? qPayload.options.map((label, idx) => ({ label, action: `ask:${question.qid}:${idx}` }))
+          : undefined;
+      const hasHtmlDecision = Boolean(report?.artifactManifest?.kind === "html_decision" && report.artifactManifest.sha256);
+      const questionDid = [
+        ...(hasHtmlDecision ? ["工作台已附带交互式对比决策页，可打开工作台查看并批注后再确认"] : []),
+        ...(report?.changes?.length ? didBullets(report) : []),
+      ];
       return {
         card: workerQuestionCard({
           question: question.text,
           ...(report?.summary ? { summary: report.summary } : {}),
-          ...(report?.changes?.length ? { did: didBullets(report) } : {}),
+          ...(questionDid.length ? { did: questionDid } : {}),
           ...(report?.labels?.length ? { labels: report.labels } : {}),
+          ...(decisionButtons ? { buttons: decisionButtons } : {}),
           threadTitle: thread.title,
           footer,
           detailsUrl: detailsUrl ?? undefined,
@@ -772,8 +805,19 @@ export class StewardNotificationService {
         : "home";
     // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token)
     // in BOTH top-level workspaceUrl AND the rendered card body/buttons.
+    // ADR-0033: never leak flagged-share preview excerpts (`脱敏预览摘录：...`) to external IM webhooks;
+    // the owner reviews the redacted preview inside the authenticated Workspace only.
     const workspaceUrl = this.deps.web.appUrl(target);
-    const externalCard = sanitizeCardForExternalWebhook(localCard, workspaceUrl);
+    const webhookSafeCard: LocalMessage = row.id.startsWith("shareflagged:")
+      ? {
+          ...localCard,
+          text: localCard.text
+            .split("\n")
+            .filter((line) => !line.startsWith("脱敏预览摘录："))
+            .join("\n"),
+        }
+      : localCard;
+    const externalCard = sanitizeCardForExternalWebhook(webhookSafeCard, workspaceUrl);
     const threadTitle = threadRow?.title ?? undefined;
     const testCapture = this.recordedWebhookDeliveriesForTest;
     const captureFetch: typeof fetch | undefined = testCapture

@@ -13,6 +13,7 @@ import {
   agentModelCatalogFor,
   AgentProfileSchema,
   ARTIFACT_BLUEPRINT_MAX_BYTES,
+  ARTIFACT_HTML_MAX_BYTES,
   ARTIFACT_PATCH_MAX_BYTES,
   FANOUT_FINDINGS_ARTIFACT_MAX_BYTES,
   parseFanoutFindings,
@@ -30,7 +31,14 @@ import {
   type ReasoningEffort,
 } from "@isaac2ingrid/protocol";
 import { pickAccountSlot, type AccountSlotMachineLike } from "./account-slots.ts";
+import {
+  createHtmlArtifactsStore,
+  type ArtifactAssetMeta,
+  type StoredArtifactAsset,
+} from "./html-artifacts-store.ts";
 import type { SqlExecutor } from "./schema.ts";
+
+export type { ArtifactAssetMeta, StoredArtifactAsset };
 
 export interface ProfileMachineView {
   deviceId: string;
@@ -74,6 +82,8 @@ export type ProfileResolution =
       machineName: string;
       repoId: string;
       online: boolean;
+      /** ADR-0035: true only when every healthy machine in the chain was unavailable and the fallback landed on a draining machine. */
+      draining?: boolean;
       agent: string;
       account: string | null;
       model: string | null;
@@ -107,6 +117,141 @@ export interface StoreArtifactInput {
   files?: ArtifactFileSummary[];
   metadata?: Record<string, unknown> | null;
   content: string;
+}
+
+/** Shared high-risk credential rules consumed by both `redactSensitiveText()` and ADR-0033 share scanning (Review S16). */
+export const SHARED_HIGH_RISK_CREDENTIAL_RULES: ReadonlyArray<{
+  category: "pem_private_key" | "provider_token" | "auth_header" | "url_credentials";
+  re: RegExp;
+  label: string;
+  preserveGroup1?: boolean;
+}> = [
+  {
+    category: "pem_private_key",
+    re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    label: "[REDACTED_PRIVATE_KEY]",
+  },
+  {
+    category: "provider_token",
+    re: /\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g,
+    label: "[REDACTED_GH_TOKEN]",
+  },
+  {
+    category: "provider_token",
+    re: /\b(?:sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}|(?:sk|rk)_live_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g,
+    label: "[REDACTED_API_KEY]",
+  },
+  {
+    category: "provider_token",
+    re: /\b(AIza[0-9A-Za-z_-]{30,})\b/g,
+    label: "[REDACTED_GOOGLE_KEY]",
+  },
+  {
+    category: "provider_token",
+    re: /\b((?:AKIA|ASIA)[0-9A-Z]{16})\b/g,
+    label: "[REDACTED_AWS_KEY]",
+  },
+  {
+    category: "provider_token",
+    re: /\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g,
+    label: "[REDACTED_SLACK_TOKEN]",
+  },
+  {
+    category: "provider_token",
+    re: /\botk_tok_[0-9A-HJKMNP-TV-Z]{26}\.[0-9a-f]{64}\b/g,
+    label: "[REDACTED_OTTO_TOKEN]",
+  },
+  {
+    category: "provider_token",
+    re: /\bsh1_[A-Za-z0-9_-]{43}\b/g,
+    label: "[REDACTED_SHARE_TOKEN]",
+  },
+  {
+    category: "provider_token",
+    re: /\bws1\.[0-9a-f]{64}\.[0-9a-f]{64}\b/g,
+    label: "[REDACTED_SESSION]",
+  },
+  {
+    category: "auth_header",
+    re: /\b(Authorization["']?\s*:\s*["']?(?:Bearer|Basic|Token)\s+)[A-Za-z0-9._~+/=-]{12,}/gi,
+    label: "[REDACTED]",
+    preserveGroup1: true,
+  },
+  {
+    category: "auth_header",
+    re: /\b(Bearer\s+)[A-Za-z0-9._~+/=-]{20,}/g,
+    label: "[REDACTED]",
+    preserveGroup1: true,
+  },
+  {
+    category: "auth_header",
+    re: /\b((?:Set-)?Cookie["']?\s*:\s*["']?)[^\r\n"']{12,}/gi,
+    label: "[REDACTED]",
+    preserveGroup1: true,
+  },
+  {
+    category: "url_credentials",
+    re: /((?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|s?ftp|wss?):\/\/)[^\s/@"'<>\\,{}[\]:]*:[^\s/@"'<>\\,{}[\]]+@/gi,
+    label: "[REDACTED]@",
+    preserveGroup1: true,
+  },
+];
+
+export const SENSITIVE_TEXT_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
+  ...SHARED_HIGH_RISK_CREDENTIAL_RULES.map(
+    (rule): readonly [RegExp, string] => [rule.re, rule.preserveGroup1 ? `$1${rule.label}` : rule.label],
+  ),
+  [/https?:\/\/[^/\s"'<>)\]]+\/link\/wl1\.[^\s"'<>)\]\u3000-\u303F\uFF00-\uFFEF]+/gi, "/link/[REDACTED]"],
+  [/\/link\/wl1\.[^\s"'<>)\]\u3000-\u303F\uFF00-\uFFEF]+/g, "/link/[REDACTED]"],
+  [/\bwl1\.(?:home|[tr]\/[\w-]+)\.\d+\.[0-9a-f]{32}\.[0-9a-f]{64}\b/gi, "[REDACTED_LOGIN_LINK]"],
+  [/(\botto\s+connect\s+https?:\/\/\S+\s+)[A-Za-z0-9_-]{6,64}/gi, "$1[REDACTED_PAIRING_CODE]"],
+];
+
+const SENSITIVE_OBJECT_KEY_RE = /^(?:authorization|proxy-authorization|cookie|set-cookie|x-api-key|api[-_]?key|access[-_]?token|refresh[-_]?token|auth[-_]?token|bearer[-_]?token|server[-_]?key|secret(?:[-_]?key)?|password|passwd|pairing[-_]?code)$/i;
+
+export function redactSensitiveText(raw: string): string {
+  let out = raw;
+  for (const [re, replacement] of SENSITIVE_TEXT_PATTERNS) {
+    out = out.replace(re, (...args) => {
+      if (replacement.startsWith("$1")) {
+        return `${String(args[1] ?? "")}${replacement.slice(2)}`;
+      }
+      return replacement;
+    });
+  }
+  return out;
+}
+
+/** Cuts a string to at most `maxCodeUnits` UTF-16 code units without splitting a surrogate pair. */
+export function clampUtf16Prefix(text: string, maxCodeUnits: number): string {
+  if (maxCodeUnits <= 0) return "";
+  if (text.length <= maxCodeUnits) return text;
+  let end = maxCodeUnits;
+  const last = text.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+/** Recursively redacts strings and sensitive keys in plain JSON-like values without corrupting JSON syntax. */
+export function redactSensitiveData(value: unknown, depth = 0): unknown {
+  if (depth > 8) return "[TRUNCATED]";
+  if (typeof value === "string") return redactSensitiveText(value);
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => redactSensitiveData(item, depth + 1));
+  }
+  const out: Record<string, unknown> = {};
+  for (const [rawKey, rawVal] of Object.entries(value as Record<string, unknown>)) {
+    const cleanKey = redactSensitiveText(rawKey);
+    if (SENSITIVE_OBJECT_KEY_RE.test(cleanKey) && typeof rawVal === "string") {
+      out[cleanKey] = "[REDACTED]";
+    } else {
+      out[cleanKey] = redactSensitiveData(rawVal, depth + 1);
+    }
+  }
+  return out;
 }
 
 function utf8ByteLength(text: string): number {
@@ -206,8 +351,10 @@ export function createProfilesAndArtifacts(deps: {
     }) => { scopeKey: string; label: string };
     activeFor: (deviceId: string, scopeKey: string) => { limitedUntil: number } | null;
   };
+  isDeviceDraining?: (deviceId: string) => boolean;
+  onArtifactStored?: (artifact: StoredArtifact) => void;
 }) {
-  const { sql, tx, now } = deps;
+  const { sql, tx, now, onArtifactStored } = deps;
 
   const profiles = {
     upsert(rawInput: AgentProfile): AgentProfile {
@@ -392,7 +539,10 @@ export function createProfilesAndArtifacts(deps: {
       strictWriteMode?: boolean;
       excludeAgents?: ReadonlySet<string>;
       walkFallbacks?: boolean;
+      isDeviceDraining?: (deviceId: string) => boolean;
     }): ProfileResolution {
+      const checkDraining = (deviceId: string): boolean =>
+        Boolean(args.isDeviceDraining ? args.isDeviceDraining(deviceId) : deps.isDeviceDraining?.(deviceId));
       const root = profiles.get(args.profileId);
       if (!root) {
         return {
@@ -434,10 +584,28 @@ export function createProfilesAndArtifacts(deps: {
         };
       }
 
-      const chainIds = args.walkFallbacks === false ? [root.profileId] : [root.profileId, ...root.fallbackProfiles];
+      // ADR-0035 review SF-7: expand `fallbackProfiles` multi-hop (BFS with visited + 12-node cap)
+      // so `A -> B -> C` chains can skip past two draining/offline profiles to reach healthy `C`.
+      const MAX_FALLBACK_CHAIN = 12;
+      const queue: string[] = [root.profileId];
+      if (args.walkFallbacks !== false) {
+        queue.push(...root.fallbackProfiles);
+      }
+      const queuedSet = new Set<string>(queue);
       const visited = new Set<string>();
       const skipReasons: string[] = [];
       let rootFailureCode: ProfileResolutionFailureCode | undefined;
+      let firstDrainingCandidate:
+        | {
+            profile: AgentProfile;
+            deviceId: string;
+            machineName: string;
+            repoId: string;
+            mode: "write" | "readonly";
+            readonlyLocked: boolean;
+            fallbackTrail: FallbackHop[];
+          }
+        | undefined;
       let firstOfflineCandidate:
         | {
             profile: AgentProfile;
@@ -454,8 +622,8 @@ export function createProfilesAndArtifacts(deps: {
       let prevId = root.profileId;
       let prevSkipReason = "";
 
-      for (let idx = 0; idx < chainIds.length; idx += 1) {
-        const currentId = chainIds[idx]!;
+      for (let idx = 0; idx < queue.length && visited.size < MAX_FALLBACK_CHAIN; idx += 1) {
+        const currentId = queue[idx]!;
         if (visited.has(currentId)) continue;
         visited.add(currentId);
 
@@ -463,6 +631,14 @@ export function createProfilesAndArtifacts(deps: {
         if (!profile || !profile.enabled) {
           skipReasons.push(`${currentId}: 画像不存在或未启用`);
           continue;
+        }
+        if (args.walkFallbacks !== false && idx > 0) {
+          for (const nextId of profile.fallbackProfiles) {
+            if (!queuedSet.has(nextId) && queue.length < MAX_FALLBACK_CHAIN) {
+              queuedSet.add(nextId);
+              queue.push(nextId);
+            }
+          }
         }
         if (idx > 0 && prevSkipReason) {
           trail.push({
@@ -493,6 +669,7 @@ export function createProfilesAndArtifacts(deps: {
 
         const effectiveHint = args.machineHint ?? profile.deviceHint ?? null;
         const viableOnline: Array<{ machine: ProfileMachineView; repoId: string; freeSlots: number }> = [];
+        const viableDraining: Array<{ machine: ProfileMachineView; repoId: string; freeSlots: number }> = [];
         const viableOffline: Array<{ machine: ProfileMachineView; repoId: string }> = [];
         const machineFailureNotes: string[] = [];
         let sawMachineMismatch = false;
@@ -550,7 +727,11 @@ export function createProfilesAndArtifacts(deps: {
           }
           if (machine.online) {
             const freeSlots = Math.max(0, machine.maxWorkers - deps.machines.runningCount(machine.deviceId));
-            viableOnline.push({ machine, repoId: repoRow.repoId, freeSlots });
+            if (checkDraining(machine.deviceId)) {
+              viableDraining.push({ machine, repoId: repoRow.repoId, freeSlots });
+            } else {
+              viableOnline.push({ machine, repoId: repoRow.repoId, freeSlots });
+            }
           } else {
             viableOffline.push({ machine, repoId: repoRow.repoId });
           }
@@ -572,6 +753,7 @@ export function createProfilesAndArtifacts(deps: {
             machineName: picked.machine.name,
             repoId: picked.repoId,
             online: true,
+            draining: false,
             agent: profile.agent,
             account: profile.account ?? null,
             model: profile.model ?? null,
@@ -580,6 +762,31 @@ export function createProfilesAndArtifacts(deps: {
             readonlyLocked,
             fallbackTrail: [...trail],
           };
+        }
+
+        if (viableDraining.length > 0) {
+          viableDraining.sort((a, b) => {
+            const aLast = args.lastMachine && a.machine.deviceId === args.lastMachine ? 1 : 0;
+            const bLast = args.lastMachine && b.machine.deviceId === args.lastMachine ? 1 : 0;
+            if (aLast !== bLast) return bLast - aLast;
+            return b.freeSlots - a.freeSlots;
+          });
+          const drainingHit = viableDraining[0]!;
+          if (!firstDrainingCandidate) {
+            firstDrainingCandidate = {
+              profile,
+              deviceId: drainingHit.machine.deviceId,
+              machineName: drainingHit.machine.name,
+              repoId: drainingHit.repoId,
+              mode: effectiveMode,
+              readonlyLocked,
+              fallbackTrail: [...trail],
+            };
+          }
+          prevId = profile.profileId;
+          prevSkipReason = `${drainingHit.machine.name} 正在排水维护中`;
+          skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
+          continue;
         }
 
         if (viableOffline.length > 0 && !firstOfflineCandidate) {
@@ -611,6 +818,26 @@ export function createProfilesAndArtifacts(deps: {
         skipReasons.push(`${profile.profileId}: ${prevSkipReason}`);
       }
 
+      if (firstDrainingCandidate) {
+        return {
+          ok: true,
+          requestedProfileId: root.profileId,
+          profile: firstDrainingCandidate.profile,
+          deviceId: firstDrainingCandidate.deviceId,
+          machineName: firstDrainingCandidate.machineName,
+          repoId: firstDrainingCandidate.repoId,
+          online: true,
+          draining: true,
+          agent: firstDrainingCandidate.profile.agent,
+          account: firstDrainingCandidate.profile.account ?? null,
+          model: firstDrainingCandidate.profile.model ?? null,
+          reasoningEffort: firstDrainingCandidate.profile.reasoningEffort ?? null,
+          mode: firstDrainingCandidate.mode,
+          readonlyLocked: firstDrainingCandidate.readonlyLocked,
+          fallbackTrail: firstDrainingCandidate.fallbackTrail,
+        };
+      }
+
       if (firstOfflineCandidate) {
         return {
           ok: true,
@@ -638,34 +865,20 @@ export function createProfilesAndArtifacts(deps: {
     },
   };
 
-  const ARTIFACT_SECRET_PATTERNS: Array<[RegExp, string]> = [
-    [/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]"],
-    [/\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_GH_TOKEN]"],
-    [/\b(sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,})\b/g, "[REDACTED_API_KEY]"],
-    [/\b(AIza[0-9A-Za-z_-]{30,})\b/g, "[REDACTED_GOOGLE_KEY]"],
-    [/\b(xox[baprs]-[A-Za-z0-9-]{10,})\b/g, "[REDACTED_SLACK_TOKEN]"],
-    [/\b(Authorization\s*:\s*Bearer\s+)[A-Za-z0-9._~+/=-]{16,}/gi, "$1[REDACTED]"],
-    [/https?:\/\/[^\s/@]+:[^\s/@]+@/gi, "https://[REDACTED]@"],
-    [/\/link\/wl1\.[A-Za-z0-9._-]+/g, "/link/[REDACTED]"],
-  ];
-  const redactArtifactText = (raw: string): string => {
-    let out = raw;
-    for (const [re, replacement] of ARTIFACT_SECRET_PATTERNS) {
-      out = out.replace(re, replacement);
-    }
-    return out;
-  };
+  const redactArtifactText = (raw: string): string => redactSensitiveText(raw);
 
   const artifacts = {
     store(input: StoreArtifactInput): StoredArtifact {
       const maxBytes =
         input.kind === "diagnosis"
           ? FANOUT_FINDINGS_ARTIFACT_MAX_BYTES
-          : input.kind === "blueprint"
-            ? ARTIFACT_BLUEPRINT_MAX_BYTES
-            : input.kind === "patch"
-              ? ARTIFACT_PATCH_MAX_BYTES
-              : ARTIFACT_BLUEPRINT_MAX_BYTES;
+          : input.kind === "html_report" || input.kind === "html_decision"
+            ? ARTIFACT_HTML_MAX_BYTES
+            : input.kind === "blueprint"
+              ? ARTIFACT_BLUEPRINT_MAX_BYTES
+              : input.kind === "patch"
+                ? ARTIFACT_PATCH_MAX_BYTES
+                : ARTIFACT_BLUEPRINT_MAX_BYTES;
       const safeContent = redactArtifactText(input.content);
       const byteLength = utf8ByteLength(safeContent);
       if (byteLength > maxBytes) {
@@ -674,9 +887,9 @@ export function createProfilesAndArtifacts(deps: {
       const artifactId = input.artifactId ?? `art_${ulid()}`;
       const sha256 = sha256Hex(safeContent);
       const ts = now();
-      const summary = redactArtifactText(input.summary.trim()).slice(0, 600) || input.kind;
+      const summary = clampUtf16Prefix(redactArtifactText(input.summary.trim()), 600) || input.kind;
       const files = (input.files ?? []).slice(0, 500);
-      const metadataJson = input.metadata ? redactArtifactText(JSON.stringify(input.metadata)) : null;
+      const metadataJson = input.metadata ? JSON.stringify(redactSensitiveData(input.metadata)) : null;
 
       sql`
         INSERT INTO sh_artifact (
@@ -689,7 +902,9 @@ export function createProfilesAndArtifacts(deps: {
           ${summary}, ${JSON.stringify(files)}, ${metadataJson}, ${safeContent}, ${byteLength}, ${sha256}, ${ts}
         )
       `;
-      return artifacts.get(artifactId)!;
+      const stored = artifacts.get(artifactId)!;
+      onArtifactStored?.(stored);
+      return stored;
     },
 
     get(artifactId: string): StoredArtifact | null {
@@ -887,5 +1102,13 @@ export function createProfilesAndArtifacts(deps: {
     },
   };
 
-  return { profiles, artifacts };
+  const htmlArtifacts = createHtmlArtifactsStore({
+    sql,
+    now,
+    getArtifact: (artifactId) => artifacts.get(artifactId),
+    storeArtifact: (input) => artifacts.store(input),
+    redactArtifactText,
+  });
+
+  return { profiles, artifacts: { ...artifacts, ...htmlArtifacts } };
 }

@@ -166,4 +166,87 @@ describe("Node host WebSocket payload limit", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it("aborts request.signal and cancels ReadableStream cleanly when an SSE client disconnects early", async () => {
+    let signalAborted = false;
+    let streamCancelled = false;
+    let resolveCancelled!: () => void;
+    const cancelledDone = new Promise<void>((resolve) => {
+      resolveCancelled = resolve;
+    });
+    let resolveAborted!: () => void;
+    const abortedDone = new Promise<void>((resolve) => {
+      resolveAborted = resolve;
+    });
+
+    const server = await startServer({
+      runtime: {} as never,
+      handler: async (req) => {
+        req.signal.addEventListener(
+          "abort",
+          () => {
+            signalAborted = true;
+            resolveAborted();
+          },
+          { once: true },
+        );
+        const enc = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(enc.encode("retry: 3000\nid: 1\n\n"));
+          },
+          cancel() {
+            streamCancelled = true;
+            resolveCancelled();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-store, no-transform",
+          },
+        });
+      },
+      port: 0,
+      hostname: "127.0.0.1",
+    });
+
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing TCP address");
+      await new Promise<void>((resolve, reject) => {
+        const req = request(
+          {
+            hostname: "127.0.0.1",
+            port: address.port,
+            method: "GET",
+            path: "/api/v1/events",
+            headers: { accept: "text/event-stream" },
+          },
+          (res) => {
+            expect(res.statusCode).toBe(200);
+            res.once("data", () => {
+              // Destroy client socket mid-stream to simulate abrupt SSE client disconnect.
+              req.destroy();
+              resolve();
+            });
+          },
+        );
+        req.on("error", () => {});
+        req.setTimeout(3000, () => reject(new Error("timed out waiting for SSE chunk")));
+        req.end();
+      });
+
+      await Promise.race([
+        Promise.all([cancelledDone, abortedDone]),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("SSE cleanup timed out")), 3000)),
+      ]);
+      expect(signalAborted).toBe(true);
+      expect(streamCancelled).toBe(true);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 });

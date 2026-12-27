@@ -6,10 +6,10 @@
 // - Pure synchronous payload normalization with `escapeMarkers` sanitization so untrusted PR/issue
 //   titles or commit messages can never smuggle `⟦…⟧` Steward system markers.
 // - Produces stable `eventKey` values so retries and `pausedUntil` -> `replay(since)` deduplicate cleanly.
-import { normalizePrUrl } from "@isaac2ingrid/protocol";
+import { normalizePrUrl, type InboundRouteSource } from "@isaac2ingrid/protocol";
 import { escapeMarkers } from "./wake-text.ts";
 
-export type InboundWebhookSource = "github" | "gitlab";
+export type InboundWebhookSource = InboundRouteSource;
 
 export interface NormalizedWebhookEvent {
   source: InboundWebhookSource;
@@ -20,8 +20,8 @@ export interface NormalizedWebhookEvent {
   url: string | null;
   externalRef: string | null;
   actionable: boolean;
-  /** Deterministic dependency-unlock signal independent of `actionable` (ADR-0025 §5.2.2). */
-  depSignal?: { kind: "pr_merged"; ref: string } | null;
+  /** Deterministic dependency-unlock signal independent of `actionable` (ADR-0025 §5.2.2, ADR-0034 Decision 1). */
+  depSignal?: { kind: "pr_merged" | "issue_closed"; ref: string } | null;
   /** When true, only wake if matched by an enabled Resident Role inbound route (never wakes Home unrouted). */
   routeOnly?: boolean;
   payloadSummary: Record<string, unknown>;
@@ -212,24 +212,40 @@ export function normalizeGitHubWebhook(
     const url =
       cleanField((payload.comment as Record<string, unknown> | undefined)?.html_url ?? issue.html_url, 300) || null;
     const actionable = ["opened", "created"].includes(action);
+    const externalRef = num > 0 ? `github:${repoFullName}#${isPrComment ? "pr" : "issue"}:${num}` : null;
+    const issueClosed = eventType === "issues" && !isPrComment && action === "closed" && externalRef;
+    const depSignal = issueClosed ? { kind: "issue_closed" as const, ref: externalRef.toLowerCase() } : null;
+    const labels = Array.isArray(issue.labels)
+      ? issue.labels
+          .map((l) => (typeof l === "object" && l !== null && typeof (l as { name?: unknown }).name === "string" ? cleanField((l as { name: string }).name, 64) : ""))
+          .filter(Boolean)
+          .slice(0, 24)
+      : [];
+    const issueUpdatedAt = cleanField(issue.updated_at, 40);
+    const cleanDelivery = cleanField(deliveryHeader, 64);
+    const issueKeySuffix = commentId
+      ? `c${commentId}`
+      : `${action || "unknown"}${issueUpdatedAt ? `:u${issueUpdatedAt}` : cleanDelivery ? `:d${cleanDelivery}` : ""}`;
     return {
       source: "github",
-      eventKey: `github:${eventType}:${repoFullName}#${num}:${commentId || action || deliveryHeader || "0"}`,
+      eventKey: `github:${eventType}:${repoFullName}#${num}:${issueKeySuffix}`,
       eventType: `${eventType}.${action || "unknown"}`,
       repoFullName,
       summary: `[GitHub] ${repoFullName} #${num} (${eventType}.${action}): ${title}`,
       url,
-      externalRef: num > 0 ? `github:${repoFullName}#${isPrComment ? "pr" : "issue"}:${num}` : null,
+      externalRef,
       actionable,
-      payloadSummary: { repoFullName, issueNumber: num, isPrComment, action, title, url },
+      ...(depSignal ? { depSignal } : {}),
+      payloadSummary: { repoFullName, issueNumber: num, isPrComment, action, title, url, ...(labels.length > 0 ? { labels } : {}) },
     };
   }
 
   const afterSha = cleanField(payload.after, 40);
   const ref = cleanField(payload.ref, 100);
+  const cleanDelivery = cleanField(deliveryHeader, 64);
   return {
     source: "github",
-    eventKey: `github:${eventType}:${repoFullName}:${afterSha.slice(0, 12) || deliveryHeader || Date.now()}`,
+    eventKey: `github:${eventType}:${repoFullName}:${afterSha.slice(0, 12) || cleanDelivery || Date.now()}`,
     eventType,
     repoFullName,
     summary: `[GitHub] ${repoFullName} ${eventType}${ref ? ` (${ref})` : ""}`,

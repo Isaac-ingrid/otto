@@ -388,7 +388,13 @@ export function renderWorkerCooldownHoldBox({
             dataset: { action: 'cold-handoff-worker', worker: worker.id, focus: `cold-handoff:${worker.id}` },
           }, icon('repeat'), t(busy ? 'acctColdHandoffBusyBtn' : 'acctColdHandoffBtn')))
         : h('p', { class: 'worker-cooldown-hint' },
-          t(hold.machineOnline === false ? 'acctHoldOfflineHint' : 'acctHoldNoAlternateHint')));
+          t(
+            hold.machineOnline === false
+              ? 'acctHoldOfflineHint'
+              : hold.machineDraining === true
+                ? 'acctHoldDrainingHint'
+                : 'acctHoldNoAlternateHint',
+          )));
 }
 
 export function buildHandoffTargetOptions(handoff) {

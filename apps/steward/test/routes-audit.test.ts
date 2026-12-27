@@ -36,9 +36,14 @@ const PROBE_PATHS = [
   "/api/messages/sub", // subpaths are not api routes
   "/api/messages", // probed for auth in the dedicated assertions below
   "/api/actions",
+  "/api/recipes",
   "/api/pairing",
   "/api/login-link",
+  "/owner/in/linear",
+  "/owner/in/generic/probe-hook",
+  "/owner/in/generic/INVALID_SLUG",
   "/app/api/memory",
+  "/app/api/recipes",
   "/app/api/schedules",
   "/app/api/search",
   "/app/api/telemetry",
@@ -73,6 +78,9 @@ const PROBE_PATHS = [
   "/app/api/ops",
   "/app/api/runs",
   "/app/api/artifacts",
+  "/app/api/artifacts/art_probe/frame-url",
+  "/artifact-frame/art_probe",
+  "/artifact-asset/art_probe/shot-1.png",
   "/app/api/nonexistent",
   "/app/unknown", // unknown app pages are not a login-gated route index
   "/setup", // removed with the Feishu channel (ADR-0003) — stays a 404 forever
@@ -105,6 +113,7 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
         // both faces); every other /api/* path must 404/401 even keyed.
         if (path === "/api/messages" && (method === "GET" || method === "POST")) continue;
         if (path === "/api/actions" && method === "POST") continue;
+        if (path === "/api/recipes" && (method === "GET" || method === "POST")) continue;
         if (path === "/api/pairing" && method === "POST") continue;
         if (path === "/api/login-link" && method === "POST") continue;
         // /api/messages GET+POST are served WITH the key below; without it they must 401.
@@ -127,6 +136,8 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
       expect((await request("/api/messages", { method: "POST", headers, body: JSON.stringify({ text: "hi" }) })).status).toBe(401);
       expect((await request("/api/messages", { method: "GET", headers })).status).toBe(401);
       expect((await request("/api/actions", { method: "POST", headers, body: "{}" })).status).toBe(401);
+      expect((await request("/api/recipes", { method: "GET", headers })).status).toBe(401);
+      expect((await request("/api/recipes", { method: "POST", headers, body: "{}" })).status).toBe(401);
       expect((await request("/api/pairing", { method: "POST", headers })).status).toBe(401);
       expect((await request("/api/login-link", { method: "POST", headers })).status).toBe(401);
     }

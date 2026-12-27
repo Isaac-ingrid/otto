@@ -12,10 +12,13 @@ export const OPS_I18N_KEYS = [
   'opsStorageSummary',
   'opsFtsHealthy',
   'opsFtsDegraded',
+  'opsPruneDryRunBtn',
   'opsPruneBtn',
   'opsCheckFtsBtn',
   'opsRebuildFtsBtn',
   'opsPrunedToast',
+  'opsPruneDryRunSummary',
+  'opsPruneResultSummary',
   'opsFtsCheckedOk',
   'opsFtsCheckedErr',
   'opsFtsRebuiltToast',
@@ -90,8 +93,24 @@ export function createOpsPane(deps) {
             (p.webRequests ?? 0) +
             (p.roleSuggestions ?? 0) +
             (p.skippedEvents ?? 0) +
-            (p.archivedDiagnosisArtifacts ?? 0);
-          toast(t('opsPrunedToast', { count: total }));
+            (p.archivedDiagnosisArtifacts ?? 0) +
+            (p.archivedArtifactAssets ?? 0) +
+            (p.expiredArtifactStaging ?? 0) +
+            (p.apiEvents ?? 0) +
+            (p.artifactShares ?? 0);
+          st.lastPrune = {
+            dryRun: Boolean(extra.dryRun),
+            total,
+            assets: p.archivedArtifactAssets ?? 0,
+            staging: p.expiredArtifactStaging ?? 0,
+            events: p.apiEvents ?? 0,
+            shares: p.artifactShares ?? 0,
+          };
+          toast(
+            extra.dryRun
+              ? t('opsPruneDryRunSummary', st.lastPrune)
+              : t('opsPrunedToast', { count: total }),
+          );
         } else if (action === 'check_fts') {
           const errDetail = data.fts?.error || 'FTS';
           toast(data.fts?.ok ? t('opsFtsCheckedOk') : t('opsFtsCheckedErr', { error: errDetail }));
@@ -133,6 +152,12 @@ export function createOpsPane(deps) {
           type: 'button',
           class: 'cp-mini-btn',
           disabled: Boolean(st.busyAction),
+          onclick: () => void runAction('prune_retention', { dryRun: true }),
+        }, t('opsPruneDryRunBtn')),
+        h('button', {
+          type: 'button',
+          class: 'cp-mini-btn',
+          disabled: Boolean(st.busyAction),
           onclick: () => void runAction('prune_retention'),
         }, t('opsPruneBtn')),
         h('button', {
@@ -147,6 +172,10 @@ export function createOpsPane(deps) {
           disabled: Boolean(st.busyAction),
           onclick: () => void runAction('rebuild_fts'),
         }, t('opsRebuildFtsBtn'))),
+      st.lastPrune
+        ? h('p', { class: 'dialog-hint ops-prune-preview' },
+          t(st.lastPrune.dryRun ? 'opsPruneDryRunSummary' : 'opsPruneResultSummary', st.lastPrune))
+        : null,
       h('div', { class: 'ops-table-wrap' },
         h('table', { class: 'ops-table' },
           h('thead', null,

@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`078`) shared between
+// Zero-dependency production verification manifest (`050`–`082`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -22,7 +22,7 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–078",
+  migrationRange: "050–082",
   tables: [
     // 050–065
     "event_gap",
@@ -49,6 +49,17 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_quiet_policy",
     // 078 (ADR-0030)
     "sh_auto_handoff_policy",
+    // 079 (ADR-0031)
+    "sh_artifact_asset",
+    "sh_artifact_upload_staging",
+    // 080 (ADR-0032)
+    "sh_api_token",
+    "sh_api_event",
+    // 081 (ADR-0033)
+    "sh_artifact_share",
+    "sh_auto_share_policy",
+    // 082 (ADR-0034)
+    "sh_squad_recipe",
   ],
   columns: [
     // 058–065
@@ -116,6 +127,13 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_question", column: "deferredExpiresAt" },
     // 078: ADR-0030 cross-engine in-place handoff
     { table: "sh_worker", column: "lineageEnginesJson" },
+    // 079: ADR-0031 HTML artifacts, raster assets, and archived Thread timestamp
+    { table: "sh_thread", column: "archivedAt" },
+    { table: "sh_report", column: "artifactManifestJson" },
+    // 082: ADR-0034 pluggable inbound adapters, thread labels, and frozen worker recipe snapshots
+    { table: "sh_inbound_route", column: "filterJson" },
+    { table: "sh_thread", column: "labelsJson" },
+    { table: "sh_worker", column: "recipeSpecJson" },
   ],
   indexes: [
     // 059–065
@@ -138,6 +156,18 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_worker_parked_slot",
     // 077: ADR-0029 quiet-hours held outbound rows
     "idx_sh_outbound_held",
+    // 079: ADR-0031 artifact asset & staging indexes
+    "idx_sh_artifact_asset_thread",
+    "idx_sh_artifact_staging_created",
+    // 080: ADR-0032 scoped API token & event feed indexes
+    "idx_sh_api_token_active",
+    "idx_sh_api_event_ts",
+    "idx_sh_timeline_kind_ts",
+    // 081: ADR-0033 artifact share indexes
+    "idx_sh_artifact_share_artifact",
+    "idx_sh_artifact_share_active_origin",
+    // 082: ADR-0034 declarative squad recipe index
+    "idx_sh_squad_recipe_enabled",
   ],
 };
 
@@ -145,15 +175,38 @@ export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
   { method: "GET", path: "/api/inbound-sources", expectedStatus: 401, gateDescription: "registered & auth-gated" },
   { method: "GET", path: "/api/outbound-webhooks", expectedStatus: 401, gateDescription: "registered & auth-gated" },
   { method: "GET", path: "/api/profiles", expectedStatus: 401, gateDescription: "registered & auth-gated" },
+  { method: "GET", path: "/api/recipes", expectedStatus: 401, gateDescription: "registered & auth-gated" },
   { method: "GET", path: "/api/artifacts", expectedStatus: 401, gateDescription: "registered & auth-gated" },
+  { method: "GET", path: "/api/v1/status", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "GET", path: "/api/v1/machines", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "GET", path: "/api/v1/threads", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "GET", path: "/api/v1/workers", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "GET", path: "/api/v1/events", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "POST", path: "/api/v1/messages", expectedStatus: 401, gateDescription: "registered & token/key-gated" },
+  { method: "GET", path: "/api/v1/nonexistent", expectedStatus: 404, gateDescription: "unregistered v1 route rejected with 404" },
   { method: "POST", path: "/owner/in/github", expectedStatus: 401, gateDescription: "registered & HMAC-gated" },
   { method: "POST", path: "/owner/in/gitlab", expectedStatus: 401, gateDescription: "registered & token-gated" },
+  { method: "POST", path: "/owner/in/linear", expectedStatus: 401, gateDescription: "registered & HMAC-gated" },
+  { method: "POST", path: "/owner/in/generic/probe-hook", expectedStatus: 401, gateDescription: "registered & signed-timestamp-gated" },
+  { method: "POST", path: "/owner/in/generic/INVALID_SLUG", expectedStatus: 404, gateDescription: "malformed generic inbound slug rejected with 404" },
+  { method: "GET", path: "/app/api/recipes", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "POST", path: "/app/api/recipes", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/inbound-sources", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "POST", path: "/app/api/inbound-sources", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/roles", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/projects", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/role-skills", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/machines/dev_probe/accounts", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/settings/quiet-policy", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/settings/auto-handoff", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/settings/api-tokens", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/settings/auto-share", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/artifacts/shares", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "POST", path: "/app/api/workers/w_probe/handoff", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/app/api/artifacts/art_probe/frame-url", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method: "GET", path: "/s/malformed-token", expectedStatus: 404, gateDescription: "malformed share token rejected at edge with generic 404" },
+  { method: "GET", path: "/s/sh1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", expectedStatus: 404, gateDescription: "unknown well-formed share token returns generic 404" },
+  { method: "GET", path: "/artifact-frame/art_probe", expectedStatus: 403, gateDescription: "cookie-blind & HMAC-gated" },
+  { method: "GET", path: "/artifact-asset/art_probe/shot-1.png", expectedStatus: 403, gateDescription: "cookie-blind & HMAC-gated" },
   { method: "GET", path: "/app/api/nonexistent", expectedStatus: 404, gateDescription: "unregistered route rejected with 404 (no false-positive 401)" },
 ];

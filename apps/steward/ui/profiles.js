@@ -378,7 +378,7 @@ export function createProfilesPane(deps) {
         h('option', { value: '', selected: ed.deviceHint === '' }, t('cpProfAnyMachine')),
         state.machines.map((m) =>
           h('option', { value: m.name, selected: ed.deviceHint === m.name || ed.deviceHint === m.deviceId },
-            m.online ? m.name : `${m.name} · ${t('offline')}`)))),
+            !m.online ? `${m.name} · ${t('offline')}` : m.draining ? `${m.name} · ${t('draining')}` : m.name)))),
       h('div', { class: 'cp-form-grid' },
         h('select', {
           class: 'cp-select',

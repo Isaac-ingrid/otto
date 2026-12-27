@@ -318,6 +318,7 @@ export function createWorktreeAuditPane(deps) {
 
   function machineOptionLabel(m) {
     if (!m.online) return `${m.name} · ${t('offline')}`;
+    if (m.draining) return `${m.name} · ${t('draining')}`;
     const slotText = t('slots', { used: m.slots?.running ?? 0, total: m.slots?.max ?? 1 });
     return `${m.name} · ${slotText}`;
   }

@@ -57,6 +57,12 @@ export interface ConnState {
   accountOps?: boolean;
   /** ADR-0030: the connector supports cross-engine in-place handoff + local L1 checkpoint injection. */
   inPlaceHandoff?: boolean;
+  /** ADR-0031: the connector supports single-frame `artifact_upload` HTML/screenshot uploads. */
+  artifactUpload?: boolean;
+  /** ADR-0035: live drain state reported via `machine_status` (ephemeral per connection). */
+  draining?: boolean;
+  drainingSince?: number | null;
+  drainingReason?: string | null;
   /** Set on a browser connection by `subscribe` (issue #84, §6.8): the one worker session
    *  view it currently has open, and the only `workerId` it may send `worker_cmd` to. */
   viewingWorkerId?: string;

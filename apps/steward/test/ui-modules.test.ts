@@ -1,3 +1,4 @@
+import { renderMobileCount } from "../ui/dom.js";
 // The workspace's browser code, tested where it can be: the pure modules (format.js, model.js,
 // i18n.js) run here directly, and the files that need a DOM are checked as shipped — through
 // the same assets binding the Worker serves them from — for the properties that matter most:
@@ -32,8 +33,13 @@ import {
   slotStatusTone,
   slotSummaryStatusKey,
 } from "../ui/account-slots-view.js";
+import { API_TOKENS_I18N_KEYS, scopeI18nKey } from "../ui/api-tokens-view.js";
+import { ARTIFACT_SHARE_I18N_KEYS, isShareableArtifactKind } from "../ui/artifact-share-view.js";
 import { ROLE_SKILLS_INDEX_SECTION, renderRoleSkillsIndexSection } from "../src/llm/role-skill-tools.ts";
-import { validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
+import { routeDraftFromRow, validateRoleDraft, validateRouteDraft } from "../ui/roles-pane-forms.js";
+import { OPS_I18N_KEYS } from "../ui/ops.js";
+import { RECIPES_PANE_I18N_KEYS } from "../ui/recipes-pane.js";
+import { SquadRecipeUpsertSchema } from "@isaac2ingrid/protocol";
 import { ROLE_VIEW_I18N_KEYS, formatSuggestionChange, parseAtMentionRole, roleDotColor } from "../ui/roles-view.js";
 import { PROJECTS_PANE_I18N_KEYS } from "../ui/projects-pane.js";
 import { validateProjectDraft, validateProjectSpecDraft } from "../ui/projects-pane-forms.js";
@@ -64,7 +70,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -176,7 +182,7 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "profiles.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
@@ -188,7 +194,7 @@ describe("interface copy", () => {
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...ACCOUNT_SLOTS_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...ACCOUNT_SLOTS_I18N_KEYS, ...API_TOKENS_I18N_KEYS, ...ARTIFACT_SHARE_I18N_KEYS, ...OPS_I18N_KEYS, ...RECIPES_PANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
@@ -1042,11 +1048,12 @@ describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Ente
 
 describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px targets, webauthn autofill, forced-colors)", () => {
   it("cycles WAI-ARIA roving tabindex items across ArrowRight, ArrowLeft, Home, and End", () => {
-    expect(CONTROL_PLANE_TABS).toEqual(["memory", "roles", "projects", "profiles", "schedules", "telemetry", "skills", "worktrees", "ops"]);
+    expect(CONTROL_PLANE_TABS).toEqual(["memory", "roles", "projects", "profiles", "recipes", "schedules", "telemetry", "skills", "worktrees", "ops"]);
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowRight")).toBe("roles");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "roles", "ArrowRight")).toBe("projects");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "projects", "ArrowRight")).toBe("profiles");
-    expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("schedules");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "profiles", "ArrowRight")).toBe("recipes");
+    expect(nextRovingItem(CONTROL_PLANE_TABS, "recipes", "ArrowRight")).toBe("schedules");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "ArrowLeft")).toBe("ops");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "ops", "ArrowRight")).toBe("memory");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "skills", "Home")).toBe("memory");
@@ -1088,6 +1095,37 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
       ok: true,
       payload: { targetRoleId: "qa_bot", eventTypes: ["pull_request.opened", "pull_request.synchronize"] },
     });
+    expect(
+      validateRouteDraft({
+        source: "linear",
+        repoId: "repo-core",
+        targetRoleId: "qa_bot",
+        eventTypesText: "issue.create, comment.create",
+        filterTeamsText: "ENG, OPS",
+        filterLabelsText: "bug",
+      }),
+    ).toMatchObject({
+      ok: true,
+      payload: {
+        source: "linear",
+        repoId: "repo-core",
+        repoPattern: "*",
+        filter: { teams: ["ENG", "OPS"], labels: ["bug"] },
+      },
+    });
+    expect(
+      validateRouteDraft({
+        source: "generic",
+        genericSlug: "pagerduty",
+        targetRoleId: "qa_bot",
+        eventTypesText: "incident.triggered",
+      }),
+    ).toMatchObject({
+      ok: true,
+      payload: { source: "generic:pagerduty", eventTypes: ["incident.triggered"] },
+    });
+    expect(validateRouteDraft({ source: "generic", genericSlug: "BAD_SLUG", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
+    expect(validateRouteDraft({ source: "jira", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
     expect(parseProjectQuerySlug("?project=Auth-V2")).toBe("auth-v2");
     expect(parseProjectQuerySlug("?project=-bad")).toBeNull();
     expect(buildWorkspaceHref({ threadId: "t_1", projectSlug: "auth-v2" })).toBe("/app/threads/t_1?project=auth-v2");
@@ -1161,6 +1199,11 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
       }).account,
     ).toBeNull();
     expect(ACCOUNT_SLOTS_I18N_KEYS.length).toBeGreaterThan(15);
+    expect(API_TOKENS_I18N_KEYS.length).toBeGreaterThan(20);
+    expect(ARTIFACT_SHARE_I18N_KEYS.length).toBeGreaterThan(30);
+    expect(isShareableArtifactKind("html_report")).toBe(true);
+    expect(isShareableArtifactKind("patch")).toBe(false);
+    expect(scopeI18nKey("write:approvals")).toBe("apiTokenScope_write_approvals");
     expect(computeCoolingMinutes(1_000 + 125_000, 1_000)).toBe(3);
     expect(computeCoolingMinutes(1_000, 2_000)).toBeNull();
     expect(slotStatusTone("ready")).toBe("ok");
@@ -1183,6 +1226,16 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
   it("wires ARIA tabpanel/aria-controls in control-plane & search-palette and viewport resize on model-picker", async () => {
     const acctViewSource = await asset("account-slots-view.js");
     expect(acctViewSource).toContain("acct-prereq-hint");
+    const apiTokViewSource = await asset("api-tokens-view.js");
+    expect(apiTokViewSource).not.toContain("innerHTML");
+    expect(apiTokViewSource).toContain("apiTokensCopyFailed");
+    expect(apiTokViewSource).toContain("badge api-token-status");
+    const shareViewSource = await asset("artifact-share-view.js");
+    expect(shareViewSource).not.toContain("innerHTML");
+    expect(shareViewSource).toContain("artifactShareConfirmRedactedBtn");
+    const wsSource = await asset("workspace.js");
+    expect(wsSource).toContain("toast(t('apiTokensCopyFailed'))");
+    expect(wsSource).toContain("state.apiTokenBusy");
     expect(acctViewSource).toContain("duplicate_account");
     expect(acctViewSource).toContain("account-disable-ask");
     expect(acctViewSource).toContain("parkedWorkers");
@@ -1381,8 +1434,9 @@ describe("conversable sub-topics helpers (ADR-0023)", () => {
 });
 
 describe("ADR-0026 Stage 3 managed role skills UI helpers", () => {
-  it("estimates Role skills index characters accurately against server renderer, passes skills on timelineEntry, and keeps CONTROL_PLANE_TABS at 9", async () => {
-    expect(CONTROL_PLANE_TABS).toHaveLength(9);
+  it("estimates Role skills index characters accurately against server renderer, passes skills on timelineEntry, and keeps CONTROL_PLANE_TABS at 10", async () => {
+    expect(CONTROL_PLANE_TABS).toHaveLength(10);
+    expect(CONTROL_PLANE_TABS).toContain("recipes");
     expect(CONTROL_PLANE_TABS).toContain("skills");
     expect(estimateRoleSkillIndexChars([], [])).toBe(0);
     const sampleBindings = [
@@ -1600,5 +1654,321 @@ describe("ADR-0027 Stage 4 fan-out & Role brakes UI helpers", () => {
       maxConcurrentWorkers: "65",
     });
     expect(badCap.ok).toBe(false);
+  });
+});
+
+describe("ADR-0031 UI artifact-frame postMessage validation and zero-auto-submit controller", () => {
+  it("ignores forged event.source, unknown options, mismatched artifactId, and >2 KiB UTF-8 notes; never calls /app/api/actions", async () => {
+    const {
+      createArtifactFrameController,
+      validateArtifactFrameMessage,
+    } = await import("../ui/artifact-frame.js");
+
+    const realWin = { tag: "real-iframe" };
+    const forgedWin = { tag: "other-iframe" };
+    const allowed = new Set(["opt_a", "opt_b"]);
+
+    // Forged event.source rejected
+    expect(
+      validateArtifactFrameMessage({
+        eventSource: forgedWin,
+        expectedContentWindow: realWin,
+        data: { type: "otto:artifact-choice", artifactId: "art_01UI0001", optionId: "opt_a" },
+        expectedArtifactId: "art_01UI0001",
+        allowedOptionIds: allowed,
+      }),
+    ).toEqual({ ok: false, reason: "source_mismatch" });
+
+    // Unknown optionId rejected
+    expect(
+      validateArtifactFrameMessage({
+        eventSource: realWin,
+        expectedContentWindow: realWin,
+        data: { type: "otto:artifact-choice", artifactId: "art_01UI0001", optionId: "opt_forged" },
+        expectedArtifactId: "art_01UI0001",
+        allowedOptionIds: allowed,
+      }),
+    ).toEqual({ ok: false, reason: "unknown_option" });
+
+    // Oversized UTF-8 CJK notes (> 2048 B) rejected
+    expect(
+      validateArtifactFrameMessage({
+        eventSource: realWin,
+        expectedContentWindow: realWin,
+        data: {
+          type: "otto:artifact-annotations",
+          artifactId: "art_01UI0001",
+          notes: [
+            { selectorSummary: "div#a", comment: "汉".repeat(350) },
+            { selectorSummary: "div#b", comment: "字".repeat(350) },
+          ],
+        },
+        expectedArtifactId: "art_01UI0001",
+        allowedOptionIds: allowed,
+      }),
+    ).toEqual({ ok: false, reason: "annotations_too_large" });
+
+    // Controller updates local pre-selection & draft notes ONLY — never posts /app/api/actions.
+    const calls: string[] = [];
+    const uiState = {
+      artifactFrameUrls: new Map(),
+      artifactFrameRev: 0,
+      cardSelections: new Map(),
+      cardAnnotations: new Map(),
+      openCardFrames: new Set(),
+    };
+    const ctrl = createArtifactFrameController({
+      request: async (path: string) => {
+        calls.push(path);
+        return { status: 200, data: { artifactId: "art_01UI0001", url: "https://example.com/artifact-frame/art_01UI0001?exp=9999999999999&sig=" + "a".repeat(64), expiresAt: Date.now() + 600_000 } };
+      },
+      state: uiState,
+      t: (k: string) => k,
+      onFrameStateChange: () => {},
+    });
+
+    const fakeIframe = { contentWindow: realWin, isConnected: true };
+    ctrl.registerDecisionIframe(fakeIframe, "card_1", {
+      artifactId: "art_01UI0001",
+      options: [
+        { id: "opt_a", label: "A", action: "ask:q_1:0" },
+        { id: "opt_b", label: "B", action: "ask:q_1:1" },
+      ],
+    });
+
+    // Forged message from another window is ignored.
+    expect(
+      ctrl.handleWindowMessage({
+        source: forgedWin,
+        data: { type: "otto:artifact-choice", artifactId: "art_01UI0001", optionId: "opt_b" },
+      }),
+    ).toBeNull();
+    expect(uiState.cardSelections.get("card_1")).toBeUndefined();
+
+    // Valid choice & annotation update state only, with ZERO network calls.
+    expect(
+      ctrl.handleWindowMessage({
+        source: realWin,
+        data: { type: "otto:artifact-choice", artifactId: "art_01UI0001", optionId: "opt_b" },
+      }),
+    ).toMatchObject({ ok: true, kind: "choice", optionId: "opt_b" });
+    expect(
+      ctrl.handleWindowMessage({
+        source: realWin,
+        data: {
+          type: "otto:artifact-annotations",
+          artifactId: "art_01UI0001",
+          notes: [{ selectorSummary: "button#opt_b", comment: "Keep sidebar compact" }],
+        },
+      }),
+    ).toMatchObject({ ok: true, kind: "annotations", formattedNote: "- [button#opt_b] Keep sidebar compact" });
+
+    expect(uiState.cardSelections.get("card_1")).toBe("opt_b");
+    expect(uiState.cardAnnotations.get("card_1")).toBe("- [button#opt_b] Keep sidebar compact");
+    expect(calls).toEqual([]); // Selecting inside frame NEVER submits /app/api/actions!
+
+    // Signed URL fetch uses /app/api/artifacts/:id/frame-url and caches while fresh.
+    const loaded = await ctrl.ensureArtifactFrameUrl("art_01UI0001");
+    expect(loaded?.url).toContain("/artifact-frame/art_01UI0001");
+    expect(calls).toEqual(["/app/api/artifacts/art_01UI0001/frame-url"]);
+    await ctrl.ensureArtifactFrameUrl("art_01UI0001");
+    expect(calls).toHaveLength(1);
+    await ctrl.ensureArtifactFrameUrl("art_01UI0001", { force: true });
+    expect(calls).toHaveLength(2);
+  });
+
+  it("validates MF-16 recipes-pane schema, MF-17 functional draft updaters, route draft preservation, and diagnosis artifact label", async () => {
+    // Diagnosis artifact kind has i18n label
+    expect(ARTIFACT_KIND_KEYS.diagnosis).toBe("artifactKindDiagnosis");
+
+    // Route draft preserves disabled enabled/priority and clears hidden non-git repoId/filter when switching to github
+    const disabledRoute = routeDraftFromRow({
+      routeId: "rt_keep",
+      source: "linear",
+      repoId: "repo-1",
+      repoPattern: "*",
+      eventTypes: ["issue.create"],
+      targetRoleId: "qa_bot",
+      threadStrategy: "by_external_ref",
+      priority: 42,
+      enabled: false,
+      filter: { teams: ["ENG"] },
+    });
+    const linearRes = validateRouteDraft(disabledRoute);
+    expect(linearRes).toMatchObject({
+      ok: true,
+      payload: { routeId: "rt_keep", enabled: false, priority: 42, repoId: "repo-1", filter: { teams: ["ENG"] } },
+    });
+    const switchedToGitHub = validateRouteDraft({ ...disabledRoute, source: "github", repoPattern: "acme/app" });
+    expect(switchedToGitHub).toMatchObject({
+      ok: true,
+      payload: { source: "github", repoId: null, enabled: false, priority: 42 },
+    });
+    expect(switchedToGitHub.ok && Boolean(switchedToGitHub.payload) && "filter" in switchedToGitHub.payload!).toBe(false);
+
+    // Lightweight DOM stub to render recipes-pane.js, artifact-share-view.js, and api-tokens-view.js in unit test.
+    type StubEl = {
+      tag: string;
+      props: Record<string, unknown>;
+      children: unknown[];
+      dataset: Record<string, string>;
+      listeners: Record<string, (...args: unknown[]) => unknown>;
+      setAttribute: (k: string, v: string) => void;
+      append: (...args: unknown[]) => void;
+      addEventListener: (type: string, fn: (...args: unknown[]) => unknown) => void;
+    };
+    const makeEl = (tag: string): StubEl => {
+      const el: StubEl = {
+        tag,
+        props: {},
+        children: [],
+        dataset: {},
+        listeners: {},
+        setAttribute(k, v) { el.props[k] = v; },
+        append(...args) { el.children.push(...args); },
+        addEventListener(type, fn) { el.listeners[type] = fn; },
+      };
+      return el;
+    };
+    const origDoc = (globalThis as { document?: unknown }).document;
+    (globalThis as { document: unknown }).document = {
+      createElement: (tag: string) => makeEl(tag),
+      createElementNS: (_ns: string, tag: string) => makeEl(tag),
+      createTextNode: (text: string) => String(text),
+    };
+    const walk = (node: unknown, out: StubEl[] = []): StubEl[] => {
+      if (node && typeof node === "object" && "tag" in node) {
+        const el = node as StubEl;
+        out.push(el);
+        for (const ch of el.children) walk(ch, out);
+      } else if (Array.isArray(node)) {
+        for (const ch of node) walk(ch, out);
+      }
+      return out;
+    };
+    try {
+      // MF-16: recipes-pane.js submits strict `spec.match` (`labels`, `pathsTouched`, `repoPatterns`),
+      // preserves priority=0, enabled=false, and non-UI spec fields, and passes SquadRecipeUpsertSchema!
+      const { createRecipesPane } = await import("../ui/recipes-pane.js");
+      let submittedBody: Record<string, unknown> | null = null;
+      const existingRecipe = {
+        recipeId: "ui-sec-rcp",
+        label: "UI Sec",
+        description: "desc",
+        enabled: false,
+        builtIn: false,
+        spec: {
+          priority: 0,
+          blueprintStage: { enabled: true, architectProfileId: "arch-1", promptAddendum: "Check auth" },
+          buildStage: {
+            builderProfileId: "bld-1",
+            requireVisualReport: true,
+            defaultContract: { maxRepairRounds: 1, doNotEdit: ["schema.sql"], verifyCommands: ["pnpm test"], acceptance: ["zero regressions"] },
+          },
+          verifyStage: { localVerify: true, blindReview: true, verifierProfileId: "ver-1", rubricAddendum: "Audit CSP" },
+          match: { repoPatterns: ["org/web-*"], labels: ["security"], pathsTouched: ["apps/web/"], externalRefPrefixes: ["linear:SEC-"] },
+        },
+      };
+      const pane = createRecipesPane({
+        request: async (_url: string, body?: Record<string, unknown>) => {
+          if (!body) return { status: 200, data: { recipes: [existingRecipe] } };
+          submittedBody = body;
+          return { status: 200, data: { ok: true } };
+        },
+        uuid: () => "req_rcp_mf16",
+        toast: () => {},
+        touch: () => {},
+        refreshWorkspace: async () => {},
+      });
+      pane.reload();
+      await Promise.resolve();
+      await Promise.resolve();
+      const tree1 = walk(pane.render());
+      const editBtn = tree1.find((el) => el.dataset.focus === "recipe-edit:ui-sec-rcp");
+      expect(editBtn).toBeDefined();
+      editBtn?.listeners.click?.();
+      const tree2 = walk(pane.render());
+      const formEl = tree2.find((el) => el.tag === "form");
+      expect(formEl).toBeDefined();
+      await formEl?.listeners.submit?.({ preventDefault() {} });
+      expect(submittedBody).not.toBeNull();
+      const parsed = SquadRecipeUpsertSchema.safeParse((submittedBody as unknown as { recipe?: unknown }).recipe);
+      expect(parsed.success).toBe(true);
+      if (parsed.success) {
+        expect(parsed.data.enabled).toBe(false);
+        expect(parsed.data.spec.priority).toBe(0);
+        expect(parsed.data.spec.match).toEqual({
+          repoPatterns: ["org/web-*"],
+          labels: ["security"],
+          pathsTouched: ["apps/web/"],
+          externalRefPrefixes: ["linear:SEC-"],
+        });
+        expect(parsed.data.spec.blueprintStage?.architectProfileId).toBe("arch-1");
+        expect(parsed.data.spec.verifyStage?.rubricAddendum).toBe("Audit CSP");
+      }
+
+      // MF-17: Consecutive checkbox toggles in auto-share & api-tokens views use functional updaters so neither overwrites the other!
+      const { renderAutoShareSettingsPanel } = await import("../ui/artifact-share-view.js");
+      let shareDraft = { enabled: false, kinds: ["html_report"], ttl: "7d", targets: ["pr_comment"] };
+      const renderSharePanel = renderAutoShareSettingsPanel as unknown as (opts: Record<string, unknown>) => unknown;
+      const shareNodes = walk(
+        renderSharePanel({
+          policy: shareDraft,
+          draft: shareDraft,
+          onDraftChange: (updater: unknown) => {
+            shareDraft = typeof updater === "function" ? updater(shareDraft) : (updater as typeof shareDraft);
+          },
+        }),
+      );
+      const bpCheck = shareNodes.find((el) => el.dataset.focus === "auto-share-kind:blueprint");
+      const rvCheck = shareNodes.find((el) => el.dataset.focus === "auto-share-kind:review_verdict");
+      bpCheck?.listeners.change?.({ currentTarget: { checked: true } });
+      rvCheck?.listeners.change?.({ currentTarget: { checked: true } });
+      expect(shareDraft.kinds).toEqual(["html_report", "blueprint", "review_verdict"]);
+
+      const { renderApiTokensPanel } = await import("../ui/api-tokens-view.js");
+      let tokDraft = { open: true, label: "", scopes: ["read:status"], expiresInDays: "90" };
+      const renderTokPanel = renderApiTokensPanel as unknown as (opts: Record<string, unknown>) => unknown;
+      const tokNodes = walk(
+        renderTokPanel({
+          tokens: [],
+          draft: tokDraft,
+          onDraftChange: (updater: unknown) => {
+            tokDraft = typeof updater === "function" ? updater(tokDraft) : { ...tokDraft, ...(updater as Partial<typeof tokDraft>) };
+          },
+        }),
+      );
+      const scCtrl = tokNodes.find((el) => el.dataset.focus === "api-token-scope:write:control");
+      const scConv = tokNodes.find((el) => el.dataset.focus === "api-token-scope:write:conversations");
+      scCtrl?.listeners.change?.({ currentTarget: { checked: true } });
+      scConv?.listeners.change?.({ currentTarget: { checked: true } });
+      expect(tokDraft.scopes).toEqual(["read:status", "write:control", "write:conversations"]);
+    } finally {
+      (globalThis as { document?: unknown }).document = origDoc;
+    }
+  });
+
+  it("renders mobile attention counts and localized labels independently of waiting threads", () => {
+    const locale = getLocale();
+    const attributes = new Map<string, string>();
+    const mobile = {
+      id: "mobile-count", textContent: "", hidden: true,
+      parentElement: { setAttribute: (key: string, value: string) => attributes.set(key, value) },
+    };
+    try {
+      for (const lang of ["en", "zh"]) {
+        setLocale(lang);
+        for (const count of [2, 0, 3]) {
+          const snapshot = { machines: [], threads: [{ state: "waiting_you" }], attention: Array(count).fill({}) };
+          const root = { querySelector: (selector: string) => selector === "#" + mobile.id ? mobile : null };
+          renderMobileCount(root, summarize(snapshot), t);
+          expect(mobile.textContent).toBe(String(count));
+          expect(mobile.hidden).toBe(count === 0);
+          expect(attributes.get("aria-label")).toBe(lang === "en" ? `Threads · ${count} pending` : `事项，${count} 个待处理`);
+        }
+      }
+    } finally {
+      setLocale(locale);
+    }
   });
 });

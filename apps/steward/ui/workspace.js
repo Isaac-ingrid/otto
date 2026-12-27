@@ -6,7 +6,7 @@
 //
 // Everything on screen is built with h() (dom.js) from text nodes: nothing a message, an agent
 // or a repository contains is ever parsed as HTML.
-import { h, icon, paintIcons, providerIcon } from './dom.js';
+import { h, icon, paintIcons, providerIcon, renderMobileCount } from './dom.js';
 import { applyStatic, getLocale, localeTag, setLocale, t, tOr } from './i18n.js';
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, safeUrl, trimOpenMarkup } from './format.js';
 import { modelPicker } from './model-picker.js';
@@ -16,6 +16,12 @@ import { controlPlaneCounts, createControlPlane } from './control-plane.js';
 import { createPrDiagnosisModal } from './pr-diagnosis.js';
 import { applyThreadState, lastTimelineId, mergeTimeline } from './thread-frames.js';
 import { createSearchPalette } from './search-palette.js';
+import { renderApiTokensPanel } from './api-tokens-view.js';
+import {
+  isShareableArtifactKind,
+  renderArtifactShareDialog,
+  renderAutoShareSettingsPanel,
+} from './artifact-share-view.js';
 import {
   availableReposForPicker,
   canSubmitComposerText,
@@ -53,6 +59,7 @@ import {
   resolveActiveProjectLens, resolveCardDepReadySlot,
 } from './projects-view.js';
 import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
+import { createArtifactFrameController, isHtmlArtifactKind } from './artifact-frame.js';
 import { mountSessionViewer } from './session.js';
 import {
   ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
@@ -99,6 +106,8 @@ const state = {
   setupChecked: false,
   initialDialog: null,
   settingsError: false,
+  settingsTab: 'models',
+  settingsFetchSeq: 0,
   pushSubscription: null,
   pushBusy: false,
   pushAction: null, // the data-action of the control that is waiting, so its label can say so
@@ -111,6 +120,24 @@ const state = {
   autoHandoffDraft: null,
   savingAutoHandoffPolicy: false,
   autoHandoffPolicyNotice: null,
+  apiTokens: [],
+  apiTokenBusy: false,
+  apiTokensLoadError: false,
+  apiTokensShowInactive: false,
+  confirmRevokeApiTokenId: null,
+  revealedApiToken: null,
+  apiTokenDraft: { open: false, label: '', scopes: ['read:status'], expiresInDays: '90' },
+  autoSharePolicy: null,
+  autoShareDraft: null,
+  autoShareLoadError: false,
+  autoShareShowAll: false,
+  artifactShares: [],
+  activeAutoShareCount: 0,
+  maxAutoShares: 20,
+  artifactShareBusy: false,
+  confirmRevokeShareId: null,
+  artifactShareModal: null,
+  shareModalFetchSeq: 0,
   rotatingSessions: new Set(),
   changingModel: false,
   savingAgentModel: false,
@@ -125,6 +152,12 @@ const state = {
   stoppingThreadPlans: new Set(),
   workerDiffs: new Map(),
   artifacts: new Map(),
+  artifactFrameUrls: new Map(),
+  artifactFrameRevs: new Map(),
+  cardSelections: new Map(),
+  cardAnnotations: new Map(),
+  cardAnnotationItems: new Map(),
+  openCardFrames: new Set(),
   diffRev: 0,
   historySlice: null,
   homeMode: (() => {
@@ -242,17 +275,22 @@ function buttonLabel(button) {
 const cardTitle = (card) => (KNOWN_TITLES[card.title] ? t(KNOWN_TITLES[card.title]) : card.title);
 const cardHeading = (card) => cardTitle(card) || card.body[0] || t(`kind${cap(card.kind)}`);
 
-function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, depReady = null) {
+function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, depReady = null, htmlDecision = null) {
   const busy = state.busyCards.has(cardId);
   const depSlot = resolveCardDepReadySlot({
     card, cardId, open, depReady, busy, selections: state.depReadySelections,
     onChange: () => { renderFeed(false); renderContext(); },
   });
+  const selectedOptId = open && htmlDecision ? (state.cardSelections.get(cardId) ?? null) : null;
+  const selectedOpt = selectedOptId && htmlDecision ? (htmlDecision.options.find((o) => o.id === selectedOptId) ?? null) : null;
+  const draftNote = open && htmlDecision ? (state.cardAnnotations.get(cardId) ?? '') : '';
+  const frameOpen = Boolean(open && htmlDecision && state.openCardFrames.has(cardId));
   const actions = [
     ...depSlot.leadingActions,
     ...depSlot.buttons.map((button) => {
       const label = buttonLabel(button);
-      const className = `button${button.primary ? ' primary' : ''}`;
+      const preselected = Boolean(selectedOpt && button.action && button.action === selectedOpt.action);
+      const className = `button${button.primary ? ' primary' : ''}${preselected ? ' is-preselected' : ''}`;
       if (button.url) {
         const safeHref = safeUrl(button.url);
         return safeHref ? h('a', { class: className, href: safeHref, target: '_blank', rel: 'noopener noreferrer' }, label, icon('external')) : null;
@@ -260,10 +298,19 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
       if (!open) return null;
       return h('button', {
         type: 'button', class: className, dataset: { card: cardId, action: button.action, focus: `card:${cardId}:${button.action}` },
+        'aria-pressed': preselected ? 'true' : null,
         'aria-busy': busy ? 'true' : null, disabled: busy ? true : null,
       }, label);
     }).filter(Boolean),
   ];
+  if (open && htmlDecision) {
+    actions.push(h('button', {
+      type: 'button', class: 'button quiet',
+      'aria-expanded': String(frameOpen),
+      dataset: { cardFrameAction: 'toggle-card-frame', card: cardId, artifact: htmlDecision.artifactId, focus: `decision-frame:${cardId}` },
+      disabled: busy ? true : null,
+    }, icon('layers'), t(frameOpen ? 'artifactHidePreviewBtn' : 'artifactPreviewBtn')));
+  }
   if (open && skillOffer) {
     actions.push(h('button', {
       type: 'button', class: 'button quiet',
@@ -272,7 +319,36 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
     }, icon('sparkle'), t('actionSkillOfferPreview')));
   }
   const canAnswer = canAnswerCard(card, cardId, open);
-  return h('div', { class: `card${open ? ' is-open' : ''}`, dataset: { tone: card.tone, kind: card.kind } },
+  const reportArtMatch = (card.kind === 'report' || card.kind === 'update')
+    ? (card.body ?? []).map((line) => /\b(art_[0-9A-HJKMNP-TV-Z]{26})\b/.exec(String(line))?.[1] ?? null).find(Boolean) ?? null
+    : null;
+  if (reportArtMatch) {
+    actions.push(h('button', {
+      type: 'button', class: 'button quiet',
+      dataset: { action: 'open-artifact-dialog', artifact: reportArtMatch, focus: `art-open-card:${cardId}:${reportArtMatch}` },
+    }, icon('layers'), t('artifactOpenReportBtn')));
+  }
+  const draftBox = open && htmlDecision
+    ? h('div', { class: 'artifact-draft-box', role: 'status', 'aria-live': 'polite', dataset: { artifactDraftBox: cardId }, hidden: !selectedOpt && !draftNote },
+      h('p', { class: 'artifact-draft-selection', dataset: { artifactDraftSelection: cardId }, hidden: !selectedOpt },
+        selectedOpt ? t('artifactSelectionDraft', { option: selectedOpt.label }) : ''),
+      h('pre', { class: 'artifact-draft-notes', dataset: { artifactDraftNotes: cardId }, hidden: !draftNote },
+        draftNote ? t('artifactAnnotationsDraft', { notes: draftNote }) : ''))
+    : null;
+  const frameBox = frameOpen && htmlDecision
+    ? artifactFrames.renderSandboxedFrameBox({
+        h,
+        icon,
+        artifactId: htmlDecision.artifactId,
+        cardId,
+        htmlDecision,
+        title: cardTitle(card) || t('artifactKindHtmlDecision'),
+      })
+    : null;
+  return h('div', {
+    class: `card${open ? ' is-open' : ''}`,
+    dataset: { tone: card.tone, kind: card.kind, ...(htmlDecision ? { decisionCard: cardId } : {}) },
+  },
     h('div', { class: 'card-kind' },
       icon(KIND_ICONS[card.kind]),
       t(`kind${cap(card.kind)}`),
@@ -280,6 +356,8 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
     cardTitle(card) ? h('h3', { class: 'card-title' }, cardTitle(card)) : null,
     card.body.length ? h('div', { class: 'card-body' }, card.body.map(markup)) : null,
     depSlot.infoNode,
+    frameBox,
+    draftBox,
     actions.length || canAnswer ? h('div', { class: 'card-actions' }, actions,
       canAnswer ? h('button', { type: 'button', class: 'button quiet', dataset: { reply: cardId, focus: `reply:${cardId}` } }, t('answer')) : null) : null,
     busy ? h('div', { class: 'card-busy' }, t('cardWorking')) : null,
@@ -292,8 +370,9 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
 function renderTop() {
   const snapshot = state.snapshot;
   const summary = summarize(snapshot);
+  const healthyOnline = (snapshot.machines ?? []).filter((m) => !m.revoked && m.online && !m.draining).length;
   $('#machine-summary').textContent = `${summary.machinesOnline} / ${summary.machinesTotal}`;
-  $('#machine-dot').className = `status-dot ${summary.machinesTotal === 0 ? 'gray' : summary.machinesOnline > 0 ? 'green' : 'amber'}`;
+  $('#machine-dot').className = `status-dot ${summary.machinesTotal === 0 ? 'gray' : healthyOnline > 0 ? 'green' : 'amber'}`;
   $('#running-count').textContent = String(summary.running);
   $('#running-dot').className = `status-dot ${summary.running ? 'green pulse' : 'gray'}`;
   $('#waiting-count').textContent = t(summary.needs === 1 ? 'decisionCountOne' : 'decisionCount', { count: summary.needs });
@@ -304,11 +383,7 @@ function renderTop() {
   $('.control-status').title = t('controlPlaneTooltip', { used: cpCounts.residentUsed, cap: cpCounts.residentCap, auto: cpCounts.activeAuto });
   const sidebarCp = $('#sidebar-control-count');
   if (sidebarCp) sidebarCp.textContent = cpCounts.activeAuto > 0 ? ` · ${cpCounts.activeAuto}` : '';
-  const mobile = $('#mobile-count');
-  const waitingThreads = snapshot.threads.filter((thread) => thread.state === 'waiting_you').length;
-  mobile.textContent = String(waitingThreads);
-  mobile.parentElement.setAttribute('aria-label', t('threadsNeedYou', { count: waitingThreads }));
-  mobile.hidden = waitingThreads === 0;
+  renderMobileCount(document, summary, t);
   const spend = $('#spend');
   spend.hidden = false;
   spend.classList.toggle('over', snapshot.budget.over);
@@ -413,11 +488,11 @@ function renderSidebar() {
   $('#online-count').textContent = summary.machinesTotal ? t('machineCount', { count: summary.machinesOnline }) : '';
   const machines = snapshot.machines.filter((machine) => !machine.revoked);
   redraw('machines', [getLocale(), machines], () => $('#machine-list').replaceChildren(...(machines.length ? machines.map((machine) => h('button', {
-    type: 'button', class: `machine-row${machine.online ? '' : ' offline'}`, dataset: { action: 'machines' },
-    title: `${machine.name} · ${machine.online ? t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 }) : t('offline')}`,
+    type: 'button', class: `machine-row${machine.online ? (machine.draining ? ' draining' : '') : ' offline'}`, dataset: { action: 'machines' },
+    title: `${machine.name} · ${!machine.online ? t('offline') : machine.draining ? `${t('draining')} · ${t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })}` : t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })}`,
   }, icon('laptop'), h('span', null, machine.name),
-  h('span', { class: 'slots' }, machine.online ? `${machine.slots?.running ?? 0} / ${machine.slots?.max ?? 0}` : t('offline')),
-  h('span', { class: `status-dot ${machine.online ? 'green' : 'gray'}` }))) : [h('p', { class: 'muted-copy' }, t('noMachines'))])));
+  h('span', { class: 'slots' }, !machine.online ? t('offline') : machine.draining ? t('draining') : `${machine.slots?.running ?? 0} / ${machine.slots?.max ?? 0}`),
+  h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }))) : [h('p', { class: 'muted-copy' }, t('noMachines'))])));
 }
 
 // ---- the conversation -----------------------------------------------------------------------------
@@ -462,7 +537,7 @@ function assistantMessage(message) {
       h('span', { class: 'message-time' }, formatClock(message.at))),
     h('div', { class: 'message-body' },
       state.selected ? null : threadReference(message.threadId, message),
-      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr, message.depReady ?? null) : markup(message.text ?? '')));
+      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr, message.depReady ?? null, message.htmlDecision ?? null) : markup(message.text ?? '')));
 }
 
 /** The reply being written, shown as it arrives; the finished message replaces it. */
@@ -903,7 +978,12 @@ function renderFeed(stick) {
     });
   }
 
-  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  const feedFrameSigs = [...state.openCardFrames].map((cid) => {
+    const msg = snapshot.messages.find((m) => m.id === cid) ?? snapshot.attention.find((a) => a.id === cid);
+    const aid = msg?.htmlDecision?.artifactId ?? '';
+    return [cid, aid, state.artifactFrameRevs.get(aid) ?? 0];
+  });
+  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], feedFrameSigs, [...state.openCardFrames], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
@@ -1336,7 +1416,7 @@ function attentionNode(item) {
     projectName: thread?.projectName ?? item.projectName ?? null,
   };
   return h('div', null,
-    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr, item.depReady ?? null),
+    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr, item.depReady ?? null, item.htmlDecision ?? null),
     inFeed ? h('button', { type: 'button', class: 'context-link', dataset: { jump: item.id } }, t('showInChat')) : null);
 }
 
@@ -1659,13 +1739,21 @@ function threadPlansSection(thread) {
     }));
 }
 
-async function toggleThreadArtifact(artifactId) {
+async function toggleThreadArtifact(artifactId, kind = '') {
   if (!artifactId) return;
+  const isHtml = isHtmlArtifactKind(kind);
   const cur = state.artifacts.get(artifactId);
   if (cur?.open) {
     cur.open = false;
     state.diffRev += 1;
     renderContext();
+    return;
+  }
+  if (isHtml) {
+    state.artifacts.set(artifactId, { open: true, loading: false, content: cur?.content ?? null, error: false, isHtml: true });
+    state.diffRev += 1;
+    renderContext();
+    await artifactFrames.ensureArtifactFrameUrl(artifactId);
     return;
   }
   if (cur?.content) {
@@ -1726,8 +1814,24 @@ function threadArtifactsSection(thread) {
     list.map((art) => {
       const entry = state.artifacts.get(art.id);
       const isOpen = Boolean(entry?.open);
+      const isHtml = isHtmlArtifactKind(art.kind);
       const kindKey = ARTIFACT_KIND_KEYS[art.kind];
       const kb = Math.max(0.1, art.byteLength / 1024).toFixed(1);
+      const meta = art.metadata && typeof art.metadata === 'object' ? art.metadata : null;
+      const metaPills = [];
+      if (isHtml && meta) {
+        if (Array.isArray(meta.relKeys) && meta.relKeys.length > 0) {
+          metaPills.push(h('span', { class: 'badge ok' }, t('artifactShotsCount', { count: meta.relKeys.length })));
+        }
+        if (Array.isArray(meta.omitted) && meta.omitted.length > 0) {
+          const omitTip = meta.omitted.map((o) => `${o.path ?? ''} (${o.reason ?? ''})`).join('\n');
+          metaPills.push(h('span', { class: 'badge warn', title: omitTip }, t('artifactOmittedCount', { count: meta.omitted.length })));
+        }
+        if (Array.isArray(meta.missing) && meta.missing.length > 0) {
+          const missTip = meta.missing.join('\n');
+          metaPills.push(h('span', { class: 'badge warn', title: missTip }, t('artifactMissingCount', { count: meta.missing.length })));
+        }
+      }
       return h('div', { class: 'thread-plan-card' },
         h('div', { class: 'thread-plan-top' },
           h('span', null, icon(art.kind === 'patch' ? 'diff' : 'layers'), ' ', kindKey ? t(kindKey) : art.kind, ` · ${kb} KB`),
@@ -1736,20 +1840,32 @@ function threadArtifactsSection(thread) {
               type: 'button',
               class: 'button quiet',
               'aria-expanded': String(isOpen),
-              dataset: { action: 'toggle-artifact', artifact: art.id, focus: `art-view:${art.id}` },
-            }, t(isOpen ? 'artifactHideBtn' : 'artifactViewBtn')),
-            h('button', {
-              type: 'button',
-              class: 'button quiet',
-              dataset: { action: 'copy-artifact', artifact: art.id, focus: `art-copy:${art.id}` },
-            }, t('cpSkillCopy')))),
+              dataset: { action: 'toggle-artifact', artifact: art.id, artifactKind: art.kind, focus: `art-view:${art.id}` },
+            }, t(isHtml ? (isOpen ? 'artifactHidePreviewBtn' : 'artifactPreviewBtn') : (isOpen ? 'artifactHideBtn' : 'artifactViewBtn'))),
+            !isHtml
+              ? h('button', {
+                  type: 'button',
+                  class: 'button quiet',
+                  dataset: { action: 'copy-artifact', artifact: art.id, focus: `art-copy:${art.id}` },
+                }, t('cpSkillCopy'))
+              : null,
+            isShareableArtifactKind(art.kind)
+              ? h('button', {
+                  type: 'button',
+                  class: 'button quiet',
+                  dataset: { action: 'open-artifact-share', artifact: art.id, focus: `art-share:${art.id}` },
+                }, t('artifactShareBtn'))
+              : null)),
         h('p', { class: 'thread-plan-body' }, art.summary),
+        metaPills.length ? h('div', { class: 'artifact-meta-pills' }, metaPills) : null,
         isOpen
-          ? entry?.loading
-            ? h('p', { class: 'muted-copy' }, t('cpLoading'))
-            : entry?.error
-              ? h('p', { class: 'muted-copy' }, t('cpLoadFailed'))
-              : h('pre', { class: 'diff-patch' }, entry?.content ?? '')
+          ? isHtml
+            ? artifactFrames.renderSandboxedFrameBox({ h, icon, artifactId: art.id, title: art.summary || art.id })
+            : entry?.loading
+              ? h('p', { class: 'muted-copy' }, t('cpLoading'))
+              : entry?.error
+                ? h('p', { class: 'muted-copy' }, t('cpLoadFailed'))
+                : h('pre', { class: 'diff-patch' }, entry?.content ?? '')
           : null);
     }));
 }
@@ -1962,6 +2078,9 @@ function workerNode(thread, worker) {
     Array.isArray(worker.lineageEngines) && worker.lineageEngines.length > 1
       ? h('div', { class: 'worker-facts' }, t('handoffLineageLabel', { engines: worker.lineageEngines.join(' → ') }))
       : null,
+    worker.holdReason === 'machine_draining'
+      ? h('p', { class: 'worker-facts worker-drain-note' }, t('workerHeldForDrain'))
+      : null,
     accountSlots.renderCooldownHold(worker),
     accountSlots.renderWorkerHandoff(worker),
     outcome ? h('div', { class: 'worker-facts' }, outcome) : null,
@@ -1993,7 +2112,17 @@ function renderContext() {
   const thread = state.selected ? threadById(state.selected) : null;
   const activeRole = !thread && state.selectedRole ? roleById(state.selectedRole) : null;
   const activeProject = activeProjectLens();
-  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
+  const ctxFrameSigs = [
+    ...(thread?.artifacts ?? [])
+      .filter((a) => isHtmlArtifactKind(a.kind) && state.artifacts.get(a.id)?.open)
+      .map((a) => [a.id, state.artifactFrameRevs.get(a.id) ?? 0]),
+    ...[...state.openCardFrames].map((cid) => {
+      const msg = snapshot.messages.find((m) => m.id === cid) ?? snapshot.attention.find((a) => a.id === cid);
+      const aid = msg?.htmlDecision?.artifactId ?? '';
+      return [cid, aid, state.artifactFrameRevs.get(aid) ?? 0];
+    }),
+  ];
+  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
@@ -2287,14 +2416,20 @@ async function browseDirectory(path) {
 
 function machineCard(machine) {
   const work = workOn(state.snapshot, machine);
-  const status = machine.revoked ? t('revoked') : machine.online ? t('online') : t('offline');
+  const status = machine.revoked ? t('revoked') : !machine.online ? t('offline') : machine.draining ? t('draining') : t('online');
   const detail = machine.revoked ? '' : machine.online ? t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })
     : machine.lastSeen ? t('lastSeen', { time: ago(machine.lastSeen) }) : t('neverConnected');
   const confirming = state.dialog?.confirm === machine.id;
   const diag = machine.lastDiagnostic ?? null;
   return h('section', { class: `machine-card${machine.revoked ? ' revoked' : ''}` },
-    h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${machine.online ? 'green' : 'gray'}` }), status)),
+    h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }), status)),
     detail ? h('p', null, detail) : null,
+    machine.online && machine.draining && !machine.revoked
+      ? [
+          h('p', { class: 'machine-drain-note' }, machine.drainingSince ? t('drainingSince', { time: ago(machine.drainingSince) }) : t('draining')),
+          h('p', { class: 'dialog-hint' }, t('machineDrainCancelHint')),
+        ]
+      : null,
     diag && !machine.revoked
       ? h('div', { class: 'machine-diagnostic', role: 'alert' },
         h('strong', null, icon('alert'), ' ', t('machineDiagTitle', { code: diag.code })),
@@ -2415,7 +2550,54 @@ function securitySection() {
             ? h('button', { type: 'button', class: 'button danger', dataset: { action: 'session-revoke-others' } }, t('sessionRevokeOthers', { count: otherSessions.length }))
             : null),
         sessions.map(sessionRow))
-      : null);
+      : null,
+    state.onboarding
+      ? null
+      : renderApiTokensPanel({
+          tokens: state.apiTokens,
+          revealed: state.revealedApiToken,
+          busy: state.apiTokenBusy,
+          draft: state.apiTokenDraft,
+          confirmRevokeId: state.confirmRevokeApiTokenId,
+          showInactive: state.apiTokensShowInactive,
+          loadError: state.apiTokensLoadError,
+          onDraftChange: (patch) => {
+            state.apiTokenDraft = typeof patch === 'function'
+              ? patch(state.apiTokenDraft)
+              : { ...state.apiTokenDraft, ...patch };
+          },
+          formatAgo: ago,
+          formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
+        }));
+}
+
+function sharingSettingsSection() {
+  return h(
+    'section',
+    { class: 'settings-section' },
+    renderAutoShareSettingsPanel({
+      policy: state.autoSharePolicy,
+      draft: state.autoShareDraft,
+      shares: state.artifactShares,
+      activeAutoCount: state.activeAutoShareCount,
+      maxAutoActive: state.maxAutoShares,
+      busy: state.artifactShareBusy,
+      confirmRevokeId: state.confirmRevokeShareId,
+      loadError: state.autoShareLoadError,
+      showAllShares: state.autoShareShowAll,
+      onDraftChange: (next) => {
+        const current = state.autoShareDraft ?? state.autoSharePolicy ?? {
+          enabled: false,
+          kinds: ['html_report', 'review_verdict'],
+          ttl: '7d',
+          targets: ['pr_comment', 'outbound_webhook'],
+        };
+        state.autoShareDraft = typeof next === 'function' ? next(current) : next;
+      },
+      formatAgo: ago,
+      formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
+    }),
+  );
 }
 
 function providerGrid() {
@@ -2673,9 +2855,43 @@ function quietPolicySection() {
 function accountSection() {
   if (!state.settings) return [h('p', { class: 'dialog-copy' }, t(state.settingsError ? 'settingsLoadFailed' : 'settingsLoading')),
     state.settingsError ? h('button', { class: 'button', dataset: { action: 'retry-settings' } }, t('settingsRetry')) : null];
-  return [modelSection(), agentModelSection(), securitySection(), pushSection(), quietPolicySection(), autoHandoffSection(),
+  const tabs = [
+    { id: 'models', labelKey: 'settingsTabModels', iconName: 'sparkle' },
+    { id: 'security', labelKey: 'settingsTabSecurity', iconName: 'shield' },
+    { id: 'sharing', labelKey: 'settingsTabSharing', iconName: 'bell' },
+    { id: 'automation', labelKey: 'settingsTabAutomation', iconName: 'repeat' },
+  ];
+  const activeTab = tabs.some((entry) => entry.id === state.settingsTab) ? state.settingsTab : 'models';
+  const tabPanels = activeTab === 'models'
+    ? [modelSection(), agentModelSection()]
+    : activeTab === 'security'
+      ? [securitySection()]
+      : activeTab === 'sharing'
+        ? [sharingSettingsSection(), pushSection(), quietPolicySection()]
+        : [autoHandoffSection()];
+  return [
+    h(
+      'div',
+      { class: 'settings-tabs', role: 'tablist', 'aria-label': t('accountTitle') },
+      tabs.map((entry) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'tab',
+            class: `cp-tab${activeTab === entry.id ? ' active' : ''}`,
+            'aria-selected': String(activeTab === entry.id),
+            dataset: { action: 'settings-tab', tab: entry.id, focus: `settings-tab:${entry.id}` },
+          },
+          icon(entry.iconName),
+          t(entry.labelKey),
+        ),
+      ),
+    ),
+    ...tabPanels,
     h('div', { class: 'settings-footer' }, h('p', { class: 'dialog-hint' }, t('accountBody')),
-      h('button', { type: 'button', class: 'button quiet', dataset: { action: 'sign-out' } }, t('signOut')))];
+      h('button', { type: 'button', class: 'button quiet', dataset: { action: 'sign-out' } }, t('signOut'))),
+  ];
 }
 
 function providerSection() {
@@ -2864,6 +3080,7 @@ async function testModel() {
 }
 
 function openProvider(id) {
+  state.revealedApiToken = null;
   const current = state.settings.model;
   const provider = id === MODEL_CUSTOM ? '' : id;
   state.modelDraft = current?.provider === provider
@@ -3020,6 +3237,28 @@ function dialogContent() {
       body: renderSubtopicSection(state.subtopicDraft, snapshot?.machines, saveSubtopic, snapshot?.projects ?? [], () => bumpDialog()),
     };
   }
+  if (state.dialog.type === 'artifact-share' && state.artifactShareModal) {
+    return {
+      title: t('artifactShareDialogTitle'),
+      body: renderArtifactShareDialog({
+        artifact: state.artifactShareModal.artifact,
+        shares: state.artifactShareModal.shares,
+        loading: Boolean(state.artifactShareModal.loading),
+        loadError: Boolean(state.artifactShareModal.loadError),
+        draft: state.artifactShareModal.draft,
+        flagged: state.artifactShareModal.flagged,
+        busy: state.artifactShareBusy,
+        confirmRevokeId: state.confirmRevokeShareId,
+        showAllShares: Boolean(state.artifactShareModal.showAllShares),
+        onDraftChange: (patch) => {
+          if (!state.artifactShareModal) return;
+          state.artifactShareModal.draft = { ...state.artifactShareModal.draft, ...patch };
+        },
+        formatAgo: ago,
+        formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
+      }),
+    };
+  }
   if (state.dialog.type === 'provider') {
     const provider = state.settings.providers.find((entry) => entry.id === state.modelDraft.provider);
     return { title: provider?.info?.familyName || provider?.name || state.modelDraft.provider || t('modelCustomOption'), body: providerSection() };
@@ -3077,6 +3316,28 @@ function dialogContent() {
     return {
       title: t('diffDialogTitle', { branch: worker?.branch ?? state.dialog.workerId }),
       body: worker ? diffBodyNode(worker, true) : h('p', { class: 'diff-note' }, t('sessionMissing')),
+    };
+  }
+  if (state.dialog.type === 'artifact-preview') {
+    const aid = state.dialog.artifactId;
+    const cid = state.dialog.cardId ?? null;
+    const matchedArt = (snapshot?.threads ?? []).flatMap((th) => th.artifacts ?? []).find((a) => a.id === aid) ?? null;
+    const matchedMsg = cid
+      ? (snapshot?.messages?.find((m) => m.id === cid) ?? snapshot?.attention?.find((a) => a.id === cid) ?? null)
+      : null;
+    const matchedCard = matchedMsg ? (matchedMsg.card ?? matchedMsg) : null;
+    const title = matchedArt?.summary || (matchedCard ? cardTitle(matchedCard) : '') || aid;
+    return {
+      title: t('artifactDialogTitle', { title }),
+      body: artifactFrames.renderSandboxedFrameBox({
+        h,
+        icon,
+        artifactId: aid,
+        cardId: cid,
+        htmlDecision: matchedMsg?.htmlDecision ?? null,
+        title,
+        inDialog: true,
+      }),
     };
   }
   if (state.dialog.type === 'control-plane') {
@@ -3161,6 +3422,24 @@ const accountSlots = createAccountSlotsController({
   serverNow: () => serverNow(),
 });
 
+const artifactFrames = createArtifactFrameController({
+  request: (path, body, method, signal) => request(path, body, method, signal),
+  state,
+  t,
+  getLocale,
+  onWarning: (msg) => toast(msg),
+  onFrameStateChange: (artifactId) => {
+    if (state.snapshot) {
+      renderFeed(false);
+      renderContext();
+    }
+    if (state.dialog?.type === 'artifact-preview' && (!artifactId || state.dialog.artifactId === artifactId)) {
+      bumpDialog();
+    }
+  },
+  now: () => serverNow(),
+});
+
 const checkpointModal = createCheckpointModal({
   request: (path, body) => request(path, body),
   uuid,
@@ -3192,6 +3471,12 @@ function openSearchPalette() {
   releaseDetailsOverlay({ restoreFocus: false });
   discardDialogDrafts();
   state.modelDraft = null;
+  state.revealedApiToken = null;
+  state.confirmRevokeApiTokenId = null;
+  state.confirmRevokeShareId = null;
+  state.artifactShareModal = null;
+  state.autoShareDraft = null;
+  state.autoShareShowAll = false;
   state.dialog = { type: 'search', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
   drawn.delete('dialog');
   searchPalette.open();
@@ -3309,14 +3594,17 @@ function renderDialog() {
     type === 'directory' ? snapshot.machines : null,
     type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
-    type === 'control-plane' ? [controlPlane.signature(), snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.slots, m.repoPolicies]), minuteBucket()] : null,
+    type === 'artifact-preview' ? [state.dialog.artifactId, state.artifactFrameRevs.get(state.dialog.artifactId) ?? 0] : null,
+    type === 'control-plane' ? [controlPlane.signature(), snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.draining, m.slots, m.repoPolicies]), minuteBucket()] : null,
     type === 'checkpoint' ? [checkpointModal.signature()] : null,
     type === 'pr-diagnosis' ? [prDiagnosisModal.signature()] : null,
     type === 'search' ? [searchPalette.signature(), snapshot?.threads?.length ?? 0] : null,
     type === 'archive-confirm' ? [state.dialog.threadId, state.dialog.unmergedWorkers, [...state.archivingThreads]] : null,
     type === 'role-archive' ? [state.roleArchiveDraft?.roleId, state.roleArchiveDraft?.successorRoleId, state.roleArchiveDraft?.needsExpand, state.roleArchiveDraft?.expandScope, state.roleArchiveDraft?.saving, state.roleArchiveDraft?.error] : null,
     type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
-    type === 'account' ? [state.settings, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online])] : null];
+    type === 'artifact-share' ? [state.artifactShareModal?.artifact?.id, state.artifactShareModal?.shares, state.artifactShareModal?.loading, state.artifactShareModal?.loadError, state.artifactShareModal?.showAllShares, state.artifactShareModal?.flagged, state.artifactShareBusy, state.confirmRevokeShareId] : null,
+    type === 'account' ? [state.settingsTab, state.settings, state.apiTokens, state.apiTokenBusy, state.apiTokensLoadError, state.apiTokensShowInactive, state.confirmRevokeApiTokenId, state.revealedApiToken, state.autoSharePolicy, state.autoShareDraft, state.autoShareLoadError, state.autoShareShowAll, state.activeAutoShareCount, state.artifactShares, state.artifactShareBusy, state.confirmRevokeShareId, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online, machine.draining])] : null];
+  if (type !== 'account' && state.revealedApiToken) state.revealedApiToken = null;
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
     const sameType = state.dialog.renderedType === type;
@@ -3325,7 +3613,7 @@ function renderDialog() {
     const { title, body } = dialogContent();
     $('#dialog').classList.toggle('settings-dialog', type === 'account');
     $('#dialog').classList.toggle('directory-dialog', type === 'directory');
-    $('#dialog').classList.toggle('diff-dialog', type === 'diff');
+    $('#dialog').classList.toggle('diff-dialog', type === 'diff' || type === 'artifact-preview');
     $('#dialog').classList.toggle('search-dialog', type === 'search');
     $('#dialog').classList.toggle('control-dialog', type === 'control-plane' || type === 'checkpoint' || type === 'pr-diagnosis');
     $('#dialog-title').replaceChildren(...(type === 'provider' ? [providerIcon(state.modelDraft.provider), document.createTextNode(title)] : [document.createTextNode(title)]));
@@ -3361,6 +3649,12 @@ function openDialog(type) {
   state.pushNotice = null; // a fresh visit shows the current state, not the last attempt's result
   state.autoHandoffPolicyNotice = null;
   state.autoHandoffDraft = null;
+  state.autoShareDraft = null;
+  state.autoShareShowAll = false;
+  state.revealedApiToken = null;
+  state.confirmRevokeApiTokenId = null;
+  state.confirmRevokeShareId = null;
+  if (type !== 'artifact-share') state.artifactShareModal = null;
   drawn.delete('dialog');
   if (type === 'account' || type === 'machines') void loadSettings();
   if (type === 'control-plane') controlPlane.open();
@@ -3382,6 +3676,8 @@ function isDialogBusy() {
     || state.savingAgentModel
     || state.refreshingAgentModels
     || state.savingAutoHandoffPolicy
+    || state.apiTokenBusy
+    || state.artifactShareBusy
     || (state.dialog.type === 'archive-confirm' && state.archivingThreads.has(state.dialog.threadId))
     || (state.dialog.type === 'role-archive' && Boolean(state.roleArchiveDraft?.saving))
     || (state.dialog.type === 'machines' && accountSlots.isBusy())
@@ -3397,7 +3693,7 @@ function hasUnsavedDialogDraft() {
     case 'provider':
       return hasModelDraftChanges(state.dialog.initialDraft, state.modelDraft);
     case 'account':
-      return Boolean(state.passkeyLabelDraft.trim());
+      return Boolean(state.passkeyLabelDraft.trim()) || Boolean(state.revealedApiToken);
     case 'directory': {
       if (!state.dialog.manual) return false;
       const form = state.directoryForms.get(state.dialog.deviceId);
@@ -3477,6 +3773,12 @@ function closeDialog(options = {}) {
   const returnTo = state.dialog?.returnTo;
   const returnFocus = state.dialog?.returnFocus;
   state.modelDraft = null;
+  state.revealedApiToken = null;
+  state.confirmRevokeApiTokenId = null;
+  state.confirmRevokeShareId = null;
+  state.artifactShareModal = null;
+  state.autoShareDraft = null;
+  state.autoShareShowAll = false;
   if (returnTo) {
     state.dialog = { type: returnTo, rev: 0, confirm: null, passkeyAdd: null };
     bumpDialog();
@@ -3789,9 +4091,13 @@ function connect() {
       // Role feeds are omitted from snapshot.messages, so mark active Role scope dirty on workspace_changed.
       markAllScopesStale(state.selectedRole ? null : pageKeyFor(state.selected, state.homeMode));
       scheduleRefresh();
+      scheduleBackgroundSettingsRefresh();
+      if (state.dialog?.type === 'artifact-share' && state.artifactShareModal?.artifact?.id && !state.artifactShareBusy) {
+        void loadSharesForModal(state.artifactShareModal.artifact.id, { silent: true });
+      }
     } else if (frame.t === 'thread_events') showThreadRows(frame);
     else if (frame.t === 'thread_state') showThreadState(frame);
-    else if (frame.t === 'model_changed') void loadSettings();
+    else if (frame.t === 'model_changed') void loadSettings(false, { skipPush: true });
     else if (frame.t === 'stream') showLive(frame);
   });
   current.addEventListener('close', (event) => {
@@ -4096,8 +4402,10 @@ async function act(cardId, action, extra = {}) {
       ...(extra.repoId ? { repoId: extra.repoId } : {}),
       ...(extra.targetMode ? { targetMode: extra.targetMode } : {}),
       ...(extra.targetToken ? { targetToken: extra.targetToken } : {}),
+      ...(extra.note ? { note: extra.note } : {}),
     };
     const { status, data } = await request('/app/api/actions', payload);
+    if (status === 202) artifactFrames.clearCardDraft(cardId);
     if (status === 409) toast(t(depReadyErrorI18nKey(data?.error) ?? 'cardAlreadyHandled'));
     else if (status !== 202 && status !== 401) toast(t('actionFailed'));
     await refresh();
@@ -4283,19 +4591,168 @@ async function setPushQuiet(quiet) {
 
 try { state.pushQuiet = localStorage.getItem('otto.push.quiet') !== 'false'; } catch { /* private mode */ }
 
-async function loadSettings(initial = false) {
+const REAUTH_RESUME_KEY = 'otto.reauth.resume';
+
+function saveReauthResume(payload) {
   try {
-    const [{ status, data }, sessRes, qpRes, ahRes] = await Promise.all([
+    sessionStorage.setItem(REAUTH_RESUME_KEY, JSON.stringify({ ...payload, at: Date.now() }));
+  } catch { /* sessionStorage unavailable */ }
+}
+
+function consumeReauthResume() {
+  try {
+    const raw = sessionStorage.getItem(REAUTH_RESUME_KEY);
+    if (!raw) return null;
+    sessionStorage.removeItem(REAUTH_RESUME_KEY);
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Date.now() - Number(parsed.at ?? 0) > 15 * 60_000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function selectElementText(el) {
+  if (!el || typeof window.getSelection !== 'function' || typeof document.createRange !== 'function') return;
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const sel = window.getSelection();
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+  } catch { /* ignore selection error */ }
+}
+
+function restoreReauthResumeIfPending() {
+  if (state.onboarding || state.fatal || state.dialog) return false;
+  const resumed = consumeReauthResume();
+  if (!resumed) return false;
+  if (resumed.kind === 'api-token') {
+    state.settingsTab = 'security';
+    if (resumed.draft && typeof resumed.draft === 'object') {
+      state.apiTokenDraft = { ...state.apiTokenDraft, ...resumed.draft };
+    }
+    openDialog('account');
+    return true;
+  }
+  if (resumed.kind === 'auto-share') {
+    state.settingsTab = 'sharing';
+    openDialog('account');
+    if (resumed.draft && typeof resumed.draft === 'object') {
+      state.autoShareDraft = resumed.draft;
+      bumpDialog();
+    }
+    return true;
+  }
+  if (resumed.kind === 'artifact-share' && typeof resumed.artifactId === 'string') {
+    if (resumed.threadId && threadById(resumed.threadId) && state.selected !== resumed.threadId) {
+      select(resumed.threadId, { push: false });
+    }
+    void openArtifactShareDialog(resumed.artifactId, {
+      artifactKind: typeof resumed.artifactKind === 'string' ? resumed.artifactKind : null,
+      artifactSummary: typeof resumed.artifactSummary === 'string' ? resumed.artifactSummary : null,
+      draft: resumed.draft ?? null,
+      flagged: resumed.flagged ? { ...resumed.flagged, requiresReauth: false } : null,
+    });
+    return true;
+  }
+  return false;
+}
+
+let settingsBgRefreshTimer = null;
+function scheduleBackgroundSettingsRefresh() {
+  if (state.dialog?.type !== 'account') return;
+  if (state.settingsTab !== 'security' && state.settingsTab !== 'sharing') return;
+  if (
+    state.artifactShareBusy ||
+    state.apiTokenBusy ||
+    state.autoShareDraft ||
+    state.revealedApiToken ||
+    state.apiTokenDraft?.open ||
+    state.confirmRevokeApiTokenId ||
+    state.confirmRevokeShareId
+  ) {
+    return;
+  }
+  if (settingsBgRefreshTimer) return;
+  settingsBgRefreshTimer = setTimeout(() => {
+    settingsBgRefreshTimer = null;
+    void refreshActiveSettingsTabSilent();
+  }, 1500);
+}
+
+async function refreshActiveSettingsTabSilent() {
+  if (state.dialog?.type !== 'account') return;
+  const tab = state.settingsTab;
+  if (tab === 'security') {
+    if (state.apiTokenBusy || state.revealedApiToken || state.apiTokenDraft?.open || state.confirmRevokeApiTokenId) return;
+    const tokRes = await request('/app/api/settings/api-tokens').catch(() => ({ status: 0, data: null }));
+    if (state.dialog?.type !== 'account' || state.settingsTab !== 'security') return;
+    if (tokRes.status === 200 && Array.isArray(tokRes.data?.tokens)) {
+      state.apiTokens = tokRes.data.tokens;
+      state.apiTokensLoadError = false;
+      renderDialog();
+    }
+    return;
+  }
+  if (tab === 'sharing') {
+    if (state.artifactShareBusy || state.autoShareDraft || state.confirmRevokeShareId) return;
+    const [asRes, sharesRes] = await Promise.all([
+      request('/app/api/settings/auto-share').catch(() => ({ status: 0, data: null })),
+      request('/app/api/artifacts/shares').catch(() => ({ status: 0, data: null })),
+    ]);
+    if (state.dialog?.type !== 'account' || state.settingsTab !== 'sharing') return;
+    let changed = false;
+    if (asRes.status === 200 && asRes.data?.policy) {
+      state.autoSharePolicy = asRes.data.policy;
+      state.autoShareLoadError = false;
+      changed = true;
+    }
+    if (sharesRes.status === 200 && Array.isArray(sharesRes.data?.shares)) {
+      state.artifactShares = sharesRes.data.shares;
+      state.activeAutoShareCount = Number(sharesRes.data.activeAutoCount ?? 0);
+      state.maxAutoShares = Number(sharesRes.data.maxAutoActive ?? 20);
+      changed = true;
+    }
+    if (changed) renderDialog();
+  }
+}
+
+async function loadSettings(initial = false, { skipPush = false } = {}) {
+  const seq = ++state.settingsFetchSeq;
+  try {
+    const [{ status, data }, sessRes, qpRes, ahRes, tokRes, asRes, sharesRes] = await Promise.all([
       request('/app/api/settings'),
       request('/app/api/sessions').catch(() => ({ status: 0, data: null })),
       request('/app/api/settings/quiet-policy').catch(() => ({ status: 0, data: null })),
       request('/app/api/settings/auto-handoff').catch(() => ({ status: 0, data: null })),
+      request('/app/api/settings/api-tokens').catch(() => ({ status: 0, data: null })),
+      request('/app/api/settings/auto-share').catch(() => ({ status: 0, data: null })),
+      request('/app/api/artifacts/shares').catch(() => ({ status: 0, data: null })),
     ]);
+    if (seq !== state.settingsFetchSeq) return false;
     if (status === 401) return;
     if (status !== 200 || !data) throw new Error('settings_failed');
     const sessions = sessRes.status === 200 && Array.isArray(sessRes.data?.sessions) ? sessRes.data.sessions : [];
     if (qpRes.status === 200 && qpRes.data?.policy) state.quietPolicy = qpRes.data.policy;
     if (ahRes.status === 200 && ahRes.data?.policy) state.autoHandoffPolicy = ahRes.data.policy;
+    if (tokRes.status === 200 && Array.isArray(tokRes.data?.tokens)) {
+      state.apiTokens = tokRes.data.tokens;
+      state.apiTokensLoadError = false;
+    } else {
+      state.apiTokensLoadError = true;
+    }
+    if (asRes.status === 200 && asRes.data?.policy) {
+      state.autoSharePolicy = asRes.data.policy;
+      state.autoShareLoadError = false;
+    } else {
+      state.autoShareLoadError = true;
+    }
+    if (sharesRes.status === 200 && Array.isArray(sharesRes.data?.shares)) {
+      state.artifactShares = sharesRes.data.shares;
+      state.activeAutoShareCount = Number(sharesRes.data.activeAutoCount ?? 0);
+      state.maxAutoShares = Number(sharesRes.data.maxAutoActive ?? 20);
+    }
     state.settings = { ...data, sessions };
     renderComposerModels();
     state.settingsError = false;
@@ -4309,14 +4766,17 @@ async function loadSettings(initial = false) {
         const type = state.initialDialog;
         state.initialDialog = null;
         openDialog(type);
+      } else {
+        restoreReauthResumeIfPending();
       }
     }
     renderSetup();
     renderOnboarding();
     if (state.dialog?.type === 'account' || state.dialog?.type === 'machines') renderDialog();
-    if (state.dialog?.type === 'account') void refreshPushSubscription();
+    if (!skipPush && state.dialog?.type === 'account') void refreshPushSubscription();
     return true;
   } catch {
+    if (seq !== state.settingsFetchSeq) return false;
     state.settingsError = true;
     renderOnboarding();
     bumpDialog();
@@ -4791,6 +5251,290 @@ async function revokeOtherSessions() {
   }
 }
 
+async function createApiToken(payload, { resetDraft = false } = {}) {
+  if (state.apiTokenBusy) return;
+  state.apiTokenBusy = true;
+  state.revealedApiToken = null;
+  bumpDialog();
+  try {
+    const { status, data } = await request('/app/api/settings/api-tokens', { action: 'create', ...payload });
+    if (status === 403 && data?.error === 'reauth_required') {
+      saveReauthResume({ kind: 'api-token', draft: state.apiTokenDraft });
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
+    if ((status === 200 || status === 201) && data?.ok && data?.token) {
+      if (state.dialog?.type === 'account') {
+        state.revealedApiToken = {
+          tokenId: data.record?.tokenId ?? null,
+          token: data.token,
+          label: data.record?.label ?? payload.label ?? 'Token',
+        };
+      }
+      if (resetDraft) {
+        state.apiTokenDraft = { open: false, label: '', scopes: ['read:status'], expiresInDays: '90' };
+      }
+      toast(t('apiTokensCreatedToast'));
+      await loadSettings();
+      return;
+    }
+    if (status === 400 && data?.error === 'invalid_label') toast(t('apiTokensInvalidLabel'));
+    else if (status === 400 && data?.error === 'invalid_scopes') toast(t('apiTokensInvalidScopes'));
+    else if (status === 400 && data?.error === 'invalid_expiry') toast(t('apiTokensInvalidExpiry'));
+    else if (status !== 401) toast(t('apiTokensCreateFailed'));
+  } catch {
+    toast(t('apiTokensCreateFailed'));
+  } finally {
+    state.apiTokenBusy = false;
+    bumpDialog();
+  }
+}
+
+async function createApiTokenFromForm(form) {
+  const fd = new FormData(form);
+  const label = String(fd.get('label') ?? '').trim();
+  const scopes = fd.getAll('scope').map((s) => String(s));
+  const rawExp = String(fd.get('expiresInDays') ?? '90').trim();
+  const expiresInDays = rawExp === 'never' ? null : (/^\d+$/.test(rawExp) ? Number(rawExp) : NaN);
+  state.apiTokenDraft = { open: true, label, scopes, expiresInDays: rawExp || '90' };
+  if (!label || label.length > 80) {
+    toast(t('apiTokensInvalidLabel'));
+    return;
+  }
+  if (scopes.length === 0) {
+    toast(t('apiTokensInvalidScopes'));
+    return;
+  }
+  if (expiresInDays !== null && (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 3650)) {
+    toast(t('apiTokensInvalidExpiry'));
+    return;
+  }
+  await createApiToken({ label, scopes, expiresInDays }, { resetDraft: true });
+}
+
+async function revokeApiTokenById(tokenId) {
+  if (!tokenId || state.apiTokenBusy) return;
+  state.apiTokenBusy = true;
+  bumpDialog();
+  try {
+    const { status, data } = await request('/app/api/settings/api-tokens', { action: 'revoke', tokenId });
+    if (status === 403 && data?.error === 'reauth_required') {
+      saveReauthResume({ kind: 'api-token', draft: state.apiTokenDraft });
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
+    if (status === 200 && data?.ok) {
+      if (state.revealedApiToken?.tokenId === tokenId) state.revealedApiToken = null;
+      toast(t('apiTokensRevokedToast'));
+      await loadSettings();
+      return;
+    }
+    if (status !== 401) toast(t('apiTokensRevokeFailed'));
+  } catch {
+    toast(t('apiTokensRevokeFailed'));
+  } finally {
+    state.confirmRevokeApiTokenId = null;
+    state.apiTokenBusy = false;
+    bumpDialog();
+  }
+}
+
+async function copyRevealedApiToken() {
+  if (!state.revealedApiToken?.token) return;
+  try {
+    await navigator.clipboard.writeText(state.revealedApiToken.token);
+    toast(t('apiTokensCopiedToast'));
+  } catch {
+    selectElementText(document.querySelector('.api-token-secret'));
+    toast(t('apiTokensCopyFailed'));
+  }
+}
+
+async function openArtifactShareDialog(artifactId, restored = null) {
+  if (!artifactId) return;
+  const thread = state.selected ? threadById(state.selected) : null;
+  const art = (thread?.artifacts ?? []).find((a) => a.id === artifactId) ?? {
+    id: artifactId,
+    kind: restored?.artifactKind || 'blueprint',
+    summary: restored?.artifactSummary || artifactId,
+  };
+  state.confirmRevokeShareId = null;
+  state.artifactShareModal = {
+    artifact: art,
+    shares: [],
+    loading: true,
+    loadError: false,
+    showAllShares: false,
+    draft: restored?.draft ? { ttl: '7d', titleOverride: '', includeAssets: true, ...restored.draft } : { ttl: '7d', titleOverride: '', includeAssets: true },
+    flagged: restored?.flagged ?? null,
+  };
+  state.dialog = { type: 'artifact-share', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
+  drawn.delete('dialog');
+  renderDialog();
+  await loadSharesForModal(artifactId);
+}
+
+async function loadSharesForModal(artifactId, { silent = false } = {}) {
+  if (!artifactId) return;
+  const seq = ++state.shareModalFetchSeq;
+  if (!silent && state.artifactShareModal?.artifact?.id === artifactId) {
+    state.artifactShareModal.loading = true;
+    state.artifactShareModal.loadError = false;
+    bumpDialog();
+  }
+  try {
+    const { status, data } = await request(`/app/api/artifacts/shares?artifactId=${encodeURIComponent(artifactId)}`);
+    if (seq !== state.shareModalFetchSeq || state.artifactShareModal?.artifact?.id !== artifactId) return;
+    if (status === 200 && Array.isArray(data?.shares)) {
+      state.artifactShareModal.shares = data.shares;
+      state.artifactShareModal.loadError = false;
+    } else if (status !== 401) {
+      state.artifactShareModal.loadError = true;
+    }
+  } catch {
+    if (seq === state.shareModalFetchSeq && state.artifactShareModal?.artifact?.id === artifactId) {
+      state.artifactShareModal.loadError = true;
+    }
+  } finally {
+    if (seq === state.shareModalFetchSeq && state.artifactShareModal?.artifact?.id === artifactId) {
+      state.artifactShareModal.loading = false;
+      bumpDialog();
+    }
+  }
+}
+
+async function createArtifactShare({ confirmHighRiskRedaction = false } = {}) {
+  const modal = state.artifactShareModal;
+  if (!modal || state.artifactShareBusy) return;
+  state.artifactShareBusy = true;
+  bumpDialog();
+  try {
+    const { ttl, titleOverride, includeAssets } = modal.draft;
+    const { status, data } = await request(`/app/api/artifacts/${encodeURIComponent(modal.artifact.id)}/share`, {
+      ttl,
+      ...(titleOverride?.trim() ? { titleOverride: titleOverride.trim() } : {}),
+      includeAssets: includeAssets !== false,
+      ...(confirmHighRiskRedaction ? { confirmHighRiskRedaction: true } : {}),
+    });
+    if (status === 403 && data?.error === 'reauth_required') {
+      saveReauthResume({
+        kind: 'artifact-share',
+        threadId: state.selected,
+        artifactId: modal.artifact.id,
+        artifactKind: modal.artifact.kind ?? null,
+        artifactSummary: modal.artifact.summary ?? null,
+        draft: modal.draft,
+        flagged: modal.flagged,
+      });
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
+    if (status === 409 && data?.error === 'redaction_confirmation_required') {
+      modal.flagged = {
+        findings: data.findings ?? [],
+        preview: data.preview ?? '',
+        requiresReauth: Boolean(data.requiresReauth),
+      };
+      return;
+    }
+    if ((status === 200 || status === 201) && data?.ok) {
+      modal.flagged = null;
+      toast(t('artifactShareCreatedToast'));
+      await loadSharesForModal(modal.artifact.id);
+      return;
+    }
+    if (status !== 401) toast(t('artifactShareCreateFailed'));
+  } catch {
+    toast(t('artifactShareCreateFailed'));
+  } finally {
+    state.artifactShareBusy = false;
+    bumpDialog();
+  }
+}
+
+async function revokeArtifactShareById(shareId) {
+  if (!shareId || state.artifactShareBusy) return;
+  state.artifactShareBusy = true;
+  bumpDialog();
+  try {
+    const { status, data } = await request(`/app/api/artifacts/shares/${encodeURIComponent(shareId)}/revoke`, {});
+    if (status === 403 && data?.error === 'reauth_required') {
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
+    if (status === 200 && data?.ok) {
+      toast(t('artifactShareRevokedToast'));
+      if (state.dialog?.type === 'artifact-share' && state.artifactShareModal?.artifact?.id) {
+        await loadSharesForModal(state.artifactShareModal.artifact.id);
+      }
+      if (state.dialog?.type === 'account') {
+        await loadSettings();
+      }
+      return;
+    }
+    if (status !== 401) toast(t('artifactShareRevokeFailed'));
+  } catch {
+    toast(t('artifactShareRevokeFailed'));
+  } finally {
+    state.confirmRevokeShareId = null;
+    state.artifactShareBusy = false;
+    bumpDialog();
+  }
+}
+
+async function copyArtifactShareUrl(url, shareId = null) {
+  if (!url) return;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast(t('artifactShareCopiedToast'));
+  } catch {
+    const box = shareId
+      ? document.querySelector(`[data-share-url-box="${CSS.escape(shareId)}"]`)
+      : document.querySelector('.artifact-share-url');
+    selectElementText(box);
+    toast(t('artifactShareCopyFailed'));
+  }
+}
+
+async function saveAutoSharePolicy(form) {
+  if (state.artifactShareBusy) return;
+  const fd = new FormData(form);
+  const enabled = fd.get('enabled') === 'on';
+  const rawKinds = fd.getAll('kind').map((v) => String(v));
+  const ttl = String(fd.get('ttl') ?? '7d');
+  const rawTargets = fd.getAll('target').map((v) => String(v));
+  if (enabled && (rawKinds.length === 0 || rawTargets.length === 0)) {
+    state.autoShareDraft = { enabled, kinds: rawKinds, ttl, targets: rawTargets };
+    toast(t('autoShareRequiresKindAndTarget'));
+    return;
+  }
+  const kinds = rawKinds.length > 0 ? rawKinds : (state.autoSharePolicy?.kinds?.length ? state.autoSharePolicy.kinds : ['html_report', 'review_verdict']);
+  const targets = rawTargets.length > 0 ? rawTargets : (state.autoSharePolicy?.targets?.length ? state.autoSharePolicy.targets : ['pr_comment', 'outbound_webhook']);
+  state.autoShareDraft = { enabled, kinds, ttl, targets };
+  state.artifactShareBusy = true;
+  bumpDialog();
+  try {
+    const { status, data } = await request('/app/api/settings/auto-share', { enabled, kinds, ttl, targets }, 'PUT');
+    if (status === 403 && data?.error === 'reauth_required') {
+      saveReauthResume({ kind: 'auto-share', draft: { enabled, kinds, ttl, targets } });
+      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      return;
+    }
+    if (status === 200 && data?.ok && data?.policy) {
+      state.autoSharePolicy = data.policy;
+      state.autoShareDraft = null;
+      toast(t('autoShareSavedToast'));
+      return;
+    }
+    if (status !== 401) toast(t('autoShareSaveFailed'));
+  } catch {
+    toast(t('autoShareSaveFailed'));
+  } finally {
+    state.artifactShareBusy = false;
+    bumpDialog();
+  }
+}
+
 // ---- navigation ------------------------------------------------------------------------------------------
 
 const scopeKey = () => (state.selectedRole ? `role:${state.selectedRole}` : (state.selected ?? 'all'));
@@ -4993,6 +5737,7 @@ $('#thread-search').addEventListener('input', (event) => {
   if (state.snapshot) renderSidebar();
 });
 window.addEventListener('popstate', () => go(routeFromLocation(), { push: false }));
+window.addEventListener('message', (event) => { artifactFrames.handleWindowMessage(event); });
 window.addEventListener('resize', () => {
   syncDetailButton();
   resizeInput();
@@ -5017,6 +5762,12 @@ $('#dialog').addEventListener('close', () => {
     discardDialogDrafts();
     state.dialog = null;
     state.modelDraft = null;
+    state.revealedApiToken = null;
+    state.confirmRevokeApiTokenId = null;
+    state.confirmRevokeShareId = null;
+    state.artifactShareModal = null;
+    state.autoShareDraft = null;
+    state.autoShareShowAll = false;
     drawn.delete('dialog');
     backdropPointerDownOutside = false;
   }
@@ -5103,6 +5854,24 @@ document.addEventListener('click', (event) => {
   const { dataset } = button;
   if (dataset.locale) return changeLanguage(dataset.locale);
   if (dataset.mobileView) return setMobile(dataset.mobileView);
+  if (dataset.cardFrameAction === 'toggle-card-frame') {
+    const cardId = dataset.card;
+    if (!cardId) return;
+    if (state.openCardFrames.has(cardId)) state.openCardFrames.delete(cardId);
+    else {
+      state.openCardFrames.add(cardId);
+      if (dataset.artifact) void artifactFrames.ensureArtifactFrameUrl(dataset.artifact);
+    }
+    renderFeed(false);
+    renderContext();
+    return;
+  }
+  if (dataset.cardFrameAction === 'reload-card-frame') {
+    if (dataset.artifact) {
+      void artifactFrames.ensureArtifactFrameUrl(dataset.artifact, { force: true });
+    }
+    return;
+  }
   if (dataset.card && dataset.action) {
     if (dataset.action.startsWith('open_role:')) {
       const targetRoleId = dataset.action.slice('open_role:'.length);
@@ -5120,10 +5889,12 @@ document.addEventListener('click', (event) => {
       }
       return;
     }
+    const cardNote = state.cardAnnotations.get(dataset.card);
     return void act(dataset.card, dataset.action, {
       ...(dataset.repoId ? { repoId: dataset.repoId } : {}),
       ...(dataset.targetMode ? { targetMode: dataset.targetMode } : {}),
       ...(dataset.targetToken ? { targetToken: dataset.targetToken } : {}),
+      ...(cardNote ? { note: cardNote } : {}),
     });
   }
   if (dataset.view) {
@@ -5312,14 +6083,72 @@ document.addEventListener('click', (event) => {
     case 'passkey-remove-yes': return void removePasskey(dataset.passkey);
     case 'session-revoke': return void revokeSessionById(dataset.session);
     case 'session-revoke-others': return void revokeOtherSessions();
+    case 'settings-tab':
+      if (dataset.tab) {
+        state.settingsTab = dataset.tab;
+        state.confirmRevokeApiTokenId = null;
+        state.confirmRevokeShareId = null;
+        if (state.dialog) state.dialog.confirm = null;
+        return bumpDialog();
+      }
+      return;
+    case 'api-token-create-automation': return void createApiToken({ preset: 'automation' });
+    case 'api-token-revoke':
+      state.confirmRevokeApiTokenId = dataset.token ?? null;
+      return bumpDialog();
+    case 'api-token-revoke-confirm': return void revokeApiTokenById(dataset.token);
+    case 'api-token-revoke-cancel':
+      state.confirmRevokeApiTokenId = null;
+      return bumpDialog();
+    case 'api-token-toggle-inactive':
+      state.apiTokensShowInactive = !state.apiTokensShowInactive;
+      return bumpDialog();
+    case 'api-token-copy': return void copyRevealedApiToken();
+    case 'api-token-dismiss':
+      state.revealedApiToken = null;
+      return bumpDialog();
     case 'toggle-archived':
       state.showArchived = !state.showArchived;
       renderSidebar();
       return void refresh();
     case 'toggle-diff': return toggleWorkerDiff(dataset.worker);
     case 'refresh-diff': return void loadWorkerDiff(dataset.worker, true);
-    case 'toggle-artifact': return void toggleThreadArtifact(dataset.artifact);
+    case 'toggle-artifact': return void toggleThreadArtifact(dataset.artifact, dataset.artifactKind ?? '');
+    case 'reload-artifact-frame':
+      if (dataset.artifact) void artifactFrames.ensureArtifactFrameUrl(dataset.artifact, { force: true });
+      return;
+    case 'open-artifact-dialog': {
+      const aid = dataset.artifact;
+      if (!aid) return;
+      state.dialog = { type: 'artifact-preview', rev: 0, artifactId: aid, cardId: dataset.card || null, returnFocus: dataset.focus ?? null };
+      drawn.delete('dialog');
+      renderDialog();
+      void artifactFrames.ensureArtifactFrameUrl(aid);
+      return;
+    }
     case 'copy-artifact': return void copyThreadArtifact(dataset.artifact);
+    case 'open-artifact-share': return void openArtifactShareDialog(dataset.artifact);
+    case 'artifact-share-confirm-flagged': return void createArtifactShare({ confirmHighRiskRedaction: true });
+    case 'artifact-share-copy': return void copyArtifactShareUrl(dataset.url, dataset.share ?? null);
+    case 'artifact-share-revoke':
+      state.confirmRevokeShareId = dataset.share ?? null;
+      return bumpDialog();
+    case 'artifact-share-revoke-confirm': return void revokeArtifactShareById(dataset.share);
+    case 'artifact-share-revoke-cancel':
+      state.confirmRevokeShareId = null;
+      return bumpDialog();
+    case 'artifact-share-retry-load':
+      if (state.artifactShareModal?.artifact?.id) void loadSharesForModal(state.artifactShareModal.artifact.id);
+      return;
+    case 'artifact-share-modal-toggle-all':
+      if (state.artifactShareModal) {
+        state.artifactShareModal.showAllShares = !state.artifactShareModal.showAllShares;
+        return bumpDialog();
+      }
+      return;
+    case 'artifact-share-toggle-all':
+      state.autoShareShowAll = !state.autoShareShowAll;
+      return bumpDialog();
     case 'select-diff-file': return selectWorkerDiffFile(dataset.worker, dataset.path);
     case 'open-diff-dialog': return openDiffDialog(dataset.worker);
     case 'open-checkpoint':
@@ -5468,6 +6297,18 @@ document.addEventListener('submit', (event) => {
   if (event.target.id === 'auto-handoff-form') {
     event.preventDefault();
     return void saveAutoHandoffPolicy(event.target);
+  }
+  if (event.target.id === 'api-token-form') {
+    event.preventDefault();
+    return void createApiTokenFromForm(event.target);
+  }
+  if (event.target.id === 'artifact-share-form') {
+    event.preventDefault();
+    return void createArtifactShare({ confirmHighRiskRedaction: false });
+  }
+  if (event.target.id === 'auto-share-form') {
+    event.preventDefault();
+    return void saveAutoSharePolicy(event.target);
   }
 });
 

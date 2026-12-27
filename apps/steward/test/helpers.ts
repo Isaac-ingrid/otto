@@ -61,6 +61,10 @@ export async function resetLedgerState(): Promise<void> {
       "sh_project", "sh_thread_dep",
       "sh_managed_skill", "sh_role_skill_binding",
       "sh_quiet_policy", "sh_auto_handoff_policy",
+      "sh_artifact_asset", "sh_artifact_upload_staging",
+      "sh_api_token", "sh_api_event",
+      "sh_artifact_share", "sh_auto_share_policy",
+      "sh_squad_recipe",
       // sh_usage_day / sh_usage_cursor / sh_usage_event are NOT here: resetLlmStateForTests (called just
       // above) owns them, because pi's tables and the cursor must reset TOGETHER — dropping
       // both here would leave the cursor absent and swallow the next run's spend as a
@@ -68,6 +72,15 @@ export async function resetLedgerState(): Promise<void> {
     ]) {
       storage.sql.exec(`DELETE FROM ${table}`);
     }
+    try {
+      storage.sql.exec("DELETE FROM sqlite_sequence WHERE name IN ('sh_api_event', 'sh_timeline')");
+    } catch {
+      // sqlite_sequence may be absent before any AUTOINCREMENT insert.
+    }
+    instance.resetApiV1ThrottleForTests();
+    instance.resetWebhookRateLimitsForTests();
+    instance.setApiV1SseOptionsForTest(null);
+    instance.setAutoSharePrCommentCaptureForTest(false);
     await instance.setAmbientSkillRepliesForTest(null);
     await instance.setPrDiagnosisRepliesForTest(null);
     await instance.setPrFeedbackRepliesForTest(null);
@@ -441,6 +454,11 @@ export class FakeConnector {
   qualityGates = false;
   premergeVerify = false;
   approvedProbes: string[] = [];
+  /** ADR-0035: optional draining flag carried in hello on reconnect. */
+  draining = false;
+  drainingSince: number | null = null;
+  /** Last welcome frame received by connect(). */
+  lastWelcome: Record<string, unknown> | null = null;
   probeResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
   gitPrDiffResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
   exportPatchResponder?: (req: Record<string, unknown>) => Record<string, unknown>;
@@ -542,6 +560,7 @@ export class FakeConnector {
       bootId: this.bootId,
       ...(Object.keys(capabilities).length > 0 ? { capabilities } : {}),
       ...(this.approvedProbes.length > 0 ? { approvedProbes: this.approvedProbes } : {}),
+      ...(this.draining ? { draining: true, ...(this.drainingSince !== null ? { drainingSince: this.drainingSince } : {}) } : {}),
       workers: this.workers,
       machine: { name: this.machineName, memTotalMB: 65536, memFreeMB: 31000 },
       agents: this.agents.map((kind) => ({ kind, version: "1.0.0-test", capabilities: caps(kind) })),
@@ -565,9 +584,10 @@ export class FakeConnector {
   async connect(connEpoch?: number): Promise<void> {
     const epoch = connEpoch ?? (this.connEpochs.get(this.deviceId) ?? 0) + 1;
     this.connEpochs.set(this.deviceId, epoch);
-    const { ws, reader } = await connectAndHello(this.deviceId, this.token, epoch, this.helloOverrides());
+    const { ws, reader, welcome } = await connectAndHello(this.deviceId, this.token, epoch, this.helloOverrides());
     this.ws = ws;
     this.reader = reader;
+    this.lastWelcome = welcome;
     void this.listen();
   }
 

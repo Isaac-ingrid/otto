@@ -44,6 +44,7 @@ export type InPlaceHandoffRefusalCode =
   | "agent_unavailable"
   | "no_alternate_slot"
   | "machine_offline"
+  | "machine_draining"
   | "capability_missing"
   | "thread_unavailable"
   | "auto_budget_exhausted"
@@ -127,6 +128,7 @@ export type ColdHandoffWorkerOutcome =
         | "worker_not_rate_limited"
         | "thread_unavailable"
         | "machine_offline"
+        | "machine_draining"
         | "no_alternate_slot";
       reason: string;
     };
@@ -140,6 +142,8 @@ export interface ColdHandoffDeps {
     opts: { workerId?: string; notAfter?: number | null; cmdId?: string; held?: boolean },
   ) => Promise<{ cmdId: string }>;
   isDeviceOnline?: (deviceId: string) => boolean;
+  /** ADR-0035 review MF-12: refuse in-place handoff while the host is draining rather than superseding the source. */
+  isDeviceDraining?: (deviceId: string) => boolean;
   /** ADR-0030: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   /** Called for each undelivered outbox command settled as `worker_superseded` inside the atomic tx. */
@@ -430,6 +434,13 @@ export async function executeInPlaceHandoff(
       reason: `机器「${machine?.name ?? source.deviceId}」当前离线，无法执行原地接力。`,
     };
   }
+  if (deps.isDeviceDraining?.(source.deviceId)) {
+    return {
+      kind: "refused",
+      code: "machine_draining",
+      reason: `机器「${machine.name}」正在排水维护中，暂不可执行原地接力，请待维护完成后再试。`,
+    };
+  }
 
   // Resolve target agent / profile / model / slot constraints (ADR-0030 Decision 3).
   let targetAgent = input.targetAgent?.trim() || source.agent;
@@ -456,14 +467,21 @@ export async function executeInPlaceHandoff(
       else if (resolved.code === "no_alternate_slot") code = "no_alternate_slot";
       return { kind: "refused", code, reason: resolved.reason };
     }
-    if (!resolved.online || resolved.deviceId !== source.deviceId) {
+    if (!resolved.online || resolved.draining || resolved.deviceId !== source.deviceId) {
       return {
         kind: "refused",
-        code: resolved.deviceId !== source.deviceId ? "profile_machine_mismatch" : "machine_offline",
+        code:
+          resolved.deviceId !== source.deviceId
+            ? "profile_machine_mismatch"
+            : resolved.draining
+              ? "machine_draining"
+              : "machine_offline",
         reason:
           resolved.deviceId !== source.deviceId
             ? `角色画像「${input.targetProfileId}」未落在源机器「${machine.name}」上，原地接力禁止跨机。`
-            : `机器「${machine.name}」当前离线。`,
+            : resolved.draining
+              ? `机器「${machine.name}」正在排水维护中，暂不可执行原地接力。`
+              : `机器「${machine.name}」当前离线。`,
       };
     }
     targetAgent = resolved.agent;
@@ -752,6 +770,7 @@ export async function executeInPlaceHandoff(
       profileId: targetProfileId,
       blueprintArtifactId: freshSource.blueprintArtifactId ?? null,
       recipe: freshSource.recipe ?? null,
+      recipeSpec: freshSource.recipeSpec ?? null,
       contract: freshSource.contract ?? null,
       gateStatus: "none",
       repairRound: 0,
@@ -931,11 +950,13 @@ export async function executeColdHandoffWorker(
     | "worker_not_rate_limited"
     | "thread_unavailable"
     | "machine_offline"
+    | "machine_draining"
     | "no_alternate_slot" =
     res.code === "worker_not_found" ||
     res.code === "already_superseded" ||
     res.code === "thread_unavailable" ||
     res.code === "machine_offline" ||
+    res.code === "machine_draining" ||
     res.code === "no_alternate_slot"
       ? res.code
       : "worker_not_rate_limited";

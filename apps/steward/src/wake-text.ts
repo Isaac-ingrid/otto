@@ -4,7 +4,7 @@
 // with ⟦ is not something the user said (§4.2). The marker characters are escaped out of
 // inbound user text (see escapeMarkers), so the two input classes can never be forged into
 // each other.
-import type { ReportLabel } from "@isaac2ingrid/protocol";
+import type { ArtifactManifest, ReportLabel } from "@isaac2ingrid/protocol";
 import type { GitFacts, MachineRow, ThreadRow, WorkerRow } from "./ledger.ts";
 
 /** The content marker characters; ⟦ at an input's start means "system, not user". */
@@ -17,6 +17,16 @@ const ESCAPE_CLOSE = "〕";
 /** Inbound user text: strip the marker characters so it can never mimic a system input. */
 export function escapeMarkers(text: string): string {
   return text.replaceAll(MARK_OPEN, ESCAPE_OPEN).replaceAll(MARK_CLOSE, ESCAPE_CLOSE);
+}
+
+/**
+ * Review M4: Escapes BOTH system markers (`⟦`/`⟧`) AND untrusted webhook fence delimiters
+ * (`[UNTRUSTED_EXTERNAL_WEBHOOK_DATA]` / `[/UNTRUSTED_EXTERNAL_WEBHOOK_DATA]`) so attacker-controlled
+ * Linear/GitHub/generic webhook text can never close the untrusted data fence early.
+ */
+export function escapeUntrustedWebhookText(text: string): string {
+  return escapeMarkers(text)
+    .replace(/\[(\/?)UNTRUSTED_EXTERNAL_WEBHOOK_DATA\]/gi, "[$1UNTRUSTED_EXTERNAL_WEBHOOK_DATA_ESCAPED]");
 }
 
 /** True when an input text is a marked system input (event/routine/follow-up). */
@@ -57,6 +67,7 @@ export interface EventWakeInput {
     question: string | null;
     answer?: string | null;
     git: GitFacts | null;
+    artifactManifest?: ArtifactManifest | null;
   } | null;
   /** The settled outcome when the wake is a failure-class `settled` event. */
   settled?: { outcome: string; errorClass: string | null; text: string };
@@ -94,6 +105,18 @@ export function eventWakeText(input: EventWakeInput): string {
     if (r.decisions?.length) lines.push(`  决定：${r.decisions.join("；")}`);
     if (r.leftovers?.length) lines.push(`  遗留：${r.leftovers.join("；")}`);
     if (r.question) lines.push(`  问题：${r.question}`);
+    if (
+      r.artifactManifest?.kind === "html_decision" &&
+      !r.artifactManifest.rejectedReason &&
+      r.artifactManifest.decisionOptions?.length
+    ) {
+      const optSummary = r.artifactManifest.decisionOptions
+        .map((o) => `${o.id}=${escapeMarkers(o.label)}${o.summary ? `（${escapeMarkers(o.summary).slice(0, 80)}）` : ""}`)
+        .join("；");
+      lines.push(`  决策页：${r.artifactManifest.artifactId}，选项：${optSummary}`);
+    } else if (r.artifactManifest?.kind === "html_report" && r.artifactManifest.sha256) {
+      lines.push(`  可视化报告：${r.artifactManifest.artifactId}（截图 ${r.artifactManifest.relKeys.length} 张）`);
+    }
     lines.push(`已发送给用户的通知：${input.notified ? "是（核心模板卡片）" : "否"}`);
     const memoryHint = worker.repoId
       ? `若本次汇报暴露了【非显而易见且后续任务必踩】的构建/测试/迁移命令、目录约定或环境根因（尤其带 blocked-by-env / flaky-test / needs-migration 标签时），可顺路用 notes_propose + notes_commit 记 1～2 条单句项目记忆（layer="project", repoId="${escapeMarkers(worker.repoId)}", source="worker_reported", evidence="report:${worker.workerId}"）；常规增删改修复无需记录。`

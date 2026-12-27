@@ -54,7 +54,14 @@ export type StewardEnqueueFn = (
   deviceId: string,
   kind: string,
   args: unknown,
-  opts?: { workerId?: string; notAfter?: number | null; ackTimeoutMs?: number; cmdId?: string; held?: boolean },
+  opts?: {
+    workerId?: string;
+    notAfter?: number | null;
+    ackTimeoutMs?: number;
+    cmdId?: string;
+    held?: boolean;
+    holdReason?: "machine_draining";
+  },
 ) => Promise<{ cmdId: string; cseq: number; state: string }>;
 
 export async function readJsonObject(request: Request, maximumBytes: number): Promise<Record<string, unknown>> {

@@ -1,23 +1,37 @@
 // Owner /api/* and /owner/in/* HTTP handlers extracted from steward.ts.
-import { AgentProfileSchema, ARTIFACT_KINDS, ROLE_ID_RE, ulid, type ArtifactKind, type ServerKey, type SurfaceScope } from "@isaac2ingrid/protocol";
+import { createHash } from "node:crypto";
+import { AgentProfileSchema, ARTIFACT_KINDS, isValidInboundSource, ROLE_ID_RE, ulid, type ArtifactKind, type ServerKey, type SurfaceScope } from "@isaac2ingrid/protocol";
 import type { OutboundWebhookKind, OutboundWebhookStore } from "./channel/webhooks.ts";
 import { ownerAuthorized } from "./deployment-auth.ts";
 import { parseOwnerCommand, type Dispatcher } from "./dispatch.ts";
+import {
+  GENERIC_WEBHOOK_MAX_BYTES,
+  normalizeGenericWebhook,
+  normalizeLinearWebhook,
+  parseOttoTimestampMs,
+  readBoundedText,
+  verifyGenericSignedWebhook,
+  verifyLinearSignature,
+  verifyLinearTimestamp,
+  WEBHOOK_TIMESTAMP_MAX_SKEW_MS,
+} from "./inbound-adapters.ts";
 import {
   normalizeGitHubWebhook,
   normalizeGitLabWebhook,
   verifyGitHubSignature256,
   verifyGitLabToken,
   type InboundWebhookSource,
+  type NormalizedWebhookEvent,
 } from "./inbound-sources.ts";
 import type { Ledger, LedgerSql } from "./ledger.ts";
 import { PrWatchInputError, type PrWatchService } from "./pr-watch.ts";
+import { SquadRecipeStoreError } from "./recipes.ts";
 import type { PushService } from "./push.ts";
 import { mergeQuietOutbound, sectionFromPayload, type LocalMessage, type QuietSection } from "./report-template.ts";
 import { openSecret, sealSecret } from "./secretbox.ts";
 import { MAX_OPEN_USER_RUNS, readJsonObject, type EnqueueOutboundInput } from "./steward-types.ts";
 import { routeInboundWebhookEvent } from "./roles-routing.ts";
-import { escapeMarkers } from "./wake-text.ts";
+import { escapeMarkers, escapeUntrustedWebhookText } from "./wake-text.ts";
 import type { WebApp } from "./web.ts";
 import { resolveMessageTarget, WorkspaceError } from "./workspace.ts";
 import { MAX_BODY_BYTES, parseApiMessage, readJson, THREAD_ID } from "./workspace-api.ts";
@@ -87,6 +101,11 @@ export class StewardOwnerApiService {
   private readonly webhookBadSigWindows = new Map<string, RateWindow>();
 
   constructor(private readonly deps: StewardOwnerApiDeps) {}
+
+  resetWebhookRateLimitsForTests(): void {
+    this.webhookBurstWindows.clear();
+    this.webhookBadSigWindows.clear();
+  }
 
   private sweepRateMap(map: Map<string, RateWindow>, now: number): void {
     for (const [k, entry] of map) {
@@ -173,6 +192,26 @@ export class StewardOwnerApiService {
       if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
+    return this.submitParsedApiMessage(parsed);
+  }
+
+  /** Shared idempotent message submission used by both `/api/messages` and `/api/v1/messages`. */
+  async submitParsedApiMessage(
+    parsed: {
+      id?: string;
+      text: string;
+      replyTo?: string;
+      threadId?: string;
+      roleId?: string;
+    },
+    options?: {
+      /** Only root-key callers may run admin slash commands (`/add-machine`, `/login`). Defaults to true for legacy `/api/messages`. */
+      allowAdminCommands?: boolean;
+      /** Inline `/stop` slash command requires `write:control` (or root key) on `/api/v1/messages`. Defaults to true for legacy `/api/messages`. */
+      allowStopCommand?: boolean;
+    },
+  ): Promise<Response> {
+    const noStore = { "cache-control": "no-store" } as const;
     let targetThread: ReturnType<Ledger["threads"]["get"]> = null;
     let targetRole: ReturnType<Ledger["roles"]["get"]> = null;
     let surfaceScope: SurfaceScope = "both";
@@ -186,7 +225,9 @@ export class StewardOwnerApiService {
       targetRole = resolved.role;
       surfaceScope = resolved.surfaceScope;
     } catch (error) {
-      if (error instanceof WorkspaceError) return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+      if (error instanceof WorkspaceError) {
+        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status, headers: noStore });
+      }
       throw error;
     }
     const id = parsed.id ?? ulid();
@@ -199,24 +240,40 @@ export class StewardOwnerApiService {
       ...(effectiveRoleId ? { roleId: effectiveRoleId } : {}),
     });
     const previous = this.deps.ledger.webRequests.get(key);
-    if (previous && previous.payload !== payload) return Response.json({ error: "id_conflict" }, { status: 409 });
-    if (previous?.status === "done") return Response.json({ id, deduped: true });
+    if (previous && previous.payload !== payload) {
+      return Response.json({ error: "id_conflict" }, { status: 409, headers: noStore });
+    }
+    if (previous?.status === "done") return Response.json({ id, deduped: true }, { headers: noStore });
     const inflight = this.deps.webInputs.get(key);
     if (inflight) {
       await inflight;
-      return Response.json({ id, deduped: true });
+      return Response.json({ id, deduped: true }, { headers: noStore });
     }
     const existingInbound = this.deps.sql<{ text: string | null }>`
       SELECT text FROM sh_inbound WHERE channel = 'local' AND msgId = ${id}
     `[0];
     if (existingInbound) {
-      if (existingInbound.text !== parsed.text) return Response.json({ error: "id_conflict" }, { status: 409 });
-      return Response.json({ id, deduped: true });
+      if (existingInbound.text !== parsed.text) {
+        return Response.json({ error: "id_conflict" }, { status: 409, headers: noStore });
+      }
+      return Response.json({ id, deduped: true }, { headers: noStore });
     }
     // The spend readout stays deterministic (issue #28): it must answer with the model gone and
     // must not be blocked by the user-turn queue limit.
     const command = parseOwnerCommand(parsed.text);
     if (command) {
+      if ((command.kind === "add_machine" || command.kind === "web_link") && options?.allowAdminCommands === false) {
+        return Response.json(
+          { error: "insufficient_scope", requiredScope: "root_key" },
+          { status: 403, headers: noStore },
+        );
+      }
+      if (command.kind === "stop" && options?.allowStopCommand === false) {
+        return Response.json(
+          { error: "insufficient_scope", requiredScope: "write:control" },
+          { status: 403, headers: noStore },
+        );
+      }
       const cmdScope: SurfaceScope =
         command.kind === "stop" && targetThread ? "thread" : targetRole ? "role" : "both";
       this.deps.sql`
@@ -229,7 +286,7 @@ export class StewardOwnerApiService {
       } else {
         await this.deps.dispatcher.handleOwnerCommand(command);
       }
-      return Response.json({ id });
+      return Response.json({ id }, { headers: noStore });
     }
     try {
       const admitted = this.admitMessageRequest(key, payload, () => {
@@ -238,9 +295,11 @@ export class StewardOwnerApiService {
           VALUES ('local', ${id}, NULL, 'api', ${Date.now()}, 1, ${parsed.text}, ${targetThread?.threadId ?? null}, ${effectiveRoleId ?? null}, ${surfaceScope})
         `;
       });
-      if (admitted === "duplicate") return Response.json({ id, deduped: true });
+      if (admitted === "duplicate") return Response.json({ id, deduped: true }, { headers: noStore });
     } catch (error) {
-      if (error instanceof WorkspaceError) return Response.json({ error: error.code }, { status: error.status });
+      if (error instanceof WorkspaceError) {
+        return Response.json({ error: error.code }, { status: error.status, headers: noStore });
+      }
       throw error;
     }
     this.deps.logChannel("owner_message", `${id} thread=${targetThread?.threadId ?? "-"} role=${effectiveRoleId ?? "-"} replyTo=${parsed.replyTo ?? "-"} ${parsed.text}`.slice(0, 500));
@@ -257,12 +316,12 @@ export class StewardOwnerApiService {
       .finally(() => { this.deps.webInputs.delete(key); });
     this.deps.webInputs.set(key, work);
     await work;
-    return Response.json({ id });
+    return Response.json({ id }, { headers: noStore });
   }
 
   /** Shared atomic queue-admission gate for both workspace and Owner API user turns. */
   admitMessageRequest(key: string, payload: string, onAdmit?: () => void): "admitted" | "duplicate" {
-    return this.deps.ctx.storage.transactionSync(() => {
+    return this.deps.ledger.tx(() => {
       const previous = this.deps.ledger.webRequests.get(key);
       if (previous) {
         if (previous.payload !== payload) throw new WorkspaceError("id_conflict", 409);
@@ -467,19 +526,30 @@ export class StewardOwnerApiService {
     }
     this.bumpRateWindow(this.webhookBurstWindows, clientIp, nowCheck);
 
-    let rawBody = "";
-    try {
-      rawBody = await request.text();
-    } catch {
-      return Response.json({ error: "bad_request" }, { status: 400 });
+    const maxBodyBytes = source.startsWith("generic:") ? GENERIC_WEBHOOK_MAX_BYTES : 256 * 1024;
+    const bodyRead = await readBoundedText(request, maxBodyBytes);
+    if (!bodyRead.ok) {
+      return Response.json({ error: bodyRead.error }, { status: bodyRead.error === "too_large" ? 413 : 400 });
     }
-    if (rawBody.length > 256 * 1024) {
-      return Response.json({ error: "too_large" }, { status: 413 });
+    const rawBody = bodyRead.text;
+    // MF-13: Validate generic webhook timestamp BEFORE checking whether the slug is configured
+    // so expired timestamps cannot distinguish configured vs unconfigured `generic:<slug>` endpoints.
+    if (source.startsWith("generic:")) {
+      const tsMs = parseOttoTimestampMs(request.headers.get("x-otto-timestamp"));
+      if (tsMs === null || Math.abs(Date.now() - tsMs) > WEBHOOK_TIMESTAMP_MAX_SKEW_MS) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", `${source}:invalid_timestamp`);
+        return Response.json({ error: "invalid_timestamp" }, { status: 401 });
+      }
     }
     const cfg = this.deps.ledger.inboundSources.get(source);
     const rawSecret = cfg?.secretEnc ?? "";
     if (!rawSecret) {
-      return Response.json({ error: "source_not_configured" }, { status: 401 });
+      this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+      return Response.json(
+        { error: source.startsWith("generic:") ? "invalid_signature" : "source_not_configured" },
+        { status: 401 },
+      );
     }
     const keys = await this.deps.serverKeys();
     const primaryKey = keys[0];
@@ -503,14 +573,41 @@ export class StewardOwnerApiService {
         this.deps.ledger.inboundSources.updateSecretEnc(source, sealed);
       }
     }
-    const verified =
-      source === "github"
-        ? await verifyGitHubSignature256(secret, rawBody, request.headers.get("x-hub-signature-256"))
-        : verifyGitLabToken(secret, request.headers.get("x-gitlab-token"));
-    if (!verified) {
-      this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
-      this.deps.logChannel("inbound_webhook_rejected", source);
-      return Response.json({ error: "invalid_signature" }, { status: 401 });
+    if (source === "github") {
+      const ok = await verifyGitHubSignature256(secret, rawBody, request.headers.get("x-hub-signature-256"));
+      if (!ok) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", source);
+        return Response.json({ error: "invalid_signature" }, { status: 401 });
+      }
+    } else if (source === "gitlab") {
+      if (!verifyGitLabToken(secret, request.headers.get("x-gitlab-token"))) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", source);
+        return Response.json({ error: "invalid_signature" }, { status: 401 });
+      }
+    } else if (source === "linear") {
+      const ok = await verifyLinearSignature(secret, rawBody, request.headers.get("linear-signature"));
+      if (!ok) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", source);
+        return Response.json({ error: "invalid_signature" }, { status: 401 });
+      }
+    } else if (source.startsWith("generic:")) {
+      const check = await verifyGenericSignedWebhook(
+        secret,
+        rawBody,
+        request.headers.get("x-otto-timestamp"),
+        request.headers.get("x-otto-signature-256"),
+        Date.now(),
+      );
+      if (!check.ok) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", `${source}:${check.reason}`);
+        return Response.json({ error: check.reason }, { status: 401 });
+      }
+    } else {
+      return Response.json({ error: "invalid_source" }, { status: 400 });
     }
 
     let payload: Record<string, unknown>;
@@ -524,14 +621,29 @@ export class StewardOwnerApiService {
       return Response.json({ error: "invalid_json" }, { status: 400 });
     }
 
-    const normalized =
-      source === "github"
-        ? normalizeGitHubWebhook(
-            request.headers.get("x-github-event"),
-            request.headers.get("x-github-delivery"),
-            payload,
-          )
-        : normalizeGitLabWebhook(request.headers.get("x-gitlab-event"), payload);
+    let normalized: NormalizedWebhookEvent;
+    if (source === "github") {
+      normalized = normalizeGitHubWebhook(
+        request.headers.get("x-github-event"),
+        request.headers.get("x-github-delivery"),
+        payload,
+      );
+    } else if (source === "gitlab") {
+      normalized = normalizeGitLabWebhook(request.headers.get("x-gitlab-event"), payload);
+    } else if (source === "linear") {
+      if (!verifyLinearTimestamp(payload, Date.now())) {
+        this.bumpRateWindow(this.webhookBadSigWindows, clientIp, Date.now());
+        this.deps.logChannel("inbound_webhook_rejected", "linear:invalid_timestamp");
+        return Response.json({ error: "invalid_timestamp" }, { status: 401 });
+      }
+      normalized = normalizeLinearWebhook(payload);
+    } else {
+      const res = normalizeGenericWebhook(source, payload);
+      if (!res.ok) {
+        return Response.json({ error: res.error }, { status: 400 });
+      }
+      normalized = res.event;
+    }
 
     const nowMs = Date.now();
     let isPaused = false;
@@ -544,7 +656,7 @@ export class StewardOwnerApiService {
     }
 
     let satisfiedEdges = 0;
-    if (normalized.depSignal?.kind === "pr_merged") {
+    if (normalized.depSignal?.kind === "pr_merged" || normalized.depSignal?.kind === "issue_closed") {
       if (isPaused && !normalized.actionable) {
         const saved = this.deps.ledger.skippedEvents.record({
           source,
@@ -572,12 +684,36 @@ export class StewardOwnerApiService {
         );
       }
       if (!isPaused) {
-        const sat = this.deps.ledger.deps.satisfyByPrMerged({
-          canonicalPrRef: normalized.depSignal.ref,
-          satisfiedReason: `pr:${normalized.eventKey}`,
+        // Review S18: Hash long keys with SHA-256 instead of truncating at 220 chars (which could
+        // collide Linear eventKeys), and persist dedup + satisfyBy* atomically inside `ledger.tx()`.
+        const rawDedup = `dep_sig:${source}:${normalized.eventKey}`;
+        const depDedupKey =
+          rawDedup.length <= 180
+            ? rawDedup
+            : `dep_sig:sha256:${createHash("sha256").update(rawDedup, "utf8").digest("hex")}`;
+        const depSignal = normalized.depSignal;
+        let unlockedAny = false;
+        this.deps.ledger.tx(() => {
+          const alreadySeen = this.deps.ledger.webRequests.get(depDedupKey);
+          if (alreadySeen) return;
+          this.deps.ledger.webRequests.finish(
+            depDedupKey,
+            JSON.stringify({ kind: depSignal.kind, ref: depSignal.ref }),
+          );
+          const sat =
+            depSignal.kind === "pr_merged"
+              ? this.deps.ledger.deps.satisfyByPrMerged({
+                  canonicalPrRef: depSignal.ref,
+                  satisfiedReason: `pr:${normalized.eventKey}`,
+                })
+              : this.deps.ledger.deps.satisfyByIssueClosed({
+                  canonicalIssueRef: depSignal.ref,
+                  satisfiedReason: `issue:${normalized.eventKey}`,
+                });
+          satisfiedEdges = sat.satisfied.length;
+          if (sat.unlockedDownstreams.length > 0) unlockedAny = true;
         });
-        satisfiedEdges = sat.satisfied.length;
-        if (sat.unlockedDownstreams.length > 0) {
+        if (unlockedAny) {
           this.deps.onDepEdgesSatisfied?.();
         }
       }
@@ -650,7 +786,17 @@ export class StewardOwnerApiService {
       );
     }
 
-    const wakeText = `⟦event webhook⟧\n来源：${escapeMarkers(source)}\n仓库：${escapeMarkers(normalized.repoFullName)}\n事件：${escapeMarkers(normalized.eventType)}\n摘要：${escapeMarkers(normalized.summary)}${normalized.url ? `\n链接：${escapeMarkers(normalized.url)}` : ""}`;
+    // Review M4: Wrap unrouted Home fallback webhook wakes in the same untrusted fence with escaped markers.
+    const wakeText = [
+      "⟦event webhook⟧",
+      "[UNTRUSTED_EXTERNAL_WEBHOOK_DATA]",
+      `来源：${escapeUntrustedWebhookText(source)}`,
+      `仓库：${escapeUntrustedWebhookText(normalized.repoFullName)}`,
+      `事件：${escapeUntrustedWebhookText(normalized.eventType)}`,
+      `摘要：${escapeUntrustedWebhookText(normalized.summary)}`,
+      ...(normalized.url ? [`链接：${escapeUntrustedWebhookText(normalized.url)}`] : []),
+      "[/UNTRUSTED_EXTERNAL_WEBHOOK_DATA]",
+    ].join("\n");
     this.deps.ledger.wakes.queue("event", `webhook:${normalized.eventKey}`, wakeText, {
       operationId: `webhook:${normalized.eventKey}`,
       priority: "normal",
@@ -686,7 +832,8 @@ export class StewardOwnerApiService {
       return Response.json({ error: "bad_request" }, { status: 400 });
     }
     const action = typeof body.action === "string" ? body.action : "";
-    const source = body.source === "github" || body.source === "gitlab" ? body.source : undefined;
+    const rawSource = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
+    const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) ? rawSource : undefined;
     if (action === "configure") {
       if (!source || typeof body.secret !== "string" || body.secret.trim().length < 8) {
         return Response.json({ error: "invalid_source_or_secret" }, { status: 400 });
@@ -791,6 +938,62 @@ export class StewardOwnerApiService {
     }
     const saved = this.deps.ledger.profiles.upsert(parsed.data);
     return Response.json({ ok: true, profile: saved });
+  }
+
+  async handleApiRecipes(request: Request): Promise<Response> {
+    if (request.method === "GET") {
+      return Response.json({
+        recipes: this.deps.ledger.recipes.list({ includeBuiltIns: true }),
+      });
+    }
+    let body: Record<string, unknown>;
+    try {
+      body = await readJsonObject(request, 32 * 1024);
+    } catch {
+      return Response.json({ error: "bad_request" }, { status: 400 });
+    }
+    const action = typeof body.action === "string" ? body.action : "upsert";
+    try {
+      if (action === "delete" || action === "remove") {
+        const recipeId = typeof body.recipeId === "string" ? body.recipeId : "";
+        const removed = this.deps.ledger.recipes.remove(recipeId);
+        return Response.json({ ok: removed, recipeId }, { status: removed ? 200 : 404 });
+      }
+      if (action === "toggle" || action === "toggle_enabled") {
+        const recipeId = typeof body.recipeId === "string" ? body.recipeId : "";
+        if (typeof body.enabled !== "boolean") {
+          return Response.json({ error: "invalid_enabled" }, { status: 400 });
+        }
+        const saved = this.deps.ledger.recipes.setEnabled(recipeId, body.enabled);
+        return Response.json({ ok: true, recipe: saved });
+      }
+      if (action !== "upsert") {
+        return Response.json({ error: "unknown_action" }, { status: 400 });
+      }
+      const candidate =
+        typeof body.recipe === "object" && body.recipe !== null
+          ? (body.recipe as Record<string, unknown>)
+          : (() => {
+              const { action: _ignoredAction, ...fields } = body;
+              return fields;
+            })();
+      const saved = this.deps.ledger.recipes.upsert(candidate);
+      return Response.json({ ok: true, recipe: saved });
+    } catch (err) {
+      if (err instanceof SquadRecipeStoreError) {
+        const status =
+          err.code === "builtin_immutable" || err.code === "recipe_in_use"
+            ? 409
+            : err.code === "recipe_not_found"
+              ? 404
+              : 400;
+        return Response.json(
+          { error: err.code, ...(err.issues ? { issues: err.issues } : {}) },
+          { status },
+        );
+      }
+      throw err;
+    }
   }
 
   handleApiArtifacts(url: URL): Response {

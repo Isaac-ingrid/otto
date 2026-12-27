@@ -43,7 +43,77 @@ export const CRITICAL_OUTBOUND_PREFIXES = [
   "notify:prfail:",
   "security:",
   "autohops:",
+  "shareflagged:",
 ] as const;
+
+/**
+ * ADR-0032 Decision 1: Additional approval-gated card id prefixes (explicit owner consent for
+ * disk writes, quality-gate overrides, destructive race branch selection, and persistent routines)
+ * layered on top of the shared `CRITICAL_OUTBOUND_PREFIXES` allowlist without altering ADR-0029
+ * quiet-hours nighttime push behavior.
+ */
+export const EXTRA_APPROVAL_CARD_ID_PREFIXES = [
+  "skilloffer:",
+  "gate:",
+  "race:",
+  "offer:",
+] as const;
+
+export const APPROVAL_CARD_ID_PREFIXES = [
+  ...CRITICAL_OUTBOUND_PREFIXES,
+  ...EXTRA_APPROVAL_CARD_ID_PREFIXES,
+] as const;
+
+/**
+ * ADR-0032 Decision 1: Action verb prefixes and exact consent actions that always require the
+ * dedicated `write:approvals` scope in addition to any card whose outbound id matches
+ * `APPROVAL_CARD_ID_PREFIXES` (extending `CRITICAL_OUTBOUND_PREFIXES` shared with `classifyOutboundTier()`).
+ */
+export const APPROVAL_CARD_ACTION_PREFIXES = [
+  "proposal:",
+  "prwatch:",
+  "prstuck:",
+  "rolesug:",
+  "depready:",
+  "depstale:",
+  "gate:",
+  "racepick:",
+  "machine:",
+  "launch_plan",
+] as const;
+
+export const APPROVAL_CARD_EXACT_ACTIONS = new Set<string>([
+  "pr_approve",
+  "pr_decline",
+  "skill_offer_accept",
+  "skill_offer_decline",
+  "routine_accept",
+  "routine_decline",
+  "wait_online",
+  "switch_machine",
+]);
+
+/**
+ * ADR-0032 Decision 1: Single authoritative check deciding whether a card action requires
+ * `write:approvals` rather than `write:control`. Shares `CRITICAL_OUTBOUND_PREFIXES` with
+ * `classifyOutboundTier()`, plus explicit owner-consent card prefixes (`skilloffer:`, `gate:`,
+ * `race:`, `offer:`) and consent action verbs so neither a `cardId` alias nor a forged action
+ * string can downgrade scope.
+ */
+export function isApprovalCardAction(input: { cardId?: string | null; action: string }): boolean {
+  const cardId = typeof input.cardId === "string" ? input.cardId : "";
+  const action = typeof input.action === "string" ? input.action : "";
+  if (cardId && APPROVAL_CARD_ID_PREFIXES.some((prefix) => cardId.startsWith(prefix))) {
+    return true;
+  }
+  if (APPROVAL_CARD_EXACT_ACTIONS.has(action)) {
+    return true;
+  }
+  if (APPROVAL_CARD_ACTION_PREFIXES.some((prefix) => action.startsWith(prefix))) {
+    return true;
+  }
+  return false;
+}
 
 export type OutboundTier = "silent" | "critical" | "quiet";
 

@@ -774,4 +774,206 @@ describe("ADR-0027 Stage 1: Heterogeneous committees, Solution A sibling quota, 
       mac.close();
     }
   });
+
+  it("uses the final pi cooldown domain for both automatic paths and refuses without touching threads", async () => {
+    const mac = await pairFakeConnector("cooldown-mac", {
+      autorun: false, agents: ["pi", "codex"], repos: [{ repoId: "repo-cd", name: "otto" }],
+    });
+    await mac.connect();
+    try {
+      await runInDurableObject(ownerStub(), async (raw: Steward) => {
+        const { ledger, dispatcher, agentModelConfig } = raw as unknown as {
+          ledger: Steward["ledger"]; dispatcher: Steward["dispatcher"];
+          agentModelConfig: import("../src/agent-model-config.ts").AgentModelConfig;
+        };
+        const deviceId = mac.deviceId;
+        const model = "anthropic/review";
+        ledger.machines.setModelCatalog(deviceId, "pi", {
+          capabilities: { selection: "launch", discovery: "suggested", customModelInput: false, actualModelObservation: true, thinkingSelection: false },
+          models: [{ id: model, name: "Review" }], status: "ready",
+        });
+        agentModelConfig.set(deviceId, "pi", model);
+        const cool = (scopeKey: string) => ledger.cooldowns.record({
+          deviceId, agent: "pi", scopeKey, limitedUntil: Date.now() + 60000, reason: "full",
+        });
+        cool("pi:default");
+        const base = { repoRef: "otto", prompt: "Review", topic: "Audit", provenance: "user:msg_cd" };
+        const members = [{ memberId: "a", lens: "Performance" }, { memberId: "b", lens: "Quality" }];
+        for (const modern of [true, false]) {
+          const result = await dispatcher.spawnCommittee({
+            ...base, newTitle: "Auto", cmdId: "tool:auto:" + modern, ...(modern ? { members } : {}),
+          });
+          expect(result.kind).toBe("spawned");
+          if (result.kind !== "spawned") return;
+          const pi = result.members.find(m => m.agent === "pi")!;
+          expect(ledger.workers.get(pi.workerId)).toMatchObject({ requestedModel: model, modelSource: "task-default" });
+        }
+        ledger.cooldowns.clear(deviceId, "pi:default");
+        cool("pi:anthropic");
+        const machine = ledger.machines.get(deviceId)!;
+        expect(ledger.cooldowns.pickSlot(machine, { agent: "pi" }).ok).toBe(true);
+        expect(ledger.cooldowns.pickSlot(machine, { agent: "pi", model }).ok).toBe(false);
+        expect((await dispatcher.spawnCommittee({ ...base, newTitle: "blocked", cmdId: "tool:auto:blocked" })).kind).toBe("refused");
+        const archived = ledger.threads.create({ goal: "keep archived", title: "archived" });
+        ledger.threads.setArchived(archived.threadId, true);
+        const before = ledger.threads.list();
+        for (const bad of [true, false]) {
+          ledger.profiles.upsert({
+            profileId: "pinned", label: "Pinned", roleKind: "verifier", agent: "pi", notes: "review",
+            defaultMode: "readonly", fallbackProfiles: [], enabled: true, ...(bad ? { model: "missing/model" } : {}),
+          });
+          for (const threadId of [undefined, archived.threadId]) {
+            const result = await dispatcher.spawnCommittee({
+              ...base, threadId, newTitle: threadId ? undefined : "refused", cmdId: `tool:reject:${bad}:${threadId}`,
+              members: members.map(m => ({ ...m, profile: "pinned" })),
+            });
+            expect(result.kind).toBe("refused");
+            expect(result).toMatchObject({ reason: expect.stringContaining(bad ? "不支持模型" : "冷却") });
+            expect(ledger.threads.list()).toEqual(before);
+            expect(ledger.threads.get(archived.threadId)?.archived).toBe(true);
+          }
+        }
+      });
+    } finally {
+      mac.close();
+    }
+  });
+
+  it("propagates AgentProfile.model & modelSource through spawnCommittee (members[] & legacy profiles[]), cooldown picking, sh_worker, and start_worker", async () => {
+    const mac = await pairFakeConnector("mac-committee-model", {
+      autorun: false,
+      repos: [{ repoId: "repo-model", name: "model-repo", remote: "git@github.com:acme/model-repo.git" }],
+    });
+    mac.agents = ["pi", "codex"];
+    const baseHello = mac.helloOverrides.bind(mac);
+    mac.helloOverrides = () => ({
+      ...baseHello(),
+      agents: [
+        {
+          kind: "pi",
+          version: "1.0.0-test",
+          capabilities: { steer: true, followUp: true, interrupt: true, resume: true, history: true, images: true, structuredReport: true, readonly: true },
+          modelCatalog: {
+            capabilities: { selection: "launch", discovery: "suggested", customModelInput: true, actualModelObservation: true, thinkingSelection: false },
+            models: [{ id: "anthropic/claude-opus-4-6", name: "Opus" }],
+            status: "ready",
+          },
+        },
+        {
+          kind: "codex",
+          version: "1.0.0-test",
+          capabilities: { steer: false, followUp: false, interrupt: true, resume: true, history: true, images: true, structuredReport: true, readonly: true },
+          modelCatalog: {
+            capabilities: { selection: "launch", discovery: "suggested", customModelInput: true, actualModelObservation: true, thinkingSelection: false },
+            models: [{ id: "gpt-6.3-astra", name: "GPT-6.3-Astra" }],
+            status: "ready",
+          },
+        },
+      ],
+    });
+    await mac.connect();
+
+    try {
+      let membersWorkers: Array<{ workerId: string; agent: string }> = [];
+      let legacyWorkers: Array<{ workerId: string; agent: string }> = [];
+
+      await runInDurableObject(ownerStub(), async (raw: Steward) => {
+        const inst = raw as unknown as {
+          ledger: Steward["ledger"];
+          dispatcher: Steward["dispatcher"];
+        };
+        inst.ledger.profiles.upsert({
+          profileId: "arch-opus",
+          label: "Arch Opus",
+          roleKind: "architect",
+          notes: "Pi Opus readonly reviewer",
+          agent: "pi",
+          model: "anthropic/claude-opus-4-6",
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+        inst.ledger.profiles.upsert({
+          profileId: "arch-astra",
+          label: "Arch Astra",
+          roleKind: "verifier",
+          notes: "Codex Astra readonly reviewer",
+          agent: "codex",
+          model: "gpt-6.3-astra",
+          reasoningEffort: "high",
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+
+        // 1. Modern `members[]` path preserves distinct profile models end-to-end.
+        const outMembers = await inst.dispatcher.spawnCommittee({
+          repoRef: "model-repo",
+          newTitle: "Multi-model committee members",
+          topic: "Check auth invariants",
+          prompt: "Inspect auth state transitions",
+          members: [
+            { memberId: "sec", lens: "Audit authz", profile: "arch-opus" },
+            { memberId: "conc", lens: "Audit concurrency", profile: "arch-astra" },
+          ],
+          provenance: "user:msg_model_cmt_1",
+          cmdId: "tool:model_cmt_1",
+        });
+        expect(outMembers.kind).toBe("spawned");
+        if (outMembers.kind !== "spawned") return;
+        membersWorkers = outMembers.members.map((m) => ({ workerId: m.workerId, agent: m.agent }));
+
+        const wSec = inst.ledger.workers.get(outMembers.members[0]!.workerId)!;
+        const wConc = inst.ledger.workers.get(outMembers.members[1]!.workerId)!;
+        expect(wSec.requestedModel).toBe("anthropic/claude-opus-4-6");
+        expect(wSec.modelSource).toBe("override");
+        expect(wConc.requestedModel).toBe("gpt-6.3-astra");
+        expect(wConc.modelSource).toBe("override");
+
+        // 2. Legacy `profiles[]` path also preserves distinct profile models end-to-end.
+        const outLegacy = await inst.dispatcher.spawnCommittee({
+          repoRef: "model-repo",
+          newTitle: "Multi-model committee legacy profiles",
+          topic: "Check retry invariants",
+          prompt: "Inspect retry boundaries",
+          profiles: ["arch-opus", "arch-astra"],
+          provenance: "user:msg_model_cmt_2",
+          cmdId: "tool:model_cmt_2",
+        });
+        expect(outLegacy.kind).toBe("spawned");
+        if (outLegacy.kind !== "spawned") return;
+        legacyWorkers = outLegacy.members.map((m) => ({ workerId: m.workerId, agent: m.agent }));
+
+        expect(inst.ledger.workers.get(outLegacy.members[0]!.workerId)!.requestedModel).toBe("anthropic/claude-opus-4-6");
+        expect(inst.ledger.workers.get(outLegacy.members[0]!.workerId)!.modelSource).toBe("override");
+        expect(inst.ledger.workers.get(outLegacy.members[1]!.workerId)!.requestedModel).toBe("gpt-6.3-astra");
+        expect(inst.ledger.workers.get(outLegacy.members[1]!.workerId)!.modelSource).toBe("override");
+      });
+
+      await mac.waitForCmds(4);
+      const starts = cmdsOf(mac, "start_worker");
+      const byWorker = new Map(starts.map((c) => [String(c.args.workerId), c.args]));
+      expect(byWorker.get(membersWorkers[0]!.workerId)).toMatchObject({
+        model: "anthropic/claude-opus-4-6",
+        modelSource: "override",
+      });
+      expect(byWorker.get(membersWorkers[1]!.workerId)).toMatchObject({
+        agent: "codex",
+        model: "gpt-6.3-astra",
+        modelSource: "override",
+        reasoningEffort: "high",
+      });
+      expect(byWorker.get(legacyWorkers[0]!.workerId)).toMatchObject({
+        model: "anthropic/claude-opus-4-6",
+        modelSource: "override",
+      });
+      expect(byWorker.get(legacyWorkers[1]!.workerId)).toMatchObject({
+        agent: "codex",
+        model: "gpt-6.3-astra",
+        modelSource: "override",
+      });
+    } finally {
+      mac.close();
+    }
+  });
 });

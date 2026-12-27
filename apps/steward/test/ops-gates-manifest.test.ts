@@ -1,5 +1,5 @@
-// Focused regression suite for Operational Gates, 050–077 Prod Verification Manifest,
-// 070–074 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
+// Focused regression suite for Operational Gates, 050–082 Prod Verification Manifest,
+// 070–082 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Ledger } from "../src/ledger.ts";
@@ -28,7 +28,11 @@ const UI_API_CALLER_MODULES = [
   "managed-skills-pane.js",
   "fanout-view.js",
   "account-slots-controller.js",
+  "api-tokens-view.js",
+  "artifact-frame.js",
+  "artifact-share-view.js",
   "profiles.js",
+  "recipes-pane.js",
   "roles-view.js",
   "roles-pane.js",
   "projects-view.js",
@@ -43,13 +47,13 @@ const UI_API_CALLER_MODULES = [
   "session.js",
 ];
 
-describe("Ops gates, 050–077 verify-prod manifest, 070–074 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–082 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
   });
 
-  it("verify-prod manifest (050–077) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("verify-prod manifest (050–082) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
@@ -193,6 +197,13 @@ describe("Ops gates, 050–077 verify-prod manifest, 070–074 retention, and /a
           ('skip_replayed_old', 'github', 'gh:3', 'old replay', '{}', ${old40d}, ${old40d})
       `;
 
+      instance.ledger.recipes.upsert({
+        recipeId: "ret-storage-test",
+        label: "Retention Storage Test",
+        description: "Verify sh_squad_recipe storageHealth coverage",
+        spec: { buildStage: {} },
+      });
+
       const healthBefore = instance.ledger.retention.storageHealth();
       const byTable = new Map(healthBefore.tables.map((m) => [m.table, m]));
       for (const table of [
@@ -203,6 +214,7 @@ describe("Ops gates, 050–077 verify-prod manifest, 070–074 retention, and /a
         "sh_project",
         "sh_managed_skill",
         "sh_thread_dep",
+        "sh_squad_recipe",
       ]) {
         const metric = byTable.get(table);
         expect(metric, `storageHealth missing ${table}`).toBeDefined();

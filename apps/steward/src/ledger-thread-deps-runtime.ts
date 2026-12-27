@@ -1,6 +1,6 @@
 // Runtime edge-satisfaction, unlock-signal tracking, merge-observer detection, and
 // upstream-archive queries for `sh_thread_dep` (ADR-0025 Stage 2, §5.2–§5.3).
-import { normalizePrUrl, resolveCanonicalPrRef } from "@isaac2ingrid/protocol";
+import { normalizePrUrl, resolveCanonicalIssueRef, resolveCanonicalPrRef } from "@isaac2ingrid/protocol";
 import { inspectBlockingPrEdgeObservers, type PrDepObserverView } from "./dep-pr-observer.ts";
 import type { ThreadDepRow } from "./ledger-thread-deps.ts";
 import type { LedgerSql, ThreadRow } from "./ledger-types.ts";
@@ -238,6 +238,52 @@ export function createThreadDepRuntimeMethods(runtimeDeps: ThreadDepRuntimeDeps)
           input.satisfiedReason,
           (edge) =>
             `前置 PR/MR 已合并满足依赖：${cleanRef}（上游 ${edge.dependsOnThreadId}，${input.satisfiedReason}）`,
+        );
+      });
+    },
+
+    /**
+     * ADR-0034 Decision 1: Satisfies `issue_closed` blocking edges matching lowercase
+     * `canonicalIssueRef` (e.g. `linear:eng#issue:eng-142`) whose `createdAt` precedes `eventAt`.
+     */
+    satisfyByIssueClosed(input: {
+      canonicalIssueRef: string;
+      eventAt?: number;
+      satisfiedReason: string;
+      inTx?: boolean;
+    }): ThreadDepSatisfactionResult {
+      const cleanRef = resolveCanonicalIssueRef(input.canonicalIssueRef);
+      if (!cleanRef) return { satisfied: [], unlockedDownstreams: [] };
+      const run = input.inTx ? <T>(fn: () => T): T => fn() : tx;
+      return run(() => {
+        let eventAt: number;
+        if (input.eventAt !== undefined) {
+          eventAt = input.eventAt;
+        } else {
+          const liveNow = now();
+          const maxCreated =
+            sql<{ m: number | null }>`
+              SELECT MAX(createdAt) AS m FROM sh_thread_dep
+              WHERE satisfyRef = ${cleanRef}
+                AND status = 'blocking'
+                AND satisfyOn = 'issue_closed'
+            `[0]?.m ?? 0;
+          eventAt = maxCreated >= liveNow ? maxCreated + 1 : liveNow;
+        }
+        const rows = sql<Record<string, unknown>>`
+          SELECT * FROM sh_thread_dep
+          WHERE satisfyRef = ${cleanRef}
+            AND status = 'blocking'
+            AND satisfyOn = 'issue_closed'
+            AND createdAt < ${eventAt}
+          ORDER BY createdAt ASC, edgeId ASC
+        `.map(viewDep);
+        return satisfyMatchingEdgesInTx(
+          rows,
+          eventAt,
+          input.satisfiedReason,
+          (edge) =>
+            `前置工单已关闭满足依赖：${cleanRef}（上游 ${edge.dependsOnThreadId}，${input.satisfiedReason}）`,
         );
       });
     },

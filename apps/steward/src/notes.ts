@@ -48,6 +48,8 @@ export const PROJECT_DEMOTE_AFTER_MS = 60 * 86_400_000;
 export const RESIDENT_SUGGEST_AFTER_MS = 90 * 86_400_000;
 /** The suggestion must not re-fire daily while it waits for the user: quiet after 30 days. */
 const SUGGEST_QUIET_MS = 30 * 86_400_000;
+/** Guard window against silent zombie resurrection of recently superseded/removed notes. */
+export const RESURRECTION_GUARD_MS = 14 * 86_400_000;
 /** Propose surfaces at most this many similar entries (steward.md §2.4: "the closest few"). */
 const MAX_SIMILAR = 3;
 /** Trigram-Jaccard floor for "similar" — below it the entries are just neighbors. */
@@ -208,7 +210,17 @@ export type CommitResult =
  *  `status='superseded'`), `evicts` only makes room (the old row stays valid content, archived
  *  with `status='active'`). Which one a target becomes follows the caller's choice, never the
  *  amount of capacity that happened to be free. */
-export interface CommitIntent {
+interface EvidenceTime {
+  /** Omitted by direct Owner APIs. Tool calls must supply a timestamp or null. */
+  evidenceReceivedAt?: number | null;
+}
+
+export interface NoteScope extends EvidenceTime {
+  roleId?: string | null;
+  allowedRepoIds?: readonly string[];
+}
+
+export interface CommitIntent extends EvidenceTime {
   /** Facts this write makes obsolete. Cross-layer allowed (the promotion path supersedes a
    *  project note with its resident successor). */
   supersedes?: string[];
@@ -264,7 +276,7 @@ export interface NotesDeps {
 
 /** Whitespace-collapsed text — the module's canonical form for dedup and byte counts. */
 export function normalizeNoteText(text: string): string {
-  return text.trim().replace(/\s+/g, " ");
+  return text.normalize("NFC").trim().replace(/\s+/gu, " ");
 }
 
 const clip = (text: string, max: number) => (text.length <= max ? text : `${text.slice(0, max - 1)}…`);
@@ -319,6 +331,97 @@ export function noteSimilarity(a: string, b: string): number {
  *  claim therefore needs a fresh confirmation — fail closed. */
 export function sameClaimText(a: string, b: string): boolean {
   return normalizeNoteText(a) === normalizeNoteText(b);
+}
+
+/**
+ * Strips non-owner pasted/quoted blocks from an owner message before verifying `user_said`
+ * verbatim excerpts: `<pasted_content>...</pasted_content>` (unclosed fails closed),
+ * Markdown fenced code blocks (``` / ~~~, unclosed fails closed), and `>` blockquote lines.
+ * Returns contiguous owner-typed segments so excerpts cannot match pasted text or stitch across it.
+ */
+export function extractOwnerTypedSegments(raw: string): string[] {
+  // Mask HTML containers first. Preserve line boundaries and leave a hard break
+  // even for an empty inline paste. Mismatched closes cannot pop another tag.
+  const stack: string[] = [];
+  const tags = /<(\/?)(pasted_content|blockquote)\b[^>]*(?:>|$)/giu;
+  let masked = "";
+  let offset = 0;
+  for (const match of raw.matchAll(tags)) {
+    const name = match[2]!.toLowerCase();
+    if (!stack.length) {
+      masked += raw.slice(offset, match.index);
+      offset = match.index;
+    }
+    if (!match[1]) stack.push(name);
+    else if (stack.at(-1) === name) stack.pop();
+    const end = match.index + match[0].length;
+    if (!stack.length) {
+      masked += "\0" + raw.slice(offset, end).replace(/[^\n]/gu, "") + "\0";
+      offset = end;
+    }
+  }
+  if (!stack.length) masked += raw.slice(offset);
+
+  const segments: string[] = [];
+  let current: string[] = [];
+  const flush = () => {
+    const text = current.join("\n").trim();
+    if (text) segments.push(text);
+    current = [];
+  };
+  let fence = "";
+  let quoted = false;
+  for (const line of masked.split(/\r?\n/u)) {
+    if (fence) {
+      const close = /^\s*(`{3,}|~{3,})\s*$/u.exec(line)?.[1];
+      if (close?.startsWith(fence)) fence = "";
+      continue;
+    }
+    if (/^\s*>/u.test(line)) quoted = true;
+    if (quoted && line.trim()) {
+      flush();
+      continue;
+    }
+    quoted = false;
+    fence = /^\s*(?:(?:[-+*]|\d+[.)])\s+)*(`{3,}|~{3,})/u.exec(line)?.[1] ?? "";
+    if (fence) {
+      flush();
+      continue;
+    }
+    let start = 0;
+    let ticks = "";
+    for (const token of line.matchAll(/\0|`+/gu)) {
+      if (!ticks) {
+        current.push(line.slice(start, token.index));
+        flush();
+        if (token[0] !== "\0") ticks = token[0];
+      } else if (token[0] === ticks) ticks = "";
+      start = token.index + token[0].length;
+    }
+    if (!ticks) current.push(line.slice(start));
+  }
+  flush();
+  return segments;
+}
+
+/** Verifies `draftText` appears verbatim at a clause boundary inside an owner-typed segment. */
+export function matchesOwnerVerbatimExcerpt(rawMessage: string, draftText: string): boolean {
+  const quote = normalizeNoteText(draftText);
+  if (!quote) return false;
+  for (const rawSeg of extractOwnerTypedSegments(rawMessage)) {
+    const seg = normalizeNoteText(rawSeg);
+    let from = 0;
+    while (from <= seg.length - quote.length) {
+      const start = seg.indexOf(quote, from);
+      if (start === -1) break;
+      if (start === 0 || /[\s，,。.!！？?：:；;]/u.test(seg[start - 1]!)) {
+        const prefix = seg.slice(0, start);
+        if (!/(?:不|不要|请勿|勿|禁止|不得|不能|不许|严禁|\b(?:not|never|no|don['’]t|cannot|can['’]t))\s+$/iu.test(prefix)) return true;
+      }
+      from = start + 1;
+    }
+  }
+  return false;
 }
 
 /** steward.md §2.5: recency × usage × source trust × confirmation. Lower evicted first. */
@@ -577,6 +680,65 @@ export function createNotes(deps: NotesDeps) {
             WHERE status = 'active' AND layer = 'project' AND scope_repoId = ${scopeId} AND text = ${text}
           `.map(viewNote)[0] ?? null);
 
+  const findHistoricalExact = (text: string, layer: ActiveNoteLayer, scopeId: string | null) => {
+    // Older removals only timestamped the log. Order by the actual tombstone
+    // before limiting, since the same claim may have been restored repeatedly.
+    const row = sql<Record<string, unknown>>`
+      SELECT n.*, MAX(COALESCE(n.lastUsedAt, n.createdAt), COALESCE((
+        SELECT MAX(l.ts) FROM sh_note_log l
+        WHERE l.noteId = n.noteId AND l.op IN ('removed', 'superseded')
+      ), 0)) AS tombstoneAt
+      FROM sh_note n WHERE n.status IN ('superseded', 'removed') AND n.text = ${text}
+        AND n.scope_repoId IS ${layer === "project" ? scopeId : null}
+        AND n.scope_roleId IS ${layer === "role" ? scopeId : null}
+      ORDER BY tombstoneAt DESC, n.rowid DESC LIMIT 1
+    `[0];
+    return row ? { ...viewNote(row), tombstoneAt: Number(row.tombstoneAt) } : null;
+  };
+
+  type Successor = { kind: "active"; note: NoteRow } | { kind: "none" } | { kind: "truncated" };
+  const activeSuccessorOf = (historic: NoteRow): Successor => {
+    let id = historic.supersededBy;
+    const seen = new Set([historic.noteId]);
+    while (id) {
+      if (seen.has(id) || seen.size > 100) return { kind: "truncated" };
+      seen.add(id);
+      const next = noteById(id);
+      if (!next) return { kind: "truncated" };
+      if (next.status === "active") return { kind: "active", note: next };
+      id = next.supersededBy;
+    }
+    return { kind: "none" };
+  };
+
+  const blockedResurrectionOf = (
+    draft: NoteDraft,
+    historic: ReturnType<typeof findHistoricalExact>,
+    at: number,
+    scope: NoteScope,
+  ): { successor: NoteRow | null; message?: string } => {
+    if (!historic) return { successor: null };
+    const chain = activeSuccessorOf(historic);
+    const successor = chain.kind === "active" &&
+      (!chain.note.scopeRoleId || chain.note.scopeRoleId === scope.roleId) &&
+      (chain.note.layer !== "role" || !!scope.roleId) &&
+      (!chain.note.scopeRepoId || !scope.allowedRepoIds || scope.allowedRepoIds.includes(chain.note.scopeRepoId))
+      ? chain.note : null;
+    if (chain.kind === "none" && at - historic.tombstoneAt >= RESURRECTION_GUARD_MS) return { successor };
+    if (draft.source === "user_said") {
+      const ts = scope.evidenceReceivedAt;
+      if (ts !== undefined && (ts === null || !(ts > historic.tombstoneAt))) {
+        return { successor, message: "该记忆已删除或取代，请用户在此之后发出新的恢复指令。" };
+      }
+      return { successor };
+    }
+    if (draft.confirmed) return { successor };
+    const message = successor
+      ? `该记忆已被现行记忆「${clip(successor.text, 30)}」（${successor.noteId}）取代，未确认来源禁止自动复活旧事实；若确需恢复请由用户明确确认。`
+      : "该记忆已删除或取代，未确认来源禁止自动复活；若确需恢复请由用户明确确认。";
+    return { successor, message };
+  };
+
   /** §2.5 score, ascending; pinned entries never participate in eviction. */
   const evictableSorted = (layer: ActiveNoteLayer, scopeId: string | null, at: number): NoteRow[] =>
     (layer === "resident"
@@ -826,7 +988,7 @@ export function createNotes(deps: NotesDeps) {
 
   const propose = (
     draft: NoteDraft,
-    opts?: { roleId?: string | null; allowedRepoIds?: readonly string[] },
+    opts: NoteScope = {},
   ): ProposeResult => {
     const check = checkDraft(draft);
     if (!check.ok) return { rejected: { code: check.code, message: check.message }, duplicate: null, similar: [], needsEviction: [] };
@@ -850,14 +1012,25 @@ export function createNotes(deps: NotesDeps) {
       bumpUse(dup.noteId, at);
       return { duplicate: noteById(dup.noteId)!, similar: [], needsEviction: [] };
     }
+    const blocked = blockedResurrectionOf(draft, findHistoricalExact(check.text, draft.layer, scopeId), at, opts);
+    if (blocked.message) {
+      return {
+        rejected: { code: "trust", message: blocked.message },
+        duplicate: null,
+        similar: blocked.successor ? [blocked.successor] : [],
+        needsEviction: [],
+      };
+    }
     const overBy = usageOf(draft.layer, scopeId) + check.text.length - capFor(draft.layer);
-    const simScope = {
-      roleId: opts?.roleId ?? (draft.layer === "role" ? scopeId : null),
-      ...(opts?.allowedRepoIds !== undefined ? { allowedRepoIds: opts.allowedRepoIds } : {}),
-    };
+    const similar = similarTo(check.text, opts);
+    const activeSuccessor = blocked.successor;
+    if (activeSuccessor && !similar.some((n) => n.noteId === activeSuccessor.noteId)) {
+      similar.unshift(activeSuccessor);
+      if (similar.length > MAX_SIMILAR) similar.length = MAX_SIMILAR;
+    }
     return {
       duplicate: null,
-      similar: similarTo(check.text, simScope),
+      similar,
       needsEviction: overBy > 0 ? evictionCandidates(overBy, draft.layer, scopeId, at) : [],
     };
   };
@@ -877,6 +1050,13 @@ export function createNotes(deps: NotesDeps) {
         // A re-landed same-claim write satisfies the parked request it answers (finding 2).
         clearPressureForClaim(draft.layer, scopeId, check.text);
         return { ok: true, note: noteById(dup.noteId)!, changes: [], bumped: true };
+      }
+
+      const blocked = blockedResurrectionOf(draft, findHistoricalExact(check.text, draft.layer, scopeId), at, {
+        ...intent, roleId: intent.actorRoleId,
+      });
+      if (blocked.message) {
+        return { ok: false, code: "trust", message: blocked.message, needsEviction: [] };
       }
 
       if (check.text.length > capFor(draft.layer)) {
@@ -1089,7 +1269,7 @@ export function createNotes(deps: NotesDeps) {
       const note = noteById(noteId);
       if (!note || note.status === "removed") return { ok: note !== null, changes: [] };
       sql`
-        UPDATE sh_note SET status = 'removed', layer = 'archive', pinned = 0, supersededBy = NULL
+        UPDATE sh_note SET status = 'removed', layer = 'archive', pinned = 0, supersededBy = NULL, lastUsedAt = ${now()}
         WHERE noteId = ${noteId}
       `;
       return { ok: true, changes: [log("removed", note, "user_removed", { reported: opts?.reported === true })] };

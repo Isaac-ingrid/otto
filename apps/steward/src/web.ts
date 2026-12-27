@@ -297,6 +297,7 @@ export interface WebDeps {
     | "coldHandoffWorker"
     | "handoffWorker"
     | "hasInPlaceHandoffCapability"
+    | "getMachineDrainState"
     | "stopThread"
     | "cancelFanout"
     | "draftPlanFromCommittee"
@@ -313,8 +314,13 @@ export interface WebDeps {
     | "pushTest"
     | "onQuietPolicyChanged"
     | "onAutoHandoffPolicyChanged"
+    | "onAutoSharePolicyChanged"
+    | "onApiTokenRevoked"
+    | "inboundSourcesApi"
     | "rotateThreadSession"
     | "rotateRoleSession"
+    | "mintArtifactFrameUrl"
+    | "artifactShares"
   >;
   sessionEnded?(sid: string): void;
   loginLinkPolicy?: LoginLinkPolicy;

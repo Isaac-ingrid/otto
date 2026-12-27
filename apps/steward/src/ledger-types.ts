@@ -1,10 +1,12 @@
 // Shared ledger domain types, constants, and pure row mappers extracted from ledger.ts.
 import {
-  normalizeSquadRecipe,
+  normalizeRecipeId,
   RepoSkillBriefSchema,
+  SquadRecipeSpecSchema,
   type AgentAccountSummary,
   type AgentModelCatalog,
   type AgentModelObservation,
+  type ArtifactManifest,
   type GateReceipt,
   type GitFacts,
   type ProposalKind,
@@ -14,6 +16,7 @@ import {
   type RepoSkillTarget,
   type ReportLabel,
   type SquadRecipe,
+  type SquadRecipeSpec,
   type SurfaceScope,
   type WorkerContract,
   type WorkerGateStatus,
@@ -62,6 +65,8 @@ export interface LedgerDeps {
   now?: () => number;
   /** The quiet merge window (issue #11); overridable so tests shrink it. */
   quietWindowMs?: () => number;
+  /** ADR-0035: ephemeral live drain state from active connector WebSocket connections. */
+  isDeviceDraining?: (deviceId: string) => boolean;
 }
 
 // ---- relay (issue #8, spec §5.3) ------------------------------------------------------------------
@@ -106,6 +111,7 @@ export interface ThreadRow {
   ownerRoleId?: string | null;
   projectId?: string | null;
   externalRef?: string | null;
+  labels?: string[];
   unread: boolean;
   lastMachine: string | null;
   lastActivityAt: number;
@@ -158,6 +164,8 @@ export interface WorkerRow {
   repairRound?: number;
   contract?: WorkerContract | null;
   recipe?: SquadRecipe | null;
+  /** Frozen `SquadRecipeSpec` snapshot captured at dispatch so mid-flight edits/deletes never weaken gates. */
+  recipeSpec?: SquadRecipeSpec | null;
   groupId?: string | null;
   legRole?: string | null;
   /** `'relay'` main chain, `'sibling'` read-only probe, or `'parallel_leg'` fan-out leg. */
@@ -196,6 +204,7 @@ export interface ReportRow {
   git: GitFacts | null;
   answer: string | null;
   gateReceipt?: GateReceipt | null;
+  artifactManifest?: ArtifactManifest | null;
 }
 
 /** Git facts merged into the report event by the connector (connector-pi.md §7.2).
@@ -664,6 +673,7 @@ export interface NewThreadInput {
   ownerRoleId?: string | null;
   projectId?: string | null;
   externalRef?: string | null;
+  labels?: string[];
 }
 
 export interface NewWorkerInput {
@@ -686,6 +696,7 @@ export interface NewWorkerInput {
   repairRound?: number;
   contract?: WorkerContract | null;
   recipe?: SquadRecipe | null;
+  recipeSpec?: SquadRecipeSpec | null;
   groupId?: string | null;
   legRole?: string | null;
   workerRelation?: "relay" | "sibling" | "parallel_leg";
@@ -694,6 +705,8 @@ export interface NewWorkerInput {
   hasWorktree?: boolean;
   /** ADR-0030 Decision 7: prior write-engine lineage to union with `agent` on write workers. */
   lineageEngines?: readonly string[];
+  /** ADR-0035: register as `queued` when parked behind a draining machine hold. */
+  initialState?: "starting" | "queued";
 }
 
 /** One event row lifted out of the protocol layer's `event_inbox`. */
@@ -806,7 +819,13 @@ export const viewWorker = (r: Record<string, unknown>): WorkerRow => ({
   ) as WorkerGateStatus,
   repairRound: typeof r.repairRound === "number" ? r.repairRound : 0,
   contract: jsonOrNull<WorkerContract>(r.contractJson as string | null),
-  recipe: normalizeSquadRecipe(r.recipe as string | null) ?? null,
+  recipe: normalizeRecipeId(r.recipe as string | null) ?? null,
+  recipeSpec: (() => {
+    const raw = jsonOrNull<unknown>(r.recipeSpecJson as string | null);
+    if (!raw) return null;
+    const parsed = SquadRecipeSpecSchema.safeParse(raw);
+    return parsed.success ? parsed.data : null;
+  })(),
   groupId: (r.groupId as string | null) ?? null,
   legRole: (r.legRole as string | null) ?? null,
   workerRelation:
@@ -872,6 +891,7 @@ export const viewReport = (r: Record<string, unknown>): ReportRow => ({
   git: jsonOrNull<GitFacts>(r.git as string | null),
   answer: (r.answer as string | null) ?? null,
   gateReceipt: jsonOrNull<GateReceipt>(r.gateReceiptJson as string | null),
+  artifactManifest: jsonOrNull<ArtifactManifest>(r.artifactManifestJson as string | null),
 });
 
 export const viewQuestion = (r: Record<string, unknown>): QuestionRow => ({
@@ -966,6 +986,7 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   ownerRoleId: (r.ownerRoleId as string | null) ?? null,
   projectId: (r.projectId as string | null) ?? null,
   externalRef: (r.externalRef as string | null) ?? null,
+  labels: jsonOrNull<string[]>(r.labelsJson as string | null) ?? [],
   unread: !!r.unread,
   lastMachine: (r.lastMachine as string | null) ?? null,
   lastActivityAt: r.lastActivityAt as number,

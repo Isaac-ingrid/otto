@@ -2,6 +2,7 @@
 // cycle detection (ADR-0025 Stage 1, §4.3).
 import {
   MAX_DEPS_PER_THREAD,
+  resolveCanonicalIssueRef,
   resolveCanonicalPrRef,
   ulid,
   type DepSatisfyOn,
@@ -97,7 +98,7 @@ const viewDep = (r: Record<string, unknown>): ThreadDepRow => ({
   threadId: String(r.threadId),
   dependsOnThreadId: String(r.dependsOnThreadId),
   satisfyOn:
-    r.satisfyOn === "pr_merged" || r.satisfyOn === "manual"
+    r.satisfyOn === "pr_merged" || r.satisfyOn === "issue_closed" || r.satisfyOn === "manual"
       ? r.satisfyOn
       : "report_done",
   satisfyRef:
@@ -242,6 +243,20 @@ export function createThreadDepStore(storeDeps: ThreadDepStoreDeps) {
           if (!resolved) {
             throw new ProjectStoreError("invalid_pr_url", {
               prUrl: input.prUrl ?? input.satisfyRef ?? null,
+            });
+          }
+          satisfyRef = resolved;
+        } else if (satisfyOn === "issue_closed") {
+          if (input.prUrl !== undefined) {
+            throw new ProjectStoreError("invalid_input", {
+              reason: "pr_url_not_allowed_for_issue_closed",
+            });
+          }
+          const resolved = resolveCanonicalIssueRef(input.satisfyRef ?? null);
+          if (!resolved) {
+            throw new ProjectStoreError("invalid_input", {
+              reason: "invalid_issue_ref",
+              satisfyRef: input.satisfyRef ?? null,
             });
           }
           satisfyRef = resolved;

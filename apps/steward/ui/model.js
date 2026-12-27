@@ -280,8 +280,11 @@ export const GATE_STATUS_KEYS = {
 
 export const ARTIFACT_KIND_KEYS = {
   blueprint: 'artifactKindBlueprint',
+  diagnosis: 'artifactKindDiagnosis',
   patch: 'artifactKindPatch',
   review_verdict: 'artifactKindVerdict',
+  html_report: 'artifactKindHtmlReport',
+  html_decision: 'artifactKindHtmlDecision',
 };
 
 export function diffErrorKey(code) {

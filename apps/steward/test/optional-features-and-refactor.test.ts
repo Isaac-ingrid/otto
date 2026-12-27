@@ -527,10 +527,13 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     mac.close();
   });
 
-  it("F8: reuses warm same-machine verifier session on round 2 with prior findings checklist instead of cold-spawning", async () => {
+  it.each(["same", "changed", "default", "lineage", "unsupported"])("F8: verifies model selection and warm reuse (%s)", async (scenario) => {
+    const agent = scenario === "lineage" ? "pi" : "codex";
+    const model = "anthropic/review";
+    const modelSource = scenario === "default" ? "task-default" : "override";
     const mac = await pairFakeConnector("gate-mac", {
       autorun: false,
-      agents: ["pi", "codex"],
+      agents: agent === "pi" ? ["pi"] : ["pi", "codex"],
       repos: [{ repoId: "repo-gate-f8", name: "otto" }],
     });
     await mac.connect();
@@ -554,11 +557,21 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
         label: "Verifier",
         roleKind: "verifier",
         notes: "Verifier role",
-        agent: "codex",
+        agent,
+        ...(scenario === "default" ? {} : { model }),
         defaultMode: "readonly",
         fallbackProfiles: [],
         enabled: true,
       });
+      instance.ledger.machines.setModelCatalog(mac.deviceId, agent, {
+        capabilities: { selection: "launch", discovery: "suggested", customModelInput: false, actualModelObservation: true, thinkingSelection: false },
+        models: scenario === "unsupported" ? [] : [{ id: model, name: "Review" }, { id: "anthropic/next", name: "Next" }],
+        status: "ready",
+      });
+      if (scenario === "default") {
+        (raw as unknown as { agentModelConfig: import("../src/agent-model-config.ts").AgentModelConfig })
+          .agentModelConfig.set(mac.deviceId, agent, model);
+      }
       const res = await instance.dispatcher.startWorker({
         repoRef: "otto",
         newTitle: "增量盲审复查",
@@ -584,6 +597,13 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
 
     await mac.waitForCmds(1);
     await mac.emit("started", builderId, { sessionId: "s-builder-f8", cwd: "/tmp/b-f8", branch: "otto/f8-feature" });
+    if (scenario === "lineage") {
+      await runInDurableObject(ownerStub(), (raw: Steward) => {
+        (raw as unknown as InternalSteward).ledger.cooldowns.record({
+          deviceId: mac.deviceId, agent, scopeKey: "pi:default", reason: "default full", limitedUntil: Date.now() + 60000,
+        });
+      });
+    }
     await mac.emit("report", builderId, {
       status: "done",
       summary: "首轮实现完成",
@@ -592,12 +612,27 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     });
     await mac.emit("settled", builderId, { outcome: "reported" });
 
-    // Round 1 spawns verifier v1 on same machine (`codex`)
+    if (scenario === "unsupported") {
+      await expect.poll(async () => runInDurableObject(ownerStub(), (raw: Steward) =>
+        (raw as unknown as InternalSteward).ledger.workers.get(builderId)?.gateStatus)).toBe("escalated");
+      expect(mac.cmds).toHaveLength(1);
+      mac.close();
+      return;
+    }
+    // Round 1 spawns verifier v1 on the same machine.
     await mac.waitForCmds(2);
     const v1Cmd = mac.cmds[1]!;
     expect(v1Cmd.kind).toBe("start_worker");
     const v1Id = String((v1Cmd.args as Record<string, unknown>).workerId);
 
+    expect(v1Cmd.args).toMatchObject({ model, modelSource });
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      expect((raw as unknown as InternalSteward).ledger.workers.get(v1Id)).toMatchObject({ requestedModel: model, modelSource });
+    });
+    if (scenario === "lineage" || scenario === "default") {
+      mac.close();
+      return;
+    }
     await mac.emit("started", v1Id, { sessionId: "s-verifier-f8", cwd: "/tmp/v-f8" });
     await mac.emit("report", v1Id, {
       status: "done",
@@ -623,6 +658,12 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     await mac.waitForCmds(3);
     expect(mac.cmds[2]!.kind).toBe("send");
 
+    if (scenario === "changed") {
+      await runInDurableObject(ownerStub(), (raw: Steward) => {
+        const profiles = (raw as unknown as InternalSteward).ledger.profiles;
+        profiles.upsert({ ...profiles.get("verifier")!, model: "anthropic/next" });
+      });
+    }
     // Builder completes round-2 fix
     await mac.emit("started", builderId, { sessionId: "s-builder-f8", cwd: "/tmp/b-f8", branch: "otto/f8-feature" });
     await mac.emit("report", builderId, {
@@ -633,9 +674,15 @@ describe("Optional Product Features (F2, F3/F7, F4, F8) & Modular Architecture",
     });
     await mac.emit("settled", builderId, { outcome: "reported" });
 
-    // Round 2 MUST reuse warm verifier v1 via `send` (NOT cold-start a new `start_worker`!)
+    // Only the same model may reuse a warm verifier.
     await mac.waitForCmds(4);
     const v2Cmd = mac.cmds[3]!;
+    if (scenario === "changed") {
+      expect(v2Cmd).toMatchObject({ kind: "start_worker", args: { model: "anthropic/next", modelSource: "override" } });
+      expect((v2Cmd.args as Record<string, unknown>).workerId).not.toBe(v1Id);
+      mac.close();
+      return;
+    }
     expect(v2Cmd.kind).toBe("send");
     const v2Args = v2Cmd.args as Record<string, unknown>;
     expect(v2Args.workerId).toBe(v1Id);

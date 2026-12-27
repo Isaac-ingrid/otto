@@ -192,6 +192,7 @@ export class StewardCardActionsService {
     repoId?: string;
     targetMode?: "pinned" | "selected";
     targetToken?: string;
+    note?: string;
     throwOnRefused?: boolean;
   }): Promise<void> {
     const action = input.action;
@@ -247,7 +248,7 @@ export class StewardCardActionsService {
       return;
     }
     if (action.startsWith("ask:") || action.startsWith("asknew:")) {
-      await this.handleAskCardAction(input.msgId, action, input.cardMsgId);
+      await this.handleAskCardAction(input.msgId, action, input.cardMsgId, input.note);
       return;
     }
     if (action === "note_archive" || action === "note_keep") {
@@ -580,7 +581,8 @@ export class StewardCardActionsService {
    * submits unrouted, and a plain option submits the chosen text as the answer. The steward
    * conversation remembers its own question; the note gives it everything else.
    */
-  private async handleAskCardAction(msgId: string, action: string, cardMsgId: string): Promise<void> {
+  private async handleAskCardAction(msgId: string, action: string, cardMsgId: string, rawNote?: string): Promise<void> {
+    const cleanNote = typeof rawNote === "string" && rawNote.trim().length > 0 ? rawNote.trim() : null;
     const [verb, qid, idxRaw] = action.split(":");
     const question = this.deps.ledger.questions.get(qid ?? "");
     if (qid && this.deps.prWatchApprovals.get(qid)) {
@@ -627,7 +629,8 @@ export class StewardCardActionsService {
         return;
       }
       try {
-        const relayed = await this.deps.answerWorkerQuestion({ question, answer: option, ref });
+        const answerWithNote = cleanNote ? `${option}\n\n【页面批注】\n${cleanNote}` : option;
+        const relayed = await this.deps.answerWorkerQuestion({ question, answer: answerWithNote, ref });
         if (relayed !== null) return; // answered and relayed; no steward run for the click
       } catch {
         return; // the failure was already told to the user; the question stays open
@@ -666,6 +669,7 @@ export class StewardCardActionsService {
     }
 
     const label = candidate?.label ?? option ?? "新开一件事";
+    const answerText = cleanNote ? `${label}\n\n【页面批注】\n${cleanNote}` : label;
     // Review #48 finding 5: every model/user-authored fragment embedded in a system note is
     // marker-escaped (only input.text was before) — a question or option containing ⟦…⟧
     // must never smuggle a fake system wake into the input the model reads.
@@ -690,7 +694,7 @@ export class StewardCardActionsService {
           : `（系统注：用户在提问卡片「${q}」上选择了「${picked}」——这是对你提问的回答。）\n`;
     await this.deps.submitUserMessage({
       msgId: msgId,
-      text: label,
+      text: answerText,
       prefilledNote: note,
       routedThreadId,
       ...(!routedThreadId && activeCardRoleId ? { roleId: activeCardRoleId, surfaceScope: "role" as const } : {}),

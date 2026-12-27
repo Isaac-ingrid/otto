@@ -593,4 +593,225 @@ describe("Stage 4 (057): Multi-Topology Parallel Fan-Out & Pre-Merge Integration
 
     mac.close();
   });
+
+  it.each([false, true])("revalidates split, architect and delayed pipeline models (catalog changed: %s)", async (changed) => {
+    const mac = await pairFakeConnector("mac-plan-model", {
+      autorun: false,
+      agents: ["pi", "codex"],
+      repos: [{ repoId: "repo-pm", name: "otto" }],
+    });
+    const baseHello = mac.helloOverrides.bind(mac);
+    mac.helloOverrides = () => ({
+      ...baseHello(),
+      agents: [
+        {
+          kind: "pi",
+          version: "1.0.0-test",
+          capabilities: { steer: true, followUp: true, interrupt: true, resume: true, history: true, images: true, structuredReport: true, readonly: true },
+          modelCatalog: {
+            capabilities: { selection: "launch", discovery: "suggested", customModelInput: true, actualModelObservation: true, thinkingSelection: false },
+            models: [{ id: "anthropic/claude-sonnet-4-6", name: "Sonnet" }],
+            status: "ready",
+          },
+        },
+        {
+          kind: "codex",
+          version: "1.0.0-test",
+          capabilities: { steer: false, followUp: false, interrupt: true, resume: true, history: true, images: true, structuredReport: true, readonly: true },
+          modelCatalog: {
+            capabilities: { selection: "launch", discovery: "suggested", customModelInput: true, actualModelObservation: true, thinkingSelection: false },
+            models: [
+              { id: "gpt-6.3-astra", name: "GPT-6.3-Astra" },
+              { id: "gpt-6.2-sol", name: "GPT-6.2-Sol" },
+            ],
+            status: "ready",
+          },
+        },
+      ],
+    });
+    await mac.connect();
+
+    try {
+      let splitWorkers: string[] = [];
+      let pipeGroupId = "";
+      let archWorkerId = "";
+
+      await runInDurableObject(ownerStub(), async (raw: Steward) => {
+        const instance = raw as unknown as InternalSteward;
+        instance.ledger.profiles.upsert({
+          profileId: "arch-astra",
+          label: "Arch Astra",
+          roleKind: "architect",
+          notes: "Pipeline architect with pinned model",
+          agent: "codex",
+          model: "gpt-6.3-astra",
+          reasoningEffort: "high",
+          defaultMode: "readonly",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+        instance.ledger.profiles.upsert({
+          profileId: "build-sonnet",
+          label: "Builder Sonnet",
+          roleKind: "builder",
+          notes: "Pi builder with pinned model",
+          agent: "pi",
+          model: "anthropic/claude-sonnet-4-6",
+          defaultMode: "write",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+        instance.ledger.profiles.upsert({
+          profileId: "build-sol",
+          label: "Builder Sol",
+          roleKind: "builder",
+          notes: "Codex builder with pinned model",
+          agent: "codex",
+          model: "gpt-6.2-sol",
+          defaultMode: "write",
+          fallbackProfiles: [],
+          enabled: true,
+        });
+
+        // 1. Split legs carry their profile models into sh_worker and start_worker.
+        const splitRes = await instance.dispatcher.dispatchPlan({
+          topology: "split",
+          repoRef: "otto",
+          newTitle: "Split model propagation",
+          legs: [
+            { legId: "fe", prompt: "Update UI", profile: "build-sonnet", contract: { inScope: ["src/ui/"] } },
+            { legId: "be", prompt: "Update API", profile: "build-sol", contract: { inScope: ["src/api/"] } },
+          ],
+          provenance: "user:msg_split_m",
+          cmdId: "tool:split_m_1",
+        });
+        expect(splitRes.kind).toBe("dispatched");
+        if (splitRes.kind !== "dispatched") return;
+        splitWorkers = splitRes.legs.map((l) => l.workerId);
+        expect(instance.ledger.workers.get(splitWorkers[0]!)!.requestedModel).toBe("anthropic/claude-sonnet-4-6");
+        expect(instance.ledger.workers.get(splitWorkers[0]!)!.modelSource).toBe("override");
+        expect(instance.ledger.workers.get(splitWorkers[1]!)!.requestedModel).toBe("gpt-6.2-sol");
+        expect(instance.ledger.workers.get(splitWorkers[1]!)!.modelSource).toBe("override");
+
+        // 2. Pipeline architect AND delayed builder legs preserve their profile models across StoredPendingPlanLeg.
+        const pipeRes = await instance.dispatcher.dispatchPlan({
+          topology: "pipeline",
+          repoRef: "otto",
+          newTitle: "Pipeline model propagation",
+          architectPrompt: "Design the blueprint",
+          architectProfile: "arch-astra",
+          legs: [
+            { legId: "impl-a", prompt: "Build A", profile: "build-sonnet", contract: { inScope: ["src/a/"] } },
+            { legId: "impl-b", prompt: "Build B", profile: "build-sol", contract: { inScope: ["src/b/"] } },
+          ],
+          provenance: "user:msg_pipe_m",
+          cmdId: "tool:pipe_m_1",
+        });
+        expect(pipeRes.kind).toBe("dispatched");
+        if (pipeRes.kind !== "dispatched") return;
+        pipeGroupId = pipeRes.groupId;
+        archWorkerId = pipeRes.architectWorkerId!;
+
+        const archRow = instance.ledger.workers.get(archWorkerId)!;
+        expect(archRow.requestedModel).toBe("gpt-6.3-astra");
+        expect(archRow.modelSource).toBe("override");
+
+        const grp = instance.ledger.parallelGroups.get(pipeGroupId)!;
+        expect(grp.pendingLegs[0]).toMatchObject({ model: "anthropic/claude-sonnet-4-6", modelSource: "override" });
+        expect(grp.pendingLegs[1]).toMatchObject({ model: "gpt-6.2-sol", modelSource: "override" });
+      });
+
+      // Wait for 2 split legs + 1 pipeline architect start_worker commands.
+      await mac.waitForCmds(3);
+
+      if (changed) {
+        await runInDurableObject(ownerStub(), async (raw: Steward) => {
+          const { ledger, dispatcher } = raw as unknown as InternalSteward;
+          const catalog = ledger.machines.get(mac.deviceId)!.modelCatalogs!.pi!;
+          ledger.machines.setModelCatalog(mac.deviceId, "pi", {
+            ...catalog, capabilities: { ...catalog.capabilities, customModelInput: false }, models: [],
+          });
+          const archived = ledger.threads.create({ goal: "keep archived", title: "archive", repoIds: ["repo-pm"] });
+          ledger.threads.setArchived(archived.threadId, true);
+          const before = ledger.threads.list();
+          for (const cooled of [false, true]) {
+            if (cooled) {
+              // Profile preflight sees pi:default free. Only final batch selection
+              // knows this unpinned profile inherits the cooled provider.
+              ledger.machines.setModelCatalog(mac.deviceId, "pi", catalog);
+              ledger.profiles.upsert({
+                profileId: "unbound", label: "Default", roleKind: "builder", agent: "pi",
+                notes: "Inherit default", defaultMode: "write", fallbackProfiles: [], enabled: true,
+              });
+              (raw as unknown as { agentModelConfig: import("../src/agent-model-config.ts").AgentModelConfig })
+                .agentModelConfig.set(mac.deviceId, "pi", "anthropic/claude-sonnet-4-6");
+              ledger.cooldowns.record({
+                deviceId: mac.deviceId, agent: "pi", scopeKey: "pi:anthropic",
+                reason: "full", limitedUntil: Date.now() + 60000,
+              });
+            }
+            for (const threadId of [undefined, archived.threadId]) {
+              const result = await dispatcher.dispatchPlan({
+                topology: "split", repoRef: "otto", threadId, newTitle: threadId ? undefined : "refused",
+                legs: [
+                  { legId: "fe", prompt: "Update UI", profile: cooled ? "unbound" : "build-sonnet", contract: { inScope: ["src/ui/"] } },
+                  { legId: "be", prompt: "Update API", profile: "build-sol", contract: { inScope: ["src/api/"] } },
+                ],
+                provenance: "user:msg_refused", cmdId: `tool:refused:${cooled}:${threadId}`,
+              });
+              expect(result).toMatchObject({ kind: "refused", reason: expect.stringContaining(cooled ? "冷却" : "不支持模型") });
+            }
+          }
+          ledger.cooldowns.clear(mac.deviceId, "pi:anthropic");
+          ledger.machines.setModelCatalog(mac.deviceId, "pi", {
+            ...catalog, capabilities: { ...catalog.capabilities, customModelInput: false }, models: [],
+          });
+          expect(ledger.threads.list()).toEqual(before);
+          expect(ledger.threads.get(archived.threadId)?.archived).toBe(true);
+        });
+      }
+      // Complete the pipeline architect so delayed builder legs dispatch from StoredPendingPlanLeg.
+      await mac.emit("started", archWorkerId, { sessionId: "s-arch-m", cwd: "/tmp/arch" });
+      await mac.emit("report", archWorkerId, {
+        status: "done",
+        summary: "Blueprint ready",
+        answer: "# Blueprint\nBuild A and Build B independently.",
+      });
+      await mac.emit("settled", archWorkerId, { outcome: "reported" });
+
+      if (changed) {
+        await expect.poll(async () => runInDurableObject(ownerStub(), (raw: Steward) =>
+          (raw as unknown as InternalSteward).ledger.parallelGroups.get(pipeGroupId))).toMatchObject({ status: "failed", legWorkerIds: [] });
+        expect(mac.cmds.filter(c => c.kind === "start_worker")).toHaveLength(3);
+        return;
+      }
+      // Wait for the 2 delayed pipeline builder start_worker commands (total 5).
+      await mac.waitForCmds(5);
+
+      let pipeLegIds: string[] = [];
+      await runInDurableObject(ownerStub(), async (raw: Steward) => {
+        const instance = raw as unknown as InternalSteward;
+        const grp = instance.ledger.parallelGroups.get(pipeGroupId)!;
+        pipeLegIds = grp.legWorkerIds;
+        expect(pipeLegIds).toHaveLength(2);
+        expect(instance.ledger.workers.get(pipeLegIds[0]!)!.requestedModel).toBe("anthropic/claude-sonnet-4-6");
+        expect(instance.ledger.workers.get(pipeLegIds[0]!)!.modelSource).toBe("override");
+        expect(instance.ledger.workers.get(pipeLegIds[1]!)!.requestedModel).toBe("gpt-6.2-sol");
+        expect(instance.ledger.workers.get(pipeLegIds[1]!)!.modelSource).toBe("override");
+      });
+
+      const byWorker = new Map(
+        mac.cmds
+          .filter((c) => c.kind === "start_worker")
+          .map((c) => [String((c.args as Record<string, unknown>).workerId), c.args as Record<string, unknown>]),
+      );
+      expect(byWorker.get(splitWorkers[0]!)).toMatchObject({ model: "anthropic/claude-sonnet-4-6", modelSource: "override" });
+      expect(byWorker.get(splitWorkers[1]!)).toMatchObject({ agent: "codex", model: "gpt-6.2-sol", modelSource: "override" });
+      expect(byWorker.get(archWorkerId)).toMatchObject({ agent: "codex", model: "gpt-6.3-astra", modelSource: "override", reasoningEffort: "high" });
+      expect(byWorker.get(pipeLegIds[0]!)).toMatchObject({ model: "anthropic/claude-sonnet-4-6", modelSource: "override" });
+      expect(byWorker.get(pipeLegIds[1]!)).toMatchObject({ agent: "codex", model: "gpt-6.2-sol", modelSource: "override" });
+    } finally {
+      mac.close();
+    }
+  });
 });

@@ -10,6 +10,7 @@ import {
   renderRoleEditorForm,
   renderRoleListCard,
   renderRouteEditorForm,
+  routeDraftFromRow,
   validateRoleDraft,
   validateRouteDraft,
 } from './roles-pane-forms.js';
@@ -40,6 +41,14 @@ export const ROLES_PANE_I18N_KEYS = [
   'cpRolesNewRouteBtn',
   'cpRolesRoutesEmpty',
   'cpRolesRouteSourceLabel',
+  'cpRolesRouteSourceGeneric',
+  'cpRolesRouteGenericSlugLabel',
+  'cpRolesRouteTargetRepoLabel',
+  'cpRolesRouteTargetRepoNone',
+  'cpRolesRouteFilterTeamsLabel',
+  'cpRolesRouteFilterProjectsLabel',
+  'cpRolesRouteFilterLabelsLabel',
+  'cpRolesRouteFilterStatesLabel',
   'cpRolesRoutePatternLabel',
   'cpRolesRouteEventsLabel',
   'cpRolesRouteTargetLabel',
@@ -48,6 +57,34 @@ export const ROLES_PANE_I18N_KEYS = [
   'cpRolesRouteStrategyHome',
   'cpRolesRouteSavedToast',
   'cpRolesRouteDeletedToast',
+  'cpRolesRouteDeleteConfirm',
+  'cpRolesRouteDeleteConfirmYes',
+  'cpRolesRouteDeleteConfirmNo',
+  'cpRolesRouteErrSlug',
+  'cpRolesRouteErrTarget',
+  'cpRolesRouteErrEvents',
+  'cpRolesRouteGenericPatternHint',
+  'cpRolesFilterBadgeTeams',
+  'cpRolesFilterBadgeProjects',
+  'cpRolesFilterBadgeLabels',
+  'cpRolesFilterBadgeStates',
+  'cpInboundSourcesTitle',
+  'cpInboundSourcesHint',
+  'cpInboundSourcesNewBtn',
+  'cpInboundSourcesEmpty',
+  'cpInboundSourceSecretLabel',
+  'cpInboundSourceSecretPlaceholder',
+  'cpInboundSourceSaveBtn',
+  'cpInboundSourceSavedToast',
+  'cpInboundSourceInvalidSecret',
+  'cpInboundSourceCopyUrlBtn',
+  'cpInboundSourceCopiedToast',
+  'cpInboundSourcePausedBadge',
+  'cpInboundSourceActiveBadge',
+  'cpInboundSourcePauseBtn',
+  'cpInboundSourceResumeBtn',
+  'cpInboundSourceReplayBtn',
+  'cpInboundSourceReplayedToast',
   'cpRolesDryRunTitle',
   'cpRolesDryRunSampleLabel',
   'cpRolesDryRunPlaceholder',
@@ -63,6 +100,8 @@ export function createRolesPane(deps) {
     status: 'idle',
     roles: [],
     routes: [],
+    inboundSources: [],
+    skippedPending: [],
     templates: [],
     repos: [],
     profiles: [],
@@ -70,6 +109,8 @@ export function createRolesPane(deps) {
     managedSkillsLoaded: false,
     editor: null,
     routeEditor: null,
+    sourceEditor: null,
+    confirmDeleteRouteId: null,
     dryRun: { roleId: '', sampleEvent: '', running: false, output: null, error: null },
     busyKey: null,
   };
@@ -84,8 +125,12 @@ export function createRolesPane(deps) {
     st.status = 'loading';
     touch();
     try {
-      const { status, data } = await request('/app/api/roles');
+      const [rolesRes, sourcesRes] = await Promise.all([
+        request('/app/api/roles'),
+        request('/app/api/inbound-sources').catch(() => ({ status: 0, data: null })),
+      ]);
       if (seq !== loadSeq) return;
+      const { status, data } = rolesRes;
       if (status === 200 && data) {
         st.roles = Array.isArray(data.roles) ? data.roles : [];
         st.routes = Array.isArray(data.routes) ? data.routes : [];
@@ -94,6 +139,10 @@ export function createRolesPane(deps) {
         st.profiles = Array.isArray(data.profiles) ? data.profiles : [];
         st.managedSkills = Array.isArray(data.managedSkills) ? data.managedSkills : [];
         st.managedSkillsLoaded = true;
+        if (sourcesRes.status === 200 && sourcesRes.data) {
+          st.inboundSources = Array.isArray(sourcesRes.data.sources) ? sourcesRes.data.sources : [];
+          st.skippedPending = Array.isArray(sourcesRes.data.skippedPending) ? sourcesRes.data.skippedPending : [];
+        }
         if ((!st.dryRun.roleId || !st.roles.some((r) => r.roleId === st.dryRun.roleId)) && st.roles[0]) {
           st.dryRun.roleId = st.roles[0].roleId;
         }
@@ -115,6 +164,7 @@ export function createRolesPane(deps) {
     try {
       const { status, data } = await request('/app/api/roles', { id: uuid(), ...payload });
       if (status === 200) {
+        st.confirmDeleteRouteId = null;
         if (toastKey) toast(t(toastKey));
         await Promise.all([load(), refreshWorkspace()]);
         return true;
@@ -141,6 +191,7 @@ export function createRolesPane(deps) {
     try {
       const { status, data } = await request('/app/api/inbound-routes', { id: uuid(), ...payload });
       if (status === 200) {
+        st.confirmDeleteRouteId = null;
         if (toastKey) toast(t(toastKey));
         await Promise.all([load(), refreshWorkspace()]);
         return true;
@@ -283,6 +334,79 @@ export function createRolesPane(deps) {
     }
   }
 
+  async function mutateSources(payload, busyKey, toastKey) {
+    if (st.busyKey) return false;
+    st.busyKey = busyKey;
+    touch();
+    try {
+      const { status, data } = await request('/app/api/inbound-sources', payload);
+      if (status === 200) {
+        if (toastKey) {
+          toast(
+            toastKey === 'cpInboundSourceReplayedToast'
+              ? t(toastKey, { count: String(data?.replayed ?? 0) })
+              : t(toastKey),
+          );
+        }
+        await Promise.all([load(), refreshWorkspace()]);
+        return true;
+      }
+      if (status === 403 && data?.error === 'reauth_required') {
+        location.assign('/?reauth=1&next=/app');
+        return false;
+      }
+      if (status !== 401) {
+        const msg = typeof data?.error === 'string' ? data.error : t('cpActionFailed');
+        if (st.sourceEditor && payload.action === 'configure') st.sourceEditor.error = msg;
+        else toast(msg);
+      }
+      return false;
+    } catch {
+      toast(t('cpActionFailed'));
+      return false;
+    } finally {
+      st.busyKey = null;
+      touch();
+    }
+  }
+
+  function webhookUrlForSource(source) {
+    const origin = typeof location !== 'undefined' && location.origin ? location.origin : '';
+    if (source.startsWith('generic:')) {
+      return `${origin}/owner/in/generic/${encodeURIComponent(source.slice('generic:'.length))}`;
+    }
+    return `${origin}/owner/in/${encodeURIComponent(source)}`;
+  }
+
+  async function submitSourceEditor(e) {
+    e.preventDefault();
+    const ed = st.sourceEditor;
+    if (!ed) return;
+    const rawKind = String(ed.source ?? 'github').trim().toLowerCase();
+    let source = rawKind;
+    if (rawKind === 'generic') {
+      const slug = String(ed.genericSlug ?? '').trim().toLowerCase();
+      if (!/^[a-z0-9][a-z0-9-]{0,31}$/.test(slug)) {
+        ed.error = t('cpRolesRouteErrSlug');
+        touch();
+        return;
+      }
+      source = `generic:${slug}`;
+    }
+    const secret = String(ed.secret ?? '').trim();
+    if (secret.length < 8) {
+      ed.error = t('cpInboundSourceInvalidSecret');
+      touch();
+      return;
+    }
+    ed.error = null;
+    const ok = await mutateSources({ action: 'configure', source, secret }, `src:${source}`, 'cpInboundSourceSavedToast');
+    if (ok) {
+      st.sourceEditor = null;
+      touch();
+    }
+  }
+
   return {
     open(opts = {}) {
       const myGen = ++openGen;
@@ -307,7 +431,7 @@ export function createRolesPane(deps) {
       return Boolean(st.busyKey || st.dryRun.running);
     },
     hasUnsavedChanges() {
-      return Boolean(st.editor || st.routeEditor);
+      return Boolean(st.editor || st.routeEditor || st.sourceEditor);
     },
     discardUnsavedChanges() {
       openGen += 1;
@@ -317,6 +441,8 @@ export function createRolesPane(deps) {
       st.dryRun.running = false;
       st.editor = null;
       st.routeEditor = null;
+      st.sourceEditor = null;
+      st.confirmDeleteRouteId = null;
     },
     render() {
       const busy = Boolean(st.busyKey);
@@ -365,6 +491,117 @@ export function createRolesPane(deps) {
                   void mutateRoles({ action: 'set_status', roleId: target.roleId, status: nextStatus }, `st:${target.roleId}`, toastKey);
                 },
               }))),
+        h('section', { class: 'cp-section', dataset: { roleSection: 'inbound-sources' } },
+          h('div', { class: 'cp-section-head' },
+            h('div', null,
+              h('h4', null, icon('shield'), ' ', t('cpInboundSourcesTitle')),
+              h('p', { class: 'dialog-hint' }, t('cpInboundSourcesHint'))),
+            h('div', { class: 'cp-card-actions' },
+              st.skippedPending.length > 0
+                ? h('button', {
+                    type: 'button',
+                    class: 'cp-mini-btn',
+                    disabled: busy ? true : null,
+                    dataset: { focus: 'cp-inb-replay-all' },
+                    onclick: () => void mutateSources({ action: 'replay', limit: 50 }, 'replay:all', 'cpInboundSourceReplayedToast'),
+                  }, t('cpInboundSourceReplayBtn', { count: String(st.skippedPending.length) }))
+                : null,
+              h('button', {
+                type: 'button',
+                class: 'cp-mini-btn',
+                disabled: busy ? true : null,
+                dataset: { focus: 'cp-inb-new-source' },
+                onclick: () => { st.sourceEditor = { source: 'linear', genericSlug: '', secret: '', error: null }; touch(); },
+              }, icon('plus'), t('cpInboundSourcesNewBtn')))),
+          st.sourceEditor
+            ? h('form', { class: 'cp-create-form', onsubmit: submitSourceEditor },
+                h('div', { class: 'cp-form-grid' },
+                  h('label', { class: 'subtopic-field' },
+                    h('span', null, t('cpRolesRouteSourceLabel')),
+                    h('select', {
+                      class: 'cp-select',
+                      disabled: busy ? true : null,
+                      dataset: { focus: 'inb-src-kind' },
+                      onchange: (e) => { st.sourceEditor.source = e.target.value; touch(); },
+                    },
+                    h('option', { value: 'github', selected: st.sourceEditor.source === 'github' }, 'GitHub'),
+                    h('option', { value: 'gitlab', selected: st.sourceEditor.source === 'gitlab' }, 'GitLab'),
+                    h('option', { value: 'linear', selected: st.sourceEditor.source === 'linear' }, 'Linear'),
+                    h('option', { value: 'generic', selected: st.sourceEditor.source === 'generic' }, t('cpRolesRouteSourceGeneric')))),
+                  st.sourceEditor.source === 'generic'
+                    ? h('label', { class: 'subtopic-field' },
+                        h('span', null, t('cpRolesRouteGenericSlugLabel')),
+                        h('input', {
+                          type: 'text',
+                          value: st.sourceEditor.genericSlug,
+                          placeholder: 'pagerduty',
+                          disabled: busy ? true : null,
+                          dataset: { focus: 'inb-src-slug' },
+                          oninput: (e) => { st.sourceEditor.genericSlug = e.target.value; },
+                        }))
+                    : null,
+                  h('label', { class: 'subtopic-field' },
+                    h('span', null, t('cpInboundSourceSecretLabel')),
+                    h('input', {
+                      type: 'password',
+                      autocomplete: 'new-password',
+                      value: st.sourceEditor.secret,
+                      placeholder: t('cpInboundSourceSecretPlaceholder'),
+                      disabled: busy ? true : null,
+                      dataset: { focus: 'inb-src-secret' },
+                      oninput: (e) => { st.sourceEditor.secret = e.target.value; },
+                    }))),
+                st.sourceEditor.error ? h('p', { class: 'cp-error', role: 'alert' }, st.sourceEditor.error) : null,
+                h('div', { class: 'cp-form-actions' },
+                  h('button', { type: 'submit', class: 'cp-primary-btn', dataset: { focus: 'inb-src-save' }, disabled: busy ? true : null }, t('cpInboundSourceSaveBtn')),
+                  h('button', { type: 'button', class: 'cp-mini-btn', disabled: busy ? true : null, onclick: () => { st.sourceEditor = null; touch(); } }, t('cpCancelEdit'))))
+            : null,
+          st.inboundSources.length === 0
+            ? h('p', { class: 'dialog-hint' }, t('cpInboundSourcesEmpty'))
+            : h('div', { class: 'cp-list' },
+                st.inboundSources.map((src) => {
+                  const isPaused = Boolean(src.pausedUntil && src.pausedUntil > Date.now());
+                  const endpoint = webhookUrlForSource(src.source);
+                  return h('div', { class: 'cp-card' },
+                    h('div', { class: 'cp-card-head' },
+                      h('div', { class: 'cp-badges' },
+                        h('strong', null, src.source),
+                        h('span', { class: `cp-badge${isPaused ? '' : ' accent'}` }, t(isPaused ? 'cpInboundSourcePausedBadge' : 'cpInboundSourceActiveBadge')),
+                        h('code', { dataset: { inboundEndpoint: src.source } }, endpoint)),
+                      h('div', { class: 'cp-card-actions' },
+                        h('button', {
+                          type: 'button',
+                          class: 'cp-mini-btn',
+                          dataset: { focus: `inb-src-copy:${src.source}` },
+                          onclick: async () => {
+                            try {
+                              await navigator.clipboard.writeText(endpoint);
+                              toast(t('cpInboundSourceCopiedToast'));
+                            } catch {
+                              const el = document.querySelector(`[data-inbound-endpoint="${CSS.escape(src.source)}"]`);
+                              if (el && window.getSelection && document.createRange) {
+                                const range = document.createRange();
+                                range.selectNodeContents(el);
+                                const sel = window.getSelection();
+                                sel?.removeAllRanges();
+                                sel?.addRange(range);
+                              }
+                              toast(endpoint);
+                            }
+                          },
+                        }, t('cpInboundSourceCopyUrlBtn')),
+                        h('button', {
+                          type: 'button',
+                          class: 'cp-mini-btn',
+                          disabled: busy ? true : null,
+                          dataset: { focus: `inb-src-pause:${src.source}` },
+                          onclick: () => void mutateSources(
+                            { action: 'pause', source: src.source, pausedUntil: isPaused ? null : Date.now() + 3600_000 },
+                            `pause:${src.source}`,
+                            'cpInboundSourceSavedToast',
+                          ),
+                        }, t(isPaused ? 'cpInboundSourceResumeBtn' : 'cpInboundSourcePauseBtn')))));
+                }))),
         h('section', { class: 'cp-section', dataset: { roleSection: 'routes' } },
           h('div', { class: 'cp-section-head' },
             h('h4', null, icon('route'), ' ', t('cpRolesRoutesTitle')),
@@ -374,12 +611,13 @@ export function createRolesPane(deps) {
                 class: 'cp-mini-btn',
                 disabled: busy ? true : null,
                 dataset: { focus: 'cp-roles-new-route' },
-                onclick: () => { st.routeEditor = emptyRouteDraft(activeRoles[0].roleId); touch(); },
+                onclick: () => { st.routeEditor = emptyRouteDraft(activeRoles[0].roleId); st.confirmDeleteRouteId = null; touch(); },
               }, icon('plus'), t('cpRolesNewRouteBtn'))
               : null),
           renderRouteEditorForm({
             ed: st.routeEditor,
             activeRoles,
+            repos: st.repos,
             busy,
             onSubmit: submitRouteEditor,
             onCancel: () => { st.routeEditor = null; touch(); },
@@ -388,26 +626,65 @@ export function createRolesPane(deps) {
           st.routes.length === 0
             ? h('p', { class: 'dialog-hint' }, t('cpRolesRoutesEmpty'))
             : h('div', { class: 'cp-list' },
-              st.routes.map((rt) => h('div', { class: 'cp-card' },
-                h('div', { class: 'cp-card-head' },
-                  h('div', { class: 'cp-badges' },
-                    h('span', { class: 'cp-badge' }, rt.source),
-                    h('code', null, rt.repoPattern),
-                    h('span', { class: 'cp-badge' }, (rt.eventTypes ?? []).join(', ')),
-                    h('span', { class: `cp-badge${rt.enabled ? ' accent' : ''}` }, rt.targetRoleId)),
-                  h('div', { class: 'cp-card-actions' },
-                    h('button', {
-                      type: 'button',
-                      class: 'cp-mini-btn',
-                      disabled: busy ? true : null,
-                      onclick: () => void mutateRoutes({ action: 'toggle', routeId: rt.routeId, enabled: !rt.enabled }, `tgl:${rt.routeId}`),
-                    }, rt.enabled ? t('cpProfDisableBtn') : t('cpProfEnableBtn')),
-                    h('button', {
-                      type: 'button',
-                      class: 'cp-mini-btn danger',
-                      disabled: busy ? true : null,
-                      onclick: () => void mutateRoutes({ action: 'delete', routeId: rt.routeId }, `del:${rt.routeId}`, 'cpRolesRouteDeletedToast'),
-                    }, t('cpDelete')))))))),
+              st.routes.map((rt) => {
+                const boundRepo = rt.repoId ? st.repos.find((r) => r.repoId === rt.repoId) : null;
+                const filterParts = [];
+                if (rt.filter?.teams?.length) filterParts.push(t('cpRolesFilterBadgeTeams', { values: rt.filter.teams.join(', ') }));
+                if (rt.filter?.projects?.length) filterParts.push(t('cpRolesFilterBadgeProjects', { values: rt.filter.projects.join(', ') }));
+                if (rt.filter?.labels?.length) filterParts.push(t('cpRolesFilterBadgeLabels', { values: rt.filter.labels.join(', ') }));
+                if (rt.filter?.states?.length) filterParts.push(t('cpRolesFilterBadgeStates', { values: rt.filter.states.join(', ') }));
+                const confirming = st.confirmDeleteRouteId === rt.routeId;
+                return h('div', { class: 'cp-card' },
+                  h('div', { class: 'cp-card-head' },
+                    h('div', { class: 'cp-badges' },
+                      h('span', { class: 'cp-badge' }, rt.source),
+                      rt.repoId
+                        ? h('code', null, boundRepo ? boundRepo.name : rt.repoId)
+                        : h('code', null, rt.repoPattern),
+                      h('span', { class: 'cp-badge' }, (rt.eventTypes ?? []).join(', ')),
+                      ...filterParts.map((fp) => h('span', { class: 'cp-badge' }, fp)),
+                      h('span', { class: `cp-badge${rt.enabled ? ' accent' : ''}` }, rt.targetRoleId)),
+                    h('div', { class: 'cp-card-actions' },
+                      h('button', {
+                        type: 'button',
+                        class: 'cp-mini-btn',
+                        disabled: busy ? true : null,
+                        dataset: { focus: `route-edit:${rt.routeId}` },
+                        onclick: () => { st.routeEditor = routeDraftFromRow(rt); st.confirmDeleteRouteId = null; touch(); },
+                      }, t('cpEdit')),
+                      h('button', {
+                        type: 'button',
+                        class: 'cp-mini-btn',
+                        disabled: busy ? true : null,
+                        dataset: { focus: `route-toggle:${rt.routeId}` },
+                        onclick: () => void mutateRoutes({ action: 'toggle', routeId: rt.routeId, enabled: !rt.enabled }, `tgl:${rt.routeId}`),
+                      }, rt.enabled ? t('cpProfDisableBtn') : t('cpProfEnableBtn')),
+                      confirming
+                        ? [
+                            h('span', { class: 'dialog-hint' }, t('cpRolesRouteDeleteConfirm')),
+                            h('button', {
+                              type: 'button',
+                              class: 'cp-mini-btn danger',
+                              disabled: busy ? true : null,
+                              dataset: { focus: `route-del-yes:${rt.routeId}` },
+                              onclick: () => void mutateRoutes({ action: 'delete', routeId: rt.routeId }, `del:${rt.routeId}`, 'cpRolesRouteDeletedToast'),
+                            }, t('cpRolesRouteDeleteConfirmYes')),
+                            h('button', {
+                              type: 'button',
+                              class: 'cp-mini-btn',
+                              disabled: busy ? true : null,
+                              dataset: { focus: `route-del-no:${rt.routeId}` },
+                              onclick: () => { st.confirmDeleteRouteId = null; touch(); },
+                            }, t('cpRolesRouteDeleteConfirmNo')),
+                          ]
+                        : h('button', {
+                            type: 'button',
+                            class: 'cp-mini-btn danger',
+                            disabled: busy ? true : null,
+                            dataset: { focus: `route-del:${rt.routeId}` },
+                            onclick: () => { st.confirmDeleteRouteId = rt.routeId; touch(); },
+                          }, t('cpDelete')))));
+              }))),
         h('section', { class: 'cp-section', dataset: { roleSection: 'dryrun' } },
           h('div', { class: 'cp-section-head' },
             h('h4', null, icon('sparkle'), ' ', t('cpRolesDryRunTitle')),

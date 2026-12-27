@@ -9,6 +9,7 @@ export interface OrchestrationSweepDeps {
   sql: LedgerSql;
   ledger: Ledger;
   dispatcher: Dispatcher;
+  isDeviceDraining?: (deviceId: string) => boolean;
   orchestrationStuckMs: () => number;
   drainWakes: () => Promise<void>;
   onError?: (scope: string, err: unknown) => void;
@@ -165,7 +166,31 @@ export async function runSweepOrchestration(
             }
           }
           const anyOffline = [...requiredDevices].some((devId) => deps.ledger.machines.get(devId)?.online !== true);
+          // ADR-0035 review MF-9: do not reopen/burn integrationAttempts while the integration host
+          // is draining with no healthy alternative machine — wait cleanly for drain-end sweep.
+          const integrationHostDraining =
+            Boolean(group.integrationDeviceId && deps.isDeviceDraining?.(group.integrationDeviceId)) &&
+            !deps.ledger.repos.machinesHaving(group.repoRef).some((r) => {
+              const m = deps.ledger.machines.get(r.deviceId);
+              return Boolean(m?.online) && !deps.isDeviceDraining?.(r.deviceId);
+            });
           const premergeSince = group.premergeStartedAt ?? Math.max(group.createdAt, latestLegActivity);
+          const drainGraceMs = Math.max(deps.orchestrationStuckMs(), 35 * 60_000);
+          if (integrationHostDraining) {
+            if (now - premergeSince < drainGraceMs) continue;
+            const esc = deps.ledger.parallelGroups.complete(group.groupId, { status: "escalated" });
+            if (esc) {
+              deps.ledger.recomputeThreadState(group.threadId);
+              deps.ledger.timeline.add(
+                group.threadId,
+                "question",
+                `并行预合并 ${group.groupId} 等待宿主机排水恢复超时，已由编排看门狗升级人工处理`,
+                { groupId: group.groupId, watchdog: true, reason: "drain_timeout" },
+              );
+              parallelGroupsAdvanced += 1;
+            }
+            continue;
+          }
           if (anyOffline && now - premergeSince < deps.orchestrationStuckMs()) {
             continue;
           }

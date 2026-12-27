@@ -2585,4 +2585,147 @@ export const MIGRATIONS: readonly Migration[] = [
       )`;
     },
   },
+  {
+    // ADR-0031: Sandboxed HTML artifacts (`html_report`, `html_decision`), immutable raster
+    // visual evidence assets (`sh_artifact_asset`), pre-report upload staging
+    // (`sh_artifact_upload_staging`), report manifest storage (`sh_report.artifactManifestJson`),
+    // and `sh_thread.archivedAt` for 7-day archived asset retention.
+    id: "079_html_artifacts_and_assets",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_artifact") || !hasTable(sql, "sh_thread") || !hasTable(sql, "sh_report")) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN archivedAt INTEGER`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_report ADD COLUMN artifactManifestJson TEXT`;
+      });
+      sql`CREATE TABLE IF NOT EXISTS sh_artifact_asset (
+        assetId TEXT PRIMARY KEY,
+        artifactId TEXT NOT NULL,
+        threadId TEXT NOT NULL,
+        relKey TEXT NOT NULL,
+        mimeType TEXT NOT NULL,
+        caption TEXT,
+        byteLength INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        contentBlob BLOB NOT NULL,
+        createdAt INTEGER NOT NULL,
+        UNIQUE (artifactId, relKey)
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_asset_thread ON sh_artifact_asset (threadId, createdAt)`;
+      sql`CREATE TABLE IF NOT EXISTS sh_artifact_upload_staging (
+        workerId TEXT NOT NULL,
+        artifactId TEXT NOT NULL,
+        itemKey TEXT NOT NULL,
+        itemKind TEXT NOT NULL,
+        relKey TEXT,
+        mimeType TEXT NOT NULL,
+        caption TEXT,
+        byteLength INTEGER NOT NULL,
+        sha256 TEXT NOT NULL,
+        contentBlob BLOB NOT NULL,
+        createdAt INTEGER NOT NULL,
+        PRIMARY KEY (workerId, artifactId, itemKey)
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_staging_created ON sh_artifact_upload_staging (createdAt)`;
+    },
+  },
+  {
+    // ADR-0032: Ledger-backed least-privilege Owner API tokens (`sh_api_token`) and
+    // hibernation-friendly append-only monotonic event feed (`sh_api_event`).
+    id: "080_scoped_api_tokens",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_timeline")) return false;
+      sql`CREATE TABLE IF NOT EXISTS sh_api_token (
+        tokenId TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        tokenPrefix TEXT NOT NULL,
+        secretSha256 TEXT NOT NULL,
+        scopesJson TEXT NOT NULL,
+        expiresAt INTEGER,
+        lastUsedAt INTEGER,
+        lastUsedIp TEXT,
+        revokedAt INTEGER,
+        createdAt INTEGER NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_api_token_active ON sh_api_token (revokedAt, expiresAt, createdAt DESC)`;
+      sql`CREATE TABLE IF NOT EXISTS sh_api_event (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        threadId TEXT,
+        workerId TEXT,
+        roleId TEXT,
+        isPrivate INTEGER NOT NULL DEFAULT 0,
+        summary TEXT NOT NULL,
+        dataJson TEXT NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_api_event_ts ON sh_api_event (ts, seq)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_timeline_kind_ts ON sh_timeline (kind, ts)`;
+    },
+  },
+  {
+    // ADR-0033: Expiring, revocable, redacted read-only artifact share links (`sh_artifact_share`)
+    // and opt-in auto-share settings (`sh_auto_share_policy`).
+    id: "081_artifact_share_links",
+    up: (sql) => {
+      sql`CREATE TABLE IF NOT EXISTS sh_artifact_share (
+        shareId TEXT PRIMARY KEY,
+        artifactId TEXT NOT NULL,
+        threadId TEXT NOT NULL,
+        tokenSha256 TEXT NOT NULL UNIQUE,
+        tokenEnc TEXT NOT NULL,
+        titleOverride TEXT,
+        frozenSnapshotJson TEXT NOT NULL,
+        includeAssets INTEGER NOT NULL DEFAULT 1,
+        origin TEXT NOT NULL,
+        expiresAt INTEGER NOT NULL,
+        viewCount INTEGER NOT NULL DEFAULT 0,
+        lastViewedAt INTEGER,
+        revokedAt INTEGER,
+        createdAt INTEGER NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_share_artifact ON sh_artifact_share (artifactId, revokedAt, expiresAt)`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_artifact_share_active_origin ON sh_artifact_share (origin, revokedAt, expiresAt)`;
+      sql`CREATE TABLE IF NOT EXISTS sh_auto_share_policy (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        enabled INTEGER NOT NULL DEFAULT 0,
+        kindsJson TEXT NOT NULL DEFAULT '["html_report","review_verdict"]',
+        ttl TEXT NOT NULL DEFAULT '7d',
+        targetsJson TEXT NOT NULL DEFAULT '["pr_comment","outbound_webhook"]',
+        updatedAt INTEGER NOT NULL DEFAULT 0
+      )`;
+    },
+  },
+  {
+    // ADR-0034: Pluggable inbound route filters (`sh_inbound_route.filterJson`), thread labels
+    // for deterministic recipe auto-selection (`sh_thread.labelsJson`), and ledger-backed
+    // declarative SquadRecipes (`sh_squad_recipe`).
+    id: "082_inbound_adapters_and_recipes",
+    up: (sql) => {
+      if (!hasTable(sql, "sh_inbound_route") || !hasTable(sql, "sh_thread") || !hasTable(sql, "sh_worker")) {
+        return false;
+      }
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_inbound_route ADD COLUMN filterJson TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_thread ADD COLUMN labelsJson TEXT`;
+      });
+      ignoringDuplicateColumn(() => {
+        sql`ALTER TABLE sh_worker ADD COLUMN recipeSpecJson TEXT`;
+      });
+      sql`CREATE TABLE IF NOT EXISTS sh_squad_recipe (
+        recipeId TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        specJson TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_sh_squad_recipe_enabled ON sh_squad_recipe (enabled, recipeId)`;
+    },
+  },
 ];

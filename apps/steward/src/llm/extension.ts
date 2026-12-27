@@ -20,7 +20,7 @@ import {
 import type { RepoSkillData, WorkerCheckpointPayload } from "@isaac2ingrid/protocol";
 import { MAX_AUTO_HOPS, MAX_THREAD_SUMMARY, type Ledger, type RouteCandidate } from "../ledger.ts";
 import { escapeMarkers } from "../wake-text.ts";
-import { LOW_TRUST_SOURCES, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
+import { LOW_TRUST_SOURCES, matchesOwnerVerbatimExcerpt, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
 import {
   titleOf,
   type CancelFanoutOutcome,
@@ -345,6 +345,8 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           summary: thread.summary,
           state: thread.state,
           unread: thread.unread,
+          externalRef: thread.externalRef ?? null,
+          labels: thread.labels ?? [],
           repos: repoIds,
           createdFromMsg: thread.createdFromMsg,
           pullRequests: ctx.prWatches.targetsForThread(thread.threadId),
@@ -595,6 +597,32 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     },
   });
 
+  const listRecipes = defineTool({
+    name: "list_recipes",
+    description: "查看内置与已配置的自定义声明式任务配方（SquadRecipe），含匹配规则 match、优先级、蓝图阶段与盲审门禁开关。",
+    parameters: Type.Object({
+      enabledOnly: Type.Optional(Type.Boolean({ description: "是否仅列出已启用的配方（默认 false）" })),
+    }),
+    replay: "safe",
+    execute: async (args) => {
+      const recipes = ctx.ledger.recipes
+        .list({ includeBuiltIns: true, ...(args.enabledOnly ? { enabledOnly: true } : {}) })
+        .map((r) => ({
+          recipeId: r.recipeId,
+          label: r.label,
+          description: r.description,
+          builtIn: r.builtIn,
+          enabled: r.enabled,
+          priority: r.spec.priority,
+          match: r.spec.match ?? null,
+          blueprintEnabled: r.spec.blueprintStage?.enabled === true,
+          blindReview: r.spec.verifyStage?.blindReview === true,
+          requireVisualReport: r.spec.buildStage.requireVisualReport === true,
+        }));
+      return ok(JSON.stringify({ recipes }));
+    },
+  });
+
   const spawnCommittee = defineTool({
     name: "spawn_committee",
     description:
@@ -777,7 +805,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
             Type.Array(Type.String(), { maxItems: 3, description: "可选：该分片附加托管技能 slug（≤3 份）" }),
           ),
           recipe: Type.Optional(
-            Type.Union([Type.Literal("solo-fast"), Type.Literal("gated-standard"), Type.Literal("blueprint-first")]),
+            Type.String({
+              description: "内置或自定义编排配方 ID（如 solo-fast、gated-standard、blueprint-first 或已启用的自定义 recipeId）",
+            }),
           ),
           contract: Type.Optional(
             Type.Object({
@@ -865,17 +895,10 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       profile: Type.Optional(Type.String({ description: "角色画像 ID（如 architect、builder-fast、builder-deep、verifier），按画像 notes 选填" })),
       blueprintArtifactId: Type.Optional(Type.String({ description: "显式注入到本次会话的云端蓝图 artifactId（如 art_01J…）" })),
       recipe: Type.Optional(
-        Type.Union(
-          [
-            Type.Literal("solo-fast"),
-            Type.Literal("gated-standard"),
-            Type.Literal("blueprint-first"),
-          ],
-          {
-            description:
-              "任务编排配方：solo-fast=轻量直跑；gated-standard=完工进入温备并由异构只读 verifier 独立盲审自动返修；blueprint-first=蓝图施工+异构盲审",
-          },
-        ),
+        Type.String({
+          description:
+            "任务编排配方 ID：内置 solo-fast（轻量直跑）、gated-standard（完工温备+异构盲审自动返修）、blueprint-first（蓝图+盲审），或已启用的自定义配方 ID；留空则按配方 match 规则自动选择",
+        }),
       ),
       contract: Type.Optional(
         Type.Object(
@@ -1007,11 +1030,16 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
               (cont.crossMachine
                 ? "注意：接力分支在另一台机器上——需先 push/存量 fetch，否则 start 会在那台机器上失败（worktree_failed）；回复里提醒用户。"
                 : "");
-      const tail = outcome.queued
-        ? `${outcome.machineName} 当前不在线，已排队，上线后自动开始。`
-        : `已派给 ${outcome.machineName}，完成后我会汇报。`;
+      const recipeSuffix = outcome.recipe ? `（配方：${outcome.recipe}）` : "";
+      const tail = outcome.blueprintPipelineGroupId
+        ? `已启动蓝图阶段（pipeline 组 ${outcome.blueprintPipelineGroupId}，${outcome.machineName}），产出 blueprint 后将自动扇出施工分片。`
+        : outcome.drainingHold
+          ? `${outcome.machineName} 正在排水维护中，已暂挂排队，维护完成后将自动开始。`
+          : outcome.queued
+            ? `${outcome.machineName} 当前不在线，已排队，上线后自动开始。`
+            : `已派给 ${outcome.machineName}，完成后我会汇报。`;
       return ok(
-        `${outcome.created ? `已创建「${outcome.threadId}」并派发` : `已续派到 ${outcome.threadId}`}：${tail}${continuationNote}${idleNote ? `\n${idleNote}` : ""}`,
+        `${outcome.created ? `已创建「${outcome.threadId}」并派发` : `已续派到 ${outcome.threadId}`}${recipeSuffix}：${tail}${continuationNote}${idleNote ? `\n${idleNote}` : ""}`,
       );
     },
   });
@@ -1422,7 +1450,11 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       const routeId = run?.provenance.startsWith("route:") ? run.provenance.slice("route:".length) : null;
       const draft = draftOf(args, boundRole);
       if (typeof draft === "string") return err(draft);
+      const claimed = args.evidence ?? (run?.kind === "user" ? run.provenance : undefined);
       const result = ctx.ledger.notes.propose(draft, {
+        ...(draft.source === "user_said" ? {
+          evidenceReceivedAt: claimed?.startsWith("user:") ? await ctx.messageReceivedAt(claimed) : null,
+        } : {}),
         roleId: boundRole?.roleId ?? null,
         ...(boundRole?.scopeMode === "selected_repos" ? { allowedRepoIds: boundRole.scopedRepoIds } : {}),
       });
@@ -1485,6 +1517,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       ) {
         return err("refused: observer 岗位或非用户/外部路由回合仅允许写入未确认低信任记忆（inferred / worker_reported）。");
       }
+      let evidenceReceivedAt: number | null = null;
       if (draft.source === "user_said") {
         const run = currentRun;
         const claimed = args.evidence ?? (run?.kind === "user" ? run.provenance : undefined);
@@ -1495,17 +1528,13 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           return err("refused: user_said 记忆必须挂在用户真正说过的消息上（evidence=user:<om_…>）；用户轮次可省略 evidence。");
         }
         const original = await ctx.ownerMessageText(claimed);
-        const normalize = (s: string) => s.normalize("NFC").replace(/\s+/gu, " ").trim();
-        const quote = normalize(draft.text);
-        const message = normalize(original ?? "");
-        // A substring beginning inside a word can reverse its meaning: 不允许自动推送
-        // contains 允许自动推送. Require a clause boundary before the excerpt; this is
-        // deliberately conservative, not a semantic entailment checker.
-        const start = message.indexOf(quote);
-        const boundary = start === 0 || (start > 0 && /[\s，,。.!！？?：:；;]/u.test(message[start - 1]!));
-        if (!quote || !boundary) {
-          return err("refused: user_said 笔记必须是该用户消息的原话片段（从句首开始）；改写/推断请用 inferred 先记项目层，不要借真实消息 id 冒充用户原话。");
+        // A substring beginning inside a word can reverse its meaning (`不允许自动推送`
+        // contains `允许自动推送`), and text inside `<pasted_content>`, fenced code blocks,
+        // or `>` blockquotes is pasted discussion material rather than an owner-authored rule.
+        if (!matchesOwnerVerbatimExcerpt(original ?? "", draft.text)) {
+          return err("refused: user_said 笔记必须是该用户消息的原话片段（从句首开始，且不可摘自粘贴块、代码块或引用行）；改写/推断请用 inferred 先记项目层，不要借真实消息 id 冒充用户原话。");
         }
+        evidenceReceivedAt = await ctx.messageReceivedAt(claimed);
         draft.evidence = claimed;
       }
       if (args.layer === "resident" && LOW_TRUST_SOURCES.includes(draft.source)) {
@@ -1558,6 +1587,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         }
       }
       const result = ctx.ledger.notes.commit(draft, {
+        evidenceReceivedAt,
         supersedes: args.supersedes,
         evicts: args.evicts,
         actorRoleId: boundRole?.roleId ?? null,
@@ -2351,7 +2381,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
     name: "otto-steward",
     tools: [
       ...(webSearch ? [webSearch] : []),
-      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, startWorker, spawnCommittee, dispatchPlan, cancelFanout, sendToWorker, interruptWorker, handoffWorker,
+      situation, findThreads, getThread, updateThread, archiveThread, relayToThread, inspectWorkerCheckpoint, listRepoSkills, listProfiles, listRecipes, startWorker, spawnCommittee, dispatchPlan, cancelFanout, sendToWorker, interruptWorker, handoffWorker,
       notifyUser, askUser, answerWorker, noAction,
       createRoutine, suggestRoutine, setFollowup, listSchedules, cancelSchedule, pauseSchedule,
       createPrWatch, listPrWatches, cancelPrWatch,

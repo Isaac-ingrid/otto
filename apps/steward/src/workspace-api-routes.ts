@@ -17,17 +17,22 @@ const WORKSPACE_API_GET_PATHS = new Set<string>([
   "/app/api/settings",
   "/app/api/settings/quiet-policy",
   "/app/api/settings/auto-handoff",
+  "/app/api/settings/auto-share",
+  "/app/api/settings/api-tokens",
   "/app/api/sessions",
   "/app/api/memory",
   "/app/api/profiles",
+  "/app/api/recipes",
   "/app/api/roles",
   "/app/api/role-skills",
   "/app/api/inbound-routes",
+  "/app/api/inbound-sources",
   "/app/api/projects",
   "/app/api/thread-deps",
   "/app/api/ops",
   "/app/api/runs",
   "/app/api/artifacts",
+  "/app/api/artifacts/shares",
   "/app/api/schedules",
 ]);
 
@@ -37,6 +42,7 @@ const WORKSPACE_API_GET_PATTERNS: readonly RegExp[] = [
   /^\/app\/api\/role-skills\/[A-Za-z0-9_-]{1,128}$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/audit$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/accounts$/,
+  /^\/app\/api\/artifacts\/[A-Za-z0-9_-]{1,128}\/frame-url$/,
 ];
 
 const WORKSPACE_API_PATCH_PATTERNS: readonly RegExp[] = [
@@ -46,6 +52,7 @@ const WORKSPACE_API_PATCH_PATTERNS: readonly RegExp[] = [
 const WORKSPACE_API_PUT_PATHS = new Set<string>([
   "/app/api/settings/quiet-policy",
   "/app/api/settings/auto-handoff",
+  "/app/api/settings/auto-share",
 ]);
 
 const WORKSPACE_API_POST_PATHS = new Set<string>([
@@ -53,6 +60,7 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/settings/webauthn/register/options",
   "/app/api/settings/webauthn/register/verify",
   "/app/api/settings/webauthn/remove",
+  "/app/api/settings/api-tokens",
   "/app/api/push/subscribe",
   "/app/api/push/unsubscribe",
   "/app/api/push/test",
@@ -75,9 +83,11 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/logout",
   "/app/api/memory",
   "/app/api/profiles",
+  "/app/api/recipes",
   "/app/api/roles",
   "/app/api/role-skills",
   "/app/api/inbound-routes",
+  "/app/api/inbound-sources",
   "/app/api/projects",
   "/app/api/thread-deps",
   "/app/api/fanouts/cancel",
@@ -95,6 +105,8 @@ const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
   /^\/app\/api\/machines\/[\w-]{1,128}\/accounts$/,
   /^\/app\/api\/roles\/[\w-]{1,128}\/(?:suggestions|skills|rotate-session)$/,
   /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/,
+  /^\/app\/api\/artifacts\/[A-Za-z0-9_-]{1,128}\/share$/,
+  /^\/app\/api\/artifacts\/shares\/[A-Za-z0-9_-]{1,128}\/revoke$/,
 ];
 
 /** Canonical sample probes covering every static and dynamic route registered in `workspace-api.ts`. */
@@ -105,6 +117,7 @@ export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   { method: "GET", path: "/app/api/role-skills/skl_probe" },
   { method: "GET", path: "/app/api/machines/dev_probe/worktrees/audit" },
   { method: "GET", path: "/app/api/machines/dev_probe/accounts" },
+  { method: "GET", path: "/app/api/artifacts/art_probe/frame-url" },
   { method: "PATCH", path: "/app/api/threads/t_probe" },
   ...[...WORKSPACE_API_POST_PATHS]
     .filter((path) => path !== "/app/api/logout")
@@ -131,6 +144,8 @@ export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   { method: "POST", path: "/app/api/roles/role_probe/skills" },
   { method: "POST", path: "/app/api/roles/role_probe/rotate-session" },
   { method: "POST", path: "/app/api/projects/prj_probe/threads" },
+  { method: "POST", path: "/app/api/artifacts/art_probe/share" },
+  { method: "POST", path: "/app/api/artifacts/shares/shr_probe/revoke" },
   ...[...WORKSPACE_API_PUT_PATHS].map((path): WorkspaceApiRouteProbe => ({ method: "PUT", path })),
   // Kept last so authenticated contract sweeps do not end their session mid-loop.
   { method: "POST", path: "/app/api/logout" },

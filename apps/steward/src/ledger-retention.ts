@@ -1,4 +1,6 @@
 // Watermark-safe periodic retention, storage health metrics, and FTS5 integrity/rebuild (Feature F3).
+import { API_EVENT_RETENTION_DAYS } from "./api-events.ts";
+import { ARTIFACT_SHARE_RETENTION_DAYS } from "./artifact-share-scan.ts";
 import type { LedgerSql } from "./ledger-types.ts";
 
 export interface RetentionStoreDeps {
@@ -45,6 +47,10 @@ export interface RetentionPruneResult {
   roleSuggestions: number;
   skippedEvents: number;
   archivedDiagnosisArtifacts: number;
+  archivedArtifactAssets: number;
+  expiredArtifactStaging: number;
+  apiEvents: number;
+  artifactShares: number;
   dryRun: boolean;
   includeConversationHistory: boolean;
 }
@@ -60,7 +66,11 @@ type PrunableTable =
   | "sh_web_request"
   | "sh_role_suggestion"
   | "sh_skipped_event"
-  | "sh_artifact";
+  | "sh_artifact"
+  | "sh_artifact_asset"
+  | "sh_artifact_upload_staging"
+  | "sh_api_event"
+  | "sh_artifact_share";
 
 interface WhereFragment {
   readonly parts: readonly string[];
@@ -134,6 +144,10 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
       const includeConversationHistory = opts.includeConversationHistory === true;
       const dryRun = opts.dryRun === true;
       const inboxCutoff = nowMs - 14 * DAY_MS;
+      const apiEventCutoff = nowMs - API_EVENT_RETENTION_DAYS * DAY_MS;
+      const shareCutoff = nowMs - ARTIFACT_SHARE_RETENTION_DAYS * DAY_MS;
+      const cutoff7d = nowMs - 7 * DAY_MS;
+      const cutoff24h = nowMs - DAY_MS;
       const cutoff30d = nowMs - 30 * DAY_MS;
       const msgCutoff = nowMs - 90 * DAY_MS;
       const webReqCutoff = nowMs - 14 * DAY_MS;
@@ -142,7 +156,22 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
       const hasRoleSuggestions = hasTable("sh_role_suggestion");
       const hasSkippedEvents = hasTable("sh_skipped_event");
       const hasArtifact = hasTable("sh_artifact");
+      const hasArtifactAsset = hasTable("sh_artifact_asset");
+      const hasArtifactStaging = hasTable("sh_artifact_upload_staging");
+      const hasArtifactShare = hasTable("sh_artifact_share");
+      const hasApiEvent = hasTable("sh_api_event");
       const hasThread = hasTable("sh_thread");
+      const hasThreadArchivedAt =
+        hasThread &&
+        (() => {
+          try {
+            return sql<{ name: string }>`SELECT name FROM pragma_table_info('sh_thread')`.some(
+              (r) => r.name === "archivedAt",
+            );
+          } catch {
+            return false;
+          }
+        })();
       const hasProject = hasTable("sh_project");
 
       const executePass = (isDry: boolean): RetentionPruneResult => {
@@ -227,6 +256,49 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
               )
             : 0;
 
+        // ADR-0031 Decision 1: prune raster assets of Threads archived >= 7 days while keeping
+        // `sh_artifact` rows/HTML, and exempting rows referenced by an active `sh_artifact_share`
+        // (`revokedAt IS NULL AND expiresAt > now`).
+        const archivedArtifactAssets =
+          hasArtifactAsset && hasThread
+            ? countOrDelete(
+                isDry,
+                "sh_artifact_asset",
+                joinAnd([
+                  hasThreadArchivedAt
+                    ? where`threadId IN (SELECT threadId FROM sh_thread WHERE archived = 1 AND COALESCE(archivedAt, lastActivityAt, 0) < ${cutoff7d})`
+                    : where`createdAt < ${cutoff7d} AND threadId IN (SELECT threadId FROM sh_thread WHERE archived = 1 AND COALESCE(lastActivityAt, 0) < ${cutoff7d})`,
+                  hasArtifactShare &&
+                    where`NOT EXISTS (
+                      SELECT 1 FROM sh_artifact_share s
+                      WHERE s.artifactId = sh_artifact_asset.artifactId
+                        AND s.includeAssets = 1
+                        AND s.revokedAt IS NULL
+                        AND s.expiresAt > ${nowMs}
+                    )`,
+                ]),
+              )
+            : 0;
+
+        // ADR-0031 Decision 2: prune unbound upload staging rows older than 24 hours.
+        const expiredArtifactStaging = hasArtifactStaging
+          ? countOrDelete(isDry, "sh_artifact_upload_staging", where`createdAt < ${cutoff24h}`)
+          : 0;
+
+        // ADR-0032 Decision 4: prune append-only Owner API event feed rows older than 14 days.
+        const apiEvents = hasApiEvent
+          ? countOrDelete(isDry, "sh_api_event", where`ts < ${apiEventCutoff}`)
+          : 0;
+
+        // ADR-0033 Decision 3: delete expired or revoked artifact share rows older than 14 days.
+        const artifactShares = hasArtifactShare
+          ? countOrDelete(
+              isDry,
+              "sh_artifact_share",
+              where`(revokedAt IS NOT NULL AND revokedAt < ${shareCutoff}) OR (expiresAt < ${shareCutoff})`,
+            )
+          : 0;
+
         return {
           eventInbox,
           outbox,
@@ -237,6 +309,10 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
           roleSuggestions,
           skippedEvents,
           archivedDiagnosisArtifacts,
+          archivedArtifactAssets,
+          expiredArtifactStaging,
+          apiEvents,
+          artifactShares,
           dryRun: isDry,
           includeConversationHistory,
         };
@@ -280,6 +356,12 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         `[0]!),
         stat("sh_artifact", () => sql<{ n: number; b: number }>`
           SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(content) + LENGTH(COALESCE(summary,''))), 0) AS b FROM sh_artifact
+        `[0]!),
+        stat("sh_artifact_asset", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(byteLength + LENGTH(relKey) + LENGTH(COALESCE(caption,''))), 0) AS b FROM sh_artifact_asset
+        `[0]!),
+        stat("sh_artifact_upload_staging", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(byteLength + LENGTH(itemKey)), 0) AS b FROM sh_artifact_upload_staging
         `[0]!),
         stat("sh_channel_log", () => sql<{ n: number; b: number }>`
           SELECT COUNT(*) AS n, COALESCE(SUM(LENGTH(reason) + LENGTH(COALESCE(detail,''))), 0) AS b FROM sh_channel_log
@@ -333,6 +415,26 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
             LENGTH(threadId) + LENGTH(dependsOnThreadId) + LENGTH(satisfyOn) +
             LENGTH(COALESCE(satisfyRef,'')) + LENGTH(COALESCE(satisfiedReason,''))
           ), 0) AS b FROM sh_thread_dep
+        `[0]!),
+        stat("sh_api_token", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(tokenId) + LENGTH(label) + LENGTH(tokenPrefix) + LENGTH(secretSha256) + LENGTH(scopesJson)
+          ), 0) AS b FROM sh_api_token
+        `[0]!),
+        stat("sh_api_event", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(kind) + LENGTH(summary) + LENGTH(dataJson)
+          ), 0) AS b FROM sh_api_event
+        `[0]!),
+        stat("sh_artifact_share", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(shareId) + LENGTH(tokenSha256) + LENGTH(tokenEnc) + LENGTH(frozenSnapshotJson)
+          ), 0) AS b FROM sh_artifact_share
+        `[0]!),
+        stat("sh_squad_recipe", () => sql<{ n: number; b: number }>`
+          SELECT COUNT(*) AS n, COALESCE(SUM(
+            LENGTH(recipeId) + LENGTH(label) + LENGTH(description) + LENGTH(specJson)
+          ), 0) AS b FROM sh_squad_recipe
         `[0]!),
       ];
 

@@ -1,8 +1,11 @@
 // Durable storage for sh_role_suggestion and sh_inbound_route (ADR-0024).
 import {
+  InboundRouteFilterSchema,
+  isValidInboundSource,
   ProposedRoleActionSchema,
   ROLE_SUGGESTION_QUIET_MS,
   ROLE_SUGGESTION_SNOOZE_MS,
+  type InboundRouteFilter,
   type InboundRouteSource,
   type InboundRouteUpsert,
   type InboundThreadStrategy,
@@ -39,6 +42,7 @@ export interface InboundRouteRow {
   repoId: string | null;
   repoPattern: string;
   eventTypes: string[];
+  filter: InboundRouteFilter | null;
   targetRoleId: string;
   threadStrategy: InboundThreadStrategy;
   priority: number;
@@ -81,19 +85,32 @@ const viewSuggestion = (r: Record<string, unknown>): RoleSuggestionRow => {
   };
 };
 
-const viewRoute = (r: Record<string, unknown>): InboundRouteRow => ({
-  routeId: r.routeId as string,
-  source: r.source === "gitlab" ? "gitlab" : "github",
-  repoId: (r.repoId as string | null) ?? null,
-  repoPattern: String(r.repoPattern ?? "*"),
-  eventTypes: jsonOrNull<string[]>(r.eventTypesJson as string | null) ?? ["*"],
-  targetRoleId: r.targetRoleId as string,
-  threadStrategy: r.threadStrategy === "role_home" ? "role_home" : "by_external_ref",
-  priority: Number(r.priority ?? 100),
-  enabled: Number(r.enabled ?? 1) === 1,
-  createdAt: Number(r.createdAt ?? 0),
-  updatedAt: Number(r.updatedAt ?? 0),
-});
+const viewRoute = (r: Record<string, unknown>): InboundRouteRow | null => {
+  const rawSource = typeof r.source === "string" ? r.source : "";
+  if (!isValidInboundSource(rawSource)) return null;
+  let filter: InboundRouteFilter | null = null;
+  if (typeof r.filterJson === "string" && r.filterJson.trim().length > 0) {
+    const rawFilter = jsonOrNull<unknown>(r.filterJson);
+    if (!rawFilter) return null;
+    const parsed = InboundRouteFilterSchema.safeParse(rawFilter);
+    if (!parsed.success) return null;
+    filter = parsed.data;
+  }
+  return {
+    routeId: r.routeId as string,
+    source: rawSource,
+    repoId: (r.repoId as string | null) ?? null,
+    repoPattern: String(r.repoPattern ?? "*"),
+    eventTypes: jsonOrNull<string[]>(r.eventTypesJson as string | null) ?? ["*"],
+    filter,
+    targetRoleId: r.targetRoleId as string,
+    threadStrategy: r.threadStrategy === "role_home" ? "role_home" : "by_external_ref",
+    priority: Number(r.priority ?? 100),
+    enabled: Number(r.enabled ?? 1) === 1,
+    createdAt: Number(r.createdAt ?? 0),
+    updatedAt: Number(r.updatedAt ?? 0),
+  };
+};
 
 export function createRoleSuggestionAndRouteStores(deps: {
   sql: LedgerSql;
@@ -347,7 +364,9 @@ export function createRoleSuggestionAndRouteStores(deps: {
     list(opts?: { targetRoleId?: string; source?: InboundRouteSource; enabledOnly?: boolean }): InboundRouteRow[] {
       const rows = sql<Record<string, unknown>>`
         SELECT * FROM sh_inbound_route ORDER BY priority ASC, routeId ASC
-      `.map(viewRoute);
+      `
+        .map(viewRoute)
+        .filter((r): r is InboundRouteRow => r !== null);
       return rows.filter((r) => {
         if (opts?.targetRoleId && r.targetRoleId !== opts.targetRoleId) return false;
         if (opts?.source && r.source !== opts.source) return false;
@@ -364,12 +383,13 @@ export function createRoleSuggestionAndRouteStores(deps: {
         }
         const routeId = input.routeId ?? `route_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
         const eventTypesJson = JSON.stringify(input.eventTypes);
+        const filterJson = input.filter ? JSON.stringify(input.filter) : null;
         sql`
           INSERT INTO sh_inbound_route (
-            routeId, source, repoId, repoPattern, eventTypesJson, targetRoleId, threadStrategy, priority, enabled, createdAt, updatedAt
+            routeId, source, repoId, repoPattern, eventTypesJson, filterJson, targetRoleId, threadStrategy, priority, enabled, createdAt, updatedAt
           )
           VALUES (
-            ${routeId}, ${input.source}, ${input.repoId ?? null}, ${input.repoPattern}, ${eventTypesJson},
+            ${routeId}, ${input.source}, ${input.repoId ?? null}, ${input.repoPattern}, ${eventTypesJson}, ${filterJson},
             ${input.targetRoleId}, ${input.threadStrategy}, ${input.priority}, ${input.enabled ? 1 : 0}, ${ts}, ${ts}
           )
           ON CONFLICT(routeId) DO UPDATE SET
@@ -377,6 +397,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
             repoId = excluded.repoId,
             repoPattern = excluded.repoPattern,
             eventTypesJson = excluded.eventTypesJson,
+            filterJson = excluded.filterJson,
             targetRoleId = excluded.targetRoleId,
             threadStrategy = excluded.threadStrategy,
             priority = excluded.priority,

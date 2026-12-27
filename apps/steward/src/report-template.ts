@@ -162,12 +162,19 @@ export function prConsentFor(report: ReportRow, worker: Pick<WorkerRow, "mode">)
 }
 
 /** Assembles the deterministic done-class message for a processed `report` event. */
-export function reportCardFor(report: ReportRow, worker: WorkerRow, machineName: string, threadTitle: string, detailsUrl?: string): LocalMessage {
+export function reportCardFor(
+  report: ReportRow,
+  worker: WorkerRow,
+  machineName: string,
+  threadTitle: string,
+  detailsUrl?: string,
+  didOverride?: string[],
+): LocalMessage {
   const consent = prConsentFor(report, worker);
   return renderReportCard({
     tone: toneOfReport(report.status),
     conclusion: report.summary,
-    did: didBullets(report),
+    did: didOverride ?? didBullets(report),
     ...(report.labels?.length ? { labels: report.labels } : {}),
     answer: report.answer ?? undefined,
     // The consent ask replaces the generic next-step line when it applies: the decision the
@@ -351,6 +358,7 @@ export function workerQuestionCard(input: {
   summary?: string;
   did?: string[];
   labels?: readonly ReportLabel[];
+  buttons?: AskCardButton[];
   threadTitle: string;
   footer: string;
   detailsUrl?: string;
@@ -362,6 +370,7 @@ export function workerQuestionCard(input: {
     ...(input.labels?.length ? { labels: input.labels } : {}),
     needsYou: input.question,
     rawNeedsYou: true, // VERBATIM — uncapped, whitespace preserved (review finding 6)
+    ...(input.buttons?.length ? { buttons: input.buttons } : {}),
     threadTitle: input.threadTitle,
     footer: input.footer,
     detailsUrl: input.detailsUrl,

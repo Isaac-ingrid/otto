@@ -226,9 +226,17 @@ function expected(c: GridCase): Expected {
   const deliverable = c.cmdState === "queued" || c.cmdState === "sent";
   if (!gate) return KEEP(c.state);
 
-  // "silent BY DESIGN while the slot is held — no silence clock may ever touch it. Only the
-  //  machine measurably disappearing closes it" — the command row is irrelevant to queued.
-  if (c.state === "queued") return offDue ? REAP_QUIET : KEEP(c.state);
+  // ADR-0035 review MF-8: `queued` now covers both (a) a Connector-local serial-queue park
+  // (where `start_worker` already settled or has no deliverable outbox) and (b) a Steward-side
+  // pre-delivery drain-held `start_worker`. While `start_worker` is still deliverable in the
+  // outbox (`queued`/`sent`), never reap on offline clock (prevents double-dispatch on reconnect);
+  // a failed/expired pre-delivery `start_worker` converges cleanly like `starting`.
+  if (c.state === "queued") {
+    if (c.cmdKind === "start_worker" && c.cmdState === "failed") return START_FAILED;
+    if (c.cmdKind === "start_worker" && c.cmdState === "expired") return WITHDRAWN_START;
+    if (c.cmdKind === "start_worker" && deliverable) return KEEP(c.state);
+    return offDue ? REAP_QUIET : KEEP(c.state);
+  }
 
   if (c.state === "starting") {
     // "A resume-pending worker (issue #8): ... a failed/expired send must revert the worker

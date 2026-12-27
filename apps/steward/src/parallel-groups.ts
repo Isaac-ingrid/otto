@@ -1,13 +1,11 @@
+import { resolveLaunchModelForTarget, validTaskModel } from "./dispatch-model.ts";
 // Stage 4 (Migration 057): Multi-Topology Parallel Fan-Out (`split` | `pipeline` | `race`),
 // Upfront `inScope` Conflict Detection, and Cross-Machine Pre-Merge Integration Trial.
 import {
-  acceptsAgentModel,
-  agentModelCatalogFor,
   detectInScopeOverlaps,
   isSafeOttoBranchName,
   MAX_PARALLEL_LEGS,
   MAX_RACE_LEGS,
-  normalizeSquadRecipe,
   ulid,
   WorkerContractSchema,
   wrapPeerAgentMessage,
@@ -18,6 +16,7 @@ import {
   type ReasoningEffort,
   type SkillVersionRef,
   type SquadRecipe,
+  type SquadRecipeSpec,
   type WorkerContract,
 } from "@isaac2ingrid/protocol";
 import type { ExportWorkerPatchReadResult, PremergeVerifyReadResult } from "./connector-protocol.ts";
@@ -37,6 +36,7 @@ import {
 import { classifyFanoutOrigin, evaluateRoleFanoutGuard } from "./fanout-guards.ts";
 import type { Ledger } from "./ledger.ts";
 import { isGateHoldingParallelBarrier } from "./quality-gates.ts";
+import { collectRepoSlugsForMatch, mergeRecipeIntoContract, selectRecipeForDispatch } from "./recipes.ts";
 import { askUserCard } from "./report-template.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -70,6 +70,8 @@ export interface DispatchPlanInput {
   keepBranchName?: string;
   ownerRoleId?: string;
   fromRoleSession?: boolean;
+  /** Skip merging recipe skillSlugs when caller already froze expectedSkillVersions. */
+  skipRecipeSkills?: boolean;
   provenance: string;
   runKind?: string;
   operationId?: string;
@@ -102,10 +104,15 @@ export interface StoredPendingPlanLeg {
   machineName: string;
   repoId: string;
   agent: string;
+  model?: string | null;
+  modelSource?: "agent-default" | "task-default" | "override";
   requestedAccount?: string | null;
   profileId?: string;
   reasoningEffort?: ReasoningEffort;
   recipe?: SquadRecipe;
+  recipeSpec?: SquadRecipeSpec | null;
+  recipeSource?: "explicit" | "auto" | "default";
+  recipeReason?: string | null;
   contract?: WorkerContract;
   skillPromptBlock?: string;
   skillRefs?: SkillVersionRef[];
@@ -436,6 +443,14 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
 
+    deferPremergeForDrain(groupId: string): void {
+      sql`
+        UPDATE sh_parallel_group
+        SET integrationAttempts = MAX(0, integrationAttempts - 1)
+        WHERE groupId = ${groupId} AND status = 'premerging'
+      `;
+    },
+
     reopenRunningAfterRepair(groupId: string, premergeResult: PremergeVerifyPayload): boolean {
       // N8: CAS on status='premerging' so escape-hatch cancellation can never be reverted.
       sql`
@@ -521,6 +536,7 @@ export interface ParallelOrchestratorDeps {
     cmdId: string;
   }) => Promise<{ kind: string; reason?: string }>;
   isDeviceOnline?: (deviceId: string) => boolean;
+  isDeviceDraining?: (deviceId: string) => boolean;
   exportWorkerPatch?: (
     deviceId: string,
     args: { workerId: string; maxBytes?: number },
@@ -539,11 +555,16 @@ function resolveLegTarget(
   mode: "write" | "readonly",
   opts?: {
     isDeviceOnline?: (deviceId: string) => boolean;
+    isDeviceDraining?: (deviceId: string) => boolean;
+    agentModelDefault?: (deviceId: string, agent: string) => string | null;
     allocatedByDevice?: Map<string, number>;
+    threadLabels?: ReadonlyArray<string>;
+    externalRef?: string | null;
   },
-): { ok: true; resolved: StoredPendingPlanLeg } | { ok: false; reason: string } {
+): { ok: true; resolved: StoredPendingPlanLeg; recipeSkillSlugs?: string[] } | { ok: false; reason: string } {
   const isOnline = (deviceId: string, dbOnline: boolean): boolean =>
-    opts?.isDeviceOnline ? opts.isDeviceOnline(deviceId) && dbOnline : dbOnline;
+    (opts?.isDeviceOnline ? opts.isDeviceOnline(deviceId) && dbOnline : dbOnline) &&
+    !opts?.isDeviceDraining?.(deviceId);
   let validatedContract: WorkerContract | undefined;
   if (leg.contract !== undefined) {
     const parsed = WorkerContractSchema.safeParse(leg.contract);
@@ -555,31 +576,107 @@ function resolveLegTarget(
     }
     validatedContract = parsed.data;
   }
-  const effectiveRecipe = normalizeSquadRecipe(leg.recipe);
+  let effectiveRecipe: SquadRecipe | undefined;
+  let recipeSpec: SquadRecipeSpec | null = null;
+  let recipeSource: "explicit" | "auto" | "default" = "default";
+  let recipeReason: string | null = null;
+  const repoRows = ledger.repos.machinesHaving(repoRef);
+  const hintLower = leg.machineHint?.trim().toLowerCase();
+  const hintRows = hintLower
+    ? repoRows.filter((row) => {
+        const m = ledger.machines.get(row.deviceId);
+        return row.deviceId.toLowerCase() === hintLower || (m?.name.toLowerCase() ?? "") === hintLower;
+      })
+    : repoRows;
+  const earlyRows = hintRows.length > 0 ? hintRows : repoRows;
+  if (leg.recipe !== undefined || (mode === "write" && !leg.profile && !leg.agent)) {
+    const sel = selectRecipeForDispatch(ledger.recipes, {
+      explicitRecipe: leg.recipe,
+      repoId: earlyRows[0]?.repoId ?? null,
+      repoSlugs: collectRepoSlugsForMatch(ledger.repos, earlyRows),
+      threadLabels: opts?.threadLabels ?? [],
+      externalRef: opts?.externalRef ?? null,
+      inScopePaths: validatedContract?.inScope ?? [],
+    });
+    if (!sel.ok) {
+      return { ok: false, reason: `分片 ${leg.legId}：${sel.error}` };
+    }
+    effectiveRecipe = sel.recipeId;
+    recipeSpec = sel.spec;
+    recipeSource = sel.source;
+    recipeReason = sel.reason;
+  }
+  const effectiveProfile =
+    leg.profile ?? (!leg.agent && mode === "write" ? recipeSpec?.buildStage.builderProfileId ?? undefined : undefined);
 
-  if (leg.profile) {
+  const finalizeWriteRecipeForTarget = (targetRepoId: string, targetDeviceId: string) => {
+    if (mode === "write" && leg.recipe === undefined) {
+      const repoSummary = ledger.repos.get(targetRepoId, targetDeviceId);
+      const sel = selectRecipeForDispatch(ledger.recipes, {
+        repoId: targetRepoId,
+        repoSlugs: collectRepoSlugsForMatch(ledger.repos, [
+          { repoId: targetRepoId, ...(repoSummary?.name ? { repoName: repoSummary.name } : {}) },
+        ]),
+        threadLabels: opts?.threadLabels ?? [],
+        externalRef: opts?.externalRef ?? null,
+        inScopePaths: validatedContract?.inScope ?? [],
+      });
+      if (sel.ok) {
+        effectiveRecipe = sel.recipeId;
+        recipeSpec = sel.spec;
+        recipeSource = sel.source;
+        recipeReason = sel.reason;
+      }
+    }
+    const finalContract =
+      mode === "write" && recipeSpec ? mergeRecipeIntoContract(recipeSpec, validatedContract) : validatedContract;
+    const finalRecipeSkills =
+      mode === "write" && recipeSpec?.buildStage.skillSlugs && recipeSpec.buildStage.skillSlugs.length > 0
+        ? recipeSpec.buildStage.skillSlugs
+        : undefined;
+    return { finalContract, finalRecipeSkills };
+  };
+
+  if (effectiveProfile) {
     const profRes = ledger.profiles.resolveForDispatch({
-      profileId: leg.profile,
+      profileId: effectiveProfile,
       repoRef,
       requestedMode: mode,
+      strictWriteMode: mode === "write",
       machineHint: leg.machineHint ?? null,
+      isDeviceDraining: opts?.isDeviceDraining,
     });
     if (!profRes.ok) return { ok: false, reason: `分片 ${leg.legId}：${profRes.reason}` };
-    if (!isOnline(profRes.deviceId, profRes.online)) {
-      return { ok: false, reason: `分片 ${leg.legId} 目标机器「${profRes.machineName}」当前不在线。` };
+    if (profRes.mode !== mode) {
+      return {
+        ok: false,
+        reason: `分片 ${leg.legId} 画像「${profRes.profile.profileId}」锁定为 ${profRes.mode} 模式，不能以 ${mode} 模式派发。`,
+      };
     }
+    if (!isOnline(profRes.deviceId, profRes.online) || profRes.draining) {
+      return { ok: false, reason: `分片 ${leg.legId} 目标机器「${profRes.machineName}」当前不在线或正在排水维护。` };
+    }
+    const targetMachine = ledger.machines.get(profRes.deviceId);
+    if (!targetMachine) return { ok: false, reason: `分片 ${leg.legId} 目标机器已不存在。` };
+    const selection = resolveLaunchModelForTarget(targetMachine, {
+      agent: profRes.agent, model: profRes.model, legId: leg.legId,
+    }, opts?.agentModelDefault);
+    if (!selection.ok) return selection;
+    const { model: effectiveLegModel, modelSource: effectiveLegModelSource } = selection;
     const effectiveLegAccount = leg.account ?? profRes.account ?? null;
     if (leg.account) {
       const explicitCheck = ledger.cooldowns.hasAvailableSlot(profRes.deviceId, profRes.agent, {
-        model: profRes.model,
+        model: effectiveLegModel,
         requestedAccount: leg.account,
       });
       if (!explicitCheck.ok) {
         return { ok: false, reason: `分片 ${leg.legId}：${explicitCheck.reason}` };
       }
     }
+    const { finalContract, finalRecipeSkills } = finalizeWriteRecipeForTarget(profRes.repoId, profRes.deviceId);
     return {
       ok: true,
+      ...(finalRecipeSkills ? { recipeSkillSlugs: finalRecipeSkills } : {}),
       resolved: {
         legId: leg.legId,
         prompt: leg.prompt.trim(),
@@ -587,11 +684,14 @@ function resolveLegTarget(
         machineName: profRes.machineName,
         repoId: profRes.repoId,
         agent: profRes.agent,
+        ...(effectiveLegModel && effectiveLegModelSource
+          ? { model: effectiveLegModel, modelSource: effectiveLegModelSource }
+          : {}),
         ...(effectiveLegAccount ? { requestedAccount: effectiveLegAccount } : {}),
         profileId: profRes.profile.profileId,
         ...(profRes.reasoningEffort ? { reasoningEffort: profRes.reasoningEffort } : {}),
-        ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
-        ...(validatedContract ? { contract: validatedContract } : {}),
+        ...(effectiveRecipe ? { recipe: effectiveRecipe, recipeSpec, recipeSource, recipeReason } : {}),
+        ...(finalContract ? { contract: finalContract } : {}),
       },
     };
   }
@@ -608,8 +708,10 @@ function resolveLegTarget(
       if (hint && c.deviceId.toLowerCase() !== hint && c.machine.name.toLowerCase() !== hint) {
         return false;
       }
+      const candidateModel = validTaskModel(c.machine, agent, opts?.agentModelDefault);
       if (
         !ledger.cooldowns.hasAvailableSlotOnMachine(c.machine, agent, {
+          model: candidateModel,
           requestedAccount: leg.account,
           activeCooldown: lookupCooldown,
         }).ok
@@ -633,8 +735,11 @@ function resolveLegTarget(
     };
   }
   const picked = candidates[0]!;
+  const pickedDefaultModel = validTaskModel(picked.machine!, agent, opts?.agentModelDefault);
+  const { finalContract, finalRecipeSkills } = finalizeWriteRecipeForTarget(picked.repoId, picked.deviceId);
   return {
     ok: true,
+    ...(finalRecipeSkills ? { recipeSkillSlugs: finalRecipeSkills } : {}),
     resolved: {
       legId: leg.legId,
       prompt: leg.prompt.trim(),
@@ -642,9 +747,10 @@ function resolveLegTarget(
       machineName: picked.machine!.name,
       repoId: picked.repoId,
       agent,
+      ...(pickedDefaultModel ? { model: pickedDefaultModel, modelSource: "task-default" as const } : {}),
       ...(leg.account ? { requestedAccount: leg.account } : {}),
-      ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
-      ...(validatedContract ? { contract: validatedContract } : {}),
+      ...(effectiveRecipe ? { recipe: effectiveRecipe, recipeSpec, recipeSource, recipeReason } : {}),
+      ...(finalContract ? { contract: finalContract } : {}),
     },
   };
 }
@@ -668,6 +774,7 @@ interface PreparedParallelLegLaunch {
   legCmdId: string;
   fullPrompt: string;
   validModel: string | null;
+  modelSource: "agent-default" | "task-default" | "override";
   reasoningEffort?: ReasoningEffort;
   contract?: WorkerContract;
 }
@@ -676,15 +783,14 @@ function prepareAndRegisterParallelWriteLegs(
   deps: ParallelOrchestratorDeps,
   args: {
     groupId: string;
-    threadId: string;
     topology: ParallelTopology;
     legs: StoredPendingPlanLeg[];
     cmdPrefix: string;
     blueprintContent?: string | null;
     blueprintArtifactId?: string | null;
     preallocatedWorkerIds: string[];
-    /** Optional transactional precondition (e.g. create group or CAS activate pipeline) run after all slots pass. */
-    onBeforeRegister?: () => boolean;
+    /** Transactional precondition (e.g. create group or CAS activate pipeline) run after all slots pass. */
+    onBeforeRegister: () => string | null;
   },
 ): { ok: true; prepared: PreparedParallelLegLaunch[] } | { ok: false; skipped?: true; reason: string } {
   const txRes = deps.ledger.tx(() => {
@@ -695,6 +801,7 @@ function prepareAndRegisterParallelWriteLegs(
       workerId: string;
       legCmdId: string;
       validModel: string | null;
+      modelSource: "agent-default" | "task-default" | "override";
       chosenSlot: string;
       chosenAccount: string | null;
     }> = [];
@@ -710,12 +817,12 @@ function prepareAndRegisterParallelWriteLegs(
           reason: `并行分片「${leg.legId}」目标机器 ${leg.deviceId} 已不存在，拒绝启动。`,
         };
       }
-      const candidateModel = deps.agentModelDefault?.(leg.deviceId, leg.agent) ?? null;
-      const validModel =
-        candidateModel &&
-        acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, leg.agent), candidateModel)
-          ? candidateModel
-          : null;
+      const modelRes = resolveLaunchModelForTarget(machine, leg, deps.agentModelDefault);
+      if (!modelRes.ok) {
+        return { ok: false as const, reason: modelRes.reason };
+      }
+      const validModel = modelRes.model;
+      const modelSource = modelRes.modelSource;
 
       const slotPick = batch.pick(machine, {
         agent: leg.agent,
@@ -730,17 +837,18 @@ function prepareAndRegisterParallelWriteLegs(
       }
       const chosenSlot = slotPick.slot;
       const chosenAccount = toPersistedAccount(chosenSlot);
-      resolved.push({ leg, workerId, legCmdId, validModel, chosenSlot, chosenAccount });
+      resolved.push({ leg, workerId, legCmdId, validModel, modelSource, chosenSlot, chosenAccount });
     }
 
-    if (args.onBeforeRegister && !args.onBeforeRegister()) {
+    const threadId = args.onBeforeRegister();
+    if (!threadId) {
       return { ok: false as const, skipped: true as const, reason: "parallel group precondition skipped" };
     }
 
-    for (const { leg, workerId, legCmdId, validModel, chosenAccount } of resolved) {
+    for (const { leg, workerId, legCmdId, validModel, modelSource, chosenAccount } of resolved) {
       deps.ledger.workers.register({
         workerId,
-        threadId: args.threadId,
+        threadId,
         deviceId: leg.deviceId,
         repoId: leg.repoId,
         agent: leg.agent,
@@ -749,16 +857,17 @@ function prepareAndRegisterParallelWriteLegs(
         cmdId: legCmdId,
         hasWorktree: true,
         requestedModel: validModel,
-        modelSource: validModel ? "task-default" : "agent-default",
+        modelSource,
         profileId: leg.profileId ?? null,
         blueprintArtifactId: args.blueprintArtifactId ?? null,
         recipe: leg.recipe ?? null,
+        recipeSpec: leg.recipeSpec ?? null,
         contract: leg.contract ?? null,
         groupId: args.groupId,
         legRole,
         workerRelation: "parallel_leg",
       });
-      deps.ledger.threads.addRepo(args.threadId, leg.repoId);
+      deps.ledger.threads.addRepo(threadId, leg.repoId);
     }
     return { ok: true as const, resolved };
   });
@@ -770,7 +879,7 @@ function prepareAndRegisterParallelWriteLegs(
     ? `【前序架构与调研蓝图${args.blueprintArtifactId ? `（${args.blueprintArtifactId}）` : ""}】\n${args.blueprintContent}\n【/前序架构与调研蓝图】\n\n`
     : "";
   const prepared: PreparedParallelLegLaunch[] = txRes.resolved.map(
-    ({ leg, workerId, legCmdId, validModel, chosenSlot, chosenAccount }) => {
+    ({ leg, workerId, legCmdId, validModel, modelSource, chosenSlot, chosenAccount }) => {
       const repoContext = deps.buildRepoContextPrefix(leg.repoId, leg.deviceId, {
         purpose: "leg",
         ...(leg.skillPromptBlock
@@ -784,13 +893,20 @@ function prepareAndRegisterParallelWriteLegs(
             }
           : {}),
       });
+      const visualGuidance = leg.contract?.requireVisualReport
+        ? [
+            "【可视化报告与决策页指引（ADR-0031）】",
+            "- 本任务契约开启了 `requireVisualReport`：必须在 `report` 中附带 `htmlPath`（`html_report`）及截图证据（`screenshots`）。",
+            "- 仅在真正需要 Owner 拍板且超出职责范围时使用 `htmlKind: \"html_decision\"`（需搭配 `status: \"needs_decision\"` 与 2..6 项 `decisionOptions`）；提问窗口内 Steward 可自行作答。",
+          ].join("\n") + "\n\n"
+        : "";
       const scopeReminder =
         leg.contract?.inScope && leg.contract.inScope.length > 0
           ? `【并行分片边界（${leg.legId}）】仅允许修改：${leg.contract.inScope.join(", ")}${
               leg.contract.doNotEdit?.length ? `；严禁修改：${leg.contract.doNotEdit.join(", ")}` : ""
             }\n\n`
           : "";
-      const body = `${bpBlock}${scopeReminder}${leg.prompt}`;
+      const body = `${visualGuidance}${bpBlock}${scopeReminder}${leg.prompt}`;
       const fullPrompt = repoContext ? `${repoContext}\n\n${body}` : body;
       return {
         legId: leg.legId,
@@ -804,6 +920,7 @@ function prepareAndRegisterParallelWriteLegs(
         legCmdId,
         fullPrompt,
         validModel,
+        modelSource,
         ...(leg.reasoningEffort ? { reasoningEffort: leg.reasoningEffort } : {}),
         ...(leg.contract ? { contract: leg.contract } : {}),
       };
@@ -859,6 +976,10 @@ async function enqueuePreparedParallelWriteLegs(
       if (deps.ledger.parallelGroups.get(args.groupId)?.status === "cancelled") {
         break;
       }
+      const legDraining = Boolean(deps.isDeviceDraining?.(leg.deviceId));
+      if (legDraining) {
+        deps.ledger.workers.setQueuedForDrain(leg.workerId);
+      }
       const { cmdId: finalCmdId } = await deps.enqueueCommand(
         leg.deviceId,
         "start_worker",
@@ -870,11 +991,15 @@ async function enqueuePreparedParallelWriteLegs(
           prompt: leg.fullPrompt,
           ...(leg.agent !== "pi" ? { agent: leg.agent } : {}),
           ...(leg.account ? { account: leg.account } : {}),
-          ...(leg.validModel ? { model: leg.validModel, modelSource: "task-default" as const } : {}),
+          ...(leg.validModel ? { model: leg.validModel, modelSource: leg.modelSource } : {}),
           ...(leg.reasoningEffort ? { reasoningEffort: leg.reasoningEffort } : {}),
           ...(leg.contract ? { contract: leg.contract } : {}),
         },
-        { workerId: leg.workerId, cmdId: leg.legCmdId },
+        {
+          workerId: leg.workerId,
+          cmdId: leg.legCmdId,
+          ...(legDraining ? { held: true, holdReason: "machine_draining" as const, notAfter: null } : {}),
+        },
       );
       deps.ledger.workers.setCmdId(leg.workerId, finalCmdId);
       enqueuedSet.add(leg.workerId);
@@ -1033,7 +1158,11 @@ export async function executeDispatchPlan(
     }
     const res = resolveLegTarget(ledger, input.repoRef, leg, "write", {
       isDeviceOnline: deps.isDeviceOnline,
+      isDeviceDraining: deps.isDeviceDraining,
+      agentModelDefault: deps.agentModelDefault,
       allocatedByDevice,
+      threadLabels: attach?.labels ?? [],
+      externalRef: attach?.externalRef ?? null,
     });
     if (!res.ok) return { kind: "refused", reason: res.reason };
     allocatedByDevice.set(res.resolved.deviceId, (allocatedByDevice.get(res.resolved.deviceId) ?? 0) + 1);
@@ -1042,6 +1171,7 @@ export async function executeDispatchPlan(
       roleId: planSkillRoleId,
       fromRoleSession: input.fromRoleSession === true,
       explicitSlugs: leg.skillSlugs,
+      ...(!input.skipRecipeSkills && res.recipeSkillSlugs ? { recipeSlugs: res.recipeSkillSlugs } : {}),
     });
     if (!legSkillRes.ok) {
       return { kind: "refused", reason: `分片 ${leg.legId} 技能校验失败：${legSkillRes.reason}` };
@@ -1064,7 +1194,7 @@ export async function executeDispatchPlan(
       .find((r) => {
         const m = ledger.machines.get(r.deviceId);
         const online = m ? (deps.isDeviceOnline ? deps.isDeviceOnline(r.deviceId) && m.online : m.online) : false;
-        return online && (r.deviceId.toLowerCase() === hint || m!.name.toLowerCase() === hint);
+        return online && !deps.isDeviceDraining?.(r.deviceId) && (r.deviceId.toLowerCase() === hint || m!.name.toLowerCase() === hint);
       });
     if (!match) {
       return { kind: "refused", reason: `指定的集成验证机器「${input.integrationMachineHint}」不在线或未登记仓库。` };
@@ -1073,21 +1203,38 @@ export async function executeDispatchPlan(
     integrationRepoId = match.repoId;
   }
 
+  const pipelineBlueprintStage = resolvedLegs
+    .map((l) => l.recipeSpec?.blueprintStage)
+    .find((bp) => bp?.enabled === true);
   let architectTarget: StoredPendingPlanLeg | null = null;
   let architectResolvedSkills: ResolvedDispatchSkills | undefined;
   if (input.topology === "pipeline") {
+    const rawArchPrompt = input.architectPrompt!;
+    const bpAddendum = pipelineBlueprintStage?.promptAddendum?.trim();
+    const archPromptWithAddendum =
+      bpAddendum && !rawArchPrompt.includes("【配方蓝图补充说明】")
+        ? `${rawArchPrompt}\n\n【配方蓝图补充说明】\n${escapeMarkers(bpAddendum)}`
+        : rawArchPrompt;
+    const defaultArchProfile =
+      input.architectProfile ??
+      pipelineBlueprintStage?.architectProfileId ??
+      (ledger.profiles.get("architect") ? "architect" : undefined);
     const archRes = resolveLegTarget(
       ledger,
       input.repoRef,
       {
         legId: "architect",
-        prompt: input.architectPrompt!,
-        profile: input.architectProfile ?? (ledger.profiles.get("architect") ? "architect" : undefined),
+        prompt: archPromptWithAddendum,
+        ...(defaultArchProfile ? { profile: defaultArchProfile } : {}),
         ...(input.architectMachineHint ? { machineHint: input.architectMachineHint } : {}),
         ...(input.architectAgent ? { agent: input.architectAgent } : {}),
       },
       "readonly",
-      { isDeviceOnline: deps.isDeviceOnline },
+      {
+        isDeviceOnline: deps.isDeviceOnline,
+        isDeviceDraining: deps.isDeviceDraining,
+        agentModelDefault: deps.agentModelDefault,
+      },
     );
     if (!archRes.ok) return { kind: "refused", reason: archRes.reason };
     const archSkillRes = resolveDispatchSkills(ledger, {
@@ -1095,6 +1242,9 @@ export async function executeDispatchPlan(
       roleId: planSkillRoleId,
       fromRoleSession: input.fromRoleSession === true,
       explicitSlugs: input.architectSkillSlugs,
+      ...(!input.skipRecipeSkills && pipelineBlueprintStage?.skillSlugs?.length
+        ? { recipeSlugs: pipelineBlueprintStage.skillSlugs }
+        : {}),
     });
     if (!archSkillRes.ok) {
       return { kind: "refused", reason: `Pipeline 架构蓝图技能校验失败：${archSkillRes.reason}` };
@@ -1121,26 +1271,29 @@ export async function executeDispatchPlan(
     }
   }
 
-  let thread = attach;
-  let created = false;
-  if (!thread) {
-    thread = ledger.threads.create({
-      title: input.newTitle!,
-      goal: input.goal ?? input.architectPrompt ?? input.legs[0]!.prompt,
-      createdFromMsg: input.createdFromMsg ?? undefined,
-      ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
-      repoIds: [integrationRepoId],
-    });
-    ledger.timeline.add(
-      thread.threadId,
-      "user_instruction",
-      input.goal ?? input.architectPrompt ?? input.legs.map((l) => `[${l.legId}] ${l.prompt}`).join("\n"),
-      { provenance: input.provenance, topology: input.topology },
-    );
-    created = true;
-  } else if (thread.archived) {
-    ledger.threads.setArchived(thread.threadId, false);
-  }
+  const created = !attach;
+  // Called only after model and slot checks, inside the registration transaction.
+  const ensureThread = () => {
+    let thread = attach;
+    if (!thread) {
+      thread = ledger.threads.create({
+        title: input.newTitle!,
+        goal: input.goal ?? input.architectPrompt ?? input.legs[0]!.prompt,
+        createdFromMsg: input.createdFromMsg ?? undefined,
+        ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
+        repoIds: [integrationRepoId],
+      });
+      ledger.timeline.add(
+        thread.threadId,
+        "user_instruction",
+        input.goal ?? input.architectPrompt ?? input.legs.map((l) => `[${l.legId}] ${l.prompt}`).join("\n"),
+        { provenance: input.provenance, topology: input.topology },
+      );
+    } else if (thread.archived) {
+      ledger.threads.setArchived(thread.threadId, false);
+    }
+    return thread;
+  };
 
   if (input.topology === "pipeline" && architectTarget) {
     const archWorkerId = `w_${ulid()}`;
@@ -1161,8 +1314,15 @@ export async function executeDispatchPlan(
           reason: `Pipeline 架构师目标机器 ${architectTarget.deviceId} 已不存在，拒绝启动。`,
         };
       }
+      const archModelRes = resolveLaunchModelForTarget(archMachine, architectTarget, deps.agentModelDefault);
+      if (!archModelRes.ok) {
+        return { ok: false as const, reason: archModelRes.reason };
+      }
+      const archModel = archModelRes.model;
+      const archModelSource = archModelRes.modelSource;
       const slotPick = ledger.cooldowns.pickSlot(archMachine, {
         agent: architectTarget.agent,
+        model: archModel,
         requestedAccount: architectTarget.requestedAccount ?? "auto",
       });
       if (!slotPick.ok) {
@@ -1173,6 +1333,7 @@ export async function executeDispatchPlan(
       }
       const chosenSlot = slotPick.slot;
       const chosenAccount = toPersistedAccount(chosenSlot);
+      const thread = ensureThread();
       const createdGroup = ledger.parallelGroups.create({
         groupId,
         threadId: thread.threadId,
@@ -1196,30 +1357,40 @@ export async function executeDispatchPlan(
         account: chosenAccount,
         mode: "readonly",
         cmdId: archCmdId,
+        requestedModel: archModel,
+        modelSource: archModelSource,
         profileId: architectTarget.profileId ?? null,
         groupId: createdGroup.groupId,
         legRole: "architect",
         workerRelation: "sibling",
         proposalDepth: 1,
       });
-      return { ok: true as const, group: createdGroup, archAccount: chosenAccount, archSlotLabel: chosenSlot };
+      return {
+        ok: true as const,
+        group: createdGroup,
+        archAccount: chosenAccount,
+        archSlotLabel: chosenSlot,
+        archModel,
+        archModelSource,
+      };
     });
     if (!archTx.ok) {
       return { kind: "refused", reason: archTx.reason };
     }
-    const { group, archAccount, archSlotLabel } = archTx;
+    const { group, archAccount, archSlotLabel, archModel, archModelSource } = archTx;
     try {
       const { cmdId: finalArchCmdId } = await deps.enqueueCommand(
         architectTarget.deviceId,
         "start_worker",
         {
           workerId: archWorkerId,
-          threadId: thread.threadId,
+          threadId: group.threadId,
           repoId: architectTarget.repoId,
           mode: "readonly",
           prompt: archPrompt,
           ...(architectTarget.agent !== "pi" ? { agent: architectTarget.agent } : {}),
           ...(archAccount ? { account: archAccount } : {}),
+          ...(archModel ? { model: archModel, modelSource: archModelSource } : {}),
           ...(architectTarget.reasoningEffort ? { reasoningEffort: architectTarget.reasoningEffort } : {}),
         },
         { workerId: archWorkerId, cmdId: archCmdId },
@@ -1238,19 +1409,32 @@ export async function executeDispatchPlan(
     } catch (err) {
       ledger.parallelGroups.cancel(group.groupId);
       ledger.workers.markStartFailed(archWorkerId, archCmdId, "parallel_group_enqueue_failed");
-      ledger.recomputeThreadState(thread.threadId);
+      ledger.recomputeThreadState(group.threadId);
       throw err;
     }
-    ledger.recomputeThreadState(thread.threadId);
+    ledger.recomputeThreadState(group.threadId);
     const archSkillRefs = architectResolvedSkills?.refs ?? [];
+    const pipeLegRecipes = resolvedLegs
+      .filter((l) => l.recipe)
+      .map((l) => ({
+        legId: l.legId,
+        recipe: l.recipe!,
+        ...(l.recipeSource ? { recipeSource: l.recipeSource } : {}),
+        ...(l.recipeReason ? { recipeReason: l.recipeReason } : {}),
+      }));
+    const pipeRecipeText =
+      pipeLegRecipes.length > 0
+        ? `（配方：${pipeLegRecipes.map((r) => `${r.legId}=${r.recipe}${r.recipeReason ? `[${r.recipeReason}]` : ""}`).join(", ")}）`
+        : "";
     ledger.timeline.add(
-      thread.threadId,
+      group.threadId,
       "dispatch",
-      `启动 Pipeline 蓝图阶段 ${archWorkerId}（${architectTarget.agent} @ ${archSlotLabel} @ ${architectTarget.machineName}）${archSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(archSkillRefs)}）` : ""}，完成后自动扇出 ${resolvedLegs.length} 路施工分片`,
+      `启动 Pipeline 蓝图阶段 ${archWorkerId}（${architectTarget.agent} @ ${archSlotLabel} @ ${architectTarget.machineName}）${pipeRecipeText}${archSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(archSkillRefs)}）` : ""}，完成后自动扇出 ${resolvedLegs.length} 路施工分片`,
       {
         groupId: group.groupId,
         architectWorkerId: archWorkerId,
         provenance: input.provenance,
+        ...(pipeLegRecipes.length > 0 ? { recipes: pipeLegRecipes } : {}),
         ...(archSkillRefs.length > 0 ? { skills: archSkillRefs } : {}),
       },
     );
@@ -1259,7 +1443,7 @@ export async function executeDispatchPlan(
       kind: "dispatched",
       groupId: group.groupId,
       topology: "pipeline",
-      threadId: thread.threadId,
+      threadId: group.threadId,
       status: "awaiting_architect",
       created,
       architectWorkerId: archWorkerId,
@@ -1273,12 +1457,12 @@ export async function executeDispatchPlan(
   let createdGroup: ParallelGroupRow | null = null;
   const prepRes = prepareAndRegisterParallelWriteLegs(deps, {
     groupId,
-    threadId: thread.threadId,
     topology: input.topology,
     legs: resolvedLegs,
     cmdPrefix: input.cmdId,
     preallocatedWorkerIds: preLegWorkerIds,
     onBeforeRegister: () => {
+      const thread = ensureThread();
       createdGroup = ledger.parallelGroups.create({
         groupId,
         threadId: thread.threadId,
@@ -1291,36 +1475,49 @@ export async function executeDispatchPlan(
         integrationDeviceId,
         integrationRepoId,
       });
-      return true;
+      return thread.threadId;
     },
   });
   if (!prepRes.ok || !createdGroup) {
     return { kind: "refused", reason: prepRes.ok ? "创建并行组失败。" : prepRes.reason };
   }
-  const group: ParallelGroupRow = createdGroup;
+  const group = createdGroup as ParallelGroupRow;
   const preparedLegs = prepRes.prepared;
 
   const spawned = await enqueuePreparedParallelWriteLegs(deps, {
     groupId: group.groupId,
-    threadId: thread.threadId,
+    threadId: group.threadId,
     cmdPrefix: input.cmdId,
     prepared: preparedLegs,
   });
-  ledger.recomputeThreadState(thread.threadId);
+  ledger.recomputeThreadState(group.threadId);
   const legSkillRefs = [
     ...new Map(
       resolvedLegs.flatMap((l) => l.skillRefs ?? []).map((r) => [`${r.slug}@${r.sha256}`, r] as const),
     ).values(),
   ];
   const slotByWorker = new Map(preparedLegs.map((p) => [p.workerId, p.slotLabel]));
+  const legRecipes = resolvedLegs
+    .filter((l) => l.recipe)
+    .map((l) => ({
+      legId: l.legId,
+      recipe: l.recipe!,
+      ...(l.recipeSource ? { recipeSource: l.recipeSource } : {}),
+      ...(l.recipeReason ? { recipeReason: l.recipeReason } : {}),
+    }));
+  const legRecipeText =
+    legRecipes.length > 0
+      ? `（配方：${legRecipes.map((r) => `${r.legId}=${r.recipe}${r.recipeReason ? `[${r.recipeReason}]` : ""}`).join(", ")}）`
+      : "";
   ledger.timeline.add(
-    thread.threadId,
+    group.threadId,
     "dispatch",
-    `已并发启动 ${input.topology} 并行组 ${group.groupId}（${spawned.map((s) => `${s.legId}:${s.agent}@${slotByWorker.get(s.workerId) ?? "default"}@${s.machineName}`).join(" | ")}）${legSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(legSkillRefs)}）` : ""}`,
+    `已并发启动 ${input.topology} 并行组 ${group.groupId}（${spawned.map((s) => `${s.legId}:${s.agent}@${slotByWorker.get(s.workerId) ?? "default"}@${s.machineName}`).join(" | ")}）${legRecipeText}${legSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(legSkillRefs)}）` : ""}`,
     {
       groupId: group.groupId,
       legWorkerIds: preLegWorkerIds,
       provenance: input.provenance,
+      ...(legRecipes.length > 0 ? { recipes: legRecipes } : {}),
       ...(legSkillRefs.length > 0 ? { skills: legSkillRefs } : {}),
     },
   );
@@ -1329,7 +1526,7 @@ export async function executeDispatchPlan(
     kind: "dispatched",
     groupId: group.groupId,
     topology: input.topology,
-    threadId: thread.threadId,
+    threadId: group.threadId,
     status: ledger.parallelGroups.get(group.groupId)?.status ?? "running",
     created,
     legs: spawned,
@@ -1371,7 +1568,7 @@ export async function settleParallelGroupWorker(
         // Never allow diagnosis artifact capture to stall the pipeline barrier.
       }
     }
-    const depGate = checkThreadWriteBlocked(ledger, thread.threadId);
+    const depGate = checkThreadWriteBlocked(ledger, group.threadId);
     // Re-check owning Role status & maxConcurrentWorkers before fanning out downstream write wave (ADR-0027).
     let roleGateBlockReason: string | null = null;
     if (thread.ownerRoleId) {
@@ -1420,14 +1617,13 @@ export async function settleParallelGroupWorker(
     // BEFORE registering or enqueuing so neither slot failure nor concurrent `cancel_fanout` leaks state.
     const prepRes = prepareAndRegisterParallelWriteLegs(deps, {
       groupId: group.groupId,
-      threadId: group.threadId,
       topology: "pipeline",
       legs: group.pendingLegs,
       cmdPrefix: `pipe:${group.groupId}`,
       blueprintContent: bpFull?.content ?? archReport.answer ?? archReport.summary,
       blueprintArtifactId: bpFull?.artifactId ?? null,
       preallocatedWorkerIds: preLegWorkerIds,
-      onBeforeRegister: () => Boolean(ledger.parallelGroups.activatePipelineLegs(group.groupId, preLegWorkerIds)),
+      onBeforeRegister: () => ledger.parallelGroups.activatePipelineLegs(group.groupId, preLegWorkerIds) ? group.threadId : null,
     });
     if (!prepRes.ok) {
       if (prepRes.skipped) return;
@@ -1461,13 +1657,26 @@ export async function settleParallelGroupWorker(
       ).values(),
     ];
     ledger.recomputeThreadState(group.threadId);
+    const fannedRecipes = group.pendingLegs
+      .filter((l) => l.recipe)
+      .map((l) => ({
+        legId: l.legId,
+        recipe: l.recipe!,
+        ...(l.recipeSource ? { recipeSource: l.recipeSource } : {}),
+        ...(l.recipeReason ? { recipeReason: l.recipeReason } : {}),
+      }));
+    const fannedRecipeText =
+      fannedRecipes.length > 0
+        ? `（配方：${fannedRecipes.map((r) => `${r.legId}=${r.recipe}${r.recipeReason ? `[${r.recipeReason}]` : ""}`).join(", ")}）`
+        : "";
     ledger.timeline.add(
       group.threadId,
       "dispatch",
-      `Pipeline 蓝图 ${bpFull?.artifactId ?? workerId} 已就绪，自动扇出 ${spawned.length} 路施工分片${pipeSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(pipeSkillRefs)}）` : ""}`,
+      `Pipeline 蓝图 ${bpFull?.artifactId ?? workerId} 已就绪，自动扇出 ${spawned.length} 路施工分片${fannedRecipeText}${pipeSkillRefs.length > 0 ? `（技能：${formatSkillRefsLabel(pipeSkillRefs)}）` : ""}`,
       {
         groupId: group.groupId,
         legWorkerIds: preLegWorkerIds,
+        ...(fannedRecipes.length > 0 ? { recipes: fannedRecipes } : {}),
         ...(pipeSkillRefs.length > 0 ? { skills: pipeSkillRefs } : {}),
       },
     );
@@ -1695,6 +1904,24 @@ async function runClaimedPremerge(
     return;
   }
 
+  // ADR-0035 review MF-9: check integration host draining BEFORE exporting leg patches so
+  // we neither waste patch exports/artifacts nor leave redundant premerge artifacts while draining.
+  let hostDeviceId = refreshedGroup.integrationDeviceId ?? legSummaries[0]!.worker.deviceId;
+  let hostRepoId = refreshedGroup.integrationRepoId ?? legSummaries[0]!.worker.repoId!;
+  if (deps.isDeviceDraining?.(hostDeviceId)) {
+    const altHost = ledger.repos.machinesHaving(refreshedGroup.repoRef).find((r) => {
+      const m = ledger.machines.get(r.deviceId);
+      const online = m ? (deps.isDeviceOnline ? deps.isDeviceOnline(r.deviceId) && m.online : m.online) : false;
+      return online && !deps.isDeviceDraining?.(r.deviceId);
+    });
+    if (altHost) {
+      hostDeviceId = altHost.deviceId;
+      hostRepoId = altHost.repoId;
+    } else {
+      ledger.parallelGroups.deferPremergeForDrain(group.groupId);
+      return;
+    }
+  }
   // Export patches from all legs across machines
   const patchLegs: PremergePatchLeg[] = [];
   let baseSha: string | null = null;
@@ -1743,8 +1970,21 @@ async function runClaimedPremerge(
     });
   }
 
-  const hostDeviceId = refreshedGroup.integrationDeviceId ?? legSummaries[0]!.worker.deviceId;
-  const hostRepoId = refreshedGroup.integrationRepoId ?? legSummaries[0]!.worker.repoId!;
+  // Re-check in case the host entered drain while leg patches were exporting.
+  if (deps.isDeviceDraining?.(hostDeviceId)) {
+    const altHost = ledger.repos.machinesHaving(refreshedGroup.repoRef).find((r) => {
+      const m = ledger.machines.get(r.deviceId);
+      const online = m ? (deps.isDeviceOnline ? deps.isDeviceOnline(r.deviceId) && m.online : m.online) : false;
+      return online && !deps.isDeviceDraining?.(r.deviceId);
+    });
+    if (altHost) {
+      hostDeviceId = altHost.deviceId;
+      hostRepoId = altHost.repoId;
+    } else {
+      ledger.parallelGroups.deferPremergeForDrain(group.groupId);
+      return;
+    }
+  }
   const premergeRes = await deps.premergeVerify(hostDeviceId, {
     repoId: hostRepoId,
     groupId: group.groupId,
@@ -1759,6 +1999,12 @@ async function runClaimedPremerge(
   }
 
   if (!premergeRes.ok) {
+    if (premergeRes.code === "machine_draining") {
+      // ADR-0035 Decision 1: host started draining mid-flight; stay in premerging until drain ends
+      // without burning the one-shot integrationAttempts repair budget.
+      ledger.parallelGroups.deferPremergeForDrain(group.groupId);
+      return;
+    }
     const esc = ledger.parallelGroups.complete(group.groupId, { status: "escalated", baseSha });
     if (!esc) return;
     ledger.recomputeThreadState(group.threadId);

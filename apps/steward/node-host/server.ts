@@ -73,7 +73,11 @@ export async function readBody(request: IncomingMessage, maxBytes = MAX_NODE_HTT
   return chunks.length > 0 ? Buffer.concat(chunks) : undefined;
 }
 
-export async function toRequest(request: IncomingMessage, maxBytes = MAX_NODE_HTTP_BODY_BYTES): Promise<Request> {
+export async function toRequest(
+  request: IncomingMessage,
+  maxBytes = MAX_NODE_HTTP_BODY_BYTES,
+  signal?: AbortSignal,
+): Promise<Request> {
   const method = request.method ?? "GET";
   const headers = toHeaders(request);
   // `index.ts` buckets the auth throttles on this header. workerd fills it in; here it has to be
@@ -87,21 +91,61 @@ export async function toRequest(request: IncomingMessage, maxBytes = MAX_NODE_HT
     method,
     headers,
     body: body && body.byteLength > 0 ? new Uint8Array(body) : undefined,
+    ...(signal ? { signal } : {}),
   });
 }
 
 async function writeResponse(response: Response, outgoing: ServerResponse): Promise<void> {
+  if (outgoing.destroyed || outgoing.closed || outgoing.writableEnded) {
+    await response.body?.cancel().catch(() => {});
+    return;
+  }
   outgoing.statusCode = response.status;
   for (const [name, value] of response.headers) outgoing.setHeader(name, value);
   if (!response.body) {
     outgoing.end();
     return;
   }
+  const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
+  if (contentType.includes("text/event-stream")) {
+    outgoing.flushHeaders();
+  }
   await new Promise<void>((resolve, reject) => {
     const stream = Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]);
-    stream.on("error", reject);
-    outgoing.on("close", () => stream.destroy());
-    stream.pipe(outgoing).on("finish", resolve).on("error", reject);
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      outgoing.off("close", onClose);
+      outgoing.off("finish", onFinish);
+      outgoing.off("error", onError);
+      stream.off("error", onStreamError);
+      if (err) reject(err);
+      else resolve();
+    };
+    const onFinish = () => done();
+    const onClose = () => {
+      // Early client disconnect on long-lived responses (e.g. SSE): destroy the upstream Web
+      // stream so `ReadableStream.cancel()` fires AND settle the promise to prevent leaks.
+      if (!stream.destroyed) stream.destroy();
+      done();
+    };
+    const onError = (err: Error) => {
+      if (!stream.destroyed) stream.destroy();
+      done(err);
+    };
+    const onStreamError = (err: Error) => {
+      if (!outgoing.destroyed) outgoing.destroy();
+      done(err);
+    };
+    outgoing.once("close", onClose);
+    outgoing.once("finish", onFinish);
+    outgoing.once("error", onError);
+    stream.once("error", onStreamError);
+    stream.pipe(outgoing);
+    if (outgoing.destroyed || outgoing.closed || outgoing.writableEnded) {
+      onClose();
+    }
   });
 }
 
@@ -123,9 +167,14 @@ export function startServer(options: HostServerOptions): Promise<Server> {
   });
 
   const server = createHttpServer((incoming, outgoing) => {
+    const ac = new AbortController();
+    const onEarlyClose = () => {
+      if (!outgoing.writableFinished) ac.abort();
+    };
+    outgoing.once("close", onEarlyClose);
     void (async () => {
       try {
-        const response = await options.handler(await toRequest(incoming, maxBodyBytes));
+        const response = await options.handler(await toRequest(incoming, maxBodyBytes, ac.signal));
         await writeResponse(response, outgoing);
       } catch (error) {
         if (error instanceof BodyTooLargeError) {
@@ -136,8 +185,14 @@ export function startServer(options: HostServerOptions): Promise<Server> {
           return;
         }
         console.error("[node-host] request failed", error);
-        if (!outgoing.headersSent) outgoing.writeHead(500, { "content-type": "text/plain" });
-        outgoing.end("internal error");
+        if (!outgoing.headersSent) {
+          outgoing.writeHead(500, { "content-type": "text/plain" });
+          outgoing.end("internal error");
+        } else if (!outgoing.destroyed) {
+          outgoing.destroy();
+        }
+      } finally {
+        outgoing.off("close", onEarlyClose);
       }
     })();
   });

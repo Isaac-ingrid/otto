@@ -458,6 +458,26 @@ export class RoutineService {
       ...(routine.repoId ? { repoId: routine.repoId } : {}),
     });
     if (!res.ok) {
+      if (res.code === "machine_draining" && routine.scheduleKind === "once") {
+        // ADR-0035 review SF-8: defer a one-shot probe instead of permanently retiring it as `done`.
+        const retryAt = this.now() + 60_000;
+        const rearmed = this.ledger.routines.rearmOnce(routine.routineId, retryAt, "probe_deferred:machine_draining");
+        if (rearmed) {
+          await this.#arm(rearmed).catch((err) => {
+            this.#deps.audit(
+              "routine_rearm_failed",
+              `${routine.routineId} ${err instanceof Error ? err.message : String(err)}`.slice(0, 200),
+            );
+          });
+        }
+        this.ledger.timeline.add(
+          routine.threadId,
+          "routine",
+          `本地探针 ${routine.probeName} 命中宿主机排水中（machine_draining），一次性任务已延后 60 秒重试（未消耗模型 Token）`,
+          { routineId: routine.routineId, operationId, probeName: routine.probeName, code: res.code, retryAt },
+        );
+        return;
+      }
       this.ledger.routines.recordOutcome(routine.routineId, `probe_error:${res.code}`);
       this.ledger.timeline.add(
         routine.threadId,

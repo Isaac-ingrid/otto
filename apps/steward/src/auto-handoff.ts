@@ -34,6 +34,7 @@ export interface AutoHandoffOrchestratorDeps {
   ledger: Ledger;
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
   isDeviceOnline?: (deviceId: string) => boolean;
+  isDeviceDraining?: (deviceId: string) => boolean;
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   handoffWorker: (input: InPlaceHandoffInput) => Promise<InPlaceHandoffOutcome>;
   sendCard: (card: unknown, threadId: string, id?: string, opts?: { questionId?: string }) => Promise<void>;
@@ -88,6 +89,11 @@ export async function runAutoRateLimitHandoff(
   const policy = ledger.autoHandoffPolicy.get();
   if (!policy.enabled) {
     return { action: "skipped", reason: "disabled" };
+  }
+  if (deps.isDeviceDraining?.(info.deviceId)) {
+    // ADR-0035 Decision 3: rate-limit-parked workers on a draining machine stay untouched;
+    // their cooldown state lives in Steward and resumes cleanly after reconnect.
+    return { action: "skipped", reason: "machine_draining" };
   }
   const nowMs = Date.now();
   const waitMs = info.limitedUntil - nowMs;
@@ -355,6 +361,7 @@ export async function runHandoffSourceMissingFallback(
     await notifyFallbackUnavailable(`机器「${machine?.name ?? failedWorker.deviceId}」当前离线`);
     return { ok: false };
   }
+  const draining = Boolean(deps.isDeviceDraining?.(failedWorker.deviceId));
   const mode: "write" | "readonly" = failedWorker.mode === "readonly" ? "readonly" : "write";
   if (mode === "write") {
     const depGate = checkThreadWriteBlocked(ledger, thread.threadId);
@@ -429,6 +436,7 @@ export async function runHandoffSourceMissingFallback(
       ...(failedWorker.legRole ? { legRole: failedWorker.legRole } : {}),
       ...(failedWorker.workerRelation ? { workerRelation: failedWorker.workerRelation } : {}),
       ...(typeof failedWorker.proposalDepth === "number" ? { proposalDepth: failedWorker.proposalDepth } : {}),
+      ...(draining ? { drainingHold: true } : {}),
     },
   });
   if ("refusedReason" in res) {

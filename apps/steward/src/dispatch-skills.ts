@@ -35,6 +35,8 @@ export interface DispatchSkillContext {
   fromRoleSession?: boolean;
   /** Explicit `skillSlugs` named on the dispatch tool or suggestion. */
   explicitSlugs?: readonly string[];
+  /** Owner-authored recipe `skillSlugs` (resolved from Role binding or global library without Role allowlist rejection, still subject to <=3 count, 16 KiB budget, and no `role_only`). */
+  recipeSlugs?: readonly string[];
 }
 
 export interface ResolvedWorkerSkill {
@@ -119,23 +121,30 @@ export function resolveDispatchSkills(
   const bound: RoleBoundSkillRow[] = effectiveRoleId ? ledger.roleSkills.forRole(effectiveRoleId) : [];
   const boundBySlug = new Map<string, RoleBoundSkillRow>(bound.map((b) => [b.slug, b]));
 
-  const explicitNormalized: string[] = [];
+  const explicitNormalized: Array<{ slug: string; fromRecipe: boolean }> = [];
   const seenExplicit = new Set<string>();
-  for (const raw of ctx.explicitSlugs ?? []) {
-    const parsed = ManagedSkillSlugSchema.safeParse(raw);
-    if (!parsed.success) {
-      return {
-        ok: false,
-        code: "invalid_skill_slug",
-        reason: `技能 slug 不合法：「${String(raw)}」。`,
-        details: { slug: String(raw) },
-      };
+  const addSlugList = (list: readonly string[] | undefined, fromRecipe: boolean): DispatchSkillResolution | null => {
+    for (const raw of list ?? []) {
+      const parsed = ManagedSkillSlugSchema.safeParse(raw);
+      if (!parsed.success) {
+        return {
+          ok: false,
+          code: "invalid_skill_slug",
+          reason: `技能 slug 不合法：「${String(raw)}」。`,
+          details: { slug: String(raw) },
+        };
+      }
+      if (!seenExplicit.has(parsed.data)) {
+        seenExplicit.add(parsed.data);
+        explicitNormalized.push({ slug: parsed.data, fromRecipe });
+      }
     }
-    if (!seenExplicit.has(parsed.data)) {
-      seenExplicit.add(parsed.data);
-      explicitNormalized.push(parsed.data);
-    }
-  }
+    return null;
+  };
+  const explicitErr = addSlugList(ctx.explicitSlugs, false);
+  if (explicitErr) return explicitErr;
+  const recipeErr = addSlugList(ctx.recipeSlugs, true);
+  if (recipeErr) return recipeErr;
 
   // Validate explicit slugs first so refusal reasons are exact and deterministic.
   const extraLibrarySkills: ManagedSkillRow[] = [];
@@ -146,7 +155,7 @@ export function resolveDispatchSkills(
     }
   }
 
-  for (const slug of explicitNormalized) {
+  for (const { slug, fromRecipe } of explicitNormalized) {
     const hitBound = boundBySlug.get(slug);
     if (hitBound) {
       if (hitBound.attachMode === "role_only") {
@@ -161,7 +170,7 @@ export function resolveDispatchSkills(
       continue;
     }
 
-    if (ctx.fromRoleSession) {
+    if (ctx.fromRoleSession && !fromRecipe) {
       return {
         ok: false,
         code: "skill_not_bound",

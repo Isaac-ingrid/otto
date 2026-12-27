@@ -1,8 +1,13 @@
 import { getAgentByName, routeAgentRequest } from "agents";
 import { parseToken } from "@isaac2ingrid/protocol";
+import { extractBearerToken, isWellFormedApiToken } from "./api-tokens.ts";
+import { isKnownApiV1Path, matchApiV1Route } from "./api-v1-routes.ts";
+import { buildShareNotFoundResponse, parsePublicSharePath } from "./artifact-share-render.ts";
+import { GENERIC_WEBHOOK_MAX_BYTES, parseInboundWebhookPath, readBoundedBytes } from "./inbound-adapters.ts";
 import { bearer, resolveServerKeys } from "./auth.ts";
 import { AVATAR_PATH, LOGO_PATH } from "./brand.ts";
 import { ownerAuthorized } from "./deployment-auth.ts";
+import { MAX_BODY_BYTES } from "./http-json.ts";
 import { LOGIN_SCRIPT_PATH, loginPage } from "./login-page.ts";
 import { readJsonObject, Steward } from "./steward.ts";
 import { parseSessionCookie } from "./web.ts";
@@ -58,6 +63,7 @@ async function workspaceShell(env: Env, url: URL): Promise<Response> {
         "img-src 'self' data:",
         "manifest-src 'self'",
         `connect-src 'self' ${socket}`,
+        "frame-src 'self'",
         "base-uri 'none'",
         "form-action 'self'",
         "frame-ancestors 'none'",
@@ -98,6 +104,35 @@ async function edgeWebhookBudget(env: Env, ip: string): Promise<boolean> {
   if (!env.WEBHOOK_RATE_LIMITER) return true;
   try {
     return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `inbound_webhook:${ip}` })).success;
+  } catch {
+    return false;
+  }
+}
+
+async function edgePreviewBudget(env: Env, ip: string): Promise<boolean> {
+  if (!env.WEBHOOK_RATE_LIMITER) return true;
+  try {
+    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `artifact_preview:${ip}` })).success;
+  } catch {
+    return false;
+  }
+}
+
+async function edgeShareAssetBudget(env: Env, ip: string): Promise<boolean> {
+  if (!env.WEBHOOK_RATE_LIMITER) return true;
+  try {
+    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `share-asset:${ip}` })).success;
+  } catch {
+    return false;
+  }
+}
+
+/** Review S9: `/api/v1/*` uses WEBHOOK_RATE_LIMITER (120/60s) so 15s polling + status queries work;
+ *  brute-force invalid tokens remain strictly capped at 10/60s per IP inside the DO. */
+async function edgeApiV1Budget(env: Env, ip: string): Promise<boolean> {
+  if (!env.WEBHOOK_RATE_LIMITER) return true;
+  try {
+    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `api_v1:${ip}` })).success;
   } catch {
     return false;
   }
@@ -186,11 +221,52 @@ export default {
       return json({ error: "invalid code" }, 400);
     }
 
-    if ((url.pathname === "/owner/in/github" || url.pathname === "/owner/in/gitlab") && request.method === "POST") {
+    const inboundSource = request.method === "POST" ? parseInboundWebhookPath(url.pathname) : null;
+    if (inboundSource) {
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       if (!(await edgeWebhookBudget(env, ip))) return rateLimited();
-      const len = Number(request.headers.get("content-length"));
-      if (Number.isFinite(len) && len > 256 * 1024) return json({ error: "too_large" }, 413);
+      const maxLen = inboundSource.startsWith("generic:") ? GENERIC_WEBHOOK_MAX_BYTES : 256 * 1024;
+      const lenHeader = request.headers.get("content-length");
+      const declaredLen = lenHeader !== null ? Number(lenHeader) : NaN;
+      if (Number.isFinite(declaredLen) && declaredLen > maxLen) return json({ error: "too_large" }, 413);
+      // Enforce streaming byte bound at the edge even on chunked/missing Content-Length requests
+      // so oversized payloads never wake or OOM the single owner DO.
+      const bounded = await readBoundedBytes(request, maxLen);
+      if (!bounded.ok) {
+        return json({ error: bounded.error }, bounded.error === "too_large" ? 413 : 400);
+      }
+      const fwdHeaders = new Headers(request.headers);
+      fwdHeaders.set("content-length", String(bounded.bytes.byteLength));
+      const fwdBody = bounded.bytes.buffer.slice(
+        bounded.bytes.byteOffset,
+        bounded.bytes.byteOffset + bounded.bytes.byteLength,
+      ) as ArrayBuffer;
+      const stub = await getAgentByName(env.Steward, "owner");
+      return stub.fetch(new Request(request.url, { method: "POST", headers: fwdHeaders, body: fwdBody }));
+    }
+
+    if (url.pathname.startsWith("/api/v1/")) {
+      if (!matchApiV1Route(request.method, url.pathname)) {
+        return isKnownApiV1Path(url.pathname)
+          ? json({ error: "method_not_allowed" }, 405)
+          : json({ error: "not_found" }, 404);
+      }
+      const isRootKey = ownerAuthorized(request, env);
+      const token = isRootKey ? null : extractBearerToken(request);
+      const isWellFormedToken = !isRootKey && isWellFormedApiToken(token);
+      if (!isRootKey && !isWellFormedToken) {
+        return json({ error: "unauthorized" }, 401);
+      }
+      if (isWellFormedToken) {
+        const ip = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
+        if (!(await edgeApiV1Budget(env, ip))) return rateLimited();
+      }
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        const contentLength = Number(request.headers.get("content-length"));
+        if (Number.isFinite(contentLength) && contentLength > MAX_BODY_BYTES) {
+          return json({ error: "too_large" }, 413);
+        }
+      }
       const stub = await getAgentByName(env.Steward, "owner");
       return stub.fetch(request);
     }
@@ -204,6 +280,7 @@ export default {
         (url.pathname === "/api/inbound-sources" && (request.method === "GET" || request.method === "POST")) ||
         (url.pathname === "/api/outbound-webhooks" && (request.method === "GET" || request.method === "POST")) ||
         (url.pathname === "/api/profiles" && (request.method === "GET" || request.method === "POST")) ||
+        (url.pathname === "/api/recipes" && (request.method === "GET" || request.method === "POST")) ||
         (url.pathname === "/api/artifacts" && request.method === "GET") ||
         (url.pathname === "/api/pairing" && request.method === "POST") ||
         (url.pathname === "/api/login-link" && request.method === "POST");
@@ -220,6 +297,39 @@ export default {
       }
       const stub = await getAgentByName(env.Steward, "owner");
       return stub.fetch(request);
+    }
+
+    // ADR-0033 Decision 3: Public read-only artifact share routes (`/s/:token` and `/s/:token/assets/:relKey`).
+    // Malformed tokens get generic 404 at the edge without waking the DO. Main pages share
+    // `LOGIN_RATE_LIMITER` (`share:<ip>`, 10/60s), while image assets use the existing
+    // `WEBHOOK_RATE_LIMITER` (`share-asset:<ip>`, 120/60s) so 6-screenshot reports do not 429 on refresh.
+    if (url.pathname === "/s" || url.pathname.startsWith("/s/")) {
+      if (request.method !== "GET") return buildShareNotFoundResponse();
+      const parsed = parsePublicSharePath(url.pathname);
+      if (!parsed) return buildShareNotFoundResponse();
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      const allowed =
+        parsed.kind === "asset"
+          ? await edgeShareAssetBudget(env, ip)
+          : await edgeAuthBudget(env, "share", ip);
+      if (!allowed) return rateLimited();
+      const blindHeaders = new Headers(request.headers);
+      blindHeaders.delete("cookie");
+      blindHeaders.delete("authorization");
+      const stub = await getAgentByName(env.Steward, "owner");
+      return stub.fetch(new Request(request.url, { method: "GET", headers: blindHeaders }));
+    }
+
+    // ADR-0031 Decision 3: Cookie-blind, network-sealed sandboxed artifact preview routes outside `/app/*`.
+    if (url.pathname.startsWith("/artifact-frame/") || url.pathname.startsWith("/artifact-asset/")) {
+      if (request.method !== "GET") return new Response("not found", { status: 404, headers: { "cache-control": "no-store" } });
+      const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
+      if (!(await edgePreviewBudget(env, ip))) return rateLimited();
+      const blindHeaders = new Headers(request.headers);
+      blindHeaders.delete("cookie");
+      blindHeaders.delete("authorization");
+      const stub = await getAgentByName(env.Steward, "owner");
+      return stub.fetch(new Request(request.url, { method: "GET", headers: blindHeaders }));
     }
 
     if (url.pathname === "/app/ws") {

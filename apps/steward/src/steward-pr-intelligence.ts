@@ -213,7 +213,7 @@ export class StewardPrIntelligenceService {
     const latestWatch = this.deps.prWatches.get(watch.id) ?? watch;
     const effectiveHead = refreshed.record?.head ?? refreshed.feedback?.head ?? targetHead;
     const res = this.buildDiagnosisResponse(latestWatch, effectiveHead);
-    this.deps.ctx.storage.transactionSync(() => {
+    this.deps.ledger.tx(() => {
       this.deps.ledger.webRequests.start(key, JSON.stringify({ req: reqSig, res }));
       this.deps.ledger.webRequests.complete(key);
     });
@@ -389,7 +389,7 @@ export class StewardPrIntelligenceService {
       }
     }
     const payload = await this.deps.connectorProto.cleanupMachineWorktrees(input.deviceId, input.op, signal);
-    const res = this.deps.ctx.storage.transactionSync(() => {
+    const res = this.deps.ledger.tx(() => {
       const reconciled = reconcileWorktreeCleanupOutcomes(this.deps.ledger, input.deviceId, input.id, payload);
       for (const item of payload.items) {
         if ((item.status === "cleaned" || item.status === "already_gone") && item.workerId) {
@@ -431,11 +431,25 @@ export class StewardPrIntelligenceService {
       WHERE tr.threadId = ${watch.threadId}
       LIMIT 1
     `;
-    const deviceId = latestWorker?.deviceId ?? threadRepos[0]?.deviceId ?? null;
-    const repoId = latestWorker?.repoId ?? threadRepos[0]?.repoId ?? null;
+    let deviceId = latestWorker?.deviceId ?? threadRepos[0]?.deviceId ?? null;
+    let repoId = latestWorker?.repoId ?? threadRepos[0]?.repoId ?? null;
     if (!deviceId || !repoId) {
       return { ok: false, code: "git_failed", message: "该 Thread 未关联本地机器仓库，无法执行零检出盲审。" };
     }
+    // ADR-0035 review MF-12: avoid draining hosts when another healthy online machine holds the repo.
+    if (this.deps.connectorProto.isDeviceDraining(deviceId)) {
+      const repoRef = this.deps.ledger.repos.get(repoId, deviceId)?.name ?? repoId;
+      const alt = this.deps.ledger.repos.machinesHaving(repoRef).find((r) => {
+        if (r.deviceId === deviceId) return false;
+        const m = this.deps.ledger.machines.get(r.deviceId);
+        return Boolean(m?.online) && !this.deps.connectorProto.isDeviceDraining(r.deviceId);
+      });
+      if (alt) {
+        deviceId = alt.deviceId;
+        repoId = alt.repoId;
+      }
+    }
+    const targetDraining = this.deps.connectorProto.isDeviceDraining(deviceId);
     const machine = this.deps.ledger.machines.get(deviceId);
     const allAvailableAgents = machine?.agents ?? [];
     const activeCooldown = machine ? this.deps.ledger.cooldowns.activeLookup(deviceId) : undefined;
@@ -469,6 +483,7 @@ export class StewardPrIntelligenceService {
         return { ...prepared, dispatchedWorkerId: existingWorker.workerId };
       }
       const spawnedWorkerId = `w_${ulid()}`;
+      const holdForDrain = targetDraining || this.deps.connectorProto.isDeviceDraining(deviceId);
       const regTx = this.deps.ledger.tx(() => {
         const freshMachine = this.deps.ledger.machines.get(deviceId);
         if (!freshMachine) {
@@ -494,6 +509,7 @@ export class StewardPrIntelligenceService {
           workerRelation: "sibling",
           proposalDepth: 1,
           parentWorker: latestWorker?.workerId,
+          ...(holdForDrain ? { initialState: "queued" as const } : {}),
         });
         this.deps.ledger.workers.setCmdId(spawnedWorkerId, cmdId);
         return { ok: true as const, chosenSlot: slotPick.slot, chosenAccount };
@@ -516,12 +532,15 @@ export class StewardPrIntelligenceService {
         {
           workerId: spawnedWorkerId,
           cmdId,
+          ...(holdForDrain ? { held: true, holdReason: "machine_draining" as const, notAfter: null } : {}),
         },
       );
       this.deps.ledger.timeline.add(
         watch.threadId,
         "dispatch",
-        `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`} @ ${regTx.chosenSlot}）`,
+        holdForDrain
+          ? `机器「${machine?.name ?? deviceId}」正在排水维护中，零检出 PR 盲审只读探针 ${spawnedWorkerId} 已暂挂排队，待维护完成后自动启动`
+          : `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`} @ ${regTx.chosenSlot}）`,
         {
           workerId: spawnedWorkerId,
           cmdId,

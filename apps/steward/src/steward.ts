@@ -32,6 +32,7 @@ import {
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   HISTORY_RELAY_TTL_MS,
+  MACHINE_DRAINING_ERROR_CODE,
   wrapPeerAgentMessage,
   generatePairingCode,
   mintToken,
@@ -43,7 +44,14 @@ import {
   type ErrorMessage,
   type ServerKey,
 } from "@isaac2ingrid/protocol";
+import { StewardApiV1Service, type ApiV1SseOptions } from "./api-v1.ts";
+import { buildShareNotFoundResponse } from "./artifact-share-render.ts";
+import {
+  ArtifactShareService,
+  type RecordedPrCommentDelivery,
+} from "./artifact-share-service.ts";
 import { bearer, resolveKeySecrets } from "./auth.ts";
+import { parseInboundWebhookPath } from "./inbound-adapters.ts";
 import { sealSecret } from "./secretbox.ts";
 import { PrWatchInputError, PrWatchService, type PrWatchDeps } from "./pr-watch.ts";
 import { PrWatchApprovals, approvalText, approvalThread, PR_WATCH_APPROVAL_FAILURE, type PrWatchRequest, type PrWatchDecision } from './pr-watch-approval.ts';
@@ -116,6 +124,14 @@ import {
   type WakeRow,
   type WorkerRow,
 } from "./ledger.ts";
+import {
+  mintSignedArtifactFrameUrl,
+  renderSandboxedArtifactFrameHtml,
+  verifyArtifactAssetSignature,
+  verifyArtifactFrameSignature,
+  buildArtifactAssetHeaders,
+  buildArtifactFrameHeaders,
+} from "./artifact-sandbox.ts";
 import { DeploymentAuth, deploymentSecrets, ownerAuthorized } from "./deployment-auth.ts";
 import { loginPage } from "./login-page.ts";
 import { renderChangeReports } from "./notes.ts";
@@ -351,7 +367,7 @@ export class Steward extends Agent<Env> {
   private get connectorProto(): ConnectorProtocol {
     return (this.connectorProto_ ??= new ConnectorProtocol({
       sql: this.sql.bind(this),
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       ledger: this.ledger,
       serverKeys: () => this.serverKeys(),
       getConnections: (tag) => this.getConnections(tag),
@@ -393,6 +409,85 @@ export class Steward extends Agent<Env> {
         this.notifyWorkspaces();
       },
       onMachineOnline: () => this.sweepOrchestration(),
+      onMachineStatusChanged: (deviceId, draining) => {
+        const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
+        this.ledger.apiEvents.append({
+          kind: "machine.status",
+          summary: draining
+            ? `Machine ${machineName} entered drain mode`
+            : `Machine ${machineName} left drain mode`,
+          data: { deviceId, machineName, draining },
+        });
+        this.notifyWorkspaces();
+      },
+      onStartHeldForDrain: async ({ deviceId, workerId, threadId }) => {
+        const owner = this.ownerOpenIdSync();
+        if (!owner) return;
+        const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
+        const threadTitle = threadId ? (this.ledger.threads.get(threadId)?.title ?? threadId) : null;
+        const connState = this.connFor(deviceId)?.state as unknown as ConnState | null;
+        const drainEpoch = connState?.drainingSince ?? Math.floor(Date.now() / (15 * 60_000));
+        // Review UX #10 + SF-6: Coalesce drain-hold notices per (deviceId, threadId, drainEpoch)
+        // so one maintenance window emits at most one quiet notice without permanently muting future windows.
+        await this.enqueueOutbound({
+          id: `drainhold:${deviceId}:${threadId ?? "none"}:${drainEpoch}`,
+          kind: "text",
+          to: owner,
+          threadId,
+          text: `机器「${machineName}」正在排水维护中，${threadTitle ? `事项「${threadTitle}」的` : ""}新任务${workerId ? ` ${workerId}` : ""} 已暂挂排队，维护完成后将自动启动。`,
+          urgency: "quiet",
+        });
+      },
+      onMachineUpdateAvailable: async (deviceId, info) => {
+        if (!this.allowMachineNotice(deviceId)) return;
+        const owner = this.ownerOpenIdSync();
+        if (!owner) return;
+        const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
+        await this.enqueueOutbound({
+          id: `connector-update:${deviceId}:${info.latest}`,
+          kind: "text",
+          to: owner,
+          threadId: null,
+          text: `机器「${machineName}」检测到 Otto Connector 同主版本更新：v${info.current} → v${info.latest}。可在该机器执行 \`otto upgrade --drain\` 升级，或执行 \`otto config auto-upgrade drain\` 开启本地自动维护升级。`,
+          urgency: "quiet",
+        });
+      },
+      onMachineUpgradeReport: async (deviceId, report) => {
+        const dedupeId = `connector-upgrade:${deviceId}:${report.from}:${report.to}:${report.completedAt ?? 0}`;
+        const existingOutbound = this.sql<{ id: string }>`SELECT id FROM sh_outbound WHERE id = ${dedupeId}`[0];
+        if (existingOutbound) return;
+        // Dedupe against sh_timeline as well so unbound-owner deployments do not accumulate duplicates (SF-8).
+        const existingTimeline = this.sql<{ id: number }>`
+          SELECT id FROM sh_timeline WHERE kind = 'machine_status' AND refs LIKE ${`%${JSON.stringify(dedupeId)}%`} LIMIT 1
+        `[0];
+        if (existingTimeline) return;
+        const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
+        const durSec = Math.max(0, Math.round(report.durationMs / 1000));
+        const durationLabel = durSec >= 60 ? `${Math.floor(durSec / 60)}m ${durSec % 60}s` : `${durSec}s`;
+        const text = `机器「${machineName}」已完成 Connector ${report.automatic === false ? "" : "自动"}升级：v${report.from} → v${report.to}（耗时 ${durationLabel}，等待排空 ${report.drainedWorkers} 个任务）。`;
+        // Review S25: always record the deduped timeline entry BEFORE checking the outbound notice rate limit.
+        this.ledger.timeline.add(null, "machine_status", text, {
+          dedupeId,
+          deviceId,
+          event: "connector_upgrade",
+          from: report.from,
+          to: report.to,
+          durationMs: report.durationMs,
+          drainedWorkers: report.drainedWorkers,
+          automatic: report.automatic ?? true,
+        });
+        const owner = this.ownerOpenIdSync();
+        if (owner && this.allowMachineNotice(deviceId)) {
+          await this.enqueueOutbound({
+            id: dedupeId,
+            kind: "text",
+            to: owner,
+            threadId: null,
+            text,
+            urgency: "quiet",
+          });
+        }
+      },
       cancelDirectoryReadsForConnection: (connectionId, result) => this.connectorProto.cancelReadsForConnection(connectionId, result),
       cancelDirectoryReadsForDevice: (deviceId, result) => this.connectorProto.cancelReadsForDevice(deviceId, result),
     }));
@@ -482,7 +577,7 @@ export class Steward extends Agent<Env> {
   private buildRolesApiDeps(): RolesApiDeps {
     return {
       ledger: this.ledger,
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       budget: () => this.budgetState(),
       audit: (reason, detail) => this.logChannel(reason, detail),
       onChanged: () => this.notifyWorkspaces(),
@@ -513,7 +608,7 @@ export class Steward extends Agent<Env> {
   private get rolesRuntime(): StewardRolesRuntime {
     return (this.rolesRuntime_ ??= new StewardRolesRuntime({
       ledger: this.ledger,
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       createPiSession: () => this.piHarness.sessions.create(),
       ownerOpenIdSync: () => this.ownerOpenIdSync(),
       ensureSessionModel: (session) => this.ensureSessionModel(session),
@@ -534,7 +629,7 @@ export class Steward extends Agent<Env> {
     return (this.subtopicsSvc_ ??= new StewardSubtopicService({
       ledger: this.ledger,
       sql: this.sql.bind(this),
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       ownerOpenIdSync: () => this.ownerOpenIdSync(),
       ensureSessionModel: (session) => this.ensureSessionModel(session),
       canSubmitToSession: (session, operationId) => this.canSubmitToSession(session, operationId),
@@ -554,7 +649,7 @@ export class Steward extends Agent<Env> {
     return (this.notificationsSvc_ ??= new StewardNotificationService({
       sql: this.sql.bind(this),
       ledger: this.ledger,
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       web: this.web,
       push: this.push,
       outboundWebhooks: this.outboundWebhooks,
@@ -596,7 +691,7 @@ export class Steward extends Agent<Env> {
     return (this.projectsRuntime_ ??= new StewardProjectsRuntime({
       ledger: this.ledger,
       dispatcher: this.dispatcher,
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       ownerOpenIdSync: () => this.ownerOpenIdSync(),
       isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       enqueueOutbound: (input) => this.enqueueOutbound(input),
@@ -634,6 +729,102 @@ export class Steward extends Agent<Env> {
       onDepEdgesSatisfied: () => { void this.projectsRuntime.scanAndDeliverPendingReadySignals(); },
       logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
+  }
+
+  private apiV1Svc_?: StewardApiV1Service;
+  private get apiV1Svc(): StewardApiV1Service {
+    return (this.apiV1Svc_ ??= new StewardApiV1Service({
+      env: this.env,
+      sql: this.sql.bind(this),
+      tx: (fn) => this.ledger.tx(fn),
+      ledger: this.ledger,
+      listDevices: () =>
+        this.sql<{ deviceId: string; name: string | null; revoked: number }>`
+          SELECT deviceId, name, revoked FROM device ORDER BY createdAt, deviceId
+        `.map((d) => ({
+          deviceId: d.deviceId,
+          name: d.name ?? d.deviceId,
+          online: this.isMachineLive(d.deviceId),
+          revoked: !!d.revoked,
+        })),
+      isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
+      getMachineDrainState: (deviceId) => this.machineDrainState(deviceId),
+      hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
+      handoffWorker: (input) => this.dispatcher.handoffWorker(input),
+      stopWorker: (input) => this.stopWorkerByOwner(input),
+      stopThread: (input) => this.stopThreadByOwner(input),
+      stopTurn: (input) => this.stopTurn(input),
+      submitAction: (input) => this.submitWorkspaceAction(input),
+      submitApiMessage: (parsed, options) => this.ownerApiSvc.submitParsedApiMessage(parsed, options),
+      notifyWorkspaces: () => this.notifyWorkspaces(),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  setApiV1SseOptionsForTest(opts: ApiV1SseOptions | null): void {
+    this.apiV1Svc.setSseOptionsForTest(opts);
+  }
+
+  activeApiV1SseStreamCountForTest(): number {
+    return this.apiV1Svc_?.activeSseStreamCountForTest() ?? 0;
+  }
+
+  resetApiV1ThrottleForTests(): void {
+    this.apiV1Svc_?.resetThrottleForTest();
+  }
+
+  resetWebhookRateLimitsForTests(): void {
+    this.ownerApiSvc_?.resetWebhookRateLimitsForTests();
+  }
+
+  private artifactShareSvc_?: ArtifactShareService;
+  private get artifactShareSvc(): ArtifactShareService {
+    return (this.artifactShareSvc_ ??= new ArtifactShareService({
+      ledger: this.ledger,
+      serverKeys: () => this.serverKeys(),
+      deployOrigin: () => this.web.origin(),
+      // Least-privilege: only use dedicated write token for automated PR comments (never silently fall back to read-only token).
+      githubWriteToken: () => this.env.OTTO_GITHUB_WRITE_TOKEN?.trim() || undefined,
+      listActivePrWatchesForThread: (threadId) => {
+        const now = Date.now();
+        const seen = new Set<string>();
+        const out: Array<{ id: string; url: string }> = [];
+        for (const w of this.prWatches.list()) {
+          if (w.threadId !== threadId || w.status !== "active" || w.expiresAt <= now) continue;
+          if (seen.has(w.url)) continue;
+          seen.add(w.url);
+          out.push({ id: w.id, url: w.url });
+        }
+        return out;
+      },
+      hasMatchingOutboundWebhooks: (threadId) => {
+        const threadRow = this.ledger.threads.get(threadId);
+        const ownerRole = threadRow?.ownerRoleId ? this.ledger.roles.get(threadRow.ownerRoleId) : null;
+        const effectiveRoleId = ownerRole && ownerRole.status !== "archived" ? ownerRole.roleId : null;
+        return this.outboundWebhooks.listEnabledForEvent("card", effectiveRoleId).length > 0;
+      },
+      enqueueOutbound: (input) => {
+        this.ledger.outbound.enqueue(input);
+      },
+      deliverOutbound: () => this.deliverOutbound(),
+      notifyWorkspaces: () => this.notifyWorkspaces(),
+      logChannel: (reason, detail) => this.logChannel(reason, detail),
+    }));
+  }
+
+  setAutoSharePrCommentCaptureForTest(enabled: boolean): void {
+    this.artifactShareSvc.setPrCommentCaptureForTest(enabled);
+  }
+
+  recordedAutoSharePrCommentsForTest(): RecordedPrCommentDelivery[] {
+    return this.artifactShareSvc.recordedPrCommentsForTest();
+  }
+
+  async triggerAutoShareForTest(artifactId: string, originOverride?: string) {
+    return this.artifactShareSvc.maybeAutoShareArtifact(
+      artifactId,
+      originOverride ? { originOverride } : undefined,
+    );
   }
 
   private prIntelSvc_?: StewardPrIntelligenceService;
@@ -1032,11 +1223,20 @@ export class Steward extends Agent<Env> {
   // lazily because `sql`/`ctx` only mean something once the DO is live.
   private ledger_?: Ledger;
   private get ledger(): Ledger {
-    return (this.ledger_ ??= createLedger({
-      sql: this.watchedSql(),
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
-      quietWindowMs: () => this.quietMergeMs,
-    }));
+    if (!this.ledger_) {
+      this.ledger_ = createLedger({
+        sql: this.watchedSql(),
+        tx: (fn) => this.ctx.storage.transactionSync(fn),
+        quietWindowMs: () => this.quietMergeMs,
+        isDeviceDraining: (deviceId) => this.isDeviceDraining(deviceId),
+      });
+      this.ledger_.onArtifactStored((artifactId) => {
+        void this.artifactShareSvc.maybeAutoShareArtifact(artifactId).catch((err) => {
+          this.logChannel("auto_share_failed", `${artifactId} ${errorText(err)}`.slice(0, 200));
+        });
+      });
+    }
+    return this.ledger_;
   }
 
   /** The ledger's SQL, with one addition: any write tells the connected workspaces that
@@ -1104,6 +1304,7 @@ export class Steward extends Agent<Env> {
       ledger: this.ledger,
       agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
       isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
+      isDeviceDraining: (deviceId) => this.isDeviceDraining(deviceId),
       hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
       onOutboxSuperseded: (cmdId) => {
         this.historySubs.relayWebCmd(
@@ -1122,7 +1323,7 @@ export class Steward extends Agent<Env> {
       // Withdraw only what never left the DO (still `queued`); a sent command may already be
       // persisted connector-side, and at-most-once beats a maybe-duplicate cancel (§4.2).
       cancelQueuedCommand: (cmdId) => {
-        this.sql`UPDATE outbox SET state = 'expired', held = 0 WHERE cmdId = ${cmdId} AND state = 'queued'`;
+        this.sql`UPDATE outbox SET state = 'expired', held = 0, failReason = NULL WHERE cmdId = ${cmdId} AND state = 'queued'`;
         return this.sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
       },
       // "wait" (protocol §7.3): the command loses its deadline entirely — held AND notAfter —
@@ -1130,7 +1331,7 @@ export class Steward extends Agent<Env> {
       // unread starts immediately).
       waitForCommand: (cmdId) => {
         try {
-          this.ctx.storage.transactionSync(() => {
+          this.ledger.tx(() => {
             this.sql`UPDATE outbox SET held = 0, notAfter = NULL WHERE cmdId = ${cmdId} AND state = 'queued' AND held = 1`;
           });
           const changed = this.sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
@@ -1357,6 +1558,7 @@ export class Steward extends Agent<Env> {
           return outcome;
         },
         hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
+        getMachineDrainState: (deviceId) => this.machineDrainState(deviceId),
         cancelFanout: async (input) => {
           const outcome = await this.dispatcher.cancelFanout(input);
           if (outcome.kind === "cancelled") {
@@ -1386,11 +1588,29 @@ export class Steward extends Agent<Env> {
         onAutoHandoffPolicyChanged: () => {
           this.notifyWorkspaces();
         },
+        onAutoSharePolicyChanged: () => {
+          this.notifyWorkspaces();
+        },
+        onApiTokenRevoked: (tokenId: string) => {
+          this.apiV1Svc.closeStreamsForToken(tokenId);
+        },
+        inboundSourcesApi: {
+          configure: (source, secret, pausedUntil) => this.configureInboundSource(source, secret, pausedUntil),
+          pause: (source, pausedUntil) => this.pauseInboundSource(source, pausedUntil),
+          replay: (opts) => this.replaySkippedEvents(opts),
+        },
+        mintArtifactFrameUrl: (artifactId: string, origin: string) =>
+          this.mintSignedArtifactFrameUrlForApi(artifactId, origin),
+        artifactShares: {
+          createOwnerShare: (args) => this.artifactShareSvc.createOwnerShare(args),
+          listShares: (args) => this.artifactShareSvc.listShares(args),
+          revokeShare: (shareId, origin) => this.artifactShareSvc.revokeShare(shareId, origin),
+        },
         archiveThread: (input) => this.archiveThread(input),
         diagnosePrWatch: (input, signal) => this.diagnosePrWatchForWorkspace(input, signal),
         githubToken: () => this.env.OTTO_GITHUB_READ_TOKEN,
         controlPlane: {
-          tx: (fn) => this.ctx.storage.transactionSync(fn),
+          tx: (fn) => this.ledger.tx(fn),
           listSdkSchedules: async () => {
             const list = await this.listSchedules();
             return list.map((s) => ({ id: s.id, time: s.time }));
@@ -1467,7 +1687,7 @@ export class Steward extends Agent<Env> {
     return (this.deploymentAuth_ ??= new DeploymentAuth({
       sql: this.sql.bind(this) as unknown as import("./schema.ts").SqlExecutor,
       env: this.env,
-      transaction: (operation) => this.ctx.storage.transactionSync(operation),
+      transaction: (operation) => this.ledger.tx(operation),
       sessionsRevoked: () => this.closeAllBrowserSessions(),
       audit: (reason, detail) => this.logChannel(reason, detail),
     }));
@@ -1758,6 +1978,7 @@ export class Steward extends Agent<Env> {
         // question per call: a unique id (review #3 — a per-run id collided and INSERT OR
         // IGNORE silently swallowed repeats).
         const qid = forwarded?.qid ?? `q_steward_${ulid()}`;
+        let effectiveOptions = input.options;
         if (forwarded === null) {
           this.ledger.questions.insert({
             qid,
@@ -1770,7 +1991,20 @@ export class Steward extends Agent<Env> {
             ...(input.deferredExpiresAt !== undefined ? { deferredExpiresAt: input.deferredExpiresAt } : {}),
           });
         } else {
-          this.ledger.questions.setOptions(qid, input.options);
+          const existingPayload = this.ledger.questions.payload(qid);
+          const qMatch = forwarded.kind === "report" ? /^q_(.+)_(\d+)$/.exec(qid) : null;
+          const decisionReport = qMatch ? this.ledger.workers.reportBySeq(qMatch[1]!, Number(qMatch[2]!)) : null;
+          const lockedDecisionOptions =
+            decisionReport?.artifactManifest?.kind === "html_decision" &&
+            !decisionReport.artifactManifest.rejectedReason &&
+            decisionReport.artifactManifest.sha256 &&
+            decisionReport.artifactManifest.decisionOptions?.length
+              ? decisionReport.artifactManifest.decisionOptions.map((o) => o.label)
+              : null;
+          effectiveOptions =
+            lockedDecisionOptions ??
+            (input.options.length > 0 ? input.options : existingPayload?.options ?? []);
+          this.ledger.questions.setOptions(qid, effectiveOptions);
           this.ledger.questions.markHandled(qid); // reached the user; cancel the fallback
         }
         if (thread) {
@@ -1790,7 +2024,7 @@ export class Steward extends Agent<Env> {
                 })),
                 { label: "新开一件事", action: `asknew:${qid}`, primary: true },
               ]
-            : input.options.map((option, index) => ({ label: option, action: `ask:${qid}:${index}` }));
+            : effectiveOptions.map((option, index) => ({ label: option, action: `ask:${qid}:${index}` }));
         const effectiveRoleId = boundRole?.roleId ?? (thread?.ownerRoleId && this.ledger.roles.get(thread.ownerRoleId)?.status !== "archived" ? thread.ownerRoleId : null);
         await this.enqueueOutbound({
           id: input.dedupeId,
@@ -2062,9 +2296,27 @@ export class Steward extends Agent<Env> {
   // rechecked here because this method also owns the generated-key surface the Worker cannot see.
   async onRequest(request: Request): Promise<Response> {
     const url = new URL(request.url);
-    if ((url.pathname === "/owner/in/github" || url.pathname === "/owner/in/gitlab") && request.method === "POST") {
-      const source: InboundWebhookSource = url.pathname.endsWith("/github") ? "github" : "gitlab";
-      return this.handleInboundWebhook(source, request);
+    const inboundSource = request.method === "POST" ? parseInboundWebhookPath(url.pathname) : null;
+    if (inboundSource) {
+      return this.handleInboundWebhook(inboundSource, request);
+    }
+    // Public cookie-blind share links and HMAC-signed artifact previews must run BEFORE
+    // `recordOrigin(url.origin)` so anonymous visitors (and forged-Host 403/404 probes) never
+    // mutate `sh_deploy.origin` or pay a SQLite write per asset read (ADR-0031 / ADR-0033).
+    if (url.pathname === "/s" || url.pathname.startsWith("/s/")) {
+      if (request.method !== "GET") return buildShareNotFoundResponse();
+      return this.artifactShareSvc.handlePublicRequest(url);
+    }
+    if (url.pathname.startsWith("/artifact-frame/")) {
+      if (request.method !== "GET") return new Response("not found", { status: 404, headers: { "cache-control": "no-store" } });
+      return this.handleArtifactFrame(request, url);
+    }
+    if (url.pathname.startsWith("/artifact-asset/")) {
+      if (request.method !== "GET") return new Response("not found", { status: 404, headers: { "cache-control": "no-store" } });
+      return this.handleArtifactAsset(request, url);
+    }
+    if (url.pathname.startsWith("/api/v1/")) {
+      return this.apiV1Svc.handle(request, url);
     }
     // Cloudflare learns the public origin from requests; the Node host pins it to
     // OTTO_PUBLIC_ORIGIN so an anonymous caller cannot change login links with a forged Host.
@@ -2080,6 +2332,7 @@ export class Steward extends Agent<Env> {
       if (url.pathname === "/api/inbound-sources" && (request.method === "GET" || request.method === "POST")) return this.handleApiInboundSources(request);
       if (url.pathname === "/api/outbound-webhooks" && (request.method === "GET" || request.method === "POST")) return this.handleApiOutboundWebhooks(request);
       if (url.pathname === "/api/profiles" && (request.method === "GET" || request.method === "POST")) return this.handleApiProfiles(request);
+      if (url.pathname === "/api/recipes" && (request.method === "GET" || request.method === "POST")) return this.ownerApiSvc.handleApiRecipes(request);
       if (url.pathname === "/api/artifacts" && request.method === "GET") return this.handleApiArtifacts(url);
       if (url.pathname === "/api/pairing" && request.method === "POST") return this.handleApiPairing();
       if (url.pathname === "/api/login-link" && request.method === "POST") return this.handleApiLoginLink();
@@ -2128,6 +2381,90 @@ export class Steward extends Agent<Env> {
       return this.web.handle(request);
     }
     return new Response("not found", { status: 404 });
+  }
+
+  private async handleArtifactFrame(request: Request, url: URL): Promise<Response> {
+    await this.deploymentAuth.ready();
+    const frameMatch = /^\/artifact-frame\/([A-Za-z0-9_-]{1,128})$/.exec(url.pathname);
+    if (!frameMatch) {
+      return new Response("forbidden", { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const artifactId = frameMatch[1]!;
+    const expRaw = url.searchParams.get("exp");
+    const sig = url.searchParams.get("sig");
+    const secrets = this.deploymentKeySecrets();
+    const verified = await verifyArtifactFrameSignature(secrets, artifactId, expRaw, sig, Date.now());
+    if (!verified) {
+      return new Response("forbidden", { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const artifact = this.ledger.artifacts.get(artifactId);
+    if (!artifact || (artifact.kind !== "html_report" && artifact.kind !== "html_decision")) {
+      return new Response("not found", { status: 404, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const origin = this.web.origin() ?? url.origin;
+    const allowedRelKeys = this.ledger.artifacts.listAssets(artifactId).map((a) => a.relKey);
+    const langParam = url.searchParams.get("lang");
+    const locale: "zh" | "en" = langParam === "zh" ? "zh" : "en";
+    const rendered = await renderSandboxedArtifactFrameHtml({
+      html: artifact.content,
+      kind: artifact.kind,
+      artifactId,
+      origin,
+      exp: verified.exp,
+      signingSecret: verified.signingSecret,
+      allowedRelKeys,
+      locale,
+    });
+    return new Response(rendered, {
+      status: 200,
+      headers: buildArtifactFrameHeaders(origin, artifactId),
+    });
+  }
+
+  private async handleArtifactAsset(request: Request, url: URL): Promise<Response> {
+    await this.deploymentAuth.ready();
+    const assetMatch = /^\/artifact-asset\/([A-Za-z0-9_-]{1,128})\/([a-z0-9][a-z0-9_-]{0,47}\.(?:png|webp|jpg))$/.exec(url.pathname);
+    if (!assetMatch) {
+      return new Response("forbidden", { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const artifactId = assetMatch[1]!;
+    const relKey = assetMatch[2]!;
+    const expRaw = url.searchParams.get("exp");
+    const sig = url.searchParams.get("sig");
+    const verified = await verifyArtifactAssetSignature(
+      this.deploymentKeySecrets(),
+      artifactId,
+      relKey,
+      expRaw,
+      sig,
+      Date.now(),
+    );
+    if (!verified) {
+      return new Response("forbidden", { status: 403, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const asset = this.ledger.artifacts.getAsset(artifactId, relKey);
+    if (!asset) {
+      return new Response("not found", { status: 404, headers: { "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    }
+    const body = new Uint8Array(asset.bytes.byteLength);
+    body.set(asset.bytes);
+    return new Response(body, {
+      status: 200,
+      headers: buildArtifactAssetHeaders(asset.mimeType),
+    });
+  }
+
+  private async mintSignedArtifactFrameUrlForApi(artifactId: string, origin: string) {
+    await this.deploymentAuth.ready();
+    const secrets = this.deploymentKeySecrets();
+    const primary = secrets[0];
+    if (!primary) return null;
+    const canonicalOrigin = this.web.origin() ?? origin;
+    return mintSignedArtifactFrameUrl({
+      secret: primary,
+      origin: canonicalOrigin,
+      artifactId,
+    });
   }
 
   private async handlePasswordLogin(request: Request, url: URL): Promise<Response> {
@@ -2358,10 +2695,13 @@ export class Steward extends Agent<Env> {
     }
     switch (t) {
       case "hello":
-        this.connectorProto.handleHello(connection, message);
+        await this.connectorProto.handleHello(connection, message);
         return;
       case "ping":
         this.connectorProto.handlePing(connection, message);
+        return;
+      case "machine_status":
+        this.connectorProto.handleMachineStatus(connection, message);
         return;
       case "cmd_ack":
         this.connectorProto.handleCmdAck(state?.deviceId, message);
@@ -2416,6 +2756,9 @@ export class Steward extends Agent<Env> {
         return;
       case "premerge_verify_result":
         this.connectorProto.handlePremergeVerifyResult(connection, message);
+        return;
+      case "artifact_upload":
+        this.connectorProto.handleArtifactUpload(connection, state?.deviceId, message);
         return;
       case "error":
         // A connector reply to something the DO itself sent. The only DO-originated requests
@@ -2481,7 +2824,7 @@ export class Steward extends Agent<Env> {
       return existing;
     }
     const result = { code: generatePairingCode(), expiresAt: now + 10 * 60_000 };
-    this.ctx.storage.transactionSync(() => {
+    this.ledger.tx(() => {
       this.sql`INSERT INTO pairing (code, expiresAt) VALUES (${result.code}, ${result.expiresAt})`;
       this.sql`INSERT INTO sh_web_pairing (id, code, expiresAt) VALUES (${id}, ${result.code}, ${result.expiresAt})`;
       // Owner explicitly requested a fresh pairing code: lift any prior global lockout while
@@ -2493,7 +2836,7 @@ export class Steward extends Agent<Env> {
 
   async createPairing(): Promise<{ code: string }> {
     const code = generatePairingCode();
-    this.ctx.storage.transactionSync(() => {
+    this.ledger.tx(() => {
       this.sql`INSERT INTO pairing (code, expiresAt) VALUES (${code}, ${Date.now() + 10 * 60_000})`;
       this.sql`DELETE FROM pair_fail WHERE scope = 'all' AND key = '*'`;
     });
@@ -2582,7 +2925,14 @@ export class Steward extends Agent<Env> {
     deviceId: string,
     kind: string,
     args: unknown,
-    opts: { workerId?: string; notAfter?: number | null; ackTimeoutMs?: number; cmdId?: string; held?: boolean } = {},
+    opts: {
+      workerId?: string;
+      notAfter?: number | null;
+      ackTimeoutMs?: number;
+      cmdId?: string;
+      held?: boolean;
+      holdReason?: "machine_draining";
+    } = {},
   ): Promise<{ cmdId: string; cseq: number; state: string }> {
     // `cmdId` is the idempotency key for steward tool replays (protocol §7.1): the start_worker
     // tool passes "tool:<taskId>" so a replayed call converges on the same command row —
@@ -2597,11 +2947,17 @@ export class Steward extends Agent<Env> {
     const devLast =
       this.sql<{ m: number | null }>`SELECT lastOutboxCseq AS m FROM device WHERE deviceId = ${deviceId}`[0]?.m ?? 0;
     const cseq = Math.max(maxOutbox, devLast) + 1;
-    const notAfter = opts.notAfter === undefined ? Date.now() + DEFAULT_NOTAFTER_MS : opts.notAfter;
-    this.ctx.storage.transactionSync(() => {
+    const holdReason = opts.held && opts.holdReason ? opts.holdReason : null;
+    const notAfter =
+      opts.notAfter === undefined
+        ? holdReason === "machine_draining"
+          ? null
+          : Date.now() + DEFAULT_NOTAFTER_MS
+        : opts.notAfter;
+    this.ledger.tx(() => {
       this.sql`
-        INSERT INTO outbox (cmdId, deviceId, workerId, cseq, kind, payload, notAfter, held, state, createdAt)
-        VALUES (${cmdId}, ${deviceId}, ${opts.workerId ?? null}, ${cseq}, ${kind}, ${JSON.stringify(args ?? {})}, ${notAfter}, ${opts.held ? 1 : 0}, 'queued', ${Date.now()})
+        INSERT INTO outbox (cmdId, deviceId, workerId, cseq, kind, payload, notAfter, held, failReason, state, createdAt)
+        VALUES (${cmdId}, ${deviceId}, ${opts.workerId ?? null}, ${cseq}, ${kind}, ${JSON.stringify(args ?? {})}, ${notAfter}, ${opts.held ? 1 : 0}, ${holdReason}, 'queued', ${Date.now()})
       `;
       this.sql`
         UPDATE device
@@ -2632,15 +2988,48 @@ export class Steward extends Agent<Env> {
     return this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM event_inbox WHERE workerId = ${workerId}`[0]!.n;
   }
 
+  private readonly machineNoticeHistory = new Map<string, number[]>();
+
+  /** ADR-0035 review SF-8: per-device hourly rate limiter for connector-originated update/upgrade notices. */
+  private allowMachineNotice(deviceId: string, now = Date.now()): boolean {
+    const windowMs = 60 * 60_000;
+    const maxPerHour = 6;
+    const prev = (this.machineNoticeHistory.get(deviceId) ?? []).filter((ts) => now - ts < windowMs);
+    if (prev.length >= maxPerHour) {
+      this.machineNoticeHistory.set(deviceId, prev);
+      return false;
+    }
+    prev.push(now);
+    this.machineNoticeHistory.set(deviceId, prev);
+    return true;
+  }
+
   private connFor(deviceId: string): Connection | undefined {
-    for (const connection of this.getConnections<ConnState>(`dev:${deviceId}`)) return connection;
-    return undefined;
+    let best: Connection | undefined;
+    let bestEpoch = -1;
+    for (const connection of this.getConnections<ConnState>(`dev:${deviceId}`)) {
+      const st = connection.state as unknown as ConnState | null;
+      const epoch = typeof st?.connEpoch === "number" ? st.connEpoch : -1;
+      if (!best || epoch > bestEpoch) {
+        best = connection;
+        bestEpoch = epoch;
+      }
+    }
+    return best;
   }
 
   private isMachineLive(deviceId: string): boolean {
     if (!this.ledger.machines.get(deviceId)?.online) return false;
     const paired = this.sql`SELECT 1 AS ok FROM device WHERE deviceId = ${deviceId} AND revoked = 0`.length > 0;
     return paired ? this.connFor(deviceId) !== undefined : true;
+  }
+
+  private machineDrainState(deviceId: string): { draining: boolean; drainingSince: number | null; reason: string | null } {
+    return this.connectorProto.getMachineDrainState(deviceId);
+  }
+
+  private isDeviceDraining(deviceId: string): boolean {
+    return this.connectorProto.isDeviceDraining(deviceId);
   }
 
   // Sends one outbox row if the device has a live connection and the command hasn't expired;
@@ -2673,6 +3062,21 @@ export class Steward extends Agent<Env> {
     // reconnect before the owner answers. Lapsed rows were already marked above — the hold
     // never outlives its own delivery window.
     if (row.held) return false;
+    // ADR-0035 Decision 1 + review SF-7: never send new `start_worker` commands to a draining
+    // machine; promote any unheld `start_worker` into standard drain-hold (`notAfter = NULL`) so
+    // it survives a 15–30m drain and releases cleanly when drain ends.
+    if (row.kind === "start_worker" && this.isDeviceDraining(row.deviceId)) {
+      this.sql`
+        UPDATE outbox
+        SET state = 'queued', held = 1, failReason = ${MACHINE_DRAINING_ERROR_CODE},
+            notAfter = NULL, attempts = 0, sentAt = NULL, ackDeadline = NULL
+        WHERE cmdId = ${cmdId} AND state IN ('queued', 'sent') AND held = 0
+      `;
+      if (row.workerId) {
+        this.ledger.workers.setQueuedForDrain(row.workerId);
+      }
+      return false;
+    }
     const connection = this.connFor(row.deviceId);
     if (!connection) {
       void this.schedule(IDLE_SWEEP_INTERVAL_S, "sweepIdle");
@@ -2692,6 +3096,11 @@ export class Steward extends Agent<Env> {
     this.sql`
       UPDATE outbox SET state = 'sent', attempts = attempts + 1, sentAt = ${now}, ackDeadline = ${ackDeadline} WHERE cmdId = ${cmdId}
     `;
+    // ADR-0035 review MF-8: once a drain-held `start_worker` actually leaves the outbox, transition
+    // its pre-delivery `queued` worker row back to `starting` so normal delivery/timeout sweeps apply.
+    if (row.kind === "start_worker" && row.workerId) {
+      this.ledger.workers.markDeliveringStart(row.workerId);
+    }
     void this.schedule(Math.max(1, Math.ceil(ackTimeoutMs / 1000)), "resendUnacked");
     return true;
   }
@@ -2868,6 +3277,10 @@ export class Steward extends Agent<Env> {
    *   still be delivered means the worker is queued, not lost, and reaping it would open the
    *   duplicate-dispatch door. The command's own lifecycle decides; only once it is terminal
    *   does the sweep close the worker out.
+   * - `queued`: if backed by a Steward-side deliverable `start_worker` (`queued`/`sent`, e.g.
+   *   drain-held), follow command lifecycle just like `starting` (`failed` → `markStartFailed`,
+   *   `expired` → `settleWithdrawnStart`, `queued`/`sent` → hold); otherwise (Connector-local
+   *   serial-queue park, issue #16), reap only after 10 min offline (`!machineOnline`).
    * Offline workers skip the stall notice on purpose — they are the reap sweep's territory,
    * and "lost contact" is not news worth interrupting the user for (spec §9).
    */
@@ -2886,6 +3299,26 @@ export class Steward extends Agent<Env> {
       for (const worker of this.ledger.workers.silentSince(Math.min(this.reapOfflineMs, this.stallAlarmMs))) {
         const silentMs = now - (worker.lastEventAt ?? worker.createdAt);
         if (worker.state === "queued") {
+          // ADR-0035 review MF-8: distinguish a Steward-side pre-delivery drain-held `start_worker`
+          // from a Connector-local serial-queue park (issue #16). While `start_worker` is still
+          // deliverable in the outbox (`queued`/`sent`), NEVER reap at 10m offline — otherwise a
+          // later reconnect releases the outbox row and double-dispatches onto the same repo!
+          const cmd = worker.cmdId ? this.commandState(worker.cmdId) : null;
+          if (cmd?.kind === "start_worker") {
+            if (cmd.state === "failed") {
+              if (this.ledger.workers.markStartFailed(worker.workerId, worker.cmdId, this.startFailureText(cmd))) {
+                reaped += 1;
+              }
+              continue;
+            }
+            if (cmd.state === "expired") {
+              if (this.ledger.workers.settleWithdrawnStart(worker.workerId)) reaped += 1;
+              continue;
+            }
+            if (cmd.state === "queued" || cmd.state === "sent") {
+              continue;
+            }
+          }
           // A serial-queue park (issue #16): silent BY DESIGN while the slot is held — a long
           // task ahead may legitimately hold it for hours, so no silence clock (neither stall
           // notice nor the 45-min reap) may ever touch it. Only the machine measurably
@@ -3041,6 +3474,7 @@ export class Steward extends Agent<Env> {
             sql: this.sql.bind(this),
             ledger: this.ledger,
             dispatcher: this.dispatcher,
+            isDeviceDraining: (id) => this.isDeviceDraining(id),
             orchestrationStuckMs: () => this.orchestrationStuckMs,
             drainWakes: () => this.drainWakes(),
             onError: (scope, err) => this.logChannel("orchestration_sweep_item_failed", `${scope} ${errorText(err)}`),
@@ -3255,7 +3689,7 @@ export class Steward extends Agent<Env> {
   private get modelConfigStore(): ModelConfigStore {
     return (this.modelConfigStore_ ??= new ModelConfigStore({
       sql: this.sql.bind(this),
-      tx: fn => this.ctx.storage.transactionSync(fn),
+      tx: fn => this.ledger.tx(fn),
       serverKeys: () => this.serverKeys(),
       modelKey: () => this.env.MODEL_KEY?.trim() || undefined,
       stewardModelVars: () => this.env.STEWARD_MODEL,
@@ -3345,7 +3779,7 @@ export class Steward extends Agent<Env> {
       readPrEvidence(target, { token: this.env.OTTO_GITHUB_READ_TOKEN, mode });
     const deps: PrWatchDeps = {
       sql: this.sql.bind(this),
-      tx: (fn) => this.ctx.storage.transactionSync(fn),
+      tx: (fn) => this.ledger.tx(fn),
       threadExists: (id) => this.ledger.threads.get(id) !== null,
       read: defaultRead,
       readFailureDetail: (target, head, mode) =>
@@ -3408,7 +3842,7 @@ export class Steward extends Agent<Env> {
   private prWatchApprovals_?: PrWatchApprovals;
   private get prWatchApprovals(): PrWatchApprovals {
     return this.prWatchApprovals_ ??= new PrWatchApprovals({
-      sql: this.sql.bind(this), tx: fn => this.ctx.storage.transactionSync(fn), ledger: this.ledger,
+      sql: this.sql.bind(this), tx: fn => this.ledger.tx(fn), ledger: this.ledger,
       // decide() owns the outer transaction: workerd forbids nested transactionSync.
       watches: new PrWatchService({ sql: this.sql.bind(this), tx: fn => fn(),
         threadExists: id => this.ledger.threads.get(id) !== null,
@@ -3795,7 +4229,7 @@ export class Steward extends Agent<Env> {
     // and stops the active Steward turn with zero LLM tokens.
     const inlineCmd = parseOwnerCommand(input.text);
     if (inlineCmd?.kind === "stop") {
-      this.ctx.storage.transactionSync(() => {
+      this.ledger.tx(() => {
         this.ledger.webRequests.start(input.id, payload);
         this.ledger.ownerInputs.record(
           "local",
@@ -3982,7 +4416,7 @@ export class Steward extends Agent<Env> {
           threadId: input.threadId ?? null,
           queuedCancelled,
         };
-        this.ctx.storage.transactionSync(() => {
+        this.ledger.tx(() => {
           this.ledger.webRequests.finish(
             key,
             JSON.stringify({ req: reqSig, conflict: conflictDetails }),
@@ -4020,7 +4454,7 @@ export class Steward extends Agent<Env> {
   }
 
   private recordTurnStop(key: string, reqSig: string, answer: TurnStopResult): TurnStopResult {
-    this.ctx.storage.transactionSync(() => {
+    this.ledger.tx(() => {
       this.ledger.webRequests.finish(key, JSON.stringify({ req: reqSig, res: answer }));
     });
     return answer;
@@ -4151,7 +4585,7 @@ export class Steward extends Agent<Env> {
     if (cardMsgId === null) throw new WorkspaceError("card_pending", 409);
     const owner = this.ownerOpenIdSync();
     if (owner === null) throw new WorkspaceError("not_ready", 409);
-    this.ctx.storage.transactionSync(() => {
+    this.ledger.tx(() => {
       this.ledger.webRequests.start(key, payload);
       this.sql`
         INSERT OR IGNORE INTO sh_inbound (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized)
@@ -4165,6 +4599,7 @@ export class Steward extends Agent<Env> {
       ...(input.repoId ? { repoId: input.repoId } : {}),
       ...(input.targetMode ? { targetMode: input.targetMode } : {}),
       ...(input.targetToken ? { targetToken: input.targetToken } : {}),
+      ...(input.note ? { note: input.note } : {}),
       ...(input.action === "depready:start" ? { throwOnRefused: true } : {}),
     })
       .then(
@@ -4266,7 +4701,7 @@ export class Steward extends Agent<Env> {
     return distillWorkerCheckpoint(
       {
         ledger: this.ledger,
-        tx: (fn) => this.ctx.storage.transactionSync(fn),
+        tx: (fn) => this.ledger.tx(fn),
         budget: () => this.budgetState(),
         readCheckpoint: (workerId, sig) => this.connectorProto.checkpointWorker(workerId, sig),
         completeText: ({ systemPrompt, userPrompt, signal: sig }) =>
@@ -4346,7 +4781,10 @@ export class Steward extends Agent<Env> {
         row.id.startsWith("role-skills:") ||
         row.id.startsWith("role-skill-bindings:") ||
         row.id.startsWith("fanout:cancel:") ||
-        row.id.startsWith("fanout:draft-plan:")
+        row.id.startsWith("fanout:draft-plan:") ||
+        row.id.startsWith("api_v1:") ||
+        row.id.startsWith("worker:handoff:") ||
+        row.id.startsWith("worker:cold-handoff:")
       ) {
         continue;
       }
@@ -5318,6 +5756,7 @@ export class Steward extends Agent<Env> {
     repoId?: string;
     targetMode?: "pinned" | "selected";
     targetToken?: string;
+    note?: string;
     throwOnRefused?: boolean;
   }): Promise<void> {
     return this.cardActionsSvc.dispatchCardAction(input);
@@ -5485,7 +5924,7 @@ export class Steward extends Agent<Env> {
    *  the run the test is about to measure. */
   async resetBudgetForTest(): Promise<void> {
     const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
+    this.ledger.tx(() => {
       this.ctx.storage.sql.exec("DELETE FROM sh_usage_event");
       this.ctx.storage.sql.exec("DELETE FROM sh_usage_day");
       this.ctx.storage.sql.exec("DELETE FROM sh_usage_cursor");
@@ -5684,6 +6123,7 @@ export class Steward extends Agent<Env> {
     this.ctx.storage.sql.exec("DELETE FROM sh_routine_offer");
     this.ctx.storage.sql.exec("DELETE FROM sh_inbound_source");
     this.ctx.storage.sql.exec("DELETE FROM sh_skipped_event");
+    this.ctx.storage.sql.exec("DELETE FROM sh_squad_recipe");
     this.routineService_ = undefined;
     this.ctx.storage.sql.exec('DELETE FROM sh_pr_watch_approval');
     this.prWatchApprovals_ = undefined;

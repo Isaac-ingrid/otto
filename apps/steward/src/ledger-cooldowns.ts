@@ -7,6 +7,7 @@ import {
   pickAccountSlot,
   type AccountSlotMachineLike,
 } from "./account-slots.ts";
+import type { AppendApiEventInput } from "./api-events.ts";
 import {
   jsonOrNull,
   type LedgerSql,
@@ -24,10 +25,11 @@ export interface CooldownStoreDeps {
   };
   getWorker: (workerId: string) => WorkerRow | null;
   timelineAdd: (threadId: string | null, kind: string, text: string, refs: Record<string, unknown> | null) => void;
+  appendApiEvent?: (input: AppendApiEventInput) => void;
 }
 
 export function createCooldownStore(deps: CooldownStoreDeps) {
-  const { sql, tx, now, machines, getWorker, timelineAdd } = deps;
+  const { sql, tx, now, machines, getWorker, timelineAdd, appendApiEvent } = deps;
 
   const cooldowns = {
     scopeFor(input: {
@@ -119,64 +121,97 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
       reason?: string | null;
       workerId?: string;
     }) {
-      const tsNow = now();
-      const resolvedScope =
-        input.scopeKey ?? cooldowns.scopeFor({ agent: input.agent, model: input.provider ? `${input.provider}/x` : null }).scopeKey;
-      const existingRow = sql<Record<string, unknown>>`
-        SELECT * FROM sh_agent_cooldown WHERE deviceId = ${input.deviceId} AND scopeKey = ${resolvedScope}
-      `[0];
-      const existingActive = existingRow && Number(existingRow.limitedUntil) > tsNow ? existingRow : null;
-      const effectiveUntil = existingActive
-        ? Math.max(Number(existingActive.limitedUntil), Math.round(input.limitedUntil))
-        : Math.round(input.limitedUntil);
-      const priorParked = existingActive
-        ? (jsonOrNull<string[]>(existingActive.parkedWorkerIdsJson as string | null) ?? [])
-        : [];
-      const parkedWorkerIds = input.workerId
-        ? [...new Set([...priorParked, input.workerId])]
-        : priorParked;
-      const bucket = Math.floor(effectiveUntil / 60_000);
-      const priorBucket =
-        existingActive && typeof existingActive.notifiedBucket === "number"
-          ? existingActive.notifiedBucket
-          : null;
-      const shouldNotify = priorBucket !== bucket;
-      sql`
-        INSERT INTO sh_agent_cooldown (
-          deviceId, scopeKey, agent, provider, limitedUntil, reason, parkedWorkerIdsJson, notifiedBucket, updatedAt
-        )
-        VALUES (
-          ${input.deviceId}, ${resolvedScope}, ${input.agent}, ${input.provider ?? null},
-          ${effectiveUntil}, ${input.reason ? input.reason.slice(0, 400) : null},
-          ${JSON.stringify(parkedWorkerIds)}, ${bucket}, ${tsNow}
-        )
-        ON CONFLICT (deviceId, scopeKey) DO UPDATE SET
-          agent = excluded.agent,
-          provider = excluded.provider,
-          limitedUntil = excluded.limitedUntil,
-          reason = COALESCE(excluded.reason, sh_agent_cooldown.reason),
-          parkedWorkerIdsJson = excluded.parkedWorkerIdsJson,
-          notifiedBucket = excluded.notifiedBucket,
-          updatedAt = excluded.updatedAt
-      `;
-      return {
-        row: {
-          deviceId: input.deviceId,
-          scopeKey: resolvedScope,
-          agent: input.agent,
-          provider: input.provider ?? null,
-          limitedUntil: effectiveUntil,
-          reason: input.reason ? input.reason.slice(0, 400) : null,
-          parkedWorkerIds,
-          notifiedBucket: bucket,
-          updatedAt: tsNow,
-        },
-        shouldNotify,
-      };
+      return tx(() => {
+        const tsNow = now();
+        const resolvedScope =
+          input.scopeKey ?? cooldowns.scopeFor({ agent: input.agent, model: input.provider ? `${input.provider}/x` : null }).scopeKey;
+        const existingRow = sql<Record<string, unknown>>`
+          SELECT * FROM sh_agent_cooldown WHERE deviceId = ${input.deviceId} AND scopeKey = ${resolvedScope}
+        `[0];
+        const existingActive = existingRow && Number(existingRow.limitedUntil) > tsNow ? existingRow : null;
+        const effectiveUntil = existingActive
+          ? Math.max(Number(existingActive.limitedUntil), Math.round(input.limitedUntil))
+          : Math.round(input.limitedUntil);
+        const priorParked = existingActive
+          ? (jsonOrNull<string[]>(existingActive.parkedWorkerIdsJson as string | null) ?? [])
+          : [];
+        const parkedWorkerIds = input.workerId
+          ? [...new Set([...priorParked, input.workerId])]
+          : priorParked;
+        const bucket = Math.floor(effectiveUntil / 60_000);
+        const priorBucket =
+          existingActive && typeof existingActive.notifiedBucket === "number"
+            ? existingActive.notifiedBucket
+            : null;
+        const shouldNotify = priorBucket !== bucket;
+        sql`
+          INSERT INTO sh_agent_cooldown (
+            deviceId, scopeKey, agent, provider, limitedUntil, reason, parkedWorkerIdsJson, notifiedBucket, updatedAt
+          )
+          VALUES (
+            ${input.deviceId}, ${resolvedScope}, ${input.agent}, ${input.provider ?? null},
+            ${effectiveUntil}, ${input.reason ? input.reason.slice(0, 400) : null},
+            ${JSON.stringify(parkedWorkerIds)}, ${bucket}, ${tsNow}
+          )
+          ON CONFLICT (deviceId, scopeKey) DO UPDATE SET
+            agent = excluded.agent,
+            provider = excluded.provider,
+            limitedUntil = excluded.limitedUntil,
+            reason = COALESCE(excluded.reason, sh_agent_cooldown.reason),
+            parkedWorkerIdsJson = excluded.parkedWorkerIdsJson,
+            notifiedBucket = excluded.notifiedBucket,
+            updatedAt = excluded.updatedAt
+        `;
+        const parkedWorker = input.workerId ? getWorker(input.workerId) : null;
+        appendApiEvent?.({
+          kind: "cooldown.upserted",
+          threadId: parkedWorker?.threadId ?? null,
+          workerId: input.workerId ?? null,
+          roleId: null,
+          isPrivate: false,
+          summary: `Cooldown active for ${resolvedScope} on ${input.deviceId} until ${new Date(effectiveUntil).toISOString()}`,
+          data: {
+            deviceId: input.deviceId,
+            scopeKey: resolvedScope,
+            agent: input.agent,
+            provider: input.provider ?? null,
+            limitedUntil: effectiveUntil,
+            parkedWorkerIds,
+          },
+        });
+        return {
+          row: {
+            deviceId: input.deviceId,
+            scopeKey: resolvedScope,
+            agent: input.agent,
+            provider: input.provider ?? null,
+            limitedUntil: effectiveUntil,
+            reason: input.reason ? input.reason.slice(0, 400) : null,
+            parkedWorkerIds,
+            notifiedBucket: bucket,
+            updatedAt: tsNow,
+          },
+          shouldNotify,
+        };
+      });
     },
     clear(deviceId: string, scopeKey: string): boolean {
-      sql`DELETE FROM sh_agent_cooldown WHERE deviceId = ${deviceId} AND scopeKey = ${scopeKey}`;
-      return sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;
+      return tx(() => {
+        sql`DELETE FROM sh_agent_cooldown WHERE deviceId = ${deviceId} AND scopeKey = ${scopeKey}`;
+        const cleared = sql<{ n: number }>`SELECT changes() AS n`[0]!.n > 0;
+        if (cleared) {
+          appendApiEvent?.({
+            kind: "cooldown.cleared",
+            threadId: null,
+            workerId: null,
+            roleId: null,
+            isPrivate: false,
+            summary: `Cooldown cleared for ${scopeKey} on ${deviceId}`,
+            data: { deviceId, scopeKey },
+          });
+        }
+        return cleared;
+      });
     },
     removeParkedWorker(deviceId: string, workerId: string): number {
       const pattern = `%"${workerId}"%`;
@@ -453,6 +488,16 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
               });
             }
           }
+          appendApiEvent?.({
+            ts: nowMs,
+            kind: "cooldown.cleared",
+            threadId: null,
+            workerId: null,
+            roleId: null,
+            isPrivate: false,
+            summary: `Cooldown expired for ${scopeKey} on ${deviceId}`,
+            data: { deviceId, scopeKey, agent, provider, expired: true, resumableWorkerIds },
+          });
           results.push({ deviceId, scopeKey, agent, provider, resumableWorkerIds });
         }
         return results;
