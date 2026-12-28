@@ -1,4 +1,4 @@
-// ADR-0033 Decisions 1, 3 & 4: Ledger-backed expiring, revocable, frozen-snapshot artifact shares
+// ADR-0019 Decisions 1, 3 & 4: Ledger-backed expiring, revocable, frozen-snapshot artifact shares
 // (`sh_artifact_share`) and single-row `autoShare` policy (`sh_auto_share_policy`).
 import { createHash, timingSafeEqual } from "node:crypto";
 import { ulid } from "@isaac2ingrid/protocol";
@@ -251,7 +251,7 @@ export function createArtifactShareStore(deps: {
       return { row, snapshot };
     },
 
-    /** ADR-0033 Decision 3: updates `viewCount` / `lastViewedAt` at most once per minute per share.
+    /** ADR-0019 Decision 3: updates `viewCount` / `lastViewedAt` at most once per minute per share.
      *  Short-circuits before SQL `UPDATE` inside the throttle window so `watchedSql` does not
      *  broadcast redundant `workspace_changed` notifications on throttled reads. */
     recordViewThrottled(shareId: string, nowMs = now(), knownLastViewedAt?: number | null): boolean {

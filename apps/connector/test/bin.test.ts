@@ -214,7 +214,7 @@ describe("bin/otto.js (skipped when dist has not been built)", () => {
     expect(unknown.stderr).toContain("unknown option");
   });
 
-  it("repo-config manages local worktree hooks under OTTO_HOME/hooks with SHA-256 approval binding (ADR-0022 Stage 2)", async () => {
+  it("repo-config manages local worktree hooks under OTTO_HOME/hooks with SHA-256 approval binding (ADR-0008 Stage 2)", async () => {
     const repo = await makeGitRepo(home);
     seedRegisteredRepo(repo);
 

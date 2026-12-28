@@ -184,7 +184,7 @@ export async function runSweepOrchestration(
             }
           }
           const anyOffline = [...requiredDevices].some((devId) => deps.ledger.machines.get(devId)?.online !== true);
-          // ADR-0035 review MF-9: do not reopen/burn integrationAttempts while the integration host
+          // ADR-0021 review MF-9: do not reopen/burn integrationAttempts while the integration host
           // is draining with no healthy alternative machine — wait cleanly for drain-end sweep.
           const integrationHostDraining =
             Boolean(group.integrationDeviceId && deps.isDeviceDraining?.(group.integrationDeviceId)) &&

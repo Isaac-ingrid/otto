@@ -1,4 +1,4 @@
-// ADR-0030 Decisions 1–3, 5, 7 + ADR-0028 Decision 5:
+// ADR-0016 Decisions 1–3, 5, 7 + ADR-0014 Decision 5:
 // Atomic single-writer in-place handoff (same-agent account switch OR cross-engine switch)
 // adopting the source worker's existing worktree/branch on the same machine via `handoffFromWorkerId`.
 import {
@@ -142,9 +142,9 @@ export interface ColdHandoffDeps {
     opts: { workerId?: string; notAfter?: number | null; cmdId?: string; held?: boolean },
   ) => Promise<{ cmdId: string }>;
   isDeviceOnline?: (deviceId: string) => boolean;
-  /** ADR-0035 review MF-12: refuse in-place handoff while the host is draining rather than superseding the source. */
+  /** ADR-0021 review MF-12: refuse in-place handoff while the host is draining rather than superseding the source. */
   isDeviceDraining?: (deviceId: string) => boolean;
-  /** ADR-0030: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
+  /** ADR-0016: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   /** Called for each undelivered outbox command settled as `worker_superseded` inside the atomic tx. */
   onOutboxSuperseded?: (cmdId: string) => void;
@@ -445,7 +445,7 @@ export async function executeInPlaceHandoff(
     };
   }
 
-  // Resolve target agent / profile / model / slot constraints (ADR-0030 Decision 3).
+  // Resolve target agent / profile / model / slot constraints (ADR-0016 Decision 3).
   let targetAgent = input.targetAgent?.trim() || source.agent;
   let targetProfileId: string | null = null;
   let profileResolvedModel: string | null = null;
@@ -537,8 +537,8 @@ export async function executeInPlaceHandoff(
     }
   }
 
-  // ADR-0030 Decision 1 & 5: connector capability check.
-  // Legacy connectors without `inPlaceHandoff` only support ADR-0028 same-agent parked cold handoff.
+  // ADR-0016 Decision 1 & 5: connector capability check.
+  // Legacy connectors without `inPlaceHandoff` only support ADR-0014 same-agent parked cold handoff.
   const hasInPlaceCap = deps.hasInPlaceHandoffCapability
     ? deps.hasInPlaceHandoffCapability(source.deviceId)
     : false;
@@ -584,7 +584,7 @@ export async function executeInPlaceHandoff(
     };
   }
 
-  // ADR-0030 Decision 3: Model reset on cross-engine handoff; explicit `targetModel` validated.
+  // ADR-0016 Decision 3: Model reset on cross-engine handoff; explicit `targetModel` validated.
   let finalModel: string | null = null;
   let finalModelSource: "agent-default" | "task-default" | "override" = "agent-default";
   const targetCatalog = agentModelCatalogFor(machine.modelCatalogs, targetAgent);
@@ -670,7 +670,7 @@ export async function executeInPlaceHandoff(
   const repoContext = rawRepoContext ? escapeMarkers(rawRepoContext) : "";
   const fullPrompt = repoContext ? `${repoContext}\n\n${taskPrompt}` : taskPrompt;
 
-  // Single atomic transaction (ADR-0030 Decision 1):
+  // Single atomic transaction (ADR-0016 Decision 1):
   // CAS re-verify -> pickSlot -> supersede -> clear parked -> close open cards/questions ->
   // settle undelivered outbox commands -> register successor -> replace parallel leg ->
   // recompute thread state -> write dispatch timeline entry.
@@ -897,7 +897,7 @@ export async function executeInPlaceHandoff(
 }
 
 /**
- * Backward-compatible ADR-0028 same-agent cold account handoff wrapper (`POST /cold-handoff`).
+ * Backward-compatible ADR-0014 same-agent cold account handoff wrapper (`POST /cold-handoff`).
  * Restricts source to rate-limit parked (`idle` + `error:rate_limited`) and same-agent slot change.
  */
 export async function executeColdHandoffWorker(

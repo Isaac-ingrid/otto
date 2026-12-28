@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 (§5.5): `otto-project-spec` cached prompt section for Project-bound Thread
+// ADR-0011 Stage 2 (§5.5): `otto-project-spec` cached prompt section for Project-bound Thread
 // sessions and budget-aware Project / dependency helpers for Home, Role, and Thread briefs.
 import type { Ledger, ProjectRow, ResidentRoleRow, ThreadRow } from "../ledger.ts";
 import type { NoteRow } from "../notes.ts";

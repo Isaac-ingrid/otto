@@ -1,4 +1,4 @@
-// Locally approved worktree lifecycle hooks (ADR-0022 Decisions 3 & 4; Plan §5 / Stage 2).
+// Locally approved worktree lifecycle hooks (ADR-0008 Decisions 3 & 4; Plan §5 / Stage 2).
 //
 // Trust boundary:
 // - Hook configuration lives exclusively in LocalStore (`connector.sqlite` `repo` table),

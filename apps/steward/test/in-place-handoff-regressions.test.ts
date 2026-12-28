@@ -1,4 +1,4 @@
-// ADR-0030 review regression suite (MF-1..MF-8, SF-1..SF-6, WF-3, WS-1, WS-3, CS-2):
+// ADR-0016 review regression suite (MF-1..MF-8, SF-1..SF-6, WF-3, WS-1, WS-3, CS-2):
 // Kept in a dedicated test file (WS-4) and run on both `workerd` and `STEWARD_TEST_RUNTIME=node`.
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -102,7 +102,7 @@ async function startRunningWorker(
   return { workerId, threadId, branch, cmdArgs: args };
 }
 
-describe("ADR-0030 review regressions", () => {
+describe("ADR-0016 review regressions", () => {
   it("MF-1: 24h budget-exhausted decision card uses colon-free qid, attaches questionId (critical), shows in Needs You, and handles button clicks", async () => {
     const { ws, reader } = await connectTestBox();
     const { getJson, postJson } = await openBrowserSession({ auth: "link", origin: ORIGIN });

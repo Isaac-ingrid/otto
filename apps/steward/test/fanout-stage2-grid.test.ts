@@ -1,4 +1,4 @@
-// ADR-0027 Stage 2: Exhaustive Role fan-out guard decision grid (360 combinations),
+// ADR-0013 Stage 2: Exhaustive Role fan-out guard decision grid (360 combinations),
 // runtime autoFanout & maxConcurrentWorkers enforcement, Control Plane API persistence,
 // and read-only `roleWorkerTokensToday()` migration without blocking dispatch.
 import { SELF, runInDurableObject } from "cloudflare:test";
@@ -41,7 +41,7 @@ async function browser() {
   return { post, getJson };
 }
 
-describe("ADR-0027 Stage 2: Exhaustive fan-out guard decision grid & Worker token telemetry", () => {
+describe("ADR-0013 Stage 2: Exhaustive fan-out guard decision grid & Worker token telemetry", () => {
   it("exhaustively verifies every cell of origin x autoFanout x count(1..5) x maxConcurrentWorkers x roleStatus (360 cells)", () => {
     const origins: FanoutGuardOrigin[] = ["route", "routine", "user", "launch_plan_accept"];
     const autoFanouts = [false, true];
@@ -82,7 +82,7 @@ describe("ADR-0027 Stage 2: Exhaustive fan-out guard decision grid & Worker toke
                 activeRoleWorkers,
               });
 
-              // Independent specification oracle (ADR-0027 §4.3):
+              // Independent specification oracle (ADR-0013 §4.3):
               let expectedAllowed = true;
               if (status === "archived") {
                 expectedAllowed = false;
@@ -373,7 +373,7 @@ describe("ADR-0027 Stage 2: Exhaustive fan-out guard decision grid & Worker toke
           scopeMode: "all_repos",
           scopedRepoIds: [],
           allowedToolPreset: "triage_readonly",
-          dailyTokenCap: 1000, // Steward token cap only (ADR-0024); must NOT cap Worker tokens!
+          dailyTokenCap: 1000, // Steward token cap only (ADR-0010); must NOT cap Worker tokens!
         });
         inst.ledger.roles.upsert({
           roleId: "role_beta",

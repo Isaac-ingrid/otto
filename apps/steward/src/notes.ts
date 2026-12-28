@@ -33,7 +33,7 @@ import type { LedgerSql } from "./ledger.ts";
 export const RESIDENT_CAP = 2_400;
 /** steward.md §2.3: project-layer cap, per repo. */
 export const PROJECT_CAP_PER_REPO = 1_500;
-/** ADR-0024 §5.6: role-layer cap, per resident role. */
+/** ADR-0010 §5.6: role-layer cap, per resident role. */
 export const ROLE_CAP_PER_ROLE = 1_500;
 /** steward.md §2.5: retention score source weights — the lower, the earlier evicted. */
 export const SOURCE_WEIGHT: Record<NoteSource, number> = {
@@ -90,7 +90,7 @@ export interface NoteDraft {
   layer: ActiveNoteLayer;
   /** Required for (and only meaningful at) the project layer. */
   scopeRepoId?: string;
-  /** Required for (and only meaningful at) the role layer (ADR-0024). */
+  /** Required for (and only meaningful at) the role layer (ADR-0010). */
   scopeRoleId?: string;
   /** Where it came from: a `user:<msgId>` for user_said, a worker/report reference, … */
   evidence?: string | null;
@@ -798,7 +798,7 @@ export function createNotes(deps: NotesDeps) {
       .slice(0, MAX_SIMILAR)
       .map((e) => e.note);
 
-  /** Validates draft shape + trust rules (steward.md §2.3's layer table & ADR-0024 §5.6). */
+  /** Validates draft shape + trust rules (steward.md §2.3's layer table & ADR-0010 §5.6). */
   const checkDraft = (draft: NoteDraft): DraftCheck => {
     const text = normalizeNoteText(draft.text);
     if (text.length === 0) return { ok: false, code: "invalid", message: "笔记内容为空。" };
@@ -1084,7 +1084,7 @@ export function createNotes(deps: NotesDeps) {
       const supersedeIds = new Set(supersedeTargets.map((t) => t.noteId));
       const evictTargets = resolveActive(intent.evicts).filter((t) => !supersedeIds.has(t.noteId));
       const targets = [...supersedeTargets, ...evictTargets];
-      // Strict Role & selected_repos isolation on supersedes/evicts (ADR-0024 §5.6):
+      // Strict Role & selected_repos isolation on supersedes/evicts (ADR-0010 §5.6):
       const effectiveRoleId = intent.actorRoleId !== undefined ? intent.actorRoleId : draft.layer === "role" ? scopeId : null;
       for (const target of targets) {
         const targetRoleId = target.scopeRoleId ?? null;
@@ -1587,7 +1587,7 @@ export function createNotes(deps: NotesDeps) {
     return ["这些是用户的偏好与全局约定，影响你如何派发与回复（每轮可见）：", ...lines].join("\n");
   };
 
-  /** Role-scoped notes section body (ADR-0024 §5.1); empty string omits it. */
+  /** Role-scoped notes section body (ADR-0010 §5.1); empty string omits it. */
   const renderRoleNotesSection = (roleId: string): string => {
     const notes = withStaleMarks(
       sql<Record<string, unknown>>`

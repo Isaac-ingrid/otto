@@ -62,7 +62,7 @@ type SentRow = { id: string; providerMsgId: string | null; kind: string; payload
 
 /** Groups ALL sent rows by providerMsgId (a merged quiet group shares one id across text and
  *  card members) and renders each group as ONE message — exactly GET /api/messages in
- *  production (ADR-0003). */
+ *  production (ADR-0001). */
 async function sentMessages(): Promise<Array<{ id: string; kind: "text" | "card"; body: string }>> {
   const rows = (await ownerStub().outboundRows(100)).filter((r) => r.status === "sent") as unknown as SentRow[];
   const groups = new Map<string, SentRow[]>();
@@ -92,7 +92,7 @@ async function sentCardBodies(): Promise<Array<{ body: string }>> {
   return (await sentMessagesByKind("card")).map((m) => ({ body: m.body }));
 }
 
-/** Sent messages of one kind, payload strings (ADR-0003: rows ARE the messages). */
+/** Sent messages of one kind, payload strings (ADR-0001: rows ARE the messages). */
 async function sentPayloads(kind: "text" | "card"): Promise<string[]> {
   return (await sentMessagesByKind(kind)).map((m) => m.body);
 }

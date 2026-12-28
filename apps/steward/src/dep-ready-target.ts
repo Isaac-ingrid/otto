@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 1 & 3: explicit repository target resolution, display-version
+// ADR-0011 Owner Workflow Slice 1 & 3: explicit repository target resolution, display-version
 // token generation, and read-model projection across `depready:` cards and `dep-ready:` Roles.
 import { createHash } from "node:crypto";
 import { chooseMachine, type MachineCandidate } from "./dispatch.ts";

@@ -21,9 +21,9 @@ import { escapeMarkers } from "./wake-text.ts";
  *  (connector-pi.md §15.5 leaves the exact number to real-world data; 0.8 keeps a resume
  *  only while the session still has headroom after pi's own compaction). */
 export const HIGH_CONTEXT_USAGE = 0.8;
-/** ADR-0029: cumulative adapter compactions at or above this threshold force a fresh worker session. */
+/** ADR-0015: cumulative adapter compactions at or above this threshold force a fresh worker session. */
 export const COMPACTION_DRIFT_COUNT = 2;
-/** ADR-0029: idle duration + non-trivial context/compaction forces a fresh worker session. */
+/** ADR-0015: idle duration + non-trivial context/compaction forces a fresh worker session. */
 export const STALE_SESSION_IDLE_MS = 36 * 3_600_000;
 export const STALE_SESSION_CONTEXT_PERCENT = 50;
 
@@ -37,8 +37,8 @@ export type NewSessionReason =
   | "repo_switch" // the continuation targets a different repository
   | "mode_switch" // readonly ⇄ write: the session cannot run the task
   | "context_high" // the previous session's context usage ran high
-  | "compaction_drift" // the previous session compacted repeatedly (ADR-0029)
-  | "stale_session" // the previous session sat idle >= 36h with non-trivial context or compaction (ADR-0029)
+  | "compaction_drift" // the previous session compacted repeatedly (ADR-0015)
+  | "stale_session" // the previous session sat idle >= 36h with non-trivial context or compaction (ADR-0015)
   | "worktree_cleaned" // the previous worker's worktree directory was cleaned up on archive
   | "skill_changed" // the Role's managed skill set/versions differ from what the previous session received
   | "session_unusable"; // broken session: the connector would refuse to deliver

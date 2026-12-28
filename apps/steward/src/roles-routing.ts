@@ -1,5 +1,5 @@
 // Resident Roles Stage 2/3 deterministic inbound route matching, untrusted webhook fencing,
-// and wake target resolution across Thread / Role / Home (ADR-0024 §5.3–§5.6).
+// and wake target resolution across Thread / Role / Home (ADR-0010 §5.3–§5.6).
 import {
   isNonGitInboundSource,
   isValidInboundSource,
@@ -126,7 +126,7 @@ function routeMatchesRepo(
   source: InboundWebhookSource,
   repoFullName: string,
 ): boolean {
-  // ADR-0034 Decision 1: For non-Git sources (`linear`, or `generic:*` without a Git slug),
+  // ADR-0020 Decision 1: For non-Git sources (`linear`, or `generic:*` without a Git slug),
   // `route.repoId` is the target repository binding, NOT a match filter.
   // However, if a `generic:*` route declares an explicit `repoPattern` (not `*`) with no `repoId`,
   // omitting `repoFullName` MUST NOT bypass the pattern filter.
@@ -154,7 +154,7 @@ function resolveRepoIdForEvent(
   if (route.repoId) {
     return roleCoversRepo(role, route.repoId) ? { ok: true, repoId: route.repoId } : { ok: false };
   }
-  // ADR-0034 Decision 1: Non-Git route with no `repoId` yields a repository-less Thread,
+  // ADR-0020 Decision 1: Non-Git route with no `repoId` yields a repository-less Thread,
   // which `selected_repos` Roles may own for read-only triage.
   if (isNonGitEvent(source, repoFullName)) {
     return { ok: true, repoId: null };
@@ -372,7 +372,7 @@ export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRo
   };
 }
 
-// ADR-0042. This address cannot be submitted as a Thread wake. Even an
+// ADR-0028. This address cannot be submitted as a Thread wake. Even an
 // existing Role receives an isolated, tool-free invocation, never a session seed.
 export type ConsultationRoute = {
   roleId: string;
@@ -472,7 +472,7 @@ export async function resolveWakeExecutionTarget(
       if (!boundThread.archived && !boundThread.archiving) {
         const ownerRole = boundThread.ownerRoleId ? ledger.roles.get(boundThread.ownerRoleId) : null;
         if (isAutoTrigger && ownerRole) {
-          // ADR-0024 Decision 4: an archived ownerRoleId leaves the Thread unowned for Home/non-Role wakes;
+          // ADR-0010 Decision 4: an archived ownerRoleId leaves the Thread unowned for Home/non-Role wakes;
           // only skip when the owning Role is paused OR the wake explicitly targeted a non-active Role.
           if (ownerRole.status === "paused" || (ownerRole.status !== "active" && wake.targetRoleId === ownerRole.roleId)) {
             return { kind: "skip", reason: `skipped:role_${ownerRole.status}`, ...(routineId ? { routineId } : {}) };

@@ -13,7 +13,7 @@ import {
   parseProposalPayload,
 } from "../src/index.ts";
 
-describe("readonly proposal protocol schema (ADR-0022 Stages 3–4)", () => {
+describe("readonly proposal protocol schema (ADR-0008 Stages 3–4)", () => {
   const validPayload = {
     kind: "readonly_probe" as const,
     targetRepoRef: "shared-contracts",

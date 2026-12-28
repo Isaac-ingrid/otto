@@ -654,7 +654,7 @@ export class StewardCardActionsService {
     const cardRoleRow = rawCardRoleId ? this.deps.ledger.roles.get(rawCardRoleId) : null;
     const activeCardRoleId = cardRoleRow && cardRoleRow.status !== "archived" ? cardRoleRow.roleId : null;
 
-    // ADR-0029 Stage 3: deterministic zero-LLM execution for validated deferred routing actions.
+    // ADR-0015 Stage 3: deterministic zero-LLM execution for validated deferred routing actions.
     let deferredFallbackReason: string | null = null;
     if (candidate && chosenThread && question.deferredActionJson) {
       const outcome = await this.tryExecuteDeferredRoutingAction({
@@ -701,7 +701,7 @@ export class StewardCardActionsService {
     });
   }
 
-  /** ADR-0029 Stage 3: attempt zero-LLM execution of a deferred routing action bound to an ask_user card. */
+  /** ADR-0015 Stage 3: attempt zero-LLM execution of a deferred routing action bound to an ask_user card. */
   private async tryExecuteDeferredRoutingAction(input: {
     msgId: string;
     cardMsgId: string;

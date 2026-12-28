@@ -1,5 +1,5 @@
 // Deterministic template tests (issue #5): three-part reports, tone by nature, truncation —
-// all without any LLM (steward.md §6.4, spec §7.5). ADR-0003: a "card" is a local message —
+// all without any LLM (steward.md §6.4, spec §7.5). ADR-0001: a "card" is a local message —
 // structured plain text plus opaque-action buttons.
 import { describe, expect, it } from "vitest";
 import type { ReportRow, WorkerRow } from "../src/ledger.ts";
@@ -306,7 +306,7 @@ describe("reportCardFor: the answer section (issue #76)", () => {
   });
 });
 
-describe("bounded report labels deterministic rendering (ADR-0022 Stage 1)", () => {
+describe("bounded report labels deterministic rendering (ADR-0008 Stage 1)", () => {
   it("omits 标签 line when labels is null or empty, and renders it beneath heading when present", () => {
     const unlabeled = reportCardFor(report({ labels: null }), worker, "mac-studio", "登录 bug");
     const emptyLabeled = reportCardFor(report({ labels: [] }), worker, "mac-studio", "登录 bug");

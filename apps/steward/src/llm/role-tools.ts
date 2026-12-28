@@ -66,7 +66,7 @@ export function defineSuggestRoleActionTool(
           title: Type.Optional(Type.String()),
           goal: Type.Optional(Type.String()),
           repoId: Type.Optional(Type.String()),
-          // ADR-0027 Stage 3: launch_plan fields (strictly validated by ProposedRoleActionSchema.safeParse)
+          // ADR-0013 Stage 3: launch_plan fields (strictly validated by ProposedRoleActionSchema.safeParse)
           topology: Type.Optional(Type.Union([Type.Literal("split"), Type.Literal("pipeline"), Type.Literal("race")])),
           architectPrompt: Type.Optional(Type.String()),
           architectProfile: Type.Optional(Type.String()),
@@ -245,7 +245,7 @@ export function defineSuggestRoleActionTool(
           resolvedRepoId ??= prepared.resolvedRepoId;
           if (prepared.threadId) effectiveThreadId = prepared.threadId;
           if (cleanAction.sourceCommitteeId) {
-            // ADR-0027 §5.4: canonical dedupeKey so one committee has at most one pending launch_plan suggestion.
+            // ADR-0013 §5.4: canonical dedupeKey so one committee has at most one pending launch_plan suggestion.
             effectiveDedupeKey = `fanout-plan:${cleanAction.sourceCommitteeId}`;
           }
         }

@@ -1,4 +1,4 @@
-// ADR-0035: Steward-side machine drain state, placement avoidance with fallbackProfiles,
+// ADR-0021: Steward-side machine drain state, placement avoidance with fallbackProfiles,
 // race-guard `machine_draining` hold (never `markStartFailed`), drain-end release without
 // prematurely releasing offline-ask holds, queued-start replay skip while draining, and
 // Connector `updateAvailable` / `upgradeReport` quiet-routing & timeline recording.
@@ -53,7 +53,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0035: Steward machine drain mode (dual-runtime)", () => {
+describe("ADR-0021: Steward machine drain mode (dual-runtime)", () => {
   it("advertises features.machineStatus (and quietHours when enabled) in welcome, and surfaces draining in Workspace + /api/v1/machines", async () => {
     // Enable quiet hours so welcome carries features.quietHours too.
     await runInDurableObject(ownerStub(), (instance: Steward) => {

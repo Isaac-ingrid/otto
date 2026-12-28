@@ -1,7 +1,7 @@
 # Otto 常驻 AI 员工 / 角色（Resident Roles）实施计划
 
-状态：已实施（2026-12-07，Stage 1–4 全部落地并验收；第 2 次评审后第 3 版）。决策记录：[ADR-0024](../adr/0024-resident-roles.md)（accepted）。
-前置：[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
+状态：已实施（2026-12-07，Stage 1–4 全部落地并验收；第 2 次评审后第 3 版）。决策记录：[ADR-0010](../adr/0010-resident-roles.md)（accepted）。
+前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）、
 [记忆与主动控制面](./memory-and-proactive-control-plane.md)。
 
@@ -38,7 +38,7 @@
 ## 2. 不变量
 
 1. **职责分层**：`sh_agent_profile` 管执行，`sh_resident_role` 管职责；派发始终走现有 `Dispatcher`。
-2. **复用 ADR-0023 运行时**：Role 会话通过 `piHarness.sessions.create()` 创建，复用按会话划分的 guard、stream、`stopTurn`、模型同步和驱逐续跑。
+2. **复用 ADR-0009 运行时**：Role 会话通过 `piHarness.sessions.create()` 创建，复用按会话划分的 guard、stream、`stopTurn`、模型同步和驱逐续跑。
 3. **身份与策略不可自改**：始终以 Otto 身份说话；模型工具不能修改 charter、preset、scope 或上限。
 4. **单写入方**：任一 Thread 在任一时刻只有一个可写会话（§5.2），且内部 wake / 回复不会错误回落到非写入方。
 5. **授权来源闭合**：`user:` 允许写；`routine:` 维持现状；`route:` 只允许只读（不含 `dispatch_plan` 与写派发）；未命中路由的 `webhook:` 保持全盘封锁；`route:` 永远不会升级为 `user:`。全部计入 `MAX_AUTO_HOPS = 8`。
@@ -227,7 +227,7 @@ ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT;   -- Stage 4 生
 | 恢复为 `active` | 仍指向该 Role 的 Thread 自动重新生效（先过活跃 `slug` 唯一校验） | 已停用的路由不自动恢复，需在控制面手动重新启用 | — |
 
 `set_status` 请求体：`{ id, action: "set_status", roleId, status, successorRoleId?, expandScope? }`。整个归档或改状态动作在一个事务内完成（会话 abort 在事务提交后执行，参照 `archiveThread` 写法）。
-- 仓库作用域：`scopeMode = 'selected_repos'` 时，`start_worker` / `spawn_committee` / `dispatch_plan` / `list_repo_skills` / `notes_*` 的仓库必须在 `scopedRepoIdsJson` 内。读取 Thread 不受此限制（与 ADR-0023「读工具不受限」一致），但简报只展示作用域内容。
+- 仓库作用域：`scopeMode = 'selected_repos'` 时，`start_worker` / `spawn_committee` / `dispatch_plan` / `list_repo_skills` / `notes_*` 的仓库必须在 `scopedRepoIdsJson` 内。读取 Thread 不受此限制（与 ADR-0009「读工具不受限」一致），但简报只展示作用域内容。
 
 ### 5.3 `route:` 授权
 
@@ -277,7 +277,7 @@ ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT;   -- Stage 4 生
 
 ## 6. Stage 3：工作台
 
-遵循 ADR-0016：只用 `dom.js` 的 `h()`，不写内联样式，中英词条保持对称。
+遵循 ADR-0002：只用 `dom.js` 的 `h()`，不写内联样式，中英词条保持对称。
 
 - `web.ts`：页面白名单加入 `^/app/roles/([\w-]+)$`。
 - 侧边栏：在 All messages 下方加 Roles 区（只列 `active` / `paused`）。状态点：`--green` 运行中，灰色待命，`--amber` 有待审建议或 **Needs you**。Thread 行对 `ownerRoleId` 非空的显示 mono 岗位标签。
@@ -316,7 +316,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 ## 8. 落地后同步
 
 - `CONTEXT.md`：新增 **Resident Role** 词条；修订 **Steward**（Roles 都以 Otto 身份运行）和 **Note**（新增 `role` 层）；**Thread** 词条补充 `ownerRoleId`。
-- ADR-0024 在 Stage 2 合入后改为 `accepted`。
+- ADR-0010 在 Stage 2 合入后改为 `accepted`。
 
 ## 9. 开放问题
 

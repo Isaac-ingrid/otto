@@ -1,4 +1,4 @@
-// Routes audit (issue #27 + ADR-0010): public entry points are the login page, its script,
+// Routes audit (issue #27 + ADR-0001): public entry points are the login page, its script,
 // the brand assets, POST /pair, and the password/passkey authentication endpoints. The owner
 // API answers only to an explicit SERVER_KEY; every other route must stay walled. This sweep
 // makes a new accidental public route fail before it ships.
@@ -83,13 +83,13 @@ const PROBE_PATHS = [
   "/artifact-asset/art_probe/shot-1.png",
   "/app/api/nonexistent",
   "/app/unknown", // unknown app pages are not a login-gated route index
-  "/setup", // removed with the Feishu channel (ADR-0003) — stays a 404 forever
-  "/channels/feishu/events", // removed with the Feishu channel (ADR-0003) — stays a 404 forever
+  "/setup", // removed with the Feishu channel (ADR-0001) — stays a 404 forever
+  "/channels/feishu/events", // removed with the Feishu channel (ADR-0001) — stays a 404 forever
 ];
 
 const METHODS = ["GET", "HEAD", "POST", "PUT", "DELETE", "OPTIONS"] as const;
 
-describe("routes audit: no unauthenticated surface beyond the documented entry points (issue #27, ADR-0003)", () => {
+describe("routes audit: no unauthenticated surface beyond the documented entry points (issue #27, ADR-0001)", () => {
   beforeEach(async () => {
     await resetChannelState();
   });
@@ -130,7 +130,7 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
     }
   });
 
-  it("the owner API answers only to the SERVER_KEY bearer (ADR-0003)", async () => {
+  it("the owner API answers only to the SERVER_KEY bearer (ADR-0001)", async () => {
     // Wrong key, no key: 401, and the Durable Object is never asked (no inbound row).
     for (const headers of [undefined, { Authorization: "Bearer wrong-key", "content-type": "application/json" }]) {
       expect((await request("/api/messages", { method: "POST", headers, body: JSON.stringify({ text: "hi" }) })).status).toBe(401);

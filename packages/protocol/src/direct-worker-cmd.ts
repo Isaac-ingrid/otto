@@ -1,4 +1,4 @@
-// Direct worker commands from an open session view (issue #84, ADR-0011,
+// Direct worker commands from an open session view (issue #84, ADR-0001,
 // docs/design/connector-do-protocol.md §6.8): a browser that already has a worker's session
 // view open may send/interrupt that worker directly, without routing through Otto's
 // conversation. v1 scope is deliberately the mechanical subset of §6.2 that already has a

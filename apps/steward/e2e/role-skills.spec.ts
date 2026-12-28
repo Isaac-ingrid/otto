@@ -1,4 +1,4 @@
-// ADR-0026 Stage 3: End-to-end Chromium Playwright verification for Managed Role Skills
+// ADR-0012 Stage 3: End-to-end Chromium Playwright verification for Managed Role Skills
 // (Control Plane Managed Skills CRUD inside existing 9-tab Skills pane, Role skill binding +
 // live index budget, skill_in_use delete guard, Role -> Worker deterministic prompt injection
 // verified on the real connector start_worker command, and slug@sha7 timeline audit pill).
@@ -128,7 +128,7 @@ async function pairCoreConnector(srv: BrowserTestServer) {
   };
 }
 
-test.describe("ADR-0026 Stage 3: Managed Role Skills browser E2E", () => {
+test.describe("ADR-0012 Stage 3: Managed Role Skills browser E2E", () => {
   test("creates managed skill, binds to Role with always_worker, guards in-use deletion, injects skill markdown into real connector start_worker prompt, and shows slug@sha7 badge", async () => {
     const connector = await pairCoreConnector(server);
     try {

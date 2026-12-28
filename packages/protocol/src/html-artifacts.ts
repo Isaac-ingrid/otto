@@ -1,4 +1,4 @@
-// ADR-0031: Sandboxed HTML Artifacts (`html_report`, `html_decision`), Visual Evidence Assets,
+// ADR-0017: Sandboxed HTML Artifacts (`html_report`, `html_decision`), Visual Evidence Assets,
 // separate `artifact_upload` -> `artifact_upload_ack` wire channel, and `artifactManifest` contract.
 import { z } from "zod";
 import { ARTIFACT_HTML_MAX_BYTES, SHA256_HEX_RE } from "./orchestration.ts";

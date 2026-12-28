@@ -162,7 +162,7 @@ export async function waitRunsSettled(timeoutMs = 10_000): Promise<void> {
   }
 }
 
-// ---- The owner API (ADR-0003): SERVER_KEY-gated /api/* on the Worker --------------------------
+// ---- The owner API (ADR-0001): SERVER_KEY-gated /api/* on the Worker --------------------------
 
 const API_HEADERS = { "content-type": "application/json", Authorization: "Bearer test-server-key-not-a-secret" } as const;
 
@@ -203,7 +203,7 @@ export async function mintLoginLink(): Promise<string> {
   return ((await res.json()) as { url: string }).url;
 }
 
-/** ADR-0003: the owner is implicit — whoever holds SERVER_KEY. Tests keep this as their
+/** ADR-0001: the owner is implicit — whoever holds SERVER_KEY. Tests keep this as their
  *  "the deployment is ready" step: one real API request, so the DO records the deployment
  *  origin (card timeline links and the pairing command need it). */
 export async function configureAndBind(_senderId = "ou_owner"): Promise<void> {
@@ -461,7 +461,7 @@ export class FakeConnector {
   qualityGates = false;
   premergeVerify = false;
   approvedProbes: string[] = [];
-  /** ADR-0035: optional draining flag carried in hello on reconnect. */
+  /** ADR-0021: optional draining flag carried in hello on reconnect. */
   draining = false;
   drainingSince: number | null = null;
   /** Last welcome frame received by connect(). */

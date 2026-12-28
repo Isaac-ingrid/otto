@@ -105,7 +105,7 @@ describe("WorktreeManager (connector-pi.md §8.2)", () => {
     expect((await git(repo, ["branch", "--list", committed.branch])).trim()).toBe("");
   });
 
-  it("ADR-0030 CS-4: findWorktreeByBranch scopes to worktreesRoot, rejects prunable/outside worktrees, and attachExistingBranch / removeWorktreeKeepBranch preserve branch", async () => {
+  it("ADR-0016 CS-4: findWorktreeByBranch scopes to worktreesRoot, rejects prunable/outside worktrees, and attachExistingBranch / removeWorktreeKeepBranch preserve branch", async () => {
     const created = await manager.create({ repoPath: repo, threadId: "t-find-branch" });
     writeFileSync(join(created.path, "feature.txt"), "keep me\n");
     await git(created.path, ["add", "feature.txt"]);

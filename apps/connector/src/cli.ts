@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// `npx @isaac2ingrid/otto <command>` (ADR-0014; npm scope: ADR-0013).
+// `npx @isaac2ingrid/otto <command>` (ADR-0001).
 //
 //   connect <url> <code>   redeem a pairing code, then install + start the background
 //                          service (launchd agent on macOS, systemd --user unit on Linux,
@@ -24,7 +24,7 @@
 //                          directory, and whether pi runs with --approve there. Never
 //                          settable by a remote command — only here, on the machine
 //   daemon [--supervise]   internal: the background service's entry point; refuses to start
-//                          when another daemon already holds this state directory (ADR-0018
+//                          when another daemon already holds this state directory (ADR-0004
 //                          decision 10), as does `connect --foreground`. With --supervise the
 //                          lock is held by this process and the daemon runs as its child, so a
 //                          crash is restarted with backoff (decision 12) — what the Windows
@@ -850,7 +850,7 @@ async function installCommand(argv: string[]): Promise<void> {
   console.log(`logs:     ${join(dir, "logs", "connector.log")}`);
 }
 
-// --- drain / config / upgrade (ADR-0035) -----------------------------------------------------
+// --- drain / config / upgrade (ADR-0021) -----------------------------------------------------
 
 function expandFlagEquals(argv: string[]): string[] {
   const out: string[] = [];
@@ -1096,7 +1096,7 @@ async function upgradeCommand(argv: string[]): Promise<void> {
 }
 
 /**
- * Internal detached helper spawned by in-process `autoUpgrade: "drain"` (ADR-0035 review MF-1).
+ * Internal detached helper spawned by in-process `autoUpgrade: "drain"` (ADR-0021 review MF-1).
  * Runs OUTSIDE the daemon's own lifetime so macOS `launchctl`, Linux `systemd`, and Windows
  * `--supervise` restarts complete reliably without self-killing or deleting the Run key.
  */
@@ -1257,7 +1257,7 @@ function refuseIfDaemonRunning(dir: string): void {
 }
 
 /** `[supervised: child pid 4711, 2 restarts]` for the daemon line, when the lock's holder is a
- *  supervisor (ADR-0018 decision 12). Nothing when the lock is held by a plain daemon, or by a
+ *  supervisor (ADR-0004 decision 12). Nothing when the lock is held by a plain daemon, or by a
  *  supervisor's leftovers that are no longer the holder: a state file is a nicety, the lock
  *  decides. */
 function supervisionNote(dir: string, lockPid: number | null): string {
@@ -1268,7 +1268,7 @@ function supervisionNote(dir: string, lockPid: number | null): string {
   return ` [supervised: ${parts.join(", ")}]`;
 }
 
-/** Runs the daemon in this process while holding the single-instance lock (ADR-0018 phase 2):
+/** Runs the daemon in this process while holding the single-instance lock (ADR-0004 phase 2):
  *  two daemons would share ~/.otto and the steward would not catch them, because a duplicate
  *  `hello` is settled by connEpoch — so they would take turns superseding each other while both
  *  ran reconcile and the watchdog over the same pi processes. Both entry points go through here:
@@ -1374,7 +1374,7 @@ async function runSupervisedChild(dir: string, machineName: string): Promise<voi
   await new Promise<void>(() => {});
 }
 
-/** Supervises the daemon (ADR-0018 decision 12): the lock is already held by this process, and the
+/** Supervises the daemon (ADR-0004 decision 12): the lock is already held by this process, and the
  *  daemon runs as a child that is restarted with backoff whenever it exits. The child's stdout and
  *  stderr are appended to logs/supervisor.log, because a hidden logon autostart has no console —
  *  whatever the daemon prints before its own logger exists would otherwise be thrown away. */
@@ -1580,7 +1580,7 @@ function describeVerifyAllowlist(allowlist: readonly string[] | null): string {
 /** `otto repo-config <path> [--isolation worktree|in-place] [--concurrency parallel|serial]
  * [--approve|--no-approve] [--setup-hook <script>] [--archive-hook <script>]
  * [--approve-hooks | --clear-hooks] [--allow-verify "<prefix>" | --deny-verify | --clear-verify]`
- * (§8.2/§13, ADR-0022 Stage 2): local-only per-repo settings stored in `connector.sqlite`. */
+ * (§8.2/§13, ADR-0008 Stage 2): local-only per-repo settings stored in `connector.sqlite`. */
 async function repoConfig(argv: string[]): Promise<void> {
   const { path, isolation, concurrency, approve, setupHook, archiveHook, approveHooks, clearHooks, verifyAllowlist } =
     parseRepoConfigArgv(argv);

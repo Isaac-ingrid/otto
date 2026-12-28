@@ -1,6 +1,6 @@
 # Web entry and the session viewer
 
-Status: implemented ([ADR-0005](../adr/0005-web-entry-and-local-sessions.md), [ADR-0010](../adr/0010-browser-password-authentication.md); browser authentication supersedes the link-only entry in ADR-0003/0005. The device-first claim variant was rejected as [ADR-0006](../adr/0006-device-first-claim-rejected.md)). This is how it is built; the decisions and their reasons are in the ADRs, the operator's steps in [deploy.md](../deploy.md).
+Status: implemented ([ADR-0001](../adr/0001-otto-foundation-baseline.md); browser password/passkey authentication supersedes the earlier link-only entry). This is how it is built; the decisions and their reasons are in the ADRs, the operator's steps in [deploy.md](../deploy.md).
 
 ## Doors
 
@@ -36,7 +36,7 @@ The owner is the single person who controls the deployment password/passkeys and
 - **Pairing** (`/app/api/pairing`): mints a one-time code (10 minutes) keyed by the client's request id, so a retry gets the same code, and returns the full `npx @isaac2ingrid/otto connect <origin> <code>` command. It is shown only in the machines panel, never in the conversation feed (`private: true` on the outbound row).
 - **Revoke** (`/app/api/machines/revoke`): bumps the device epoch and closes the connection with `4403`.
 - **First run**: after password sign-in, the page asks for settings (a model key), then offers an optional passkey and machine connection.
-- **Reports, questions and decisions** are outbound rows on the one local channel (ADR-0003: the row settles with `providerMsgId` = row id; `GET /api/messages` reads the same rows back). The workspace derives its structured view (tone, title, body, note) from the message templates' own markers — the leading 【Thread】 prefix and tone emoji — so the API's flat text and the workspace's cards can never disagree. They exist whether or not a browser is connected; a connected one is nudged. Detail links are not generated inside the workspace: it is the page.
+- **Reports, questions and decisions** are outbound rows on the one local channel (ADR-0001: the row settles with `providerMsgId` = row id; `GET /api/messages` reads the same rows back). The workspace derives its structured view (tone, title, body, note) from the message templates' own markers — the leading 【Thread】 prefix and tone emoji — so the API's flat text and the workspace's cards can never disagree. They exist whether or not a browser is connected; a connected one is nudged. Detail links are not generated inside the workspace: it is the page.
 
 ## Session content
 

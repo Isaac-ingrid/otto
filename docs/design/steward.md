@@ -1,6 +1,6 @@
 # Design: the steward (Durable Object internals)
 
-> **Status note (ADR-0003/0010):** the Feishu channel this design describes — QR onboarding,
+> **Status note (ADR-0001):** the Feishu channel this design describes — QR onboarding,
 > the webhook inbound, cards — is removed for now. The owner uses the password/passkey web
 > workspace; the optional `/api/*` surface remains SERVER_KEY-gated. Outbound rows render
 > locally as text + buttons. The rest of this document (ledger, routing, routines, questions)
@@ -560,9 +560,9 @@ Replying to a user message requires the run's final text. `harness.wait(operatio
 
 > **Verified (issue #6).** Both `pending()` (lists unsettled operations) and `wait()` (resolves immediately for a settled one; `not_found` for a never-submitted one — which is exactly the crash-recovery resubmit path) behave as declared. The 2-second poll runs as the `pollRuns` alarm; user runs reply with the final text, every other kind discards it.
 
-**One conversation, so one turn at a time (ADR-0017, issue #2).** A message that arrives while a turn is running is submitted with `whenBusy: "followUp"`: pi queues it and starts it when the placed run ends. Both replies land in submission order, each keyed `reply:<operationId>` and bound to the message that asked for it, so the queue never loses or reorders an answer. Turns are *not* forked: the root transcript is the steward's memory (§1), so a second concurrent session would answer without the exchange it was never given.
+**One conversation, so one turn at a time (ADR-0003, issue #2).** A message that arrives while a turn is running is submitted with `whenBusy: "followUp"`: pi queues it and starts it when the placed run ends. Both replies land in submission order, each keyed `reply:<operationId>` and bound to the message that asked for it, so the queue never loses or reorders an answer. Turns are *not* forked: the root transcript is the steward's memory (§1), so a second concurrent session would answer without the exchange it was never given.
 
-The owner can end a turn early: `POST /app/api/turn/stop` (workspace session + CSRF, idempotent on the browser's request id) aborts the session — pi withdraws the queued inputs and aborts the placed run — and the settler reads the outcome rather than guessing at it. `aborted` is mapped to `sh_run.status = 'cancelled'`, which is **not** the failure path: the owner gets one deterministic line (`TURN_STOPPED_NOTICE`) instead of the failed-run notice, the settle-time dispatch check does not fire, and the reply-side relays (memory ChangeReports, the once-a-day budget note, §12) are deliberately left pending for the next real reply. A run the abort withdrew was never placed, so nothing is resubmitted for it; workers already dispatched keep running, because they are processes on the owner's machines and stopping one is `interrupt_worker`'s job (ADR-0011).
+The owner can end a turn early: `POST /app/api/turn/stop` (workspace session + CSRF, idempotent on the browser's request id) aborts the session — pi withdraws the queued inputs and aborts the placed run — and the settler reads the outcome rather than guessing at it. `aborted` is mapped to `sh_run.status = 'cancelled'`, which is **not** the failure path: the owner gets one deterministic line (`TURN_STOPPED_NOTICE`) instead of the failed-run notice, the settle-time dispatch check does not fire, and the reply-side relays (memory ChangeReports, the once-a-day budget note, §12) are deliberately left pending for the next real reply. A run the abort withdrew was never placed, so nothing is resubmitted for it; workers already dispatched keep running, because they are processes on the owner's machines and stopping one is `interrupt_worker`'s job (ADR-0001).
 
 ### 6.4 Report format and merging
 
@@ -706,7 +706,7 @@ Feishu is the first implementation. "QR-code creation", "long connection vs webh
 
 ## 10. The web read model
 
-The web app is the workspace (spec §7.3, [ADR-0004](../adr/0004-web-workspace.md)): the owner's conversation, the Threads and the decisions waiting for them, drawn from one snapshot (`workspace.ts`, assembled over the memory module's `views.workspace`) and kept current by a nudge — every ledger write tells connected workspaces to refetch, and the words of a reply being written follow over pi's event stream (`workspace-stream.ts`, the one place that touches that experimental API):
+The web app is the workspace (spec §7.3, [ADR-0001](../adr/0001-otto-foundation-baseline.md)): the owner's conversation, the Threads and the decisions waiting for them, drawn from one snapshot (`workspace.ts`, assembled over the memory module's `views.workspace`) and kept current by a nudge — every ledger write tells connected workspaces to refetch, and the words of a reply being written follow over pi's event stream (`workspace-stream.ts`, the one place that touches that experimental API):
 
 | Surface | Source |
 |---|---|
@@ -718,9 +718,9 @@ The web app is the workspace (spec §7.3, [ADR-0004](../adr/0004-web-workspace.m
 | Machines dialog | `/app/api/machines/revoke` (the workspace API) |
 | Memory page, routine list | Later phase |
 
-Owner actions come in over `/app/api` (session cookie + CSRF token + same origin + JSON): a message, a card button, "read", logout. Each carries a client request id (`sh_web_request`; the run is `user:web:<id>`), so a retry is one effect. A button is validated against the card's own buttons and its decision must still be open; it then enters the same handlers an owner API action does — the workspace and `GET /api/messages` are two views of the one local channel (ADR-0003).
+Owner actions come in over `/app/api` (session cookie + CSRF token + same origin + JSON): a message, a card button, "read", logout. Each carries a client request id (`sh_web_request`; the run is `user:web:<id>`), so a retry is one effect. A button is validated against the card's own buttons and its decision must still be open; it then enters the same handlers an owner API action does — the workspace and `GET /api/messages` are two views of the one local channel (ADR-0001).
 
-Password or passkey sign-in opens the browser session; explicit-key deployments can still exchange a legacy one-time link. See [ADR-0010](../adr/0010-browser-password-authentication.md) and [web-entry.md](web-entry.md). Write operations issued from the web are likewise logged to `sh_note_log` / audit, keeping "forgetting and changes visible to the user".
+Password or passkey sign-in opens the browser session; explicit-key deployments can still exchange a legacy one-time link. See [ADR-0001](../adr/0001-otto-foundation-baseline.md) and [web-entry.md](web-entry.md). Write operations issued from the web are likewise logged to `sh_note_log` / audit, keeping "forgetting and changes visible to the user".
 
 ## 11. Consistency and idempotency
 

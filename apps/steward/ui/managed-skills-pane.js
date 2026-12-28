@@ -1,4 +1,4 @@
-// ADR-0026 Stage 3: Owner Control Plane Managed Role Skills library pane (rendered inside the
+// ADR-0012 Stage 3: Owner Control Plane Managed Role Skills library pane (rendered inside the
 // existing `skills` tab alongside Repository Skills, keeping CONTROL_PLANE_TABS at 9).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';
@@ -50,7 +50,7 @@ export const MANAGED_SKILLS_I18N_KEYS = [
 
 /**
  * Estimates the rendered `otto-role-skills-index` character footprint (including pi-durable tag
- * wrapper) for the Role editor's live budget readout (ADR-0026 §5).
+ * wrapper) for the Role editor's live budget readout (ADR-0012 §5).
  */
 export function estimateRoleSkillIndexChars(bindings, skillsById) {
   const list = Array.isArray(bindings) ? bindings : [];

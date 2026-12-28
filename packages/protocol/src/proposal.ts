@@ -1,4 +1,4 @@
-// Read-only worker proposals (ADR-0022 Decisions 5-8; Stage 2 `advisor_consult`).
+// Read-only worker proposals (ADR-0008 Decisions 5-8; Stage 2 `advisor_consult`).
 //
 // Workers may submit bounded `readonly_probe` or `advisor_consult` proposals over the
 // existing `events` stream. Write proposals are excluded by design; Steward adjudicates

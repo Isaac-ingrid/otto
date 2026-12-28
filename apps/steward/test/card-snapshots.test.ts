@@ -1,7 +1,7 @@
 // Message snapshots and the merge budget (issue #11, spec §7.5–7.6 / steward.md §6.4): the
 // single done-report message and the merged quiet message are stable formats — a snapshot
 // change is a deliberate, reviewable edit, never an accident. Pure unit tests: no DO, no LLM.
-// ADR-0003: messages are locally rendered text (+ buttons), read back via GET /api/messages.
+// ADR-0001: messages are locally rendered text (+ buttons), read back via GET /api/messages.
 import { describe, expect, it } from "vitest";
 import type { ReportRow, WorkerRow } from "../src/ledger.ts";
 import {

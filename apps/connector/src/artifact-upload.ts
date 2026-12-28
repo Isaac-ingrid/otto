@@ -1,4 +1,4 @@
-// ADR-0031 Decision 2: Single-frame `artifact_upload` -> `artifact_upload_ack` relay strictly
+// ADR-0017 Decision 2: Single-frame `artifact_upload` -> `artifact_upload_ack` relay strictly
 // prior to emitting `report`, with HTML fail-fast and offline startup-replay queueing.
 import type {
   ArtifactManifest,

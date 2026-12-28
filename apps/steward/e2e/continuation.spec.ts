@@ -3,7 +3,7 @@ import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
 
-test("ADR-0039 owner confirms and forgets acceptance and selects free preparation independently", async ({ page }) => {
+test("ADR-0025 owner confirms and forgets acceptance and selects free preparation independently", async ({ page }) => {
   const server = await startBrowserTestServer();
   try {
     const l = server.ledger;

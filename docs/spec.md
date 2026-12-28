@@ -5,20 +5,20 @@
 > The Cloudflare-only, Feishu, and one-click onboarding statements below record earlier
 > proposals, not the current setup instructions.
 >
-> **Update (ADR-0003/0010):** the chat-channel requirement (Feishu) is deferred. The owner
+> **Update (ADR-0001):** the chat-channel requirement (Feishu) is deferred. The owner
 > uses the browser workspace, whose optional programmatic API remains SERVER_KEY-gated;
 > the channel sections remain as the future-integration design. Other historical deployment
 > assumptions are superseded by the current runbooks linked above.
 >
-> **Update (ADR-0004/0005):** the web workspace is the owner's everyday entry — one
+> **Update (ADR-0001):** the web workspace is the owner's everyday entry — one
 > continuous conversation over the API's local channel, with Threads, "Needs you" decisions,
 > and worker session records read on demand from their machines ([web entry](design/web-entry.md)).
 >
-> **Update (ADR-0010):** browser access now uses a deployment password or passkey at the public
+> **Update (ADR-0001):** browser access now uses a deployment password or passkey at the public
 > root URL. The one-time-link statements below record the earlier Feishu-era design. Card detail
 > links remain; API-issued login links are now an explicit-key compatibility path.
 >
-> **Update (ADR-0016/0017):** the workspace is a dark instrument-panel surface, and the owner's
+> **Update (ADR-0002/0003):** the workspace is a dark instrument-panel surface, and the owner's
 > conversation is strictly **serial** — one turn at a time, queued by durability rather than
 > concurrency, and endable by the owner. §11 below is about workers running in parallel on a
 > machine, which is unaffected.
@@ -148,7 +148,7 @@ Content that does not fit in chat is viewed on the web via a link. The web is no
 - Machine management (pair, revoke).
 
 Historical design: login was handled by the IM, with one-time signed links. Browser password and
-passkey sign-in now supersede this flow ([ADR-0010](adr/0010-browser-password-authentication.md)).
+passkey sign-in now supersede this flow ([ADR-0001](adr/0001-otto-foundation-baseline.md)).
 
 ### 7.4 Visibility Layers
 
@@ -221,7 +221,7 @@ The core idea: **distinguish "the machine is temporarily away" from "the task fa
 | Connection drops mid-task | The worker is marked "lost contact", not failed. The steward neither retries nor declares failure; it waits, and only mentions it in a report if the loss of contact drags on |
 | The machine comes back | The connector reports tasks still running and tasks already finished, and the steward reconciles. Still running: resumed. Finished: results collected late. Interrupted: **automatically try to resume the original session, and ask the user only if that fails** |
 
-Memory keeps each machine's online habits (usually online vs. usually offline); the MVP only records them. When several machines have the repo, the MVP picks one by a deterministic rule (user-named > the Thread's last machine > online > most free slots) and asks when there is no unique winner; see [ADR-0001](adr/0001-mvp-implementation-baseline.md). Habit-based selection for long tasks comes later.
+Memory keeps each machine's online habits (usually online vs. usually offline); the MVP only records them. When several machines have the repo, the MVP picks one by a deterministic rule (user-named > the Thread's last machine > online > most free slots) and asks when there is no unique winner; see [ADR-0001](adr/0001-otto-foundation-baseline.md). Habit-based selection for long tasks comes later.
 
 ## 10. Memory
 
@@ -310,7 +310,7 @@ The connector is effectively a remote-code-execution entry point and is fully au
 - **Machine pairing**: the command embeds a one-time pairing code that expires once used; each machine has its own credentials, revocable individually on the web.
 - **Web access**: historical one-time IM links are superseded by password/passkey
   authentication with rate limits and recent-auth checks for security changes
-  ([ADR-0010](adr/0010-browser-password-authentication.md)).
+  ([ADR-0001](adr/0001-otto-foundation-baseline.md)).
 - **Model keys**: sealed in the owner's deployment storage (SQLite on Node or a Durable Object on Cloudflare); the browser sends them to the steward, not to an intermediary service.
 - Content from external sources (agent reports, future external events) is never treated as a trusted instruction.
 

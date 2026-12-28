@@ -200,7 +200,7 @@ export class LocalStore {
     this.addColumnIfMissing("repo", "approved", "INTEGER NOT NULL DEFAULT 0");
     this.addColumnIfMissing("repo", "isolation", "TEXT NOT NULL DEFAULT 'worktree'");
     this.addColumnIfMissing("repo", "concurrency", "TEXT NOT NULL DEFAULT 'parallel'");
-    // ADR-0022 Stage 2 (Plan B): locally approved worktree lifecycle hooks (CLI-only).
+    // ADR-0008 Stage 2 (Plan B): locally approved worktree lifecycle hooks (CLI-only).
     this.addColumnIfMissing("repo", "setupHook", "TEXT");
     this.addColumnIfMissing("repo", "archiveHook", "TEXT");
     this.addColumnIfMissing("repo", "hookApprovedSha256", "TEXT");
@@ -250,7 +250,7 @@ export class LocalStore {
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     )`);
-    // ADR-0035 Decision 2: local drain coordination row polled every 1s by the daemon.
+    // ADR-0021 Decision 2: local drain coordination row polled every 1s by the daemon.
     this.db.exec(`CREATE TABLE IF NOT EXISTS daemon_control (
       id INTEGER PRIMARY KEY CHECK (id = 0),
       drainRequestedAt INTEGER,
@@ -373,7 +373,7 @@ export class LocalStore {
   }
 
   /** Machine-local allowlist for `CommandAdapter` (`dsh`, `zcode`, `command`). Never mutable
-   *  via Steward wire commands (ADR-0022). */
+   *  via Steward wire commands (ADR-0008). */
   getCommandAdaptersConfig(): Partial<Record<import("./command-adapter.ts").CommandAgentKind, import("./command-adapter.ts").StoredCommandAdapterConfig>> {
     const row = this.db.prepare("SELECT value FROM config WHERE key = 'command_adapters'").get() as
       | { value: string }
@@ -587,7 +587,7 @@ export class LocalStore {
     return true;
   }
 
-  /** Updates local-only worktree hooks (ADR-0022 Stage 2). Any change to setupHook or
+  /** Updates local-only worktree hooks (ADR-0008 Stage 2). Any change to setupHook or
    *  archiveHook clears hookApprovedSha256/hookApprovedAt until `--approve-hooks` runs. */
   setRepoHooks(repoId: string, patch: { setupHook?: string | null; archiveHook?: string | null }): boolean {
     const repo = this.getRepo(repoId);
@@ -763,7 +763,7 @@ export class LocalStore {
     return rows.map((r) => r.workerId);
   }
 
-  // --- Agent account slots (ADR-0028) ---------------------------------------------------
+  // --- Agent account slots (ADR-0014) ---------------------------------------------------
 
   private toAgentAccountRow(raw: Record<string, unknown>): AgentAccountRow {
     return {
@@ -978,7 +978,7 @@ export class LocalStore {
     return n;
   }
 
-  // --- ADR-0035: Local drain coordination & Connector-local autoUpgrade ---------------------
+  // --- ADR-0021: Local drain coordination & Connector-local autoUpgrade ---------------------
 
   getDrainControl(): DaemonDrainControl | null {
     if (this.closed) return null;
@@ -1172,7 +1172,7 @@ export class LocalStore {
       .run(JSON.stringify(report));
   }
 
-  /** ADR-0035 review MF-5: caches the Steward-advertised quiet-hours policy across transient WS disconnects. */
+  /** ADR-0021 review MF-5: caches the Steward-advertised quiet-hours policy across transient WS disconnects. */
   getLastKnownQuietHours(): WelcomeQuietHours | null {
     if (this.closed) return null;
     const row = this.db.prepare("SELECT value FROM config WHERE key = 'last_known_quiet_hours'").get() as
@@ -1238,7 +1238,7 @@ interface RegisteredRepoBase {
   readonly path: string;
   /** approveProject (§13): run pi with --approve in this repo. Set on the machine only. */
   readonly approved: boolean;
-  /** Worktree lifecycle hooks (ADR-0022 Stage 2): local-only, SHA-256 approved. */
+  /** Worktree lifecycle hooks (ADR-0008 Stage 2): local-only, SHA-256 approved. */
   readonly hooks: RepoHooksConfig;
   /** Local-only verifyCommands argv-prefix allowlist (null = unrestricted beyond shell-free/childEnv guards; [] = deny all). */
   readonly verifyAllowlist: readonly string[] | null;
@@ -1260,7 +1260,7 @@ export interface WorkerRow {
   state: string;
   /** Which agent owns the worker (issue #17); 'pi' for rows predating Claude Code. */
   agent?: string | null;
-  /** Pinned local account slot (ADR-0028); null means implicit 'default'. */
+  /** Pinned local account slot (ADR-0014); null means implicit 'default'. */
   account?: string | null;
   requestedModel?: string | null;
   modelSource?: 'agent-default' | 'task-default' | 'override';

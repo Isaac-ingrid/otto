@@ -1,6 +1,6 @@
 # 中断任务断点快照、轨迹压缩与 Skill 提炼实施方案
 
-状态：已落地（2026-11-19）。关联前序决策：[ADR-0003](../adr/0003-owner-api-replaces-chat-channel.md)（全保真会话回放）、[ADR-0004](../adr/0004-web-workspace.md)（Web Workspace）、[ADR-0017](../adr/0017-turns-are-serial-and-cancellable.md)（串行可取消轮次）、[ADR-0022](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md)（只读提议与受控边界），以及已落地的 [2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)。
+状态：已落地（2026-11-19）。关联前序决策：[ADR-0001](../adr/0001-otto-foundation-baseline.md)（全保真会话回放与 Web Workspace）、[ADR-0003](../adr/0003-turns-are-serial-and-cancellable.md)（串行可取消轮次）、[ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)（只读提议与受控边界），以及已落地的 [2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)。
 
 实施顺序：**Stage 1（Protocol + Connector 层：`worker_checkpoint` 确定性断点采集与轨迹折叠脱敏） → Stage 2（Steward 层：断点中继、交接简报兜底、无状态 `completeSimple` 压缩与 Skill 提炼 API） → Stage 3（Web Workspace 断点抽屉、压缩续跑与 Skill 草稿预览导出交互）**。
 

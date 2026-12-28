@@ -10,7 +10,7 @@ appropriate after all gates pass. Owner is currently not using Otto; this does n
 ## Director decision
 
 Repeated lexical patches cannot be the mutation authority. Adopt
-[ADR-0019](../../adr/0019-pr-watch-owner-confirmation.md): model tools only propose, an exact
+[ADR-0005](../../adr/0005-pr-watch-owner-confirmation.md): model tools only propose, an exact
 server-rendered owner decision applies the watch change. Current NLP guards only filter proposals.
 Existing Owner API commands and read-only polling are unchanged.
 

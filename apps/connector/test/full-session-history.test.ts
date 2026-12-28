@@ -1,4 +1,4 @@
-// ADR-0003: the full recorded session, read straight from the agent's own file in bounded,
+// ADR-0001: the full recorded session, read straight from the agent's own file in bounded,
 // resumable fragments. What matters: every byte of every record can be recovered (long entries
 // span pages, characters are never cut in two), a position that no longer fits the file is
 // refused rather than spliced, and a file that is missing is said to be missing.

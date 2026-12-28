@@ -296,7 +296,7 @@ describe("the reducer: derived state, unread, notification intents (steward.md �
     expect(rows.some((r) => r.kind === "card" && r.threadId === snap.threads[0]!.threadId)).toBe(true);
   });
 
-  it("persists report.labels (distinguishing undefined->null vs []->[]), strips unknown/excess labels idempotently, and never triggers dispatch or archiving (ADR-0022)", async () => {
+  it("persists report.labels (distinguishing undefined->null vs []->[]), strips unknown/excess labels idempotently, and never triggers dispatch or archiving (ADR-0008)", async () => {
     await ownerStub().setQuietMergeForTest(0);
     const { ws, reader } = await connectMachine();
     try {
@@ -384,7 +384,7 @@ describe("the reducer: derived state, unread, notification intents (steward.md �
     }
   });
 
-  it("persists boolean repo hook capability summaries from hello.repos and coerces unconfigured approved=true to false (ADR-0022 Stage 2)", async () => {
+  it("persists boolean repo hook capability summaries from hello.repos and coerces unconfigured approved=true to false (ADR-0008 Stage 2)", async () => {
     const { deviceId, token } = await pairDevice("mac-hooks");
     const { ws } = await connectAndHello(deviceId, token, 1, {
       machine: { name: "mac-hooks", memTotalMB: 65536, memFreeMB: 31000 },
@@ -477,7 +477,7 @@ describe("the reducer: derived state, unread, notification intents (steward.md �
     }
   });
 
-  it("progress{phase:'setup_hook'} refreshes sh_worker.lastEventAt while keeping worker state 'starting' and out of timeline (ADR-0022 B3)", async () => {
+  it("progress{phase:'setup_hook'} refreshes sh_worker.lastEventAt while keeping worker state 'starting' and out of timeline (ADR-0008 B3)", async () => {
     const { ws, reader } = await connectMachine();
     try {
       const workerId = await dispatchAndAwaitWorker(reader, "初始化带长耗时 setup 钩子的 worktree");

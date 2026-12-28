@@ -1,7 +1,7 @@
 # 三态显式停止与就地中断闭环设计方案（Three-Way Stop & Inline Interrupt）
 
 状态：已落地（Stage 1–2 全部完成，2026-11-20）
-前置依赖：[ADR-0011（机械式 Worker 控制）](../adr/0011-mechanical-worker-controls.md)、[ADR-0017（Turn 串行且可取消）](../adr/0017-turns-are-serial-and-cancellable.md)、[Direction 2A 控制面](./memory-and-proactive-control-plane.md)、[Worktree Diff 与归档自动回收](./worktree-diff-and-archive-cleanup.md)
+前置依赖：[ADR-0001（机械式 Worker 控制）](../adr/0001-otto-foundation-baseline.md)、[ADR-0003（Turn 串行且可取消）](../adr/0003-turns-are-serial-and-cancellable.md)、[Direction 2A 控制面](./memory-and-proactive-control-plane.md)、[Worktree Diff 与归档自动回收](./worktree-diff-and-archive-cleanup.md)
 参考来源：[`docs/research/personal-agent-2026.md`](../research/personal-agent-2026.md) §5.2 *The three-way stop, because "stop" is not one thing*
 
 ## 1. 背景与真实痛点
@@ -9,7 +9,7 @@
 在「云端总管（Steward）+ 本地多机执行器（Connector Workers）+ 跨会话定时意图（Follow-ups / PR Watches / Routines）」的三层架构里，用户脑海中的「停一下」其实对应着**三种完全不同生命周期与副作用的执行对象**。对照现有代码库，当前「停止」链路存在 4 处明显断层：
 
 1. **对话流「停止」语义含混，易误以为停掉了后台编码任务**：
-   - 依据 [ADR-0017](../adr/0017-turns-are-serial-and-cancellable.md) 决策 4，对话流底部的「停止」按钮（`POST /app/api/turn/stop`）仅中止 Durable Object 内正在生成或排队的 Steward 回复（`sh_run`），**绝不触碰已经派发出去的本地 Worker**。
+   - 依据 [ADR-0003](../adr/0003-turns-are-serial-and-cancellable.md) 决策 4，对话流底部的「停止」按钮（`POST /app/api/turn/stop`）仅中止 Durable Object 内正在生成或排队的 Steward 回复（`sh_run`），**绝不触碰已经派发出去的本地 Worker**。
    - 但当前按钮文案仅写着笼统的 `停止`（`Stop`）；当总管刚派完活还在总结、同时本地 Worker 已经跑起来时，用户点完 `停止` 往往要看事后 Toast 才意识到后台 Agent 仍在继续改代码。
 2. **中断本地 Worker 路径过深，离线或启动前状态甚至无处可点**：
    - 目前 Web 工作台唯一能中断 Worker 的按钮藏在 `Agent 过程` 全量会话流底部（[`apps/steward/ui/session.js`](../../apps/steward/ui/session.js)），且依赖先建立 `history_req` WebSocket 订阅（[`apps/steward/src/history-subscriptions.ts`](../../apps/steward/src/history-subscriptions.ts) 第 380 行要求先 `subscribe` 才放行 `worker_cmd`）。

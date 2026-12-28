@@ -1,4 +1,4 @@
-// Pure form renderers and draft validators for Resident Roles Control Plane tab (ADR-0024 / ADR-0016).
+// Pure form renderers and draft validators for Resident Roles Control Plane tab (ADR-0010 / ADR-0002).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
 import { t, tOr } from './i18n.js';

@@ -1,6 +1,6 @@
-// ADR-0033 Decision 3: Public read-only rendering for `/s/:token` and `/s/:token/assets/:relKey`.
-// Enforces generic 404 parity, dark-instrument-panel static text rendering (ADR-0016), and sealed
-// ADR-0031 HTML sandboxing without the Workspace decision bridge.
+// ADR-0019 Decision 3: Public read-only rendering for `/s/:token` and `/s/:token/assets/:relKey`.
+// Enforces generic 404 parity, dark-instrument-panel static text rendering (ADR-0002), and sealed
+// ADR-0017 HTML sandboxing without the Workspace decision bridge.
 import { ARTIFACT_REL_KEY_RE } from "@isaac2ingrid/protocol";
 import { scanHtml5Document } from "./artifact-sandbox.ts";
 import type { FrozenArtifactShareSnapshot } from "./artifact-share-scan.ts";
@@ -116,7 +116,7 @@ export function buildSharedAssetHeaders(mimeType: string): Record<string, string
 
 /**
  * Renders text artifact kinds (`blueprint`, `diagnosis`, `review_verdict`) as a self-contained
- * static dark-instrument-panel page (`ADR-0016`) with zero scripts and zero external resources.
+ * static dark-instrument-panel page (`ADR-0002`) with zero scripts and zero external resources.
  */
 export function renderSharedTextArtifactResponse(args: {
   snapshot: FrozenArtifactShareSnapshot;
@@ -219,7 +219,7 @@ ul.files{margin:0;padding-left:18px;font:12.5px/1.7 var(--mono);}
 }
 
 /**
- * Renders HTML artifact kinds (`html_report`, `html_decision` read-only) inside the sealed ADR-0031
+ * Renders HTML artifact kinds (`html_report`, `html_decision` read-only) inside the sealed ADR-0017
  * sandbox CSP with `./assets/<relKey>` rewritten to `<origin>/s/<token>/assets/<relKey>`, a pure
  * static read-only banner, and NO decision bridge script.
  */
@@ -253,7 +253,7 @@ export function renderSharedHtmlArtifactResponse(args: {
   const expiresEsc = escapeHtml(formatUtcIso(expiresAt));
   const kindEsc = escapeHtml(kindDisplayLabel(snapshot.kind));
   const titleEsc = escapeHtml(snapshot.title);
-  // Review S12 + UX #17: reinforce read-only banner against CSS hiding and match ADR-0016 green-tinted dark surface.
+  // Review S12 + UX #17: reinforce read-only banner against CSS hiding and match ADR-0002 green-tinted dark surface.
   const banner = `<div id="__otto_ro_share_banner" role="banner" style="position:sticky;top:0;z-index:2147483647;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:8px 14px;background:#0b0f0c;border-bottom:1px solid #223026;color:#93a399;font:12px/1.4 system-ui,-apple-system,sans-serif;"><span style="color:#eef3ef;font-weight:600;">Otto Read-Only Share · ${kindEsc} — ${titleEsc}</span><span>Read-only snapshot · Expires ${expiresEsc}</span></div><style id="__otto_ro_share_banner_css">#__otto_ro_share_banner{display:flex!important;visibility:visible!important;opacity:1!important;position:sticky!important;top:0!important;z-index:2147483647!important}</style>`;
   let html = `${scan.sanitized.slice(0, bannerOffset)}${banner}${scan.sanitized.slice(bannerOffset)}`;
   // SF-4: Use the HTML5-parsed `<head>` offset rather than regex so `<script>const s="<head>"</script>` is never corrupted.

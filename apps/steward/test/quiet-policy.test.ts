@@ -1,4 +1,4 @@
-// ADR-0029 Stage 2 regressions:
+// ADR-0015 Stage 2 regressions:
 // 1. Quiet-hours timezone math (overnight, same-day, DST transitions, invalid TZ fail-closed).
 // 2. Three-tier classification & CRITICAL_OUTBOUND_PREFIXES producer consistency.
 // 3. Unified quiet-hours holding for Web Push + Outbound Webhooks, critical breakthrough,
@@ -35,7 +35,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0029 Stage 2: pure quiet-policy window & tier classification", () => {
+describe("ADR-0015 Stage 2: pure quiet-policy window & tier classification", () => {
   it("evaluates overnight, same-day, equal-hour, and DST fall-back boundaries accurately", () => {
     const overnight = { enabled: true, timeZone: "UTC", startHour: 22, endHour: 8 };
     const t2330 = Date.UTC(2026, 11, 15, 23, 30, 0);
@@ -95,7 +95,7 @@ describe("ADR-0029 Stage 2: pure quiet-policy window & tier classification", () 
   });
 });
 
-describe("ADR-0029 Stage 2: quiet-hours holding, critical breakthrough, and morning digest", () => {
+describe("ADR-0015 Stage 2: quiet-hours holding, critical breakthrough, and morning digest", () => {
   it("holds quiet reports during quiet hours, allows critical breakthrough, excludes overnight-read threads, and folds remaining into 1 digest webhook", async () => {
     await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Ledger }).ledger;
@@ -197,7 +197,7 @@ describe("ADR-0029 Stage 2: quiet-hours holding, critical breakthrough, and morn
   });
 });
 
-describe("ADR-0029 Stage 2: control-plane HTTP APIs", () => {
+describe("ADR-0015 Stage 2: control-plane HTTP APIs", () => {
   it("GET/PUT /app/api/settings/quiet-policy validates input, persists, and rotates sessions idempotently", async () => {
     const cookie = await webLogin();
     const ws = (await (await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } })).json()) as { csrf: string };

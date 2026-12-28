@@ -51,7 +51,7 @@ permissions, credentials, triggers, and the record of side effects already emitt
 calendar event, or missed call can then wake the process. The survey puts it as: *上一代 Agent 的规划、
 浏览和写稿，基本都绑在当次会话的上下文里。窗口一关，任务、权限和中间结果就跟着丢了。*
 
-Otto is already built this way — durable turns (ADR-0017), a ledger, Threads that stay available,
+Otto is already built this way — durable turns (ADR-0003), a ledger, Threads that stay available,
 notes that outlive the conversation. That is worth stating plainly: on this axis Otto is not behind
 the funded products. The gap is elsewhere (§4).
 
@@ -211,13 +211,13 @@ class of bug is exactly the kind that survives a typecheck and every happy-path 
 
 | Mechanism | Otto |
 |---|---|
-| State outside the session (ledger, memory, triggers) | **Has it.** Durable turns (ADR-0017), ledger, Threads, notes |
+| State outside the session (ledger, memory, triggers) | **Has it.** Durable turns (ADR-0003), ledger, Threads, notes |
 | Task state machine with resumable steps | **Has it**, though the survey's finer distinctions (§5.3) are not exposed |
 | Triggers as a control loop | **Partly.** Reminders, follow-ups, routines exist; whether each is a condition or a timer is worth auditing against the survey's rule |
 | Verified completion from external state | **Partly, and correctly biased.** Worker reports enter notes as `worker_reported`, a LOW_TRUST source, and must be confirmed — the same instinct as "completion cannot rest on self-report" |
 | Memory governance (source, scope, expiry, removal) | **Has it**, in more detail than most products surveyed: layers, source weights, similarity dedup, capacity caps, supersede/remove |
 | Forgetting | **Ahead of the field.** Deletion being <1.5% solved industry-wide makes the `removed` state a real feature, not housekeeping |
-| Permission travels with the request; revocation reaches running work | **Worth auditing.** ADR-0017 makes turns cancellable and says work already dispatched keeps running; the survey's rule is that revocation must reach already-dispatched work too. Those two can be in tension and the resolution should be deliberate |
+| Permission travels with the request; revocation reaches running work | **Worth auditing.** ADR-0003 makes turns cancellable and says work already dispatched keeps running; the survey's rule is that revocation must reach already-dispatched work too. Those two can be in tension and the resolution should be deliberate |
 | Identity across runtime change | **N/A by design** — one owner, paired devices, no independent identity (§6) |
 | Attention cost as the metric | **Missing, and cheap.** Nothing counts how often the owner returns to a Thread to check, correct or re-supply context |
 | Independent email/phone/wallet | **Deliberately absent** (§6) |

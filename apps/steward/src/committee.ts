@@ -1,4 +1,4 @@
-// Stage 2 (Migration 055) + ADR-0027 Stage 1: Peer Advisor Second-Opinion (`advisor_consult`) &
+// Stage 2 (Migration 055) + ADR-0013 Stage 1: Peer Advisor Second-Opinion (`advisor_consult`) &
 // Heterogeneous Competitive Blind Committee Diagnosis (`sh_committee_run`).
 import {
   FANOUT_DIGEST_MAX_BYTES,
@@ -620,7 +620,7 @@ export function createCommitteesAndAdvisor(deps: {
     let selectedProfileId: string | null = null;
     let selectedAccountHint: string | null = null;
 
-    // ADR-0030 Decision 7: exclude every engine in the worker's write lineage before falling back.
+    // ADR-0016 Decision 7: exclude every engine in the worker's write lineage before falling back.
     const lineageSet = new Set(normalizeLineageEngines(worker.lineageEngines, worker.agent));
     const advisorProfiles = deps.profiles.list({ enabledOnly: true, roleKind: "advisor" });
     const sortedAdvisorProfiles = [...advisorProfiles].sort(
@@ -683,7 +683,7 @@ export function createCommitteesAndAdvisor(deps: {
       const repoMatches = deps.repos.machinesHaving(repoRef).filter(m =>
         m.deviceId===worker.deviceId && m.repoId===worker.repoId);
       const isDraining = (deviceId: string) => Boolean(deps.isDeviceDraining?.(deviceId));
-      // ADR-0035 review MF-12: always prefer healthy non-draining online machines over a draining
+      // ADR-0021 review MF-12: always prefer healthy non-draining online machines over a draining
       // host (even the builder's own machine), falling back to a draining host only when all
       // matching online machines are draining.
       const orderedMatches = [...repoMatches].sort((a, b) => {

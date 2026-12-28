@@ -3,7 +3,7 @@
 // - Watermark-safe operational retention (`ledger.retention.prune`).
 // - Search `includeArchived: false` pre-filtering before `LIMIT 80` (active threads never crowded out).
 // - Artifact store secret redaction (`profiles-artifacts.ts`).
-// - Deterministic inline `/停止` & `/stop` command (ADR-0017 / Feature F9) with zero LLM tokens.
+// - Deterministic inline `/停止` & `/stop` command (ADR-0003 / Feature F9) with zero LLM tokens.
 // - Bounded in-memory rate limiter sweep (`node-host/env.ts`).
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it, vi } from "vitest";

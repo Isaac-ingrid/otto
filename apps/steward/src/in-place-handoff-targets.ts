@@ -1,4 +1,4 @@
-// ADR-0030 Decisions 1, 3, 8:
+// ADR-0016 Decisions 1, 3, 8:
 // Single source of truth for same-machine authentication checks, write-lineage cooling exclusion,
 // and UI/API in-place handoff target enumeration so Workspace snapshots never drift from
 // `executeInPlaceHandoff`.

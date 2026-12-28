@@ -69,7 +69,7 @@ describe("decideContinuation (spec §5.3: resume vs new session)", () => {
     expect(decideContinuation({ previous: worker({ contextPercent: null }), next, freshReview: false, now: NOW })).toMatchObject({ action: "resume" });
   });
 
-  it("ADR-0029: compaction_drift forces a new session at >= 2 compactions even with low instantaneous context", () => {
+  it("ADR-0015: compaction_drift forces a new session at >= 2 compactions even with low instantaneous context", () => {
     expect(
       decideContinuation({
         previous: worker({ contextPercent: 32, compactionCount: COMPACTION_DRIFT_COUNT }),
@@ -88,7 +88,7 @@ describe("decideContinuation (spec §5.3: resume vs new session)", () => {
     ).toMatchObject({ action: "resume" });
   });
 
-  it("ADR-0029: stale_session forces a new session after >= 36h idle with >= 50% context or >= 1 compaction; light overnight sessions still resume", () => {
+  it("ADR-0015: stale_session forces a new session after >= 36h idle with >= 50% context or >= 1 compaction; light overnight sessions still resume", () => {
     const staleAt = NOW - STALE_SESSION_IDLE_MS;
     expect(
       decideContinuation({

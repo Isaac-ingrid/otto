@@ -1,6 +1,6 @@
 // The supervised-daemon gate, end to end through the real CLI: `otto daemon` is also what a
 // supervisor starts, so a process that merely *claims* to be supervised must not slip past the
-// single-instance lock (ADR-0018 decisions 10 + 12). The gate runs before pairing and before any
+// single-instance lock (ADR-0004 decisions 10 + 12). The gate runs before pairing and before any
 // network traffic, so these runs need no steward and no credentials — only a state directory.
 import { execFile } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";

@@ -1,4 +1,4 @@
-// ADR-0034 Decisions 2 & 3: Ledger-backed declarative SquadRecipe store (`sh_squad_recipe`),
+// ADR-0020 Decisions 2 & 3: Ledger-backed declarative SquadRecipe store (`sh_squad_recipe`),
 // built-in recipe definitions over Otto's fixed three-stage skeleton, deterministic auto-selection
 // by `match` rules + priority, and contract merging.
 import {
@@ -467,7 +467,7 @@ function evaluateRecipeMatch(
 }
 
 /**
- * ADR-0034 Decision 3: Deterministic recipe resolution at dispatch time.
+ * ADR-0020 Decision 3: Deterministic recipe resolution at dispatch time.
  * - Explicit recipe always wins (must be a built-in or an enabled custom recipe).
  * - Otherwise picks the highest-priority enabled custom recipe whose `match` criteria all match;
  *   tie-breaks deterministically by higher specificity (more matched dimensions), then `recipeId` ASC.

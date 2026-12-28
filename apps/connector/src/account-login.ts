@@ -1,4 +1,4 @@
-// Controlled local & headless device-code login engine for account slots (ADR-0028 Stage 1 & 4).
+// Controlled local & headless device-code login engine for account slots (ADR-0014 Stage 1 & 4).
 // Enforces per-slot subprocess mutex, 15-minute hard timeout, ANSI-stripped `one-time code`
 // streaming parser with allowlisted verification URLs, `auth.json` byte-snapshot rollback,
 // and local duplicate-subscription protection. Tokens never leave local disk.

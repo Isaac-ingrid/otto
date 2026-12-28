@@ -1,5 +1,5 @@
 // The L3 raw process (issue #23, spec §7.4): the snapshot names each worker's link
-// (/app/threads/:t/workers/:w); since ADR-0004 that URL opens the workspace whose session
+// (/app/threads/:t/workers/:w); since ADR-0001 that URL opens the workspace whose session
 // viewer streams the transcript over the browser socket — an offline machine is the viewer's
 // state, not a different server-rendered page (connector-pi.md §11.4).
 import { SELF } from "cloudflare:test";
@@ -48,7 +48,7 @@ describe("the workspace links to the raw process", () => {
 });
 
 describe("the raw process page", () => {
-  // ADR-0005 decision 4: the separate page is gone; the URL opens the workspace whose
+  // ADR-0001 decision 4: the separate page is gone; the URL opens the workspace whose
   // session viewer streams the transcript over /app/ws (the relay itself has its own suite
   // in history-relay.test.ts; the viewer's client model in ui-session.test.ts).
   it("opens the workspace shell, online or offline — the viewer decides availability", async () => {

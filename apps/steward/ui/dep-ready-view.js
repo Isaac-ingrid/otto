@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 1: explicit target repository confirmation controls shared by
+// ADR-0011 Owner Workflow Slice 1: explicit target repository confirmation controls shared by
 // Workspace `depready:` cards and Resident Role `dep-ready:` suggestions.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';

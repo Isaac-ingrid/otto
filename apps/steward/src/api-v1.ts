@@ -1,4 +1,4 @@
-// ADR-0032 Decisions 2–4: Scoped Owner API (`/api/v1/*`) entry coordinator — handles DO token
+// ADR-0018 Decisions 2–4: Scoped Owner API (`/api/v1/*`) entry coordinator — handles DO token
 // verification, bounded per-IP bad-token throttling, scope checks, and dispatch to cohesive
 // read (`api-v1-reads.ts`), mutation (`api-v1-mutations.ts`), and event-feed (`api-v1-events-stream.ts`) modules.
 import {

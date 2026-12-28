@@ -1,5 +1,5 @@
 // Slot-scoped availability, deterministic `auto` selection (sticky-fill + parallel spread),
-// atomic slot-claim helpers, and read-only Web slot status views for Local Agent Account Slots (ADR-0028).
+// atomic slot-claim helpers, and read-only Web slot status views for Local Agent Account Slots (ADR-0014).
 import {
   ACCOUNT_V1_AGENTS,
   type AgentAccountAuthStatus,
@@ -383,7 +383,7 @@ const MULTI_SLOT_V1_SET: ReadonlySet<string> = new Set<string>(ACCOUNT_V1_AGENTS
 const EMPTY_COUNT_MAP: ReadonlyMap<string, number> = new Map();
 
 /**
- * Builds read-only, zero-secret per-agent account slot views for Web observability (ADR-0028 Stage 3).
+ * Builds read-only, zero-secret per-agent account slot views for Web observability (ADR-0014 Stage 3).
  * Merges reported slot metadata with live active/parked worker counts and active quota cooldown timers.
  */
 export function buildMachineAccountGroups(input: {

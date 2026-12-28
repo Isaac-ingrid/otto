@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 1: server-side confirmation gate and Role/Workspace adapters
+// ADR-0011 Owner Workflow Slice 1: server-side confirmation gate and Role/Workspace adapters
 // enforcing display-version `targetToken` binding, exact `repoId` dispatch, and zero offline queueing.
 import { ProposedRoleActionSchema } from "@isaac2ingrid/protocol";
 import { saveReplay } from "./control-plane-replay.ts";

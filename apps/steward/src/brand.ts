@@ -1,5 +1,5 @@
 // Public identity; durable storage and protocol identifiers keep their original names
-// so a rebrand does not reset an existing deployment (ADR-0014).
+// so a rebrand does not reset an existing deployment (ADR-0001).
 export const LOGO_PATH = "/brand/otto.svg";
 export const AVATAR_PATH = "/brand/otto-avatar.png";
 export const BRAND_HEAD = `<link rel="icon" type="image/svg+xml" href="${LOGO_PATH}">

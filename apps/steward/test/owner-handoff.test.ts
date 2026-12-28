@@ -67,7 +67,7 @@ async function inspect() {
   });
 }
 
-describe("ADR-0043 A: Workspace-only owner handoff", () => {
+describe("ADR-0029 A: Workspace-only owner handoff", () => {
   it("downgrades local API slash commands and link sessions to review, never admission", async () => {
     const root = { authorization: "Bearer test-server-key-not-a-secret", origin: "http://localhost" };
     const text = "/to-otto " + injection;

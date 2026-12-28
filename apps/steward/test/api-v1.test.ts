@@ -1,4 +1,4 @@
-// ADR-0032: Scoped Owner API Tokens (`sh_api_token`) and Hibernation-Friendly Event Feed
+// ADR-0018: Scoped Owner API Tokens (`sh_api_token`) and Hibernation-Friendly Event Feed
 // (`sh_api_event`, `/api/v1/*` polling + bounded SSE) dual-runtime (`workerd` + Node 24) regression suite.
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -79,7 +79,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0032: token lifecycle, strong-auth gate, edge rejection, and rate limiting", () => {
+describe("ADR-0018: token lifecycle, strong-auth gate, edge rejection, and rate limiting", () => {
   it("enforces strong recent auth for create/revoke, supports automation preset, expiry, revocation, and 60s lastUsed throttle", async () => {
     // One-time link session cannot create API tokens (403 reauth_required).
     const linkCookie = await webLogin();
@@ -281,9 +281,9 @@ describe("ADR-0032: token lifecycle, strong-auth gate, edge rejection, and rate 
   });
 });
 
-describe("ADR-0032: scope matrix and approval allowlist enforcement", () => {
+describe("ADR-0018: scope matrix and approval allowlist enforcement", () => {
   it("enforces per-route scopes and isolates write:approvals from write:control using shared CRITICAL_OUTBOUND_PREFIXES", async () => {
-    // Pure allowlist verification: every ADR-0029 critical prefix + PR push consent + launch_plan requires write:approvals.
+    // Pure allowlist verification: every ADR-0015 critical prefix + PR push consent + launch_plan requires write:approvals.
     for (const prefix of CRITICAL_OUTBOUND_PREFIXES) {
       expect(isApprovalCardAction({ cardId: `${prefix}id_1`, action: "any_btn" })).toBe(true);
     }
@@ -512,7 +512,7 @@ describe("ADR-0032: scope matrix and approval allowlist enforcement", () => {
   });
 });
 
-describe("ADR-0032: structured reads, zero-secret machines, idempotent mutations, and Tier C warm handoff", () => {
+describe("ADR-0018: structured reads, zero-secret machines, idempotent mutations, and Tier C warm handoff", () => {
   it("projects status/machines/threads/workers/artifacts accurately and executes idempotent stop & warm Tier C handoff", async () => {
     const dev = await pairDevice("studio-v1");
     const conn = new FakeConnector({
@@ -828,7 +828,7 @@ describe("ADR-0032: structured reads, zero-secret machines, idempotent mutations
   });
 });
 
-describe("ADR-0032: append-only event feed (4 choke points), redaction, privacy filtering, 410 expiry, and bounded SSE", () => {
+describe("ADR-0018: append-only event feed (4 choke points), redaction, privacy filtering, 410 expiry, and bounded SSE", () => {
   it("records all 4 choke points, redacts wl1.t/wl1.r/secrets/JSON safely, enforces privacy & credential fence, and handles partial + full-table prune 410", async () => {
     const readOnlyTok = (await mintTokenViaLedger({ label: "ReadOnly", scopes: ["read:status"] })).token;
     const convReadTok = (await mintTokenViaLedger({ label: "ReadAndConv", scopes: ["read:status", "write:conversations"] })).token;

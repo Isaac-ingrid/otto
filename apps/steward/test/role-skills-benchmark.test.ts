@@ -1,4 +1,4 @@
-// ADR-0026 Stage 1 Exit Token Cost Benchmark (docs/plan/managed-role-skills.md §6 & §7):
+// ADR-0012 Stage 1 Exit Token Cost Benchmark (docs/plan/managed-role-skills.md §6 & §7):
 // Compares Steward prompt sections + tool-schema + transcript input footprint on a Role session
 // with 0 / 6 / 12 bound managed skills, verifies cache-key stability across turns, and confirms
 // zero `otto-role-skills-index` injection on Home.
@@ -27,7 +27,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0026 Stage 1 exit token cost benchmark (otto-role-skills-index)", () => {
+describe("ADR-0012 Stage 1 exit token cost benchmark (otto-role-skills-index)", () => {
   it("measures 0 / 6 / 12 bound skills on the same Role topology and verifies Home zero overhead", async () => {
     const mac = await pairFakeConnector("mac-rs-bench", {
       autorun: false,

@@ -1,4 +1,4 @@
-// The web workspace's server side (ADR-0004, spec §7.3): the snapshot the page draws, owner
+// The web workspace's server side (ADR-0001, spec §7.3): the snapshot the page draws, owner
 // messages and card taps arriving over the signed session, replies that stay on the web, the
 // live nudge, and the static files. Everything runs the production path — real Worker, real
 // Durable Object, the scripted model — with the browser played by plain fetch.

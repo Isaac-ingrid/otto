@@ -1,14 +1,14 @@
 # Experiment 0013: Claude Code (`claude-code`) explicit model selection and cold-session continuation
 
 Status: code & isolated `fake-claude` self-test implemented; real-CLI `--live` acceptance ready to run on any machine with an authenticated `claude` executable (`claude` CLI is not installed in the current Mac `PATH`).
-Lane: `ADR-0021` follow-up — `claude-code` launch model selection, bounded opaque model validation, `system/init.model` observation separation, and cold `--resume` retention. Date: 2026-11-17.
+Lane: `ADR-0007` follow-up — `claude-code` launch model selection, bounded opaque model validation, `system/init.model` observation separation, and cold `--resume` retention. Date: 2026-11-17.
 
 ## Scope and capability unlock
 
 1. **Launch-time selection (`selection: "launch"`, `idFormat: "opaque"`)**:
    - `ClaudeAdapter.modelCatalog` advertises `selection: "launch"`, `discovery: "suggested"`, `customModelInput: true`, `actualModelObservation: true`, `thinkingSelection: false`, and `idFormat: "opaque"`, with suggested CLI aliases `sonnet`, `opus`, `haiku`, and `opusplan`.
    - Both Steward (`acceptsAgentModel` in `packages/protocol/src/agent-models.ts`) and Connector (`ClaudeAdapter.validateModel` + `WorkerManager.validateRequestedModel`) enforce `validateClaudeModelId`: bounded `1..256` single-argv tokens supporting aliases (`sonnet`, `opusplan`, `sonnet[1m]`), concrete Anthropic IDs (`claude-sonnet-4-6`), Bedrock IDs/ARNs (`us.anthropic.claude-sonnet-4-6-v1:0`), and Vertex `@` version tags (`claude-sonnet-4-5@20250929`), while rejecting CLI flags (`--help`), whitespace/control characters, `..` traversal, trailing separators, and malformed bracket fragments (`sonnet[`, `sonnet[]`).
-2. **Alias request vs concrete `system/init.model` observation (`ADR-0021` Decisions 8 & 9)**:
+2. **Alias request vs concrete `system/init.model` observation (`ADR-0007` Decisions 8 & 9)**:
    - Headless `claude -p --output-format stream-json` resolves aliases at runtime and reports the concrete model in `system/init.model`.
    - `ClaudeAdapter` validates `init.model` through `AgentModelObservationSchema` (`source: "init"`) and keeps `requestedModel` (e.g. `sonnet`), immutable `launchObservedModel`, and advancing `lastObservedModel` strictly distinct.
 3. **Error propagation without silent retry or model replacement**:

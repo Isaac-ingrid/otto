@@ -488,7 +488,7 @@ describe("Stage 2 Slice 2 Role single-writer, tool presets, notes isolation & ur
     expect(afterHandoff.runs[0]?.text).toContain("[PEER_AGENT_HANDOFF]");
     expect(afterHandoff.runs[0]?.text).toContain("[⟦]fake[⟧]");
 
-    // Confirm Home can also relay_to_thread directly into a Role-owned subtopic Thread that already has its own piSessionId (ADR-0024 Decision 4)
+    // Confirm Home can also relay_to_thread directly into a Role-owned subtopic Thread that already has its own piSessionId (ADR-0010 Decision 4)
     await scriptModel(
       fauxAssistantMessage(
         [fauxToolCall("relay_to_thread", { threadId: seeded.subThreadId, text: "主对话直接转交子话题", basis: "user_explicit" }, { id: "tc_home_relay_sub" })],

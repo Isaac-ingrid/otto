@@ -8,7 +8,7 @@ import { isTakeoverCommand } from "@isaac2ingrid/protocol";
 // §4 (envelope and reliability), §6.2-6.4 (commands/events), ADR-0001 (heartbeat + redelivery
 // corrections), and docs/spike-conclusions.md bugs 5 and 10.
 //
-// Owner channel (ADR-0003, browser authority in ADR-0010): the Feishu integration is gone for
+// Owner channel & browser authority (ADR-0001): the Feishu integration is gone for
 // now. The owner uses the password/passkey web workspace; explicit-key deployments also retain
 // the SERVER_KEY-gated /api/* routes. The outbound queue renders rows locally.
 //
@@ -252,7 +252,7 @@ import { WebApp, linkTargetForThread, loginLinkPolicyFromEnv, parseSessionCookie
 /** Browser sockets stay capped at 256 KiB; Connector sockets match welcome.limits.maxMessageBytes (512 KiB for patch relay). */
 const MAX_WEB_WS_MESSAGE_BYTES = 262_144;
 const MAX_CONNECTOR_WS_MESSAGE_BYTES = DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES;
-/** ADR-0017: what the workspace is told after the owner stops a turn. `cancelled` lists the run
+/** ADR-0003: what the workspace is told after the owner stops a turn. `cancelled` lists the run
  *  operation ids that ended cancelled, so the caller can tell "nothing was running" from "one turn
  *  and its queue went away". */
 export interface TurnStopResult {
@@ -300,7 +300,7 @@ const REAP_OFFLINE_MS = 10 * 60_000;
 const REAP_SILENT_MS = 45 * 60_000;
 const WORKER_SWEEP_INTERVAL_S = 60;
 
-// ---- Owner outbound queue (ADR-0003): rows render locally, read back via GET /api/messages ----
+// ---- Owner outbound queue (ADR-0001): rows render locally, read back via GET /api/messages ----
 // The claim stays the double-settle guard: the conditional UPDATE hands a row to exactly one
 // delivery pass, so the inline fire and the alarm pass can never both settle it.
 // Constants (OUTBOUND_CLAIM_MS, OUTBOUND_BATCH, OWNER_ID) live in steward-types.ts.
@@ -521,7 +521,7 @@ export class Steward extends Agent<Env> {
     }));
   }
 
-  // ADR-0028 Stage 4: online-only account RPC (never the outbox) + async device-code status.
+  // ADR-0014 Stage 4: online-only account RPC (never the outbox) + async device-code status.
   private accountOps_?: AccountOpsChannel;
   private get accountOps(): AccountOpsChannel {
     return (this.accountOps_ ??= new AccountOpsChannel({
@@ -926,7 +926,7 @@ export class Steward extends Agent<Env> {
     // Wakes queued by past reducers (crash between queue and submit, §11) drain now.
     void this.drainWakes();
     void this.pollRuns();
-    // ADR-0025 §5.3.3: crash-safe boot scan for satisfied edges still missing `readySignalAt`.
+    // ADR-0011 §5.3.3: crash-safe boot scan for satisfied edges still missing `readySignalAt`.
     void this.projectsRuntime.scanAndDeliverPendingReadySignals();
     // Routine/follow-up rows and their SDK schedules live in different stores — a crash
     // between INSERT and schedule() must not silently kill a routine (issue #20, §11).
@@ -1136,7 +1136,7 @@ export class Steward extends Agent<Env> {
     if (applied?.signature === fullSignature) {
       return true;
     }
-    // ADR-0023 decision 6: never mutate AgentDoc or overwrite shared provider auth mid-turn while busy.
+    // ADR-0009 decision 6: never mutate AgentDoc or overwrite shared provider auth mid-turn while busy.
     if (await this.piHarness.session(session).busy()) {
       return false;
     }
@@ -1187,7 +1187,7 @@ export class Steward extends Agent<Env> {
     providerAuthSignature: string;
   }>();
 
-  /** Unified Thread/Role session admission check: rejects submits into archived Threads or archived/paused-auto Roles (B1 / ADR-0024). */
+  /** Unified Thread/Role session admission check: rejects submits into archived Threads or archived/paused-auto Roles (B1 / ADR-0010). */
   private canSubmitToSession(session: string, operationId: string): boolean {
     const run = this.ledger.runs.get(operationId);
     if (!run || run.status !== "open" || this.ledger.continuation.stale(session)) return false;
@@ -1273,7 +1273,7 @@ export class Steward extends Agent<Env> {
   }
 
   /** The ledger's SQL, with one addition: any write tells the connected workspaces that
-   *  something changed (ADR-0004). The ledger owns every table the workspace shows, so this
+   *  something changed (ADR-0001). The ledger owns every table the workspace shows, so this
    *  one seam covers messages, decisions, Thread state and machines without a hook at each
    *  writer. */
   private watchedSql(): LedgerSql {
@@ -1476,7 +1476,7 @@ export class Steward extends Agent<Env> {
     }
   }
 
-  // The browser web app (issue #22, ADR-0010): password/passkey and legacy-link sessions,
+  // The browser web app (issue #22, ADR-0001): password/passkey and legacy-link sessions,
   // Thread timeline, machine management. Same lazy-bind pattern as the ledger.
   private push_?: PushService;
   private get push(): PushService {
@@ -2416,7 +2416,7 @@ export class Steward extends Agent<Env> {
     }
     // Public cookie-blind share links and HMAC-signed artifact previews must run BEFORE
     // `recordOrigin(url.origin)` so anonymous visitors (and forged-Host 403/404 probes) never
-    // mutate `sh_deploy.origin` or pay a SQLite write per asset read (ADR-0031 / ADR-0033).
+    // mutate `sh_deploy.origin` or pay a SQLite write per asset read (ADR-0017 / ADR-0019).
     if (url.pathname === "/s" || url.pathname.startsWith("/s/")) {
       if (request.method !== "GET") return buildShareNotFoundResponse();
       return this.artifactShareSvc.handlePublicRequest(url);
@@ -3118,7 +3118,7 @@ export class Steward extends Agent<Env> {
 
   private readonly machineNoticeHistory = new Map<string, number[]>();
 
-  /** ADR-0035 review SF-8: per-device hourly rate limiter for connector-originated update/upgrade notices. */
+  /** ADR-0021 review SF-8: per-device hourly rate limiter for connector-originated update/upgrade notices. */
   private allowMachineNotice(deviceId: string, now = Date.now()): boolean {
     const windowMs = 60 * 60_000;
     const maxPerHour = 6;
@@ -3204,7 +3204,7 @@ export class Steward extends Agent<Env> {
     // reconnect before the owner answers. Lapsed rows were already marked above — the hold
     // never outlives its own delivery window.
     if (row.held) return false;
-    // ADR-0035 Decision 1 + review SF-7: never send new `start_worker` commands to a draining
+    // ADR-0021 Decision 1 + review SF-7: never send new `start_worker` commands to a draining
     // machine; promote any unheld `start_worker` into standard drain-hold (`notAfter = NULL`) so
     // it survives a 15–30m drain and releases cleanly when drain ends.
     if (row.kind === "start_worker" && this.isDeviceDraining(row.deviceId)) {
@@ -3281,7 +3281,7 @@ export class Steward extends Agent<Env> {
     this.sql`
       UPDATE outbox SET state = 'sent', attempts = attempts + 1, sentAt = ${now}, ackDeadline = ${ackDeadline} WHERE cmdId = ${cmdId}
     `;
-    // ADR-0035 review MF-8: once a drain-held `start_worker` actually leaves the outbox, transition
+    // ADR-0021 review MF-8: once a drain-held `start_worker` actually leaves the outbox, transition
     // its pre-delivery `queued` worker row back to `starting` so normal delivery/timeout sweeps apply.
     if (row.kind === "start_worker" && row.workerId) {
       this.ledger.workers.markDeliveringStart(row.workerId);
@@ -3494,7 +3494,7 @@ export class Steward extends Agent<Env> {
       for (const worker of this.ledger.workers.silentSince(Math.min(this.reapOfflineMs, this.stallAlarmMs))) {
         const silentMs = now - (worker.lastEventAt ?? worker.createdAt);
         if (worker.state === "queued") {
-          // ADR-0035 review MF-8: distinguish a Steward-side pre-delivery drain-held `start_worker`
+          // ADR-0021 review MF-8: distinguish a Steward-side pre-delivery drain-held `start_worker`
           // from a Connector-local serial-queue park (issue #16). While `start_worker` is still
           // deliverable in the outbox (`queued`/`sent`), NEVER reap at 10m offline — otherwise a
           // later reconnect releases the outbox row and double-dispatches onto the same repo!
@@ -3856,7 +3856,7 @@ export class Steward extends Agent<Env> {
   }
 
   // =================================================================================================
-  // Owner channel (ADR-0003): /api/* inbound + actions, locally-rendered outbound queue
+  // Owner channel (ADR-0001): /api/* inbound + actions, locally-rendered outbound queue
   // =================================================================================================
 
   // Single-flight delivery: concurrent passes (inline enqueue fire + alarm + explicit calls)
@@ -3967,7 +3967,7 @@ export class Steward extends Agent<Env> {
     return store.llmSelection();
   }
 
-  // ---- Owner HTTP API (ADR-0003): the Worker pre-checked SERVER_KEY; these run in the DO ----
+  // ---- Owner HTTP API (ADR-0001): the Worker pre-checked SERVER_KEY; these run in the DO ----
 
   private prWatches_?: PrWatchService;
   private get prWatches(): PrWatchService {
@@ -4143,7 +4143,7 @@ export class Steward extends Agent<Env> {
     const routedRow = input.parentId ? this.ledger.outbound.rowForProviderMsg(input.parentId) : null;
     const routedThread = routed ? this.ledger.threads.get(routed) : null;
     if (routedThread) this.ledger.threads.resetAutoHops(routedThread.threadId);
-    // What the owner said belongs to the conversation the workspace shows (ADR-0004): a
+    // What the owner said belongs to the conversation the workspace shows (ADR-0001): a
     // typed message, a card choice, or an answer to a worker, with the Thread it landed on.
     // Idempotent on (channel, msgId); the COALESCE keeps a row already inserted without text.
     if (input.routedThreadId && input.roleId) throw new WorkspaceError("bad_request", 400);
@@ -4303,7 +4303,7 @@ export class Steward extends Agent<Env> {
     void this.pollRuns();
   }
 
-  /** ADR-0027 §5.4: Owner one-click shortcut turning a completed Role-owned committee into a
+  /** ADR-0013 §5.4: Owner one-click shortcut turning a completed Role-owned committee into a
    *  `draftOnly` Role turn that can ONLY draft a `launch_plan` suggestion (never dispatch writes). */
   private async draftPlanFromCommittee(input: { id: string; committeeId: string; phaseRevision?:number }): Promise<{
     ok: true;
@@ -4423,7 +4423,7 @@ export class Steward extends Agent<Env> {
    *  still running waits for it instead of racing it. */
   private readonly webInputs = new Map<string, Promise<void>>();
 
-  /** ADR-0043 A. Admission, target, provenance and recoverable intent commit together. */
+  /** ADR-0029 A. Admission, target, provenance and recoverable intent commit together. */
   private async submitHandoff(envelope: ConfirmedHandoff["envelope"], target: ConfirmedHandoff["target"]): Promise<string> {
     const key = handoffKey(envelope.requestId);
     const previous = this.ledger.webRequests.get(key);
@@ -4569,7 +4569,7 @@ export class Steward extends Agent<Env> {
   }
 
   /**
-   * An owner message typed in the workspace (ADR-0004). The client's request id is the
+   * An owner message typed in the workspace (ADR-0001). The client's request id is the
    * idempotency key: the same id and payload is one effect no matter how many times it is
    * retried, and the same id with different content is refused rather than silently ignored.
    * The message enters the same local-channel conversation the API serves — one conversation,
@@ -4593,7 +4593,7 @@ export class Steward extends Agent<Env> {
     });
     const parentId = typeof quoted?.providerMsgId === "string" ? quoted.providerMsgId : undefined;
     const msgId = `web:${input.id}`;
-    // ADR-0017 (Feature F9): deterministic inline `/停止` / `/stop` bypasses the user-turn queue
+    // ADR-0003 (Feature F9): deterministic inline `/停止` / `/stop` bypasses the user-turn queue
     // and stops the active Steward turn with zero LLM tokens.
     const inlineCmd = parseOwnerCommand(input.text);
     if (inlineCmd?.kind === "stop") {
@@ -4626,7 +4626,7 @@ export class Steward extends Agent<Env> {
   }
 
   /**
-   * ADR-0017: the owner stops the turn they are watching. There is one conversation, so there is
+   * ADR-0003: the owner stops the turn they are watching. There is one conversation, so there is
    * one abort: pi withdraws its queued inputs and asks the placed run to stop, and the settler
    * (`settleRun`) records what pi settled — never a guess about what pi was doing. Workers already
    * dispatched keep running: they are processes on the owner's machines, and stopping one is
@@ -4635,7 +4635,7 @@ export class Steward extends Agent<Env> {
    * Idempotent on the browser's request id, and the answer is kept, so a retried tap replays the
    * verdict instead of aborting a turn the owner has since started.
    */
-  /** Deterministic inline `/停止` / `/stop` handler (ADR-0017 / Feature F9): zero LLM tokens. */
+  /** Deterministic inline `/停止` / `/stop` handler (ADR-0003 / Feature F9): zero LLM tokens. */
   private async handleInlineStopCommand(reqId: string, threadId: string | null, roleId: string | null = null): Promise<void> {
     let notice: string;
     try {
@@ -4747,7 +4747,7 @@ export class Steward extends Agent<Env> {
     }
     if (open.length === 0) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
     const known = new Map((await this.piHarness.pending({ session })).map((entry) => [entry.operationId, entry.status]));
-    // F8 (ADR-0017 stop race): a non-pending open row may have ALREADY finished before the
+    // F8 (ADR-0003 stop race): a non-pending open row may have ALREADY finished before the
     // 2s poll settled it. Check wait() first — only cancel when pi truly never saw it.
     for (const run of open) {
       if (known.has(run.operationId)) continue;
@@ -4836,7 +4836,7 @@ export class Steward extends Agent<Env> {
   }
 
   /**
-   * ADR-0017: end one turn the owner stopped. The row gets its own terminal state (so no settler
+   * ADR-0003: end one turn the owner stopped. The row gets its own terminal state (so no settler
    * pass mistakes it for a run still to settle, and an aborted input is never resubmitted), and a
    * user turn answers with one deterministic line. The reply-side relays (memory notes, the
    * once-a-day budget note) are deliberately NOT consumed: they belong on an answer that says
@@ -5255,7 +5255,7 @@ export class Steward extends Agent<Env> {
             this.ledger.runs.cancel(run.operationId, "review_unconfirmed");
             continue;
           }
-          // ADR-0029: if this non-user run belongs to a sh_wake row, respect the wake's
+          // ADR-0015: if this non-user run belongs to a sh_wake row, respect the wake's
           // lease/backoff/dead-letter state instead of bypassing drainWakes().
           const wake = run.kind === "user" ? null : this.ledger.wakes.byOperationId(run.operationId);
           if (wake) {
@@ -5318,7 +5318,7 @@ export class Steward extends Agent<Env> {
    *  async poll, so settleRun stays synchronous. */
   private async noticeForFailedRun(modelErrorDetail?: string, reason?: string): Promise<string> {
     try {
-      // The workspace is always part of the deployment now (ADR-0004): its Settings page is
+      // The workspace is always part of the deployment now (ADR-0001): its Settings page is
       // where a rejected or missing model key gets fixed.
       return failedRunNotice(await this.llmSelection(), true, modelErrorDetail, reason);
     } catch {
@@ -5383,7 +5383,7 @@ export class Steward extends Agent<Env> {
     // §8.6: every fire leaves a result. An explicit in-run outcome (no_action) was recorded
     // during the run; the settle summary is the fallback for everything else.
     this.recordSettledProactiveOutcome(run, result);
-    // ADR-0017: pi settled a withdrawn input or an aborted run as unanswered/aborted. `stopTurn` is
+    // ADR-0003: pi settled a withdrawn input or an aborted run as unanswered/aborted. `stopTurn` is
     // the only thing that aborts the session, so `aborted` means the owner stopped this turn — not
     // a failure. No failure notice, no dispatch verification, and nothing on the reply path
     // consumed. Handled before the user-reply branch so a cancelled turn can never be reported as
@@ -5634,7 +5634,7 @@ export class Steward extends Agent<Env> {
     }
   }
 
-  /** ADR-0029: incrementally scan new pi.compaction entries via conv.entries() ascending from `prevEntryCursor + 1`.
+  /** ADR-0015: incrementally scan new pi.compaction entries via conv.entries() ascending from `prevEntryCursor + 1`.
    *  Never uses piHarness.messages() (which slices from newest head marker and hides earlier compactions). */
   private async scanSessionCompactions(
     sessionId: string,
@@ -5699,7 +5699,7 @@ export class Steward extends Agent<Env> {
     });
   }
 
-  /** ADR-0029: auto-rotate an idle Thread or Role session on >=2 compactions or (>=5d age && >=25 settled runs). */
+  /** ADR-0015: auto-rotate an idle Thread or Role session on >=2 compactions or (>=5d age && >=25 settled runs). */
   private async maybeAutoRotateSession(
     target: { kind: "thread"; threadId: string } | { kind: "role"; roleId: string },
     nowMs = Date.now(),
@@ -5838,7 +5838,7 @@ export class Steward extends Agent<Env> {
           this.skipWake(candidateWake, budget);
           continue;
         }
-        // ADR-0029: atomically claim the wake under a timed lease before any await.
+        // ADR-0015: atomically claim the wake under a timed lease before any await.
         const claimed = this.ledger.wakes.claim(candidateWake.id, Date.now());
         if (!claimed) continue;
         const wake = claimed.row;
@@ -5861,7 +5861,7 @@ export class Steward extends Agent<Env> {
           }
         };
         try {
-          // ADR-0029: resolve target -> check auto-rotation (skip root "1") -> re-resolve if rotated.
+          // ADR-0015: resolve target -> check auto-rotation (skip root "1") -> re-resolve if rotated.
           let freshWake: WakeRow = wake;
           let target = await resolveWakeExecutionTarget(this.ledger, freshWake, (rid) => this.rolesRuntime.ensureRoleSession(rid));
           if (target.kind === "skip") {
@@ -5946,7 +5946,7 @@ export class Steward extends Agent<Env> {
           }
           // Re-verify per-Role dailyTokenCap after final target resolution in case target switched to another Role.
           if (!checkRoleDailyBudget(target.roleId)) continue;
-          // ADR-0029: guard against an explicit rotation landing across an await before runs.open().
+          // ADR-0015: guard against an explicit rotation landing across an await before runs.open().
           const liveThread = target.routedThreadId ? this.ledger.threads.get(target.routedThreadId) : null;
           if (liveThread?.piSessionId) {
             if (liveThread.piSessionId !== target.targetSession) {
@@ -6221,7 +6221,7 @@ export class Steward extends Agent<Env> {
   // never from data stuffed into the button (steward.md §3.1, spike bug list). The ask-card
   // buttons (#7) are answered here instead: the click closes its question and routes back
   // into the steward as a user action with basis=user_reply_to.
-  /** A button callback (ADR-0003: POST /api/actions), already deduped; the Thread comes from
+  /** A button callback (ADR-0001: POST /api/actions), already deduped; the Thread comes from
    *  the card's providerMsgId — in the local channel, the outbound row / merged-group id. */
   private async dispatchCardAction(input: {
     msgId: string;
@@ -6446,7 +6446,7 @@ export class Steward extends Agent<Env> {
     this.quietMergeMs = ms;
   }
 
-  /** ADR-0030: whether the currently live connector socket for `deviceId` advertised `inPlaceHandoff: true`. */
+  /** ADR-0016: whether the currently live connector socket for `deviceId` advertised `inPlaceHandoff: true`. */
   private hasInPlaceHandoffCapability(deviceId: string): boolean {
     const conn = this.connFor(deviceId);
     const state = conn?.state as ConnState | null;
@@ -6460,7 +6460,7 @@ export class Steward extends Agent<Env> {
     return this.dispatcher.interruptWorker({ ...input, provenance: "test", cmdId: input.cmdId ?? `test:${ulid()}` });
   }
 
-  /** Test entry into ADR-0030 in-place handoff. */
+  /** Test entry into ADR-0016 in-place handoff. */
   async handoffWorkerForTest(
     input: Omit<import("./dispatch.ts").InPlaceHandoffInput, "provenance" | "cmdId"> & { provenance?: string; cmdId?: string },
   ): Promise<import("./dispatch.ts").InPlaceHandoffOutcome> {
@@ -6471,7 +6471,7 @@ export class Steward extends Agent<Env> {
     });
   }
 
-  /** Test entry to read/update ADR-0030 auto-handoff policy. */
+  /** Test entry to read/update ADR-0016 auto-handoff policy. */
   async setAutoHandoffPolicyForTest(
     input: import("./auto-handoff-policy.ts").AutoHandoffPolicyUpdateInput,
   ): Promise<import("./auto-handoff-policy.ts").AutoHandoffPolicy> {

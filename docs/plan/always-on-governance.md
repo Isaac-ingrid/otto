@@ -1,8 +1,8 @@
 # Otto 常驻长程治理与低噪路由（Always-On Governance & Quiet Routing）实施计划
 
 状态：已落地（2026-12-15；Stage 1–3 已实现并通过双运行时与 eval 门禁）。
-决策记录：[ADR-0029](../adr/0029-always-on-governance-and-quiet-routing.md)（accepted）。
-前置：[ADR-0003](../adr/0003-owner-api-replaces-chat-channel.md)、[ADR-0017](../adr/0017-turns-are-serial-and-cancellable.md)、[ADR-0019](../adr/0019-pr-watch-owner-confirmation.md)、[ADR-0023](../adr/0023-conversable-thread-subtopics.md)、[ADR-0024](../adr/0024-resident-roles.md)、[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)、[ADR-0027](../adr/0027-bounded-role-fanout.md)、[ADR-0028](../adr/0028-local-agent-account-slots.md)。
+决策记录：[ADR-0015](../adr/0015-always-on-governance-and-quiet-routing.md)（accepted）。
+前置：[ADR-0001](../adr/0001-otto-foundation-baseline.md)、[ADR-0003](../adr/0003-turns-are-serial-and-cancellable.md)、[ADR-0005](../adr/0005-pr-watch-owner-confirmation.md)、[ADR-0009](../adr/0009-conversable-thread-subtopics.md)、[ADR-0010](../adr/0010-resident-roles.md)、[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)、[ADR-0013](../adr/0013-bounded-role-fanout.md)、[ADR-0014](../adr/0014-local-agent-account-slots.md)。
 
 ## 0. 设计收敛记录
 
@@ -232,7 +232,7 @@ ALTER TABLE sh_question ADD COLUMN deferredExpiresAt INTEGER;
   - 写入 `sh_question.deferredActionJson`、`deferredExpiresAt = now + 30 * 60_000`；
   - 卡片在候选按钮上方展示一行动作摘要（如「选定后将在该事项派发：<任务摘要>」）。
 - `handleAskCardAction()` 命中 `candidate && chosenThread` 时：
-  1. 解析 `deferredActionJson`，校验 `deferredExpiresAt > now`、`!chosenThread.archived && !chosenThread.archiving`、ADR-0025 依赖门禁；`send_to_worker` 要求所选 Thread 恰有一个活跃 worker；
+  1. 解析 `deferredActionJson`，校验 `deferredExpiresAt > now`、`!chosenThread.archived && !chosenThread.archiving`、ADR-0011 依赖门禁；`send_to_worker` 要求所选 Thread 恰有一个活跃 worker；
   2. 通过 → 调用 dispatcher 对应入口（`basis: "user_reply_to"`，provenance 为本次点击的 `msgId`；dispatcher 自身的门禁照常生效），写 `sh_timeline`、回复卡片，**直接 `return`，零 Steward LLM 调用**；
   3. 任一校验失败或无 `deferredActionJson` → 原逻辑 `submitUserMessage()`，系统注里说明 deferred 未执行的原因。
 

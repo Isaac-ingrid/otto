@@ -134,7 +134,7 @@ export class PushService {
 
   /** Close the crash window between settling an outbound row and scheduling its push job.
    *  Sent/exhausted jobs remain for 24h so an isolate restart never replays a delivered alert.
-   *  ADR-0029: exclude rows currently held by `sh_quiet_policy` (`holdReason IS NULL`). */
+   *  ADR-0015: exclude rows currently held by `sh_quiet_policy` (`holdReason IS NULL`). */
   reconcile(): void {
     if (!this.settings().available) return;
     const now = Date.now();
@@ -197,7 +197,7 @@ export class PushService {
           continue;
         }
       }
-      // ADR-0029: when unified sh_quiet_policy is enabled, it governs push holding & critical breakthrough;
+      // ADR-0015: when unified sh_quiet_policy is enabled, it governs push holding & critical breakthrough;
       // when disabled, keep legacy per-device quiet hours (22:00-08:00) but jump straight to window end.
       if (!policyEnabled && job.kind !== "test" && job.quiet && quietNow(job.timeZone, Date.now())) {
         const nowTick = Date.now();

@@ -62,7 +62,7 @@ export interface DrainUpgradeOptions extends UpgradeOptions {
   /** Optional callback fired right before Step 5 (`npm install -g`) starts so Ctrl+C won't clear drain mid-install. */
   onInstallStart?: () => void;
   /**
-   * ADR-0035 review MF-1: when running inside the daemon process itself (`autoUpgrade: "drain"`),
+   * ADR-0021 review MF-1: when running inside the daemon process itself (`autoUpgrade: "drain"`),
    * delegate unit rewrite + restart to a detached helper process instead of self-killing via
    * `launchctl bootout` or `taskkill /T /F`. Returning `true` keeps the bounded `upgrade_installing`
    * drain row until the newly booted daemon clears it on startup.
@@ -178,7 +178,7 @@ export async function runUpgrade(print: (line: string) => void, options: Upgrade
 }
 
 /**
- * ADR-0035 Decision 2: 5-step low-interruption upgrade:
+ * ADR-0021 Decision 2: 5-step low-interruption upgrade:
  * 1. Preflight (`npm view @isaac2ingrid/otto@<target> version`) — failure leaves daemon untouched.
  * 2. Drain (write `daemon_control` row; daemon announces `draining` and lists active work).
  * 3. Wait until active work is zero or timeout.

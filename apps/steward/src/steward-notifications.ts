@@ -109,7 +109,7 @@ export class StewardNotificationService {
         await this.deps.enqueueOutbound({
           kind: "card",
           to: OWNER_ID,
-          // Stable id (issue #21 / ADR-0022): done-card PR consent (`notify:report:<w>:<seq>`)
+          // Stable id (issue #21 / ADR-0008): done-card PR consent (`notify:report:<w>:<seq>`)
           // and cross-machine readonly proposal confirmation (`proposalapproval:<proposalId>`)
           // resolve through their bound outbound row id on callback.
           id: isProposalConfirm ? `proposalapproval:${intent.questionId}` : `notify:${intent.dedupeKey}`,
@@ -141,7 +141,7 @@ export class StewardNotificationService {
     const worker = intent.workerId ? this.deps.ledger.workers.get(intent.workerId) : null;
     const thread = this.deps.ledger.threads.get(intent.threadId);
     if (!worker || !thread) return null;
-    // ADR-0030 Decision 5 / SF-1: drop stale hold/stall/failure cards once the source worker is superseded.
+    // ADR-0016 Decision 5 / SF-1: drop stale hold/stall/failure cards once the source worker is superseded.
     if (
       isSupersededOutcome(worker.lastOutcome) &&
       (intent.kind === "quota_hold" || intent.kind === "stall_notice" || intent.kind === "failure_push")
@@ -489,12 +489,12 @@ export class StewardNotificationService {
       if (group.length === 1) await this.deliverOneOutbound(row.id);
       else await this.deliverMergedGroup(group.map((r) => r.id));
     }
-    // ADR-0029: flush any quiet-hours-held rows whose window has now ended.
+    // ADR-0015: flush any quiet-hours-held rows whose window has now ended.
     await this.flushHeldQuietOutbound();
     this.deps.rearmDeliveryAlarm();
   }
 
-  /** The merged settle (issue #11, ADR-0003): claim every sibling row, render ONE text message
+  /** The merged settle (issue #11, ADR-0001): claim every sibling row, render ONE text message
    *  from their sections, and settle all rows against the same providerMsgId — so a quote
    *  reply marks every bound thread read while routing to the conversation (the steward
    *  decides which matter the reply belongs to). GET /api/messages groups on that shared id
@@ -540,7 +540,7 @@ export class StewardNotificationService {
     await this.deliverClaimed(row);
   }
 
-  /** ADR-0003: "delivery" is local — the row IS the message (providerMsgId = row id), read
+  /** ADR-0001: "delivery" is local — the row IS the message (providerMsgId = row id), read
    *  back through GET /api/messages. Malformed payloads fail loudly instead of "sending". */
   private async deliverClaimed(row: OutboundDeliveryRow): Promise<void> {
     const now = this.nowMs();
@@ -584,7 +584,7 @@ export class StewardNotificationService {
     this.deps.ledger.outbound.markHeld(row.id, "quiet_hours", ctx.endMs);
   }
 
-  /** ADR-0029: flush held quiet-hours outbound rows when the window ends or policy is turned off. */
+  /** ADR-0015: flush held quiet-hours outbound rows when the window ends or policy is turned off. */
   async flushHeldQuietOutbound(opts?: { force?: boolean }): Promise<{ flushed: number; digested: number }> {
     const now = this.nowMs();
     const held = this.deps.ledger.outbound.listHeld(opts?.force ? undefined : now);
@@ -810,7 +810,7 @@ export class StewardNotificationService {
         : "home";
     // S2: external IM/webhook cards carry only a non-authenticated deep link (never an owner login token)
     // in BOTH top-level workspaceUrl AND the rendered card body/buttons.
-    // ADR-0033: never leak flagged-share preview excerpts (`脱敏预览摘录：...`) to external IM webhooks;
+    // ADR-0019: never leak flagged-share preview excerpts (`脱敏预览摘录：...`) to external IM webhooks;
     // the owner reviews the redacted preview inside the authenticated Workspace only.
     const workspaceUrl = this.deps.web.appUrl(target);
     const webhookSafeCard: LocalMessage = row.id.startsWith("shareflagged:")

@@ -356,7 +356,7 @@ describe("SystemdService", () => {
   });
 });
 
-// --- Windows (ADR-0018 decision 11) ----------------------------------------------------------
+// --- Windows (ADR-0004 decision 11) ----------------------------------------------------------
 //
 // The installer is Windows-only in production but injected in tests: `reg.exe`, the detached
 // launch, taskkill and the daemon-lock probes all go through deps, so the launcher's content and
@@ -535,7 +535,7 @@ describe("WindowsService", () => {
     expect(existsSync(path)).toBe(false);
   });
 
-  it("restart kills and relaunches the daemon without ever deleting the Run value (ADR-0035 MF-1)", async () => {
+  it("restart kills and relaunches the daemon without ever deleting the Run value (ADR-0021 MF-1)", async () => {
     const { installer, reg, kills, launches } = harness({ installed: true });
     writeLock();
 

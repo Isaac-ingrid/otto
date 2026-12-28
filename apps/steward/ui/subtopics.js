@@ -1,4 +1,4 @@
-// ADR-0023: Conversable thread sub-topics UI helpers, sidebar Thread -> Worker tree,
+// ADR-0009: Conversable thread sub-topics UI helpers, sidebar Thread -> Worker tree,
 // Home fold-pill bar, single-flight cursor pagination, `/btw` input guard, and create/edit modal.
 // Built strictly with dom.js h() text nodes — zero HTML sinks or inline styles.
 import { h, icon } from './dom.js';

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-// Otto's MCP server for Claude Code, Codex CLI, and ACP v1 workers (issue #17, ADR-0022):
+// Otto's MCP server for Claude Code, Codex CLI, and ACP v1 workers (issue #17, ADR-0008):
 // a minimal stdio MCP server exposing two tools — `report` (§7.2) and `propose` (`readonly_probe`).
 // LF-delimited JSON-RPC 2.0; initialize → tools/list → tools/call.
 //
-// Out-of-band file separation (ADR-0022 Decision 8):
+// Out-of-band file separation (ADR-0008 Decision 8):
 // - argv[2] (`AUDIT_FILE`): single-overwrite JSON for the closing `report` tool.
 // - argv[3] (`PROPOSALS_FILE`): append-only JSONL (`proposals-<workerId>.jsonl`) for validated
 //   `propose` calls so ACP servers that omit MCP `rawInput` in `session/update` preserve all
@@ -113,7 +113,7 @@ const REPORT_TOOL = {
   },
 };
 
-/** ADR-0022 Stage 3 + Stage 2 (`readonly_probe` | `advisor_consult`): non-blocking read-only proposals. */
+/** ADR-0008 Stage 3 + Stage 2 (`readonly_probe` | `advisor_consult`): non-blocking read-only proposals. */
 const PROPOSE_TOOL = {
   name: "propose",
   description:

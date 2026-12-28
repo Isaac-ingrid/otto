@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 1 exhaustive decision-table test (`validateDepReadyConfirmation`):
+// ADR-0011 Owner Workflow Slice 1 exhaustive decision-table test (`validateDepReadyConfirmation`):
 // Sweeps 6,480 combinations across Thread state, dependency readiness, creation-time target binding,
 // post-display repository mutations, display-version `targetToken` freshness, online/offline state,
 // request payload shape, and Resident Role repository scope.
@@ -104,7 +104,7 @@ function expectedDecision(p: {
   return { ok: true, repoId: "repo-b", targetMode: "selected" };
 }
 
-describe("ADR-0025 Slice 1: exhaustive 6,480-case validateDepReadyConfirmation decision grid", () => {
+describe("ADR-0011 Slice 1: exhaustive 6,480-case validateDepReadyConfirmation decision grid", () => {
   it("matches expected confirmation verdict across all 6,480 combinations including unrefreshed pin-swap blocking", async () => {
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;

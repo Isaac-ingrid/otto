@@ -1,5 +1,5 @@
 // Config mirroring, credential file inspection, readiness backoff, and one-way local
-// duplicate-account fingerprinting for Local Agent Account Slots (ADR-0028 Stage 1).
+// duplicate-account fingerprinting for Local Agent Account Slots (ADR-0014 Stage 1).
 import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";

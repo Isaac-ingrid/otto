@@ -47,7 +47,7 @@ function cleanText(raw: string, maxChars: number, secrets: readonly string[]): s
 }
 
 /**
- * ADR-0030 Decision 6: strips Steward-injected context/brief/blueprint prefixes AND Connector-injected
+ * ADR-0016 Decision 6: strips Steward-injected context/brief/blueprint prefixes AND Connector-injected
  * wrapped L1 checkpoint blocks so chained handoffs (`A -> B -> C`) never recursively nest prior
  * checkpoints into `initialGoal` / `lastPrompt`.
  */
@@ -133,7 +133,7 @@ function truncateUtf8Bytes(text: string, maxBytes: number, suffix = "\n…[已�
 }
 
 /**
- * ADR-0030 Decision 6: renders a compact, secret-redacted `【本机交接检查点（L1）】` block wrapped
+ * ADR-0016 Decision 6: renders a compact, secret-redacted `【本机交接检查点（L1）】` block wrapped
  * with `wrapPeerAgentMessage({ kind: "handoff" })` and strictly bounded to `<= maxBytes` (default 8 KiB).
  */
 export function renderL1HandoffCheckpoint(
@@ -375,7 +375,7 @@ export type CheckpointVersion = (
 ) => Promise<{ revision: number; prepare: boolean } | null>;
 const execGit = promisify(execFile);
 
-// ADR-0039: no prompts, transcript, command arguments, absolute paths or diff
+// ADR-0025: no prompts, transcript, command arguments, absolute paths or diff
 // content are persisted. A dirty untracked file cannot be verified via git diff.
 export async function idleGitSnapshot(w: WorkerRow, cwd: string, secrets: readonly string[], signal: AbortSignal) {
   const git = async (...args: string[]) =>

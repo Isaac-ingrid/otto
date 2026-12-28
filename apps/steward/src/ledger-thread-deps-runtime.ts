@@ -1,5 +1,5 @@
 // Runtime edge-satisfaction, unlock-signal tracking, merge-observer detection, and
-// upstream-archive queries for `sh_thread_dep` (ADR-0025 Stage 2, §5.2–§5.3).
+// upstream-archive queries for `sh_thread_dep` (ADR-0011 Stage 2, §5.2–§5.3).
 import { normalizePrUrl, resolveCanonicalIssueRef, resolveCanonicalPrRef } from "@isaac2ingrid/protocol";
 import { inspectBlockingPrEdgeObservers, type PrDepObserverView } from "./dep-pr-observer.ts";
 import type { ThreadDepRow } from "./ledger-thread-deps.ts";
@@ -243,7 +243,7 @@ export function createThreadDepRuntimeMethods(runtimeDeps: ThreadDepRuntimeDeps)
     },
 
     /**
-     * ADR-0034 Decision 1: Satisfies `issue_closed` blocking edges matching lowercase
+     * ADR-0020 Decision 1: Satisfies `issue_closed` blocking edges matching lowercase
      * `canonicalIssueRef` (e.g. `linear:eng#issue:eng-142`) whose `createdAt` precedes `eventAt`.
      */
     satisfyByIssueClosed(input: {

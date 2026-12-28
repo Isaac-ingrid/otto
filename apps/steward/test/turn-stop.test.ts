@@ -1,4 +1,4 @@
-// Turn lifecycle, owner side (issue #2, ADR-0017): messages that arrive while a turn is running
+// Turn lifecycle, owner side (issue #2, ADR-0003): messages that arrive while a turn is running
 // queue behind it and each still gets its own reply, in order — and the debug button that stops
 // the turn a person is watching actually stops it, without turning the withdrawal into the
 // failure path the model gets blamed for.

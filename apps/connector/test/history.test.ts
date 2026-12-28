@@ -238,7 +238,7 @@ function recordsOf(entries: Array<{ id: string; fragment?: { data: string; offse
   return lines.map((text) => JSON.parse(text));
 }
 
-describe("full session reads (ADR-0003)", () => {
+describe("full session reads (ADR-0001)", () => {
   it("serve the agent's own file record for record, whether or not its process is running", async () => {
     const scenario = writeScenario(dir, "scenario", [conversationRun("fix the login bug", "Done, tests pass")]);
     await startWorker(scenario);

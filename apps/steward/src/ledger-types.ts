@@ -65,7 +65,7 @@ export interface LedgerDeps {
   now?: () => number;
   /** The quiet merge window (issue #11); overridable so tests shrink it. */
   quietWindowMs?: () => number;
-  /** ADR-0035: ephemeral live drain state from active connector WebSocket connections. */
+  /** ADR-0021: ephemeral live drain state from active connector WebSocket connections. */
   isDeviceDraining?: (deviceId: string) => boolean;
 }
 
@@ -171,7 +171,7 @@ export interface WorkerRow {
   legRole?: string | null;
   /** `'relay'` main chain, `'sibling'` read-only probe, or `'parallel_leg'` fan-out leg. */
   workerRelation?: "relay" | "sibling" | "parallel_leg";
-  /** ADR-0022 Decision 6: `0` for main-chain workers, `1` for spawned sibling probes. */
+  /** ADR-0008 Decision 6: `0` for main-chain workers, `1` for spawned sibling probes. */
   proposalDepth?: number;
   lastOutcome: string | null;
   lastEventAt: number | null;
@@ -184,7 +184,7 @@ export interface WorkerRow {
   compactionCount?: number;
   lastToolDurationMs?: number | null;
   lastEventGap?: WorkerEventGap | null;
-  /** ADR-0030 Decision 7: cumulative write-engine lineage across in-place handoffs & same-branch continuations. */
+  /** ADR-0016 Decision 7: cumulative write-engine lineage across in-place handoffs & same-branch continuations. */
   lineageEngines?: string[];
   createdAt: number;
 }
@@ -441,7 +441,7 @@ export interface WakeRow {
   text: string;
   priority: "low" | "normal" | "high";
   /** 'skipped' = the daily budget cap or autoHops circuit breaker kept this wake from the model;
-   *  'dead' = exhausted retry attempts after repeated submit failures (ADR-0029). */
+   *  'dead' = exhausted retry attempts after repeated submit failures (ADR-0015). */
   status: "pending" | "merged" | "submitted" | "skipped" | "dead";
   autoHops?: number;
   targetSession?: string;
@@ -473,7 +473,7 @@ export interface RunRow {
   routeRepoId?: string | null;
   draftOnly?: number | boolean;
   text: string;
-  /** `cancelled` is ADR-0017's terminal state for a turn the owner stopped: the input was
+  /** `cancelled` is ADR-0003's terminal state for a turn the owner stopped: the input was
    *  withdrawn before it acted (pi settles it `unanswered`/`aborted`), never a failure. */
   status: "open" | "settled" | "cancelled";
   autoHops?: number;
@@ -689,7 +689,7 @@ export interface NewWorkerInput {
   cmdId?: string;
   requestedModel?: string | null;
   modelSource?: 'agent-default' | 'task-default' | 'override';
-  /** Relay (issue #8) or sibling parent (ADR-0022). */
+  /** Relay (issue #8) or sibling parent (ADR-0008). */
   parentWorker?: string;
   profileId?: string | null;
   blueprintArtifactId?: string | null;
@@ -704,9 +704,9 @@ export interface NewWorkerInput {
   proposalDepth?: number;
   /** Whether the connector will create an isolated git worktree (`write` or `readonly` with `base`). */
   hasWorktree?: boolean;
-  /** ADR-0030 Decision 7: prior write-engine lineage to union with `agent` on write workers. */
+  /** ADR-0016 Decision 7: prior write-engine lineage to union with `agent` on write workers. */
   lineageEngines?: readonly string[];
-  /** ADR-0035: register as `queued` when parked behind a draining machine hold. */
+  /** ADR-0021: register as `queued` when parked behind a draining machine hold. */
   initialState?: "starting" | "queued";
 }
 
@@ -1052,7 +1052,7 @@ export const viewRepoSummary = (r: Record<string, unknown>): RepoSummaryRow => {
   };
 };
 
-/** ADR-0022 Decision 7: picks an agent on `machine` that explicitly declares `readonly: true`.
+/** ADR-0008 Decision 7: picks an agent on `machine` that explicitly declares `readonly: true`.
  *  Prefers `preferredAgent` when it is read-only-capable, then `pi`, then any `readonly: true` agent. */
 export function selectReadonlyAgent(machine: MachineRow | null, preferredAgent?: string): string | null {
   if (!machine) return null;

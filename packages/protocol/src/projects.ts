@@ -1,4 +1,4 @@
-// Sessionless multi-repo Projects and Thread dependency DAG contracts (ADR-0025 Stage 1).
+// Sessionless multi-repo Projects and Thread dependency DAG contracts (ADR-0011 Stage 1).
 import { z } from "zod";
 import { PROFILE_ID_RE } from "./orchestration.ts";
 

@@ -5,7 +5,7 @@ import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
 
-test("ADR-0038 locked mobile decisions, live invalidation and on-demand full-width review", async ({ page }, testInfo) => {
+test("ADR-0024 locked mobile decisions, live invalidation and on-demand full-width review", async ({ page }, testInfo) => {
   const server = await startBrowserTestServer();
   let ws: WebSocket | undefined;
   const faults: string[] = [];

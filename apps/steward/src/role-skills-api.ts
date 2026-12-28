@@ -1,4 +1,4 @@
-// ADR-0026 Stage 1: Managed Role Skills control-plane HTTP handlers behind /app/api/*
+// ADR-0012 Stage 1: Managed Role Skills control-plane HTTP handlers behind /app/api/*
 // (session + CSRF + same-origin + sh_web_request idempotency).
 import {
   MANAGED_SKILL_ID_RE,

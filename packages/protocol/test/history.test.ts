@@ -69,7 +69,7 @@ describe("history relay messages", () => {
   });
 });
 
-describe("full-session reads (ADR-0003)", () => {
+describe("full-session reads (ADR-0001)", () => {
   const fragmentEntry = { id: "L0", role: "record", text: "", fragment: { data: '{"a":', offset: 0, total: 7 }, nextCursor: "full.abc" };
 
   it("carry the format through open, request and chunk, and keep fragments and cursors intact", () => {

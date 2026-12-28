@@ -118,7 +118,7 @@ describe("RepoSchema / capabilityOf (issue #88: Git as a detected capability)", 
     expect(capabilityOf(plain)).toEqual({ kind: "plain" });
   });
 
-  it("accepts Stage 2 boolean hook capability summaries and strips any local script path fields (ADR-0022)", () => {
+  it("accepts Stage 2 boolean hook capability summaries and strips any local script path fields (ADR-0008)", () => {
     const parsed = RepoSchema.safeParse({
       ...legacyRepo,
       capability: { kind: "git", gitRoot: "/r", defaultBranch: "main", remote: "git@x:r.git" },
@@ -167,7 +167,7 @@ describe("ErrorMessageSchema", () => {
   });
 });
 
-describe("ADR-0035: machine drain protocol additions", () => {
+describe("ADR-0021: machine drain protocol additions", () => {
   it("accepts optional draining fields on HelloMessageSchema", () => {
     expect(HelloMessageSchema.safeParse({ ...validHello, draining: true, drainingSince: 1791965696000 }).success).toBe(true);
     expect(HelloMessageSchema.safeParse({ ...validHello, draining: false }).success).toBe(true);

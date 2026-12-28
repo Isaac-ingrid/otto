@@ -1,4 +1,4 @@
-// ADR-0029 Stage 3: Deferred routing action schema & summary for `ask_user` candidate cards.
+// ADR-0015 Stage 3: Deferred routing action schema & summary for `ask_user` candidate cards.
 // Pure validation — strictly forbids target IDs (`threadId`, `workerId`, `newTitle`) or
 // gate-bypass flags so the owner's candidate tap supplies the only target binding.
 

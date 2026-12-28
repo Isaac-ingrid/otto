@@ -3,7 +3,7 @@
 > **状态**：已定稿（2026-12-27）  
 > **适用范围**：指导 Otto 的对外定位、需求裁决、概念减法、交互默认态与后续 ADR 评审。  
 > **关联文档**：[CONTEXT.md](../CONTEXT.md) · [外部推广演进路线](plan/external-launch-roadmap.md) · [Orca 深度源码对照](research/orca-deep-dive-2026.md) · [Personal Agent 行业观察](research/personal-agent-2026.md)  
-> **配套演进 ADR（Proposed）**：[ADR-0036](adr/0036-owner-takeover.md) · [ADR-0037](adr/0037-local-first-onboarding-and-model-optional.md) · [ADR-0038](adr/0038-activity-surface-diff-review-and-decision-economy.md) · [ADR-0039](adr/0039-durable-thread-constraints-and-idle-context.md) · [ADR-0040](adr/0040-verified-team-council-and-living-playbook.md) · [ADR-0041](adr/0041-intent-watches-and-look-around-inspection.md) · [ADR-0042](adr/0042-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0043](adr/0043-external-delegation-scoped-bots-and-slack-loop.md)
+> **配套演进 ADR（Proposed）**：[ADR-0022](adr/0022-owner-takeover.md) · [ADR-0023](adr/0023-local-first-onboarding-and-model-optional.md) · [ADR-0024](adr/0024-activity-surface-diff-review-and-decision-economy.md) · [ADR-0025](adr/0025-durable-thread-constraints-and-idle-context.md) · [ADR-0026](adr/0026-verified-team-council-and-living-playbook.md) · [ADR-0027](adr/0027-intent-watches-and-look-around-inspection.md) · [ADR-0028](adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0029](adr/0029-external-delegation-scoped-bots-and-slack-loop.md)
 
 ---
 
@@ -21,7 +21,7 @@ AI 编码工具正在自然分化为清晰的三层。Otto 明确站定在最外
 ┌─────────────────────────────────────────────────────────────────┐
 │ 外层 · Otto（Personal Engineering Steward / 个人工程管家）        │
 │ 维护跨天事项（Thread）、不可变约束、跨仓/跨机器协调、外部事件、     │
-│ 异构盲审隔离、手机审批与受控人工接管（规划中，见 ADR-0036）        │
+│ 异构盲审隔离、手机审批与受控人工接管（规划中，见 ADR-0022）        │
 └──────────────────────────────┬──────────────────────────────────┘
                                │ 按完整工作包委派；绝不把单仓紧耦合施工拆成多 Bot 互聊
                                ▼
@@ -67,7 +67,7 @@ AI 编码工具正在自然分化为清晰的三层。Otto 明确站定在最外
 | **核心体验** | 同时驾驭更多执行过程与即时反馈 | **脱离执行回路仍放心，随时回来一眼接续** |
 | **人的主要角色** | 实时舰队指挥者（Conductor） | **最终责任人（Owner-Builder）** |
 | **核心防线** | 避免单线程等待、环境冲突与产能闲置 | **避免丢掉原目标、混淆“停工”与“解决”、陷入确认疲劳与维护税** |
-| **与外部工具关系** | 争取成为统一桌面驾驶舱 | **不垄断编辑器与终端**，规划承接承诺交入（`/to-otto`，ADR-0043 Part A）与受控人工接管交回（ADR-0036） |
+| **与外部工具关系** | 争取成为统一桌面驾驶舱 | **不垄断编辑器与终端**，规划承接承诺交入（`/to-otto`，ADR-0029 Part A）与受控人工接管交回（ADR-0022） |
 
 ---
 

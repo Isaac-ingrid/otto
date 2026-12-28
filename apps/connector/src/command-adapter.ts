@@ -3,7 +3,7 @@
 //
 // Security & protocol invariants verified against `@deepseek-ai/dsh-headless` (`docs/cli-help.md`,
 // `packages/bundle/headless/README.md`, `packages/bundle/headless/src/index.ts`),
-// `KKKKhazix/agent-autoloop` (`docs/plugins.md`, `SECURITY.md`), and Otto ADR-0022:
+// `KKKKhazix/agent-autoloop` (`docs/plugins.md`, `SECURITY.md`), and Otto ADR-0008:
 // 1. Local-only allowlist: command templates live exclusively in `LocalStore` (`connector.sqlite`)
 //    or local environment variables (`OTTO_DSH_COMMAND`, `OTTO_ZCODE_COMMAND`), NEVER in Steward
 //    wire commands.

@@ -1,5 +1,5 @@
 // Every kind of decision Pip can hand the owner, pressed from the workspace instead of Feishu
-// (ADR-0004): PR consent, an offline machine, a routine suggestion, a memory suggestion, and a
+// (ADR-0001): PR consent, an offline machine, a routine suggestion, a memory suggestion, and a
 // question a worker asked. The tap goes through the same handlers as a Feishu callback, the
 // acknowledgement comes back on the web, and Feishu hears nothing about it.
 import { SELF, runInDurableObject } from "cloudflare:test";

@@ -1,4 +1,4 @@
-// The browser web app (issue #22; browser entry superseded by ADR-0010). Password, passkey,
+// The browser web app (issue #22; browser entry superseded by ADR-0001). Password, passkey,
 // and signed-link exchanges all open the same database-backed session, which gates the
 // workspace. Production links are single-use and short-expiry; Preview deployments can make
 // them reusable.
@@ -512,7 +512,7 @@ export class WebApp {
     return this.#sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
   }
 
-  /** Discoverable-credential registration options (Usage §1): no username to collect (ADR-0003,
+  /** Discoverable-credential registration options (Usage §1): no username to collect (ADR-0001,
    *  single owner), so userId is a fixed constant and excludeCredentials is every passkey this
    *  deployment already has, so the platform authenticator does not offer to re-register one. */
   async webauthnRegisterOptions(
@@ -613,7 +613,7 @@ export class WebApp {
     });
   }
 
-  /** Settings → Security's list (ADR-0005): projects rows, drops publicKeyCose/signCount. */
+  /** Settings → Security's list (ADR-0001): projects rows, drops publicKeyCose/signCount. */
   listPasskeys(): PasskeyView[] {
     return this.#sql<{ credentialId: string; label: string; transports: string | null; createdAt: number; lastUsedAt: number | null }>`
       SELECT credentialId, label, transports, createdAt, lastUsedAt FROM sh_web_credential ORDER BY createdAt

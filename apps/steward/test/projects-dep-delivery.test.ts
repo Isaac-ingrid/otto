@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Step 3 regression tests (§5.3):
+// ADR-0011 Stage 2 Step 3 regression tests (§5.3):
 // - `onEdgesSatisfied` + `deliverReadySignal`: multi-edge barrier, active covering Role suggestion
 //   (`dep-ready:<B>:<edgeId>`) with deterministic prompt template vs `depready:<B>:<edgeId>` card
 //   fallback (no role, scope mismatch, paused role, archived leadRole, successor migration).
@@ -32,7 +32,7 @@ async function browser() {
   return { getWorkspace, post };
 }
 
-describe("ADR-0025 Stage 2 Step 3: unlock delivery, crash-safe redelivery, depstale cards, and auto-close", () => {
+describe("ADR-0011 Stage 2 Step 3: unlock delivery, crash-safe redelivery, depstale cards, and auto-close", () => {
   it("routes deliverReadySignal between active covering Role suggestions and depready cards across ownerRole/leadRole states", async () => {
     const mac = await pairFakeConnector("mac-deliv", {
       autorun: false,

@@ -1,4 +1,4 @@
-// ADR-0032 Decision 4: Hibernation-friendly JSON polling (Mode A) and bounded SSE streaming
+// ADR-0018 Decision 4: Hibernation-friendly JSON polling (Mode A) and bounded SSE streaming
 // (Mode B) for `GET /api/v1/events`.
 import {
   API_EVENT_DEFAULT_LIMIT,
@@ -73,7 +73,7 @@ export class ApiV1EventsStreamHandler {
 
     const rawAfterParam = url.searchParams.get("after");
     const rawLastEventId = request.headers.get("last-event-id");
-    // ADR-0032 Decision 4: for SSE reconnects (e.g. after 300s Cloudflare TTL), standard
+    // ADR-0018 Decision 4: for SSE reconnects (e.g. after 300s Cloudflare TTL), standard
     // `EventSource` keeps the original URL `?after=...` and sends the latest received seq in
     // `Last-Event-ID`. `Last-Event-ID` MUST take strict precedence over `?after=` in SSE mode.
     const explicitCursorRaw = wantsSse

@@ -1,4 +1,4 @@
-// ADR-0025 Stage 4: End-to-end Chromium Playwright verification for sessionless multi-repo
+// ADR-0011 Stage 4: End-to-end Chromium Playwright verification for sessionless multi-repo
 // Projects, `?project=<slug>` workspace lens, prioritized repo picker, deterministic Thread
 // dependency unlocking (`report_done` -> `#slug`-badged `depready:` card -> `Start now` write
 // Worker dispatch), Control Plane DAG two-step confirmation, and 7-day project spend roll-up.
@@ -144,7 +144,7 @@ async function pairThreeRepoConnector(srv: BrowserTestServer) {
   };
 }
 
-test.describe("ADR-0025 Stage 4: Projects & Thread dependencies browser E2E", () => {
+test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", () => {
   test("creates #auth-v2, guards spec edits with expectedUpdatedAt, prioritizes repos under ?project= lens, unlocks depready card on upstream write done, dispatches downstream Start now, and rolls up 7d spend", async () => {
     const connector = await pairThreeRepoConnector(server);
     try {

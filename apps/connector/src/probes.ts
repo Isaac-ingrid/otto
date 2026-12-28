@@ -1,6 +1,6 @@
 // Stage 3 Zero-Token Local Probes (`~/.otto/probes/<script>`).
 //
-// Security invariants (honoring ADR-0022 & `hooks.ts`):
+// Security invariants (honoring ADR-0008 & `hooks.ts`):
 // - Probe scripts must reside strictly inside `<stateDir>/probes` (verified lexically and via
 //   `realpathSync` to reject `..` traversal and symlinks pointing into repositories/outside).
 // - Registration and SHA-256 approval live exclusively in `LocalStore` (`connector.sqlite`),

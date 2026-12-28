@@ -1,4 +1,4 @@
-// ADR-0028 Stage 1 unit tests: config mirroring, genuine racy-clean stat caching,
+// ADR-0014 Stage 1 unit tests: config mirroring, genuine racy-clean stat caching,
 // containment & tombstone-first async removal, priority bounds, login engine & rollback.
 import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -45,7 +45,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
 });
 
-describe("ADR-0028 Stage 1: config mirroring, racy-clean caching & soft removal", () => {
+describe("ADR-0014 Stage 1: config mirroring, racy-clean caching & soft removal", () => {
   it("enforces file credential store, links shared dirs (win32 junction), keeps mirror on empty source, and never copies auth/sessions", () => {
     writeFileSync(
       join(sourceCodexHome, "config.toml"),
@@ -286,7 +286,7 @@ describe("ADR-0028 Stage 1: config mirroring, racy-clean caching & soft removal"
   });
 });
 
-describe("ADR-0028 Stage 1: device-code login engine, rollback & M1/S14 guards", () => {
+describe("ADR-0014 Stage 1: device-code login engine, rollback & M1/S14 guards", () => {
   it("parses ANSI-wrapped chunked device-auth output only after trailing whitespace and allowlisted hosts", () => {
     expect(parseCodexDeviceAuthOutput("\x1b[32mOpen https://auth.openai.com/codex/device\x1b[0m\nEnter this one-time code\n  WXYZ-9876")).toBeNull();
     expect(parseCodexDeviceAuthOutput("\x1b[32mOpen https://auth.openai.com/codex/device\x1b[0m\nEnter this one-time code\n  WXYZ-9876\n")).toEqual({

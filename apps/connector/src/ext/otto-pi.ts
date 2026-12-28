@@ -215,7 +215,7 @@ export default function ottoExtension(pi: ExtensionAPI): void {
       // Review MF-3/MF-4: Perform pure lexical path/NUL validation only — NEVER touch local disk or
       // hard-reject on pre-rewrite HTML size or >6 screenshots here. Authoritative `realpathSync`
       // symlink containment, post-rewrite 128 KiB check, and soft screenshot omission run in
-      // Connector's `artifact-ingest.ts` per ADR-0031 Decision 1.
+      // Connector's `artifact-ingest.ts` per ADR-0017 Decision 1.
       const checkSafeRelativeSyntax = (rawPath: string, label: string): void => {
         if (rawPath.includes("\0")) {
           throw new Error(`${label} must not contain NUL bytes`);

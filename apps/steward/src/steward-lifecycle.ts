@@ -1,4 +1,4 @@
-// Thread archiving and three-way stop orchestration extracted from steward.ts (ADR-0011/0017).
+// Thread archiving and three-way stop orchestration extracted from steward.ts (ADR-0001/0003).
 import type { Dispatcher } from "./dispatch.ts";
 import { ACTIVE_WORKER_STATES, type Ledger, type WorkerRow } from "./ledger.ts";
 import type { PrWatchService } from "./pr-watch.ts";

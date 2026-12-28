@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Step 2 regression tests (§5.2.1 & §5.2.2):
+// ADR-0011 Stage 2 Step 2 regression tests (§5.2.1 & §5.2.2):
 // - `report_done`: single write Worker (ungated vs quality-gated), readonly/committee/leg exclusions,
 //   non-retroactive `createdAt < eventAt`, `split`/`pipeline` premerge pass, and `race` winner pick.
 // - `pr_merged`: `no_merge_observer` warning, `PrWatchService` merged observation across Threads,
@@ -34,7 +34,7 @@ async function browser() {
   return { post: (path: string, body: unknown) => SELF.fetch(`${BASE}/app/api/${path}`, { method: "POST", headers, body: JSON.stringify(body) }) };
 }
 
-describe("ADR-0025 Stage 2 Step 2: deterministic report_done and pr_merged satisfaction triggers", () => {
+describe("ADR-0011 Stage 2 Step 2: deterministic report_done and pr_merged satisfaction triggers", () => {
   it("uses the report event timestamp when a connector delivers an older report after edge creation", async () => {
     const mac = await pairFakeConnector("mac-delayed-report", {
       autorun: false, agents: ["pi"],

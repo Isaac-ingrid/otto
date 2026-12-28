@@ -392,7 +392,7 @@ Logs are `journalctl -u otto -f`. The database browser is `sqlite3
 ## Optional read-only PR / CI follow-up
 
 [PR watches](pr-watches.md) bind a GitHub PR to an existing Thread either from conversation (via a
-dedicated confirmation card, [ADR-0019](adr/0019-pr-watch-owner-confirmation.md)), the Control
+dedicated confirmation card, [ADR-0005](adr/0005-pr-watch-owner-confirmation.md)), the Control
 Plane's **Schedules** tab, or the explicit-SERVER_KEY Owner API (`/api/pr-watches`). A persistent
 timer checks external status, diagnoses failing logs, tracks merge conflicts/reviews, and offers
 zero-checkout blind review on stalled heads without keeping a coding agent running. For private

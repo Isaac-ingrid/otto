@@ -1,4 +1,4 @@
-// Live replies (ADR-0004 / ADR-0023 Stage 3): while the agent is writing an answer, an open
+// Live replies (ADR-0001 / ADR-0009 Stage 3): while the agent is writing an answer, an open
 // workspace shows the words as they arrive, scoped to `"home"` or the bound `threadId`.
 // This is the only place that touches pi's experimental agent-event stream (`session.events()`,
 // pinned at 1.3.0): everything else in the workspace is plain ledger data that a "something changed"

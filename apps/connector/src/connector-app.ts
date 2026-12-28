@@ -93,9 +93,9 @@ export interface ConnectorAppOptions {
   pr?: { exec?: PrExec; timeoutMs?: number };
   /** Stage 5 desktop notification override for tests. */
   desktopNotifyExec?: DesktopExecFn;
-  /** ADR-0035: local drain control poll interval (default 1000 ms). */
+  /** ADR-0021: local drain control poll interval (default 1000 ms). */
   drainPollMs?: number;
-  /** ADR-0035 Decision 3: autoUpgrade scheduler knobs & test seams. */
+  /** ADR-0021 Decision 3: autoUpgrade scheduler knobs & test seams. */
   autoUpgrade?: {
     enabled?: boolean;
     tickIntervalMs?: number;
@@ -106,7 +106,7 @@ export interface ConnectorAppOptions {
     currentEntry?: string;
     exec?: Exec;
     getService?: (entryPath: string) => ServiceInstaller | null;
-    /** ADR-0035 review MF-1: detached external restart seam for in-process `autoUpgrade: "drain"`. */
+    /** ADR-0021 review MF-1: detached external restart seam for in-process `autoUpgrade: "drain"`. */
     detachedRestart?: (meta: {
       entryPath: string;
       from: string;
@@ -486,7 +486,7 @@ export class ConnectorApp {
     this.client.stop();
   }
 
-  /** ADR-0035 Decision 2: active work = `starting|running|recovering` workers + hooks + premerge + probes. */
+  /** ADR-0021 Decision 2: active work = `starting|running|recovering` workers + hooks + premerge + probes. */
   listActiveWork(): ActiveWorkItem[] {
     const items = this.manager.listActiveWork();
     for (const [key, probe] of this.runningProbes) {
@@ -535,7 +535,7 @@ export class ConnectorApp {
     this.lastAnnouncedDraining = draining;
   }
 
-  /** ADR-0035 Decision 3: executes one Connector-local `autoUpgrade` evaluation cycle. */
+  /** ADR-0021 Decision 3: executes one Connector-local `autoUpgrade` evaluation cycle. */
   async runAutoUpgradeCheck(): Promise<AutoUpgradeTickOutcome> {
     if (this.stopped || !this.store.isOpen) return { action: "off" };
     if (this.autoUpgradeInFlight) return { action: "deferred", reason: "draining", latest: "" };
@@ -670,12 +670,12 @@ export class ConnectorApp {
     const prevDraining = this.lastAnnouncedDraining;
     this.lastAnnouncedDraining = draining;
     if (prevDraining === true && !draining) {
-      // ADR-0035 review SF-2: resume queued serial workers even when welcome beat the 1s poll.
+      // ADR-0021 review SF-2: resume queued serial workers even when welcome beat the 1s poll.
       this.manager.onDrainCleared();
     }
     const rawPendingReport = this.store.getPendingUpgradeReport();
     const runningVersion = this.autoUpgradeOpts?.currentVersion ?? VERSION;
-    // ADR-0035 review SF-1: only emit an upgrade report once the process running the new version
+    // ADR-0021 review SF-1: only emit an upgrade report once the process running the new version
     // connects (never let a dying/unrestarted old process falsely report completion).
     const pendingReport =
       rawPendingReport && rawPendingReport.to === runningVersion ? rawPendingReport : null;

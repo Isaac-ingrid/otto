@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Step 4 regression tests (§5.4 & §7.1):
+// ADR-0011 Stage 2 Step 4 regression tests (§5.4 & §7.1):
 // - Steward tools `project_info`, `project_create`, `project_attach_thread` (existing vs `newTitle`
 //   standby `topic` Thread with zero Worker dispatch), and `thread_dep_add` (`no_merge_observer`).
 // - Provenance & session guards: `route:` / `routine:` / `webhook:` / `event` turns allow only
@@ -49,7 +49,7 @@ async function browser() {
   return { getWs, post };
 }
 
-describe("ADR-0025 Stage 2 Step 4: Steward project/dependency tools, provenance/session guards, and Role add_thread_dep suggestions", () => {
+describe("ADR-0011 Stage 2 Step 4: Steward project/dependency tools, provenance/session guards, and Role add_thread_dep suggestions", () => {
   it("executes project_create -> project_attach_thread(existing + newTitle=B) -> thread_dep_add -> project_info in Home user: turn without dispatching on B", async () => {
     const mac = await pairFakeConnector("mac-ptools", {
       autorun: false, agents: ["pi"],

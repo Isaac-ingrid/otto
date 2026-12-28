@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-// ADR-0043 A. Reject empty fields without rewriting quotes or log whitespace.
+// ADR-0029 A. Reject empty fields without rewriting quotes or log whitespace.
 const text = (max: number) => z.string().max(max).regex(/\S/).refine(s => !/[\0\uD800-\uDFFF]/u.test(s));
 const material = z.strictObject({
   kind: z.enum(["external_summary", "log_excerpt", "file_ref", "git_ref", "note"]),

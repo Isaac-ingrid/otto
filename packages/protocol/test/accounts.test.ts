@@ -10,7 +10,7 @@ import {
   ProfileAccountSelectorSchema,
 } from "../src/index.ts";
 
-describe("ADR-0028 account slot protocol schemas", () => {
+describe("ADR-0014 account slot protocol schemas", () => {
   it("validates slot slugs and enforces reserved keywords", () => {
     expect(AccountSlotSchema.safeParse("default").success).toBe(true);
     expect(AccountSlotSchema.safeParse("plus-a").success).toBe(true);

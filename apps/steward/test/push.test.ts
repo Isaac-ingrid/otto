@@ -207,7 +207,7 @@ describe("opt-in Web Push", () => {
     expect(written).not.toContain(subscription.endpoint);
   });
 
-  it("ADR-0029: when unified quiet policy is disabled, per-device quiet push jumps directly to window end instead of +1h polling", async () => {
+  it("ADR-0015: when unified quiet policy is disabled, per-device quiet push jumps directly to window end instead of +1h polling", async () => {
     const { config, subscription } = await keys();
     const utcHour = new Date().getUTCHours();
     let offset = ((23 - utcHour) % 24 + 24) % 24;

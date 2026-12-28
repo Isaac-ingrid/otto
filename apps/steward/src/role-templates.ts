@@ -1,4 +1,4 @@
-// Built-in Resident Role templates, repo-scope helpers, and deterministic suggestion summary (ADR-0024).
+// Built-in Resident Role templates, repo-scope helpers, and deterministic suggestion summary (ADR-0010).
 import type {
   InboundRouteSource,
   InboundThreadStrategy,

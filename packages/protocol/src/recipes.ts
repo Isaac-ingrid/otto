@@ -1,4 +1,4 @@
-// ADR-0034 Decisions 2 & 3: Ledger-backed declarative SquadRecipe schemas over Otto's
+// ADR-0020 Decisions 2 & 3: Ledger-backed declarative SquadRecipe schemas over Otto's
 // fixed three-stage skeleton (optional blueprint -> build -> optional verify), with deterministic
 // auto-selection match rules. Strictly acyclic by construction.
 import { z } from "zod";

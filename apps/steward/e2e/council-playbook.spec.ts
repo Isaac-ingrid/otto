@@ -2,7 +2,7 @@ import { expect, test } from "@playwright/test";
 import { startBrowserTestServer } from "./server-fixture.ts";
 test.use({ launchOptions: { args: [] } });
 
-test("ADR-0040 Council Matrix keeps a minority warning visible and drafting locked until synthesis", async ({
+test("ADR-0026 Council Matrix keeps a minority warning visible and drafting locked until synthesis", async ({
   page,
 }) => {
   const server = await startBrowserTestServer();
@@ -84,7 +84,7 @@ test("ADR-0040 Council Matrix keeps a minority warning visible and drafting lock
   }
 });
 
-test("ADR-0040 role correction requires adoption and undo creates a new revision", async ({ page }) => {
+test("ADR-0026 role correction requires adoption and undo creates a new revision", async ({ page }) => {
   const server = await startBrowserTestServer();
   try {
     const l = server.ledger;

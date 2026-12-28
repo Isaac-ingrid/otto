@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 3: Project home action panel ("what can the Owner do right now?")
+// ADR-0011 Owner Workflow Slice 3: Project home action panel ("what can the Owner do right now?")
 // turning technical counts into three actionable buckets (`readyToStart`, `manualBlockers`,
 // `runningThreads`) while keeping global `Needs you` isolated and accessible via `All to-dos (N)`.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.

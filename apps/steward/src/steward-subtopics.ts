@@ -1,4 +1,4 @@
-// ADR-0023: Isolated per-Thread PiSession lifecycle, Home -> Thread instruction relay,
+// ADR-0009: Isolated per-Thread PiSession lifecycle, Home -> Thread instruction relay,
 // and zero-tool read-only `/btw` side-ask service.
 import { buildFocusedThreadBrief, buildSituationBrief } from "./llm/brief.ts";
 import { buildRoleSituationBrief } from "./llm/role-brief.ts";
@@ -105,7 +105,7 @@ export class StewardSubtopicService {
   }
 
   /**
-   * ADR-0023 Stage 2b (§5.2): lazily open a dedicated PiSession via `piHarness.sessions.create()`
+   * ADR-0009 Stage 2b (§5.2): lazily open a dedicated PiSession via `piHarness.sessions.create()`
    * (never raw `Harness.createConversation()`) and atomically record `sh_thread.piSessionId`
    * only while the Thread is neither archived nor archiving. Returns `needsSeed=true` whenever
    * `sh_run` still has zero runs for that session (crash-resilient across retries).
@@ -151,7 +151,7 @@ export class StewardSubtopicService {
     }
   }
 
-  /** ADR-0029: allocate a fresh pi-durable conversation and atomically rotate the Thread when idle. */
+  /** ADR-0015: allocate a fresh pi-durable conversation and atomically rotate the Thread when idle. */
   async rotateThreadSession(
     threadId: string,
     reason: string,
@@ -296,7 +296,7 @@ export class StewardSubtopicService {
   }
 
   /**
-   * ADR-0023 Stage 4: zero-tool read-only `/btw` side-ask.
+   * ADR-0009 Stage 4: zero-tool read-only `/btw` side-ask.
    * Uses `completeBackgroundText` (`completeSimple` + `ledger.budget.add`), never entering any `pi`
    * session transcript or invoking tools, commits visible rows + `sh_web_request` `'done'` in one
    * SQLite transaction, and isolates duplicate caller AbortSignals via ref-counted cancellation.

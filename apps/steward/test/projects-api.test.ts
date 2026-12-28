@@ -1,5 +1,5 @@
 // Stage 1 HTTP control-plane tests for /app/api/projects, /app/api/projects/:projectId/threads,
-// /app/api/thread-deps, and projectId support on /app/api/threads (ADR-0025 §4.4 & §7.1).
+// /app/api/thread-deps, and projectId support on /app/api/threads (ADR-0011 §4.4 & §7.1).
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
@@ -53,7 +53,7 @@ async function browser() {
   };
 }
 
-describe("ADR-0025 Stage 1 HTTP control plane: /app/api/projects, /thread-deps, and /threads", () => {
+describe("ADR-0011 Stage 1 HTTP control plane: /app/api/projects, /thread-deps, and /threads", () => {
   it("enforces session auth, CSRF, same-origin Origin, idempotency, and expectedUpdatedAt on project & dep endpoints", async () => {
     expect((await SELF.fetch(`${BASE}/app/api/projects`)).status).toBe(401);
     expect((await SELF.fetch(`${BASE}/app/api/thread-deps?threadId=t_1`)).status).toBe(401);

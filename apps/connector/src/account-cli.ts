@@ -1,4 +1,4 @@
-// Local CLI handler for `otto account list|add|login|enable|disable|remove` (ADR-0028).
+// Local CLI handler for `otto account list|add|login|enable|disable|remove` (ADR-0014).
 // Extracted from cli.ts to keep the main CLI entrypoint lean while preserving exact UX.
 import { existsSync } from "node:fs";
 import { join } from "node:path";

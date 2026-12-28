@@ -2,7 +2,7 @@ import { reviewBlock, reviewRevision } from "./review-repair.ts";
 import { ReviewRepairSchema, type ReviewRepair, TakeoverAction } from "@isaac2ingrid/protocol";
 import { type OwnerTakeovers } from "./owner-takeover.ts";
 import { externalHandoffDraft, reviewHandoff, type HandoffService } from "./owner-handoff.ts";
-// The workspace's HTTP API (ADR-0004): one read endpoint and four owner mutations, all
+// The workspace's HTTP API (ADR-0001): one read endpoint and four owner mutations, all
 // behind the signed session cookie the Worker already verified. Mutations additionally need
 // the session's CSRF token in a header, a same-origin Origin, and a JSON body — so a form
 // post or a cross-site fetch can never act for the owner. Every mutation carries a client
@@ -267,10 +267,10 @@ export interface WorkspaceApiDeps {
   signHandoff?: HandoffService["sign"];
   submitHandoff?: HandoffService["submit"];
   submitAction(input: WorkspaceActionInput): Promise<void>;
-  /** ADR-0017 / ADR-0023: stop the turn the owner is watching in the given scope (`null`/omitted = Home).
+  /** ADR-0003 / ADR-0009: stop the turn the owner is watching in the given scope (`null`/omitted = Home).
    *  Absent in deployments/test doubles that never open a model session. */
   stopTurn?(input: { id: string; threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean }): Promise<{ stopped: "running" | "queued" | "none"; cancelled: string[] }>;
-  /** ADR-0023 Stage 4: tool-less read-only `/btw` side-ask that never enters any pi session transcript. */
+  /** ADR-0009 Stage 4: tool-less read-only `/btw` side-ask that never enters any pi session transcript. */
   sideAsk?(input: { id: string; threadId?: string | null; roleId?: string | null; question: string }, signal: AbortSignal): Promise<{ ok: true; id: string; answer: string; threadId: string | null; roleId?: string | null }>;
   endSession(sid: string): void;
   listSessions?(currentSid: string): Promise<Array<{
@@ -317,9 +317,9 @@ export interface WorkspaceApiDeps {
     applied?: number;
   };
   repoSkillOp?(input: { deviceId: string; op: RepoSkillOpArgs }, signal: AbortSignal): Promise<RepoSkillData>;
-  /** ADR-0028 Stage 4: online-only account operation on a connected machine (never queued). */
+  /** ADR-0014 Stage 4: online-only account operation on a connected machine (never queued). */
   accountOp?(input: { deviceId: string; op: AccountOpArgs }, signal: AbortSignal): Promise<AccountOpData>;
-  /** ADR-0028 Stage 4: device-code challenges for one machine (public URL + one-time code only). */
+  /** ADR-0014 Stage 4: device-code challenges for one machine (public URL + one-time code only). */
   accountLogins?(deviceId: string): AccountLoginChallengeView[];
   /** Per-DO-instance in-flight dedup table for `POST /app/api/machines/:id/accounts`. */
   accountOpInFlight?: AccountOpInFlightMap;

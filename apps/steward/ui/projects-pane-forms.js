@@ -1,5 +1,5 @@
 // Pure form renderers, project cards, and draft validators for Projects Control Plane tab
-// (ADR-0025 Stage 3 / ADR-0016). Strictly built with dom.js h() text nodes — zero HTML sinks,
+// (ADR-0011 Stage 3 / ADR-0002). Strictly built with dom.js h() text nodes — zero HTML sinks,
 // zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
 import { formatUsd } from './format.js';

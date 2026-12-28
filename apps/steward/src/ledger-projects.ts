@@ -1,5 +1,5 @@
 // Sessionless multi-repo Projects (`sh_project`) ledger store and composition with
-// `sh_thread_dep` (`./ledger-thread-deps.ts`, ADR-0025 Stage 1).
+// `sh_thread_dep` (`./ledger-thread-deps.ts`, ADR-0011 Stage 1).
 import {
   ProjectSetSpecSchema,
   ProjectSetStatusSchema,

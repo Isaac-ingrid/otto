@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Exit Token Cost Benchmark (docs/plan/projects-and-thread-dependencies.md §7.4):
+// ADR-0011 Stage 2 Exit Token Cost Benchmark (docs/plan/projects-and-thread-dependencies.md §7.4):
 // Compares Steward promptsections + tool-schema + transcript input footprint on a realistic
 // multi-repo workspace between an unattached Thread session, a Project-attached Thread session
 // (Turn 1 vs Turn 2 cached `otto-project-spec`, plus archived unload), Home, and Resident Role.
@@ -29,7 +29,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0025 Stage 2 exit token cost benchmark (otto-project-spec & briefs)", () => {
+describe("ADR-0011 Stage 2 exit token cost benchmark (otto-project-spec & briefs)", () => {
   it("measures unattached vs Project-attached Thread sessions, cache stability, archive unload, and Home/Role overhead", async () => {
     const mac = await pairFakeConnector("mac-proj-bench", {
       autorun: false,

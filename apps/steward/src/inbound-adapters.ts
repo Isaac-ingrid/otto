@@ -1,4 +1,4 @@
-// ADR-0034 Decision 1: Pluggable inbound webhook adapters for Linear (`POST /owner/in/linear`)
+// ADR-0020 Decision 1: Pluggable inbound webhook adapters for Linear (`POST /owner/in/linear`)
 // and generic signed JSON sources (`POST /owner/in/generic/:slug`), plus shared path parsing.
 import {
   GENERIC_INBOUND_SLUG_RE,

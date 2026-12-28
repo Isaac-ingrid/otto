@@ -1,4 +1,4 @@
-// ADR-0034 Decisions 2 & 3: Declarative Squad Recipes Control Plane tab (`recipes` tab).
+// ADR-0020 Decisions 2 & 3: Declarative Squad Recipes Control Plane tab (`recipes` tab).
 // Built strictly with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
 import { t } from './i18n.js';

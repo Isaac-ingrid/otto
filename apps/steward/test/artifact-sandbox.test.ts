@@ -1,4 +1,4 @@
-// ADR-0031 Steward sandbox security & postMessage bridge unit tests:
+// ADR-0017 Steward sandbox security & postMessage bridge unit tests:
 // - HMAC signing (<= 15m TTL clamp, tamper/expiry rejection, domain separation)
 // - Bounded `./assets/<relKey>` rewriting (`allowedRelKeys`, boundary safety, single importKey)
 // - `<meta http-equiv="refresh">` stripping, last-`</body>` bridge injection, fail-closed `targetOrigin`
@@ -15,7 +15,7 @@ import {
   verifyArtifactFrameSignature,
 } from "../src/artifact-sandbox.ts";
 
-describe("ADR-0031 sandbox signing, CSP, HTML hardening, and postMessage bridge validation", () => {
+describe("ADR-0017 sandbox signing, CSP, HTML hardening, and postMessage bridge validation", () => {
   it("mints <=15m signed frame URLs, rejects tampering and expiry, enforces strict CSP, and restricts asset signing to allowedRelKeys", async () => {
     const secret = "test-deployment-key-secret-value";
     const now = 1_700_000_000_000;

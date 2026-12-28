@@ -1,4 +1,4 @@
-// Resident Roles (ADR-0024 §5.1): session -> role binding resolution, cache-friendly
+// Resident Roles (ADR-0010 §5.1): session -> role binding resolution, cache-friendly
 // charter section rendering, and scoped Role situation brief generation.
 import type { Ledger, ResidentRoleRow, ThreadRow } from "../ledger.ts";
 import { roleCoversRepo } from "../role-templates.ts";

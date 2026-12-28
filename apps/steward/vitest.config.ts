@@ -1,7 +1,7 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
 import { defineConfig } from "vitest/config";
 
-// The chat channel is gone (ADR-0003): the owner talks to the deployment through the
+// The chat channel is gone (ADR-0001): the owner talks to the deployment through the
 // SERVER_KEY-gated /api/* routes, so no Feishu service-binding mock is needed anymore.
 
 export default defineConfig({

@@ -12,7 +12,7 @@ import {
   wrapPeerAgentMessage,
 } from "../src/index.ts";
 
-describe("ADR-0027 fanout protocol schemas and parser", () => {
+describe("ADR-0013 fanout protocol schemas and parser", () => {
   it("validates CommitteeMembersArraySchema bounds and unique memberId", () => {
     const ok = CommitteeMembersArraySchema.safeParse([
       { memberId: "sec-1", lens: "Audit auth guards" },

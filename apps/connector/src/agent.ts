@@ -79,7 +79,7 @@ export interface StartSpec {
   reasoningEffort?: ReasoningEffort;
   /** Trusted CLI state, never a model's own prose or the requested value. */
   onModelObserved?: (observation: AgentModelObservation) => void;
-  /** Named local account slot (ADR-0028; omitted/null = system default). */
+  /** Named local account slot (ADR-0014; omitted/null = system default). */
   account?: string;
   /** Resolved filesystem home directory for the pinned account slot (`CODEX_HOME` / `CLAUDE_CONFIG_DIR`). */
   accountDir?: string;
@@ -150,9 +150,9 @@ export interface ReportPayload {
   next?: string;
   /** The full answer/finding when this task was informational (no code change) rather than a change. */
   answer?: string;
-  /** Bounded categorical tags (ADR-0022 decision 2; max 3, controlled vocabulary). */
+  /** Bounded categorical tags (ADR-0008 decision 2; max 3, controlled vocabulary). */
   labels?: ReportLabel[];
-  /** ADR-0031: local worktree-relative HTML file path, kind, raster screenshots, and decision options. */
+  /** ADR-0017: local worktree-relative HTML file path, kind, raster screenshots, and decision options. */
   htmlPath?: string;
   htmlKind?: ArtifactHtmlKind;
   /** Preserves an unrecognized string `htmlKind` from file-based adapters so ingest rejects typos explicitly. */

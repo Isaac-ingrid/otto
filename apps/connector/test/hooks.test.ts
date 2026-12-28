@@ -1,4 +1,4 @@
-// ADR-0022 Stage 2 (Plan B): locally approved worktree lifecycle hooks in connector.sqlite.
+// ADR-0008 Stage 2 (Plan B): locally approved worktree lifecycle hooks in connector.sqlite.
 // Covers LocalStore schema migration, ~/.otto/hooks containment + symlink defense,
 // SHA-256 config+bytes approval invalidation, rejectLocalOnlyArgs remote blocking,
 // setup_hook progress + fail-closed empty-worktree rollback, readonly/in-place/detached

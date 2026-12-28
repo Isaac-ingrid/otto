@@ -1,4 +1,4 @@
-// ADR-0026 Stage 1 tests: managed skill ledger, control-plane HTTP APIs (auth/CSRF/Origin/idempotency),
+// ADR-0012 Stage 1 tests: managed skill ledger, control-plane HTTP APIs (auth/CSRF/Origin/idempotency),
 // cached `otto-role-skills-index` section, and `read_role_skill` across user / observer / route / Home.
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -60,7 +60,7 @@ async function browser() {
   return { cookie, csrf: ws.csrf, post, getJson };
 }
 
-describe("ADR-0026 Stage 1: managed role skills ledger, APIs, index section, and read_role_skill", () => {
+describe("ADR-0012 Stage 1: managed role skills ledger, APIs, index section, and read_role_skill", () => {
   it("enforces ledger invariants: slug uniqueness, secret rejection, CAS conflict, skill_in_use, binding caps, and archive inertness", async () => {
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;

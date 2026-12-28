@@ -1,7 +1,7 @@
 # 机器仓库策略与陈旧 Worktree 巡检清理实施方案
 
 状态：已落地（Stage 1–3 全部完成）
-前置依赖：[ADR-0004（Web Workspace）](../adr/0004-web-workspace.md)、[ADR-0016（暗色仪表盘视觉体系）](../adr/0016-dark-instrument-panel-theme.md)、[ADR-0022（本地自主权与跨仓安全边界）](../adr/0022-conductor-095-selective-adoption.md)、[Worktree Diff 与归档自动清理方案](./worktree-diff-and-archive-cleanup.md)、[Conductor 0.95 借鉴评估](./conductor-0.95-adoptions.md)
+前置依赖：[ADR-0001（Web Workspace）](../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../adr/0002-dark-instrument-panel-theme.md)、[ADR-0008（本地自主权与跨仓安全边界）](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)、[Worktree Diff 与归档自动清理方案](./worktree-diff-and-archive-cleanup.md)、[Conductor 0.95 借鉴评估](./conductor-0.95-adoptions.md)
 
 实施顺序：**Stage 1（`048_repo_policy_and_worktree_audit` 迁移 + `hello.repos` 写策略透传 + Connector 只读巡检与受控清理引擎） → Stage 2（Steward 账本交叉对账分类器 + `GET .../worktrees/audit` & `POST .../worktrees/cleanup` 接口与路由审计门禁） → Stage 3（控制面「机器与 Worktree 巡检」面板、机器弹窗深链入口与高危二次确认门禁）**。
 
@@ -30,7 +30,7 @@
 | **4. 无 `workerId` 孤儿目录回收** | 复用单 worker 清理逻辑 | 崩溃残留目录或悬空 Git worktree 元数据可能无 `workerId`，现有 `cleanupWorktree(workerId)` 会报 `not_found` | 新增受控 `worktree_cleanup` 操作，同时支持按 `workerId` 回收（联动 `archive` hook 与 `sh_worker.worktreeStatus = 'cleaned'`）与按受管相对子路径 `<repoDir>/<slug>` 回收孤儿目录 + `git worktree prune` |
 | **5. 跨平台磁盘体积扫描** | 直接统计目录体积 | Connector 支持 macOS / Linux / Windows 原生运行（[`win32.ts`](../../apps/connector/src/win32.ts)），调用外部 `du` 在 Windows 不可用，而无上限递归 `node_modules` 会阻塞事件循环 | 采用纯 Node `fs/promises` 异步 `opendir` + `lstat`（严禁跟随符号链接），内置单工作树条目预算上限（`25,000` 个文件系统条目）与总超时保护；超预算时诚实标记 `diskComplete: false`（前端渲染为 `≥ X MB`） |
 
-## 3. 核心安全边界与设计不变量（对齐 ADR-0022）
+## 3. 核心安全边界与设计不变量（对齐 ADR-0008）
 
 1. **巡检阶段绝对只读（Read-Only Audit Invariant）**：
    - `GET /app/api/machines/:deviceId/worktrees/audit` 及其下发的 `worktree_audit` 帧**严禁修改任何工作区文件、严禁执行 `git worktree prune`、严禁清理任何锁文件或本地数据库行**，甚至对 Git 命令显式附加 `--no-optional-locks` 避免在用户本地仓库留下锁竞争。

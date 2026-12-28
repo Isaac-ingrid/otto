@@ -1,5 +1,5 @@
 // Stage 1 Projects and Thread dependency DAG HTTP handlers behind /app/api/*
-// (session + CSRF + same-origin + sh_web_request idempotency; ADR-0025 §4.4).
+// (session + CSRF + same-origin + sh_web_request idempotency; ADR-0011 §4.4).
 import {
   DEP_EDGE_ID_RE,
   PROJECT_ID_RE,
@@ -43,7 +43,7 @@ export interface ProjectThreadCounts {
 export interface ProjectControlPlaneItem extends ProjectRow {
   threadCounts: ProjectThreadCounts;
   associatedRoleIds: string[];
-  /** Associated `active` Resident Roles currently skipping automatic wakes due to `dailyTokenCap` (ADR-0025 Decision 5). */
+  /** Associated `active` Resident Roles currently skipping automatic wakes due to `dailyTokenCap` (ADR-0011 Decision 5). */
   cappedRoleIds: string[];
   spend7d: ProjectSpendSummary;
 }

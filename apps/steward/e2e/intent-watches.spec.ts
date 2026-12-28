@@ -4,7 +4,7 @@ import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
 
-test("ADR-0041 confirms, pauses and revokes a watch and only prefills an editable draft", async ({ page }) => {
+test("ADR-0027 confirms, pauses and revokes a watch and only prefills an editable draft", async ({ page }) => {
   const server = await startBrowserTestServer();
   try {
     await server.scriptModel(fauxAssistantMessage([fauxText("Reviewed final instruction.")]));

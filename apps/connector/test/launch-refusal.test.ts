@@ -1,4 +1,4 @@
-// The launch *refusal* (pi-launch.ts §4.2, ADR-0018 decision 1). A Windows install whose shim
+// The launch *refusal* (pi-launch.ts §4.2, ADR-0004 decision 1). A Windows install whose shim
 // is neither a native binary nor readable as a JavaScript entry resolves to `windows-unresolved`
 // with its reason. Neither adapter may spawn that: an unstartable bare name reached the user as
 // `spawn pi ENOENT` inside a worker's stderr log, after a task was already dispatched.

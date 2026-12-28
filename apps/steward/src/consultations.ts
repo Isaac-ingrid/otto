@@ -1,4 +1,4 @@
-// ADR-0042. The only inputs to this store are Steward-owned bindings. No wire
+// ADR-0028. The only inputs to this store are Steward-owned bindings. No wire
 // message, tool argument or role session can supply a grant, limit or origin.
 import { digestQuestion, type CouncilEvidenceManifest } from "./council.ts";
 import { isSupersededOutcome } from "./auto-handoff-policy.ts";

@@ -1,4 +1,4 @@
-// Local Agent Account Slots & Quota Cooldown Hold UI helpers (ADR-0028 Stage 3 read-only views +
+// Local Agent Account Slots & Quota Cooldown Hold UI helpers (ADR-0014 Stage 3 read-only views +
 // Stage 4 owner actions: add slot, Codex device-code sign-in, enable/disable, remove).
 // Built strictly with h() and icon() from dom.js — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';
@@ -347,7 +347,7 @@ export function renderWorkerCooldownHoldBox({
   const minutes = computeCoolingMinutes(hold.limitedUntil, nowMs, hold.coolingRemainingMs);
   const scopeLabel = hold.scopeLabel || (worker.account ? `${worker.agent} (${worker.account})` : worker.agent);
   const effectiveSelected = selectedSlot === 'auto' || alts.includes(selectedSlot) ? selectedSlot : 'auto';
-  // ADR-0030 Decision 8 / WF-1: on upgraded connectors with unified cross-engine handoff targets,
+  // ADR-0016 Decision 8 / WF-1: on upgraded connectors with unified cross-engine handoff targets,
   // keep the hold box as a pure status banner and let `renderWorkerHandoffBox` own the single picker.
   const unifiedHandoffActive = Boolean(
     worker?.handoff?.eligible

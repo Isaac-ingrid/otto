@@ -1,4 +1,4 @@
-// ADR-0025 Stage 3 workspace & Control Plane integration tests (docs/plan/projects-and-thread-dependencies.md §6 & §7.1):
+// ADR-0011 Stage 3 workspace & Control Plane integration tests (docs/plan/projects-and-thread-dependencies.md §6 & §7.1):
 // - `?project=<slug>` URL synchronization, single-channel preservation, and sidebar / Needs you lens filtering.
 // - Project repository prioritization for the new Thread modal.
 // - Read-time `depStatus` (`none` / `blocked` / `ready`) & upstream/downstream projection on workspace snapshot Threads.
@@ -92,7 +92,7 @@ async function browser() {
   };
 }
 
-describe("ADR-0025 Stage 3: workspace Project lens, dependency pills, dynamic #slug badges, and Projects Control Plane", () => {
+describe("ADR-0011 Stage 3: workspace Project lens, dependency pills, dynamic #slug badges, and Projects Control Plane", () => {
   it("synchronizes ?project=<slug> URLs, filters Threads & Needs you without changing channel, prioritizes Project repos, and formats dep tooltips", () => {
     expect(parseProjectQuerySlug("?project=auth-v2")).toBe("auth-v2");
     expect(parseProjectQuerySlug("?project=%23Auth-V2&foo=1")).toBe("auth-v2");

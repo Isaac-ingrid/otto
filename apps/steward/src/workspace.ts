@@ -1,5 +1,5 @@
 import { settledWriter } from "@isaac2ingrid/protocol";
-// The workspace's read model (ADR-0004, spec §7.3): one JSON snapshot of everything the
+// The workspace's read model (ADR-0001, spec §7.3): one JSON snapshot of everything the
 // browser draws — the continuous conversation, Threads, machines, and the decisions waiting
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
 // ledger keeps private (run text, wake text, worker transcripts, command ids) is exposed.
@@ -26,7 +26,7 @@ import {
 import type { Ledger, ResidentRoleRow, ThreadDepRef, ThreadRow } from "./ledger.ts";
 import { readProjectsControlPlane } from "./projects-api.ts";
 
-/** Where a message entered the conversation. New rows are all `local` (ADR-0003: the owner
+/** Where a message entered the conversation. New rows are all `local` (ADR-0001: the owner
  *  API and the web workspace are two views of one local channel); `feishu`/`web` remain only
  *  on rows written by deployments that predate the merge. */
 export type OwnerChannel = "local" | "feishu" | "web";
@@ -54,7 +54,7 @@ export interface WorkspaceActionInput {
   targetMode?: "pinned" | "selected";
   /** Display-version token proving the client rendered the current target state. */
   targetToken?: string;
-  /** Optional owner annotations attached from an ADR-0031 sandboxed `html_decision` frame (<= 2 KiB). */
+  /** Optional owner annotations attached from an ADR-0017 sandboxed `html_decision` frame (<= 2 KiB). */
   note?: string;
 }
 
@@ -230,7 +230,7 @@ const LEADING_EMOJI = /^(?:\p{Extended_Pictographic}\uFE0F?\s*)+/u;
  *  stay the single source of truth; no Feishu element tags reach the browser. */
 export function cardView(card: unknown): CardView {
   const root = obj(card);
-  // The local channel's cards are flat text + opaque buttons (ADR-0003's LocalMessage);
+  // The local channel's cards are flat text + opaque buttons (ADR-0001's LocalMessage);
   // the structured view the workspace draws is derived from the templates' own markers —
   // the leading 【Thread】 prefix and tone emoji are written by report-template.ts, so this
   // mapping is deterministic, not a guess at natural language.
@@ -290,7 +290,7 @@ export function cardKind(row: Pick<CardRow, "id" | "questionId">, view: CardView
 }
 
 /** A non-decision card read as the ordinary message it is: the template's own text, or, for
- *  records from before ADR-0003, the structured view's title and body. */
+ *  records from before ADR-0001, the structured view's title and body. */
 function messageText(card: unknown, view: CardView): string {
   const text = obj(card).text;
   return typeof text === "string" ? workspaceText(text) : [view.title, ...view.body].filter(Boolean).join("\n\n");
@@ -490,7 +490,7 @@ export interface WorkspaceMessage {
   skillOffer?: WorkspaceSkillOfferMeta;
   /** Live target repository state for open `depready:<threadId>:<edgeId>` cards. */
   depReady?: DepReadyTargetView;
-  /** ADR-0031 Decision 4: sandboxed HTML decision page metadata bound to a `needs_decision` report card. */
+  /** ADR-0017 Decision 4: sandboxed HTML decision page metadata bound to a `needs_decision` report card. */
   htmlDecision?: WorkspaceHtmlDecisionMeta;
   /** Assistant delivery state; web rows are always `sent`. */
   status?: string;

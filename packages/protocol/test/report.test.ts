@@ -6,7 +6,7 @@ import {
   normalizeReportLabels,
 } from "../src/index.ts";
 
-describe("report outcome labels contract (ADR-0022 decision 2)", () => {
+describe("report outcome labels contract (ADR-0008 decision 2)", () => {
   it("pins the 5-label controlled vocabulary, regex, and max-3 cap", () => {
     expect(REPORT_LABEL_VOCABULARY).toEqual([
       "blocked-by-env",

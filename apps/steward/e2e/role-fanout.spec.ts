@@ -1,4 +1,4 @@
-// ADR-0027 Stage 4: End-to-end Chromium Playwright verification for Bounded Role Fan-out
+// ADR-0013 Stage 4: End-to-end Chromium Playwright verification for Bounded Role Fan-out
 // (Role editor autoFanout + maxConcurrentWorkers + Steward/Worker token display, heterogeneous
 // readonly committee -> Thread Fan-out Command Card & severity-grouped Findings Board ->
 // one-click Draft build plan (`draftOnly` zero write commands) -> launch_plan approval card
@@ -140,7 +140,7 @@ async function pairFanoutConnector(srv: BrowserTestServer) {
   };
 }
 
-test.describe("ADR-0027 Stage 4: Bounded Role Fan-out browser E2E", () => {
+test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
   test("runs committee -> Fan-out Command Card & Findings -> Draft build plan (0 write cmds) -> launch_plan approval dispatches 2 write start_worker cmds, and stops a second committee mid-flight", async () => {
     const connector = await pairFanoutConnector(server);
     try {

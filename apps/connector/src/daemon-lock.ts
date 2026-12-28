@@ -1,4 +1,4 @@
-// The daemon's own single-instance lock, ADR-0018 phase 2: <stateDir>/daemon.lock.
+// The daemon's own single-instance lock, ADR-0004 phase 2: <stateDir>/daemon.lock.
 //
 // Why it is a prerequisite for any autostart rather than a nicety: the steward does not catch a
 // second daemon on the same machine. A duplicate `hello` is settled by `connEpoch` (the newer

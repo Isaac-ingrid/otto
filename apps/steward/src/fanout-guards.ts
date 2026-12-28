@@ -1,4 +1,4 @@
-// ADR-0027 Stage 2 (§4.3): Single source of truth for Resident Role fan-out brakes
+// ADR-0013 Stage 2 (§4.3): Single source of truth for Resident Role fan-out brakes
 // (`autoFanout`, member caps by origin, optional `maxConcurrentWorkers`, and Role status).
 // Strictly excludes Worker token telemetry from enforcement (§4.2).
 import {

@@ -1,4 +1,4 @@
-// The daemon's single-instance lock (ADR-0018 phase 2). Everything here is about the *verdict*,
+// The daemon's single-instance lock (ADR-0004 phase 2). Everything here is about the *verdict*,
 // not about lock files in general: the danger is asymmetric. A wrongly refused start costs one
 // retry; a wrongly granted one puts two daemons on one state directory, where the steward settles
 // the duplicate connection by connEpoch and each daemon's orphan cleanup may kill the other's live
@@ -34,7 +34,7 @@ function fakeWorld(processes: Record<number, { startTime?: string; alive?: boole
 
 const SELF = { pid: 4242, startTime: "self-lstart" };
 
-describe("daemon lock: single instance (ADR-0018 phase 2)", () => {
+describe("daemon lock: single instance (ADR-0004 phase 2)", () => {
   it("claims a free lock and records the holder's identity", () => {
     const dir = tempState();
     try {

@@ -1,4 +1,4 @@
-// ADR-0023 (§4.1 & §5.3): Per-session guard state partitioning, Home -> Thread `relay_to_thread`
+// ADR-0009 (§4.1 & §5.3): Per-session guard state partitioning, Home -> Thread `relay_to_thread`
 // tool, and deterministic two-way write-scope enforcement in `beforeTool`.
 import { slackRestricted, SLACK_BOUNDARY } from "./role-guard.ts";
 import { Type } from "@earendil-works/pi-ai";

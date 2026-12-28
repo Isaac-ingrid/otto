@@ -7,7 +7,7 @@ the two in step when a step changes shape rather than only changing here.
 Fresh notes for this box. Secrets live only in `deploy/aliyun.env` (untracked) and, on the
 server, `/etc/otto/.dev.vars` (root:otto, 0640). Nothing here is a credential.
 
-## Renamed from Sig (2026-11, [ADR-0014](../docs/adr/0014-rename-to-otto.md))
+## Renamed from Sig (2026-11, [ADR-0001](../docs/adr/0001-otto-foundation-baseline.md))
 
 The box was rebuilt at the new paths rather than edited: the derivation strings changed, so the
 old database could not be carried over anyway. What was done, in order: `systemctl disable --now
@@ -31,7 +31,7 @@ mints a fresh device id). The stale `dev_c482db6a4879` rows — `sh_machine`, `s
 `sh_worker`, `outbox`, `device` — were deleted so the workspace shows one machine, not two.
 
 
-## Cloudflare side (optional, ADR-0014 follow-up)
+## Cloudflare side (optional, ADR-0001 follow-up)
 
 Nothing to clean up: `npx wrangler delete --name sig-steward` answers
 `This Worker does not exist on your account [code: 10007]` — the pre-rename Worker was never
@@ -245,8 +245,8 @@ receipt is `/opt/otto/releases/9fc76c7/acceptance.json`. Deployment health check
 offsite backups remain disabled. No credentials are recorded here.
 
 Earlier deployments: `c11d787` — turns are serial and the working row can stop one
-(ADR-0017); the live check with a real turn streaming is recorded in `docs/plan/self-hosted.md`.
-Before that, `9d09ffa` — the dark instrument-panel theme (ADR-0016) — and `93c2b6a` — thread
+(ADR-0003); the live check with a real turn streaming is recorded in `docs/plan/self-hosted.md`.
+Before that, `9d09ffa` — the dark instrument-panel theme (ADR-0002) — and `93c2b6a` — thread
 frames rendered in place of refetching.
 
 ## Access today

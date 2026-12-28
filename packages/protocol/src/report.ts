@@ -1,4 +1,4 @@
-// Bounded outcome labels for worker closing reports (ADR-0022 decision 2).
+// Bounded outcome labels for worker closing reports (ADR-0008 decision 2).
 // Purely descriptive metadata for deterministic cards, timelines, and Steward wakes —
 // labels never trigger dispatch, Thread state transitions, or archiving.
 

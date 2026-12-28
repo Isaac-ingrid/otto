@@ -1,4 +1,4 @@
-// ADR-0028 Stage 4: online-only account operations between Steward and a Connector.
+// ADR-0014 Stage 4: online-only account operations between Steward and a Connector.
 //
 // Every account operation (`upsert` / `remove` / `login_start` / `login_cancel`) travels over a
 // request/response frame on the live connector WebSocket with a bounded timeout — never through the

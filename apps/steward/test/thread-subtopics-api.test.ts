@@ -1,4 +1,4 @@
-// Stage 1 sub-topic conversation APIs (ADR-0023): explicit Thread/sub-topic creation & editing,
+// Stage 1 sub-topic conversation APIs (ADR-0009): explicit Thread/sub-topic creation & editing,
 // promotion from 'topic' to 'matter' on first Worker dispatch, cursor pagination beyond the
 // 120-message workspace snapshot window, Home focused vs all surfaceScope filtering + threadFolds,
 // and optional threadId routing on Owner API POST /api/messages.

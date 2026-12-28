@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Step 5 regression tests (§5.5 & §7.1):
+// ADR-0011 Stage 2 Step 5 regression tests (§5.5 & §7.1):
 // - `otto-project-spec`: renders ONLY on Thread sessions belonging to an `active | completed`
 //   Project (never Home, never Role main session, never unattached Thread); caches by
 //   `(projectId, specUpdatedAt, updatedAt)`, updates on `setSpec` / `setStatus('completed')`,
@@ -54,7 +54,7 @@ async function browser() {
   return { post };
 }
 
-describe("ADR-0025 Stage 2 Step 5: otto-project-spec cached section and budgeted briefs", () => {
+describe("ADR-0011 Stage 2 Step 5: otto-project-spec cached section and budgeted briefs", () => {
   it("renders otto-project-spec only in active/completed Project Thread sessions, caches by (projectId, specUpdatedAt, updatedAt), and unloads on archive", async () => {
     const mac = await pairFakeConnector("mac-pbrief", {
       autorun: false,

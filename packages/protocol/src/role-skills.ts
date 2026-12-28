@@ -1,4 +1,4 @@
-// Managed Role Skills (ADR-0026): protocol constants, strict schemas, secret preflight,
+// Managed Role Skills (ADR-0012): protocol constants, strict schemas, secret preflight,
 // and LF normalization shared across Steward and tests.
 import { z } from "zod";
 import { SHA256_HEX_RE } from "./orchestration.ts";

@@ -1,4 +1,4 @@
-// ADR-0032 Decision 2 & 3: Exact `/api/v1/*` route allowlist shared between the edge Worker
+// ADR-0018 Decision 2 & 3: Exact `/api/v1/*` route allowlist shared between the edge Worker
 // (`index.ts`) and the Owner Durable Object (`api-v1.ts`). Unregistered paths or verbs return
 // 404 at the edge without waking the DO.
 import type { ApiTokenScope } from "./api-tokens.ts";

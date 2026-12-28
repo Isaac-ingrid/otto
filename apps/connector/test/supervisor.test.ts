@@ -1,4 +1,4 @@
-// Supervisor (ADR-0018 decision 12): the restart policy, and the proof a supervised child has to
+// Supervisor (ADR-0004 decision 12): the restart policy, and the proof a supervised child has to
 // give before it runs without taking the lock. The CLI owns the process itself (spawn, signals,
 // log file), so what is asserted here is the loop's decisions with an injected world.
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";

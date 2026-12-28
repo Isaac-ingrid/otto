@@ -1,4 +1,4 @@
-// Stage 1 Projects & Thread Dependency DAG ledger tests (ADR-0025 §4.1–§4.3 & §7.1–§7.2):
+// Stage 1 Projects & Thread Dependency DAG ledger tests (ADR-0011 §4.1–§4.3 & §7.1–§7.2):
 // active/completed slug uniqueness & archived slug reuse, expectedUpdatedAt concurrency guard,
 // weak repoIds, derived associatedRoleIds & leadRoleId archive/successor behavior,
 // blocking-only DFS cycle detection, MAX_DEPS_PER_THREAD quota, and 7-day spend roll-up.
@@ -16,7 +16,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0025 Stage 1 ledger: sh_project lifecycle, leadRoleId archive rules, and spend7d", () => {
+describe("ADR-0011 Stage 1 ledger: sh_project lifecycle, leadRoleId archive rules, and spend7d", () => {
   it("enforces non-archived slug uniqueness, archived reuse, restore conflict, and expectedUpdatedAt optimistic locking", async () => {
     await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;
@@ -232,7 +232,7 @@ describe("ADR-0025 Stage 1 ledger: sh_project lifecycle, leadRoleId archive rule
   });
 });
 
-describe("ADR-0025 Stage 1 ledger: sh_thread_dep DAG cycle detection, PR ref validation, quotas, and statusOf", () => {
+describe("ADR-0011 Stage 1 ledger: sh_thread_dep DAG cycle detection, PR ref validation, quotas, and statusOf", () => {
   it("refuses self-loops, multi-hop blocking cycles, archived upstreams, bad PR refs, duplicates, and >8 blocking deps", async () => {
     await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Steward["ledger"] }).ledger;

@@ -1,4 +1,4 @@
-// ADR-0043 A. No clipboard reads or persistent draft storage. Text following the
+// ADR-0029 A. No clipboard reads or persistent draft storage. Text following the
 // command may have come from a script, so it starts in a reference field.
 import { h } from './dom.js';
 import { t } from './i18n.js';

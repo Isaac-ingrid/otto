@@ -1,4 +1,4 @@
-// ADR-0032 Decision 1 & 5: Pure h() DOM renderer for Settings → Security scoped Owner API tokens,
+// ADR-0018 Decision 1 & 5: Pure h() DOM renderer for Settings → Security scoped Owner API tokens,
 // including the one-click "Automation token" preset (`read:status` + `write:control`, 90 days) and
 // one-time plaintext reveal banner. Zero HTML sinks.
 import { h } from './dom.js';

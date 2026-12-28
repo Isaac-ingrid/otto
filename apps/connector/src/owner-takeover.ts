@@ -1,4 +1,4 @@
-// ADR-0036. The phase journal is the command log for these operations. In particular
+// ADR-0022. The phase journal is the command log for these operations. In particular
 // a generic "accepted" ack is never evidence that a process stopped or a lock was released.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";

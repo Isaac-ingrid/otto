@@ -823,7 +823,7 @@ export const STRINGS = {
   svMeta_summary: ['Summary', '摘要'],
   svMeta_info: ['System', '系统'],
   svMeta_error: ['Error', '错误'],
-  // direct worker chat (issue #84, ADR-0011, §6.8)
+  // direct worker chat (issue #84, ADR-0001, §6.8)
   svComposePlaceholder: ['Message this session…', '给这个会话发消息…'],
   svSendButton: ['Send', '发送'],
   svInterruptButton: ['Interrupt', '中断'],
@@ -1405,7 +1405,7 @@ export const STRINGS = {
   artifactKindVerdict: ['Blind review', '盲审结论'],
   artifactViewBtn: ['Preview', '预览'],
   artifactHideBtn: ['Hide', '收起'],
-  // conversable thread sub-topics (ADR-0023)
+  // conversable thread sub-topics (ADR-0009)
   homeConversation: ['Home chat', '主对话'],
   homeModeFocused: ['Focused', '聚合视图'],
   homeModeAll: ['Full stream', '全量流水'],
@@ -1444,7 +1444,7 @@ export const STRINGS = {
   sideAskSending: ['Asking on the side…', '正在旁路快问…'],
   sideAskFailed: ['Side ask failed. Try again.', '旁路快问失败，请重试。'],
   sideAskNeedsQuestion: ['Add a question after /btw, or leave the opening message blank.', '请在 /btw 后输入问题内容，或留空首条消息。'],
-  // ADR-0024: Resident Roles (Stage 3/4)
+  // ADR-0010: Resident Roles (Stage 3/4)
   cpLayer_role: ['Role', '岗位记忆'],
   cpAllRoles: ['All roles', '全部岗位'],
   cpTabRoles: ['Roles', '常驻岗位'],
@@ -1610,7 +1610,7 @@ export const STRINGS = {
   roleEmptyMessagesHelp: ['Send a direct message or wait for a routed event.', '可直接发消息给该岗位，或等待入站路由事件触发。'],
   roleOwnedThreadsTitle: ['Owned threads', '名下活跃事项'],
   roleNoOwnedThreads: ['No active threads owned by this role.', '该岗位名下暂无活跃事项。'],
-  // ADR-0025: Projects & Thread Dependencies (Stage 3)
+  // ADR-0011: Projects & Thread Dependencies (Stage 3)
   subtopicProjectLabel: ['Project (optional)', '所属项目（可选）'],
   subtopicProjectNone: ['No project (standalone)', '不归属项目（独立事项）'],
   subtopicRepoProjectTag: ['project', '项目关联'],
@@ -1753,7 +1753,7 @@ export const STRINGS = {
   projectBlockerUpstreamArchived: ['Upstream archived: {upstream}', '上游已归档：{upstream}'], projectBlockerPrNoObserver: ['No active PR/MR merge observer ({ref})', 'PR/MR 缺少有效观察来源（{ref}）'],
   projectBlockerLegacyGitlab: ['Legacy GitLab ref lacks host ({ref})', '旧版 GitLab 引用缺实例身份（{ref}）'], projectBlockerRepoUnavailable: ['Target repository unavailable ({repo})', '固定目标仓库不可派发（{repo}）'],
   projectBlockerNoCandidateRepo: ['No dispatchable candidate repository', '无可用候选仓库'], projectBlockerOpenBtn: ['Resolve', '去处理'],
-  // ADR-0026 Managed Role Skills
+  // ADR-0012 Managed Role Skills
   cpSkillsSectionManaged: ['Managed Skills (Cross-repo)', '托管技能（跨仓）'],
   cpSkillsSectionRepo: ['Repository Skills (On-disk)', '仓库技能（磁盘）'],
   cpManagedSkillsHint: ['Owner-curated Markdown stored in Steward, bound to Resident Roles and injected into Worker prompts without touching repository Git state.', '由 Owner 在 Steward 账本维护的纯文本技能，按岗位绑定并在派工时原样注入 Worker，不触碰仓库 Git 工作区。'],

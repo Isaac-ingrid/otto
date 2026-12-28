@@ -3,7 +3,7 @@
 // budget (steward.md §0.2 / §12). The tone is decided by the NATURE of the message — success /
 // attention / failure — independent of whether a needsYou is attached: a completion that comes
 // with minor caveats still reads success, so one glance at the badge tells the user whether
-// anything went wrong. ADR-0003: there is no chat provider anymore, so a "card" is a locally
+// anything went wrong. ADR-0001: there is no chat provider anymore, so a "card" is a locally
 // rendered message — structured plain text plus optional opaque-action buttons (POST
 // /api/actions); Thread identity always resolves server-side from the message id, never from
 // data stuffed into a button (§3.1).
@@ -50,7 +50,7 @@ export interface MessageButton {
   primary?: boolean;
 }
 
-/** A locally rendered owner message (ADR-0003): plain text plus optional buttons. */
+/** A locally rendered owner message (ADR-0001): plain text plus optional buttons. */
 export interface LocalMessage {
   text: string;
   buttons?: MessageButton[];
@@ -76,7 +76,7 @@ export interface ReportCardInput {
   /** The worker's full answer/finding (issue #76): present when `report.answer` carried a
    *  conclusion for a task that produced no code change, independent of `did`. */
   answer?: string;
-  /** Bounded categorical outcome labels (ADR-0022 Stage 1); omitted when absent/empty. */
+  /** Bounded categorical outcome labels (ADR-0008 Stage 1); omitted when absent/empty. */
   labels?: readonly ReportLabel[];
 }
 
@@ -427,7 +427,7 @@ export interface ProposalApprovalCardInput {
 }
 
 /**
- * ADR-0022 Stage 4 (Plan A v2): bound owner confirmation card for a cross-machine
+ * ADR-0008 Stage 4 (Plan A v2): bound owner confirmation card for a cross-machine
  * `readonly_probe` proposal. Never auto-approved; expires in 10 minutes; accepts only
  * its dedicated buttons (`proposal:<id>:approve` / `proposal:<id>:decline`).
  */
@@ -583,7 +583,7 @@ export function noteConfirmCard(input: {
 export const URGENT_CARD_ACTION_INLINE_LIMIT = 400;
 
 /**
- * Resident Role urgent suggestion card surfaced in unified `Needs you` (ADR-0024 §5.2):
+ * Resident Role urgent suggestion card surfaced in unified `Needs you` (ADR-0010 §5.2):
  * carries explicit Role tag and deterministic pre-rendered action summary before owner tap.
  * If the deterministic summary (including full prompt) exceeds the inline card limit, direct
  * one-tap approval is withheld so the owner never approves a truncated write instruction blindly.
@@ -742,7 +742,7 @@ function mergedSectionText(section: ReportSection): string {
   return lines.join("\n");
 }
 
-/** Renders merged quiet sections as ONE text message (ADR-0003; the old interactive card
+/** Renders merged quiet sections as ONE text message (ADR-0001; the old interactive card
  *  became text). Tone is the WORST of the sections (the badge still tells whether anything
  *  went wrong, §6.4); report sections keep their three parts each; EVERY section — text
  *  blocks included — is counted against the byte budget, and anything past it is counted in
@@ -782,7 +782,7 @@ export function mergedSectionsText(sections: QuietSection[]): string {
   return [head, "", blocks.join("\n\n"), tail.trim()].filter((part) => part.length > 0).join("\n\n");
 }
 
-/** Folds the merge window's quiet sections into the ONE message that goes out (ADR-0003: one
+/** Folds the merge window's quiet sections into the ONE message that goes out (ADR-0001: one
  *  budgeted text — merging must never aggregate into an unreadable wall, PR #58 review). */
 export function mergeQuietOutbound(sections: QuietSection[]): { text: string } {
   const reports = sections.filter((s) => s.kind === "report");

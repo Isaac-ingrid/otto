@@ -1,4 +1,4 @@
-// ADR-0028 Stage 4: `POST /app/api/machines/:deviceId/accounts` — owner-initiated account slot
+// ADR-0014 Stage 4: `POST /app/api/machines/:deviceId/accounts` — owner-initiated account slot
 // mutations and Codex device-code sign-in on a connected machine.
 //
 // Gates (in addition to the session cookie, CSRF token, same-origin Origin and JSON body that the

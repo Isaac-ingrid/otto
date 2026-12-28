@@ -1,4 +1,4 @@
-// ADR-0028 Stage 1 integration tests: WorkerManager × CodexAdapter slot isolation,
+// ADR-0014 Stage 1 integration tests: WorkerManager × CodexAdapter slot isolation,
 // hot-prompt config re-mirroring, cold handoff worktree adoption, and `otto account` CLI.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -74,7 +74,7 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 });
 });
 
-describe("ADR-0028 Stage 1: WorkerManager × CodexAdapter slot isolation, history & fail-closed continuations", () => {
+describe("ADR-0014 Stage 1: WorkerManager × CodexAdapter slot isolation, history & fail-closed continuations", () => {
   it("isolates CODEX_HOME, waits <=1.5s for mid-write auth.json, preserves history after soft-remove, and fails closed with account_missing", async () => {
     const { row: slotRow } = addAccountSlot({ store, stateDir, agent: "codex", slot: "plus-a", sourceHome: sourceCodexHome });
     store.updateAccountAuthState("codex", "plus-a", { needsSignIn: false, authMode: "chatgpt", identityHash: "h_a" });

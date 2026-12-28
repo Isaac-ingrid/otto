@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 §7.3 Exhaustive Decision Table Verification:
+// ADR-0011 Stage 2 §7.3 Exhaustive Decision Table Verification:
 // 1. Main table (2,880 combinations, zero sampling):
 //    satisfyOn (3) × triggerEvent (12) × timing (2: before_edge | after_edge) ×
 //    upstreamArchived (2) × downstreamArchived (2) ×
@@ -64,7 +64,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0025 Stage 2 §7.3 exhaustive decision tables", () => {
+describe("ADR-0011 Stage 2 §7.3 exhaustive decision tables", () => {
   it("verifies all 2,880 combinations of satisfaction × edge timing × archive × Role × running write Worker", async () => {
     const summary = await runInDurableObject(ownerStub(), async (instance: Steward, state: DurableObjectState) => {
       const exec = (q: string) => state.storage.sql.exec(q);

@@ -453,7 +453,7 @@ describe("follow-ups: set_followup with sourceRef; due ones submit ⟦followup F
       status: "open",
     });
 
-    // Fire the scheduled one-shot callback directly (ADR-0029 enforces >= 2 min delay);
+    // Fire the scheduled one-shot callback directly (ADR-0015 enforces >= 2 min delay);
     // the wake becomes a followup run.
     await ownerStub().fireFollowup({ followupId: snap.followups[0]!.followupId });
     snap = await waitFor(
@@ -505,7 +505,7 @@ describe("follow-ups: set_followup with sourceRef; due ones submit ⟦followup F
     fake.close();
   }, 25_000);
 
-  it("ADR-0029: enforces afterMinutes bounds, ±5m normalized dedup, per-Thread/24h caps, and routine: provenance fallback", async () => {
+  it("ADR-0015: enforces afterMinutes bounds, ±5m normalized dedup, per-Thread/24h caps, and routine: provenance fallback", async () => {
     await connectedMachine();
     const outcome = await ownerStub().dispatchForTest({ prompt: "修构建", repoRef: "repo-a", newTitle: "修构建" });
     if (outcome.kind !== "dispatched") throw new Error(JSON.stringify(outcome));
@@ -742,7 +742,7 @@ describe("onStart reconciliation (§11: rows ↔ SDK schedules survive crashes)"
   }, 20_000);
 });
 
-describe("ADR-0029 follow-up guardrails: bounds, dedup, caps, routine provenance fallback & get_thread openFollowups", () => {
+describe("ADR-0015 follow-up guardrails: bounds, dedup, caps, routine provenance fallback & get_thread openFollowups", () => {
   it("enforces afterMinutes bounds, ±5m normalized dedup, per-Thread 3 cap, global 30 cap, and 24h steward 12 cap", async () => {
     await connectedMachine();
     const out1 = await ownerStub().dispatchForTest({ prompt: "任务一", repoRef: "repo-a", newTitle: "任务一" });

@@ -1,4 +1,4 @@
-// Real-machine acceptance for the Windows autostart installer (ADR-0018 decision 11). Skipped
+// Real-machine acceptance for the Windows autostart installer (ADR-0004 decision 11). Skipped
 // by default: it writes the machine's real HKCU Run value and asks the real wscript.exe to start
 // a real hidden process. Run it on a Windows box with:
 //
@@ -211,7 +211,7 @@ describe.runIf(live)("`otto install` on the real machine", () => {
     // daemon would come up and fail every worker.
     expect(existsSync(join(stateDir, "ext", `otto-pi-${VERSION}.ts`))).toBe(true);
     expect(await runValueFromRegistry()).toBe(`${process.env.SystemRoot}\\System32\\wscript.exe "${launcher}"`);
-    // The hint a hidden autostart owes its owner (ADR-0018 decision 12) and where the credential
+    // The hint a hidden autostart owes its owner (ADR-0004 decision 12) and where the credential
     // came from, so the command is honest about what it just did.
     expect(installed.stdout).toMatch(/note: .*--supervise[\s\S]*logs\/supervisor\.log/);
     expect(installed.stdout).toMatch(/paired:   dev_live_install → http:\/\/127\.0\.0\.1:9/);

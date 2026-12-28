@@ -47,7 +47,7 @@ afterEach(async () => {
   }
 });
 
-describe("ADR-0031 Connector artifact ingestion, rewriting & upload channel", () => {
+describe("ADR-0017 Connector artifact ingestion, rewriting & upload channel", () => {
   it("validates containment, redacts secrets, rewrites <img src> (handling data-src, %20, ././, unquoted, > in alt), and uploads before report", async () => {
     const worktree = makeTempDir("otto-art-wt-");
     mkdirSync(join(worktree, "docs", "sub"), { recursive: true });

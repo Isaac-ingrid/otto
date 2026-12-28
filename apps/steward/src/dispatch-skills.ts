@@ -1,4 +1,4 @@
-// ADR-0026 Stage 2: deterministic server-side managed role skill resolution, non-authoritative
+// ADR-0012 Stage 2: deterministic server-side managed role skill resolution, non-authoritative
 // prompt envelope rendering, and suggestion version verification across all Worker dispatch seams.
 import {
   ManagedSkillSlugSchema,
@@ -20,7 +20,7 @@ export type RepoContextPurpose =
   | "advisor"
   | "proposal";
 
-/** Purposes that are strictly isolated from Role skills (ADR-0026 decision 5). */
+/** Purposes that are strictly isolated from Role skills (ADR-0012 decision 5). */
 export const SKILL_EXCLUDED_PURPOSES: ReadonlySet<RepoContextPurpose> = new Set([
   "gate_verifier",
   "advisor",

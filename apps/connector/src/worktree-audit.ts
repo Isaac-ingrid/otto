@@ -1,6 +1,6 @@
 import { protectedTarget, withWorkspaceMutation } from "./owner-takeover.ts";
 // Read-only machine worktree inspection & controlled cleanup engine (Direction E).
-// Invariants (ADR-0022):
+// Invariants (ADR-0008):
 // 1. Audit is strictly read-only (`git --no-optional-locks`, never runs `prune` or modifies files).
 // 2. Any deletion is physically confined inside `realpath(join(stateDir, "worktrees"))` at exact
 //    2-level depth `<repoName>-<pathHash>/<slug>`. External user worktrees and main checkouts are

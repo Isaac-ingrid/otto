@@ -1,4 +1,4 @@
-// ADR-0033 Decisions 1–3: Artifact share management (owner create/preview/list/revoke with
+// ADR-0019 Decisions 1–3: Artifact share management (owner create/preview/list/revoke with
 // secretbox token sealing) and cookie-blind public `/s/:token` & `/s/:token/assets/:relKey` delivery.
 // Decision 4 automatic sharing lives in `artifact-auto-share.ts`.
 import type { ServerKey } from "@isaac2ingrid/protocol";

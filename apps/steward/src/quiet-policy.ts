@@ -1,4 +1,4 @@
-// ADR-0029 Stage 2: Unified quiet-hours policy validation and timezone window math.
+// ADR-0015 Stage 2: Unified quiet-hours policy validation and timezone window math.
 // Pure functions with zero external timezone libraries (uses Intl.DateTimeFormat, DST-safe).
 
 export interface QuietPolicy {
@@ -26,7 +26,7 @@ export interface QuietPolicyInput {
 export type QuietPolicyUpdateInput = QuietPolicyInput;
 
 /**
- * ADR-0029: Explicit allowlist of outbound row id prefixes that require owner action / critical
+ * ADR-0015: Explicit allowlist of outbound row id prefixes that require owner action / critical
  * attention even when `questionId` is null. Verified against actual producers in `quiet-policy.test.ts`.
  */
 export const CRITICAL_OUTBOUND_PREFIXES = [
@@ -47,9 +47,9 @@ export const CRITICAL_OUTBOUND_PREFIXES = [
 ] as const;
 
 /**
- * ADR-0032 Decision 1: Additional approval-gated card id prefixes (explicit owner consent for
+ * ADR-0018 Decision 1: Additional approval-gated card id prefixes (explicit owner consent for
  * disk writes, quality-gate overrides, destructive race branch selection, and persistent routines)
- * layered on top of the shared `CRITICAL_OUTBOUND_PREFIXES` allowlist without altering ADR-0029
+ * layered on top of the shared `CRITICAL_OUTBOUND_PREFIXES` allowlist without altering ADR-0015
  * quiet-hours nighttime push behavior.
  */
 export const EXTRA_APPROVAL_CARD_ID_PREFIXES = [
@@ -65,7 +65,7 @@ export const APPROVAL_CARD_ID_PREFIXES = [
 ] as const;
 
 /**
- * ADR-0032 Decision 1: Action verb prefixes and exact consent actions that always require the
+ * ADR-0018 Decision 1: Action verb prefixes and exact consent actions that always require the
  * dedicated `write:approvals` scope in addition to any card whose outbound id matches
  * `APPROVAL_CARD_ID_PREFIXES` (extending `CRITICAL_OUTBOUND_PREFIXES` shared with `classifyOutboundTier()`).
  */
@@ -94,7 +94,7 @@ export const APPROVAL_CARD_EXACT_ACTIONS = new Set<string>([
 ]);
 
 /**
- * ADR-0032 Decision 1: Single authoritative check deciding whether a card action requires
+ * ADR-0018 Decision 1: Single authoritative check deciding whether a card action requires
  * `write:approvals` rather than `write:control`. Shares `CRITICAL_OUTBOUND_PREFIXES` with
  * `classifyOutboundTier()`, plus explicit owner-consent card prefixes (`skilloffer:`, `gate:`,
  * `race:`, `offer:`) and consent action verbs so neither a `cardId` alias nor a forged action
@@ -118,7 +118,7 @@ export function isApprovalCardAction(input: { cardId?: string | null; action: st
 export type OutboundTier = "silent" | "critical" | "quiet";
 
 /**
- * ADR-0029: Three-tier outbound classification (independent of `urgency`).
+ * ADR-0015: Three-tier outbound classification (independent of `urgency`).
  * - `silent`: `private === true` (owner credentials/setup chatter — never leaves local feed)
  * - `critical`: open owner question (`questionId !== null`) or explicit approval/alert prefix
  * - `quiet`: everything else (done reports, quota holds, note changes, digests)
@@ -129,7 +129,7 @@ export function classifyOutboundTier(
 ): OutboundTier {
   if (parsed.private) return "silent";
   if (row.questionId !== null) return "critical";
-  // ADR-0038 revises ADR-0029. Only a real consent button promotes a completion.
+  // ADR-0024 revises ADR-0015. Only a real consent button promotes a completion.
   // Never match strings inside untrusted report text.
   const buttons = (parsed.card as { buttons?: unknown } | undefined)?.buttons;
   if (row.id.startsWith("notify:report:") && Array.isArray(buttons) &&

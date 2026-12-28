@@ -1,4 +1,4 @@
-// ADR-0039. Only the authenticated workspace confirmation handler owns mutations.
+// ADR-0025. Only the authenticated workspace confirmation handler owns mutations.
 // Model-facing tools can read facts but cannot turn an excerpt into approval.
 import { createHash, randomUUID } from "node:crypto";
 import type { LedgerSql } from "./ledger-types.ts";
@@ -420,7 +420,7 @@ export function createContinuation(sql: LedgerSql, tx: <T>(f: () => T) => T, now
     const s = ready(scope, id);
     return s && s.session === session && read(scope, id, s) ? "idle_prepared" : null;
   }
-  // Validate the old stamp before the synchronous ADR-0029 transaction. Only
+  // Validate the old stamp before the synchronous ADR-0015 transaction. Only
   // carry the L2 text through that exact transition, never a prebuilt seed.
   function beforeRotate(scope: Scope, id: string) {
     const s = snapshot(scope, id);

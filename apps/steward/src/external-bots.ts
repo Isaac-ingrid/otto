@@ -1,4 +1,4 @@
-// ADR-0043 B. No owner principal, user inputs, cards, run or wake capability.
+// ADR-0029 B. No owner principal, user inputs, cards, run or wake capability.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { readJson } from "./http-json.ts";
 import type { Ledger } from "./ledger.ts";

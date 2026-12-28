@@ -1,4 +1,4 @@
-// The order inside `otto install` (ADR-0018 decisions 9 and 12): a machine that is already paired
+// The order inside `otto install` (ADR-0004 decisions 9 and 12): a machine that is already paired
 // gets the service only through `installService` — preflight (install-blocking facts, nothing
 // written before it passes), this version's pi assets, the unit itself. Each of those steps is
 // one line, and each one removed or reordered is a real bug: an install past a preflight can leave

@@ -2,7 +2,7 @@
 // server-stamped fields (launch_plan targets / skill versions / planTargetToken, start_worker
 // skillVersions) against live state, bumps the suggestion generation, and never dispatches.
 // Model-authored fields (prompts, scopes, topology, titles) are preserved verbatim, so this does not
-// conflict with ADR-0024 Decision 7 (model refreshes may never swap a pending card's action).
+// conflict with ADR-0010 Decision 7 (model refreshes may never swap a pending card's action).
 import { ProposedRoleActionSchema, type ProposedRoleAction } from "@isaac2ingrid/protocol";
 import { saveReplay } from "./control-plane-replay.ts";
 import { parseDepReadySuggestionDedupeKey } from "./dep-ready-target.ts";

@@ -1,4 +1,4 @@
-// ADR-0027 Stage 3 (§5.2–§5.4): Lifecycle helpers (`prepare`, `inspect`, `execute`) for
+// ADR-0013 Stage 3 (§5.2–§5.4): Lifecycle helpers (`prepare`, `inspect`, `execute`) for
 // target-bound `launch_plan` Role suggestions. Target/capacity/token computation lives in
 // `./fanout-plan-target.ts` so preview and execution share one authoritative contract.
 import {
@@ -213,7 +213,7 @@ export function restampLaunchPlanAction(
   return { ok: true, stamped: stampLaunchPlanAction(base, live), changes };
 }
 
-/** Live status snapshot for Control Plane & Role approval cards (ADR-0027 Stage 4). */
+/** Live status snapshot for Control Plane & Role approval cards (ADR-0013 Stage 4). */
 export function inspectLaunchPlanSuggestion(
   ledger: Ledger,
   role: ResidentRoleRow,
@@ -286,7 +286,7 @@ export function inspectLaunchPlanSuggestion(
 }
 
 /**
- * Atomic fail-closed acceptance of a `launch_plan` Role suggestion (ADR-0027 §5.2 & §5.4).
+ * Atomic fail-closed acceptance of a `launch_plan` Role suggestion (ADR-0013 §5.2 & §5.4).
  * Verifies every invariant BEFORE calling `dispatchPlan` so a failure leaves zero partial
  * dispatches and zero offline-queued commands.
  */

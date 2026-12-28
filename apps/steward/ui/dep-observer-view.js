@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 2: shared PR/MR dependency observer status renderer and
+// ADR-0011 Owner Workflow Slice 2: shared PR/MR dependency observer status renderer and
 // `watch_pr_until_merged` action helper for Thread Dependencies and Control Plane DAG views.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';

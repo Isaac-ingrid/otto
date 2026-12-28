@@ -127,7 +127,7 @@ describe("/网页 → one-time link → session cookie → /app", () => {
     expect(res.headers.get("content-type")).toContain("text/html");
     const html = await res.text();
     expect(html).toContain('name="viewport"'); // mobile
-    expect(html).toContain('id="workspace"'); // the workspace shell (ADR-0004)
+    expect(html).toContain('id="workspace"'); // the workspace shell (ADR-0001)
     expect(html).toContain("/app/assets/workspace.js");
   });
 

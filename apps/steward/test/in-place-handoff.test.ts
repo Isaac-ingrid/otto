@@ -1,4 +1,4 @@
-// ADR-0030 verification suite (workerd & STEWARD_TEST_RUNTIME=node):
+// ADR-0016 verification suite (workerd & STEWARD_TEST_RUNTIME=node):
 // - Migration 078 idempotency, sh_worker.lineageEnginesJson, sh_auto_handoff_policy defaults
 // - Tier A rate-limit threshold (19m stays parked vs 21m auto-hands off), target order
 //   (same-agent alternate slot -> fallbackProfiles -> agentOrder), 24h budget exhaustion -> one
@@ -182,7 +182,7 @@ async function dispatchAndStart(
   return { workerId, threadId, branch, cmdId: String(cmd.id), args };
 }
 
-describe("ADR-0030 — Cross-Engine In-Place Handoff & Guards", () => {
+describe("ADR-0016 — Cross-Engine In-Place Handoff & Guards", () => {
   it("applies migration 078 idempotently, defaults autoHandoff policy, and reads legacy NULL lineageEnginesJson as [agent]", async () => {
     const { deviceId, ws, reader } = await connectHandoffMachine();
     const { workerId } = await dispatchAndStart(ws, reader, {
@@ -642,7 +642,7 @@ describe("ADR-0030 — Cross-Engine In-Place Handoff & Guards", () => {
     });
     expect(legacyCross).toMatchObject({ kind: "refused", code: "capability_missing" });
 
-    // Rate-limit wLegacy (> 20m) -> Tier A degrades to ADR-0028 same-agent slot change (default).
+    // Rate-limit wLegacy (> 20m) -> Tier A degrades to ADR-0014 same-agent slot change (default).
     sendEvents(legacy.ws, [
       {
         workerId: wLegacy.workerId,

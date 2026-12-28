@@ -300,7 +300,7 @@ export default {
       return stub.fetch(request);
     }
 
-    // ADR-0033 Decision 3: Public read-only artifact share routes (`/s/:token` and `/s/:token/assets/:relKey`).
+    // ADR-0019 Decision 3: Public read-only artifact share routes (`/s/:token` and `/s/:token/assets/:relKey`).
     // Malformed tokens get generic 404 at the edge without waking the DO. Main pages share
     // `LOGIN_RATE_LIMITER` (`share:<ip>`, 10/60s), while image assets use the existing
     // `WEBHOOK_RATE_LIMITER` (`share-asset:<ip>`, 120/60s) so 6-screenshot reports do not 429 on refresh.
@@ -321,7 +321,7 @@ export default {
       return stub.fetch(new Request(request.url, { method: "GET", headers: blindHeaders }));
     }
 
-    // ADR-0031 Decision 3: Cookie-blind, network-sealed sandboxed artifact preview routes outside `/app/*`.
+    // ADR-0017 Decision 3: Cookie-blind, network-sealed sandboxed artifact preview routes outside `/app/*`.
     if (url.pathname.startsWith("/artifact-frame/") || url.pathname.startsWith("/artifact-asset/")) {
       if (request.method !== "GET") return new Response("not found", { status: 404, headers: { "cache-control": "no-store" } });
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";

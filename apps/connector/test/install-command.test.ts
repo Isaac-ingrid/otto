@@ -3,7 +3,7 @@
 // Both refusals are asserted here through the real CLI with a private HOME (the state directory
 // becomes <home>/.otto, while OTTO_HOME stays unset so the state-dir guard is not what refuses —
 // it has its own case). The happy path needs the machine's real Run key, so it lives in
-// test/windows-live.test.ts behind OTTO_WIN_LIVE_INSTALL=1 (ADR-0018 decision 11's rule).
+// test/windows-live.test.ts behind OTTO_WIN_LIVE_INSTALL=1 (ADR-0004 decision 11's rule).
 //
 // Each refusal case parks a **tripwire** in the way of the next step, so that if the check under
 // test ever stops refusing, the run dies before it can write this machine's real Run value: a test

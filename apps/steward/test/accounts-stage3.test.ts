@@ -1,4 +1,4 @@
-// ADR-0028 Stage 3 Web Observability & Cold Handoff API tests:
+// ADR-0014 Stage 3 Web Observability & Cold Handoff API tests:
 // - Read-only `GET /app/api/machines/:deviceId/accounts` (slot states, active counts, cooling timer, zero secrets)
 // - `GET / POST /app/api/profiles` (`accountsByAgent` discovery + `AgentProfile.account` persistence & dispatch)
 // - `POST /app/api/workers/:workerId/cold-handoff` (CSRF/Origin gates, `sh_web_request` idempotency, atomic handoff)
@@ -48,7 +48,7 @@ async function connectMultiSlotBox(name = "dev-box") {
   return { deviceId, ...conn };
 }
 
-describe("ADR-0028 Stage 3 — read-only machine accounts API, profile account selector & cold-handoff endpoint", () => {
+describe("ADR-0014 Stage 3 — read-only machine accounts API, profile account selector & cold-handoff endpoint", () => {
   it("serves read-only slot badges & cooling countdowns via GET /app/api/machines/:deviceId/accounts and workspace snapshot", async () => {
     const { deviceId, ws, reader } = await connectMultiSlotBox();
     const { cookie, getJson } = await signedInBrowser();

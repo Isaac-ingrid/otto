@@ -1,4 +1,4 @@
-// Full-fidelity session reads (ADR-0003): the recorded session file as the agent wrote it, one
+// Full-fidelity session reads (ADR-0001): the recorded session file as the agent wrote it, one
 // JSONL record per entry, handed to the browser in bounded fragments. Nothing is summarized or
 // cut here — a record larger than a page simply spans several pages — and nothing is parsed:
 // the browser reassembles and interprets the record, so a damaged line costs one entry in the

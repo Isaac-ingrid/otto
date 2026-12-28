@@ -142,7 +142,7 @@ const input = (topic: RoleConsultInput["topic"], requestId = String(topic)): Rol
   targetRoleId,
 });
 
-describe("ADR-0042 durable accounting", () => {
+describe("ADR-0028 durable accounting", () => {
   it.each(["activeRequests", "usedRequests"] as const)(
     "atomically grants only the last %s slot",
     async (dimension) =>
@@ -310,7 +310,7 @@ describe("ADR-0042 durable accounting", () => {
       ).toBeTruthy();
     }));
 });
-describe("ADR-0042 information boundaries", () => {
+describe("ADR-0028 information boundaries", () => {
   it("runs the registered tool from an authenticated Owner turn with isolated faux completion", async () => {
     await db((l, sql) => {
       setup(l, sql);
@@ -366,7 +366,7 @@ describe("ADR-0042 information boundaries", () => {
     expect(mac.cmds).toHaveLength(0);
   });
 
-  it("atomically stops the root in the authenticated ADR-0036 prepare transaction", async () => {
+  it("atomically stops the root in the authenticated ADR-0022 prepare transaction", async () => {
     await db((l, sql) => {
       const make = setup(l, sql);
       sql`UPDATE sh_worker SET branch='otto/test' WHERE workerId=${workerId}`;

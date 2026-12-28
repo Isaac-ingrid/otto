@@ -1,6 +1,6 @@
 # 个人记忆与主动调度、PR 盯盘透明控制面实施方案
 
-状态：已落地（2026-11-19）。关联前序决策：[ADR-0004](../adr/0004-web-workspace.md)（Web Workspace）、[ADR-0016](../adr/0016-dark-instrument-panel-theme.md)（暗色仪表盘视觉体系）、[ADR-0019](../adr/0019-pr-watch-owner-confirmation.md)（PR 盯盘显式确认约束）。
+状态：已落地（2026-11-19）。关联前序决策：[ADR-0001](../adr/0001-otto-foundation-baseline.md)（Web Workspace）、[ADR-0002](../adr/0002-dark-instrument-panel-theme.md)（暗色仪表盘视觉体系）、[ADR-0005](../adr/0005-pr-watch-owner-confirmation.md)（PR 盯盘显式确认约束）。
 
 实施顺序：**Stage 1（Steward 账本最小辅助方法 + `/app/api/memory` 与 `/app/api/schedules` 确定性路由 + 单测） → Stage 2（Web Workspace 控制面弹层、容量与调度徽章、双语文案与全仓门禁）**。
 
@@ -32,7 +32,7 @@ Otto 的长期记忆（[`notes.ts`](../../apps/steward/src/notes.ts)）、主动
    - 低信任来源（`worker_reported`、`inferred`）未获确认前严禁进入 `resident`；Owner 在 UI 点击「提升至全局常驻」时，若尚未确认须先（或原子联动）完成 `confirm`，并以 `sameClaimText` 继承原 `text`、关联 `sourceRef: "web:promote:<noteId>"` 通过 `commit(..., { supersedes: [noteId] })` 写入。
 3. **审计完备且零聊天回声污染（Audit Without Stale Reply Echo）**：
    - 模型在后台静默写记忆时，`sh_note_log.reportedAt` 为 `null`，由下一轮聊天回复附带 `（记账：…）` 告知用户；而 Owner 本人在 Web UI 主动点击的新增、置顶、确认、归档、删除操作，必须同时写入完整的 `sh_note_log` 审计记录并将 `reportedAt` 置为当前时间戳（对齐既有 `ownerArchive` 设计），避免数小时后的无关对话突然冒出滞后的记账回声。
-4. **严格遵守 [ADR-0019](../adr/0019-pr-watch-owner-confirmation.md) 边界**：会话鉴权 + 同源 `Origin` + `x-csrf-token` 保护下的 Web 控制面取消按钮属于 Owner 本人的显式确定性指令（非模型工具推测），可直接调用 `prWatches.cancel(id)`。
+4. **严格遵守 [ADR-0005](../adr/0005-pr-watch-owner-confirmation.md) 边界**：会话鉴权 + 同源 `Origin` + `x-csrf-token` 保护下的 Web 控制面取消按钮属于 Owner 本人的显式确定性指令（非模型工具推测），可直接调用 `prWatches.cancel(id)`。
 5. **零 HTML 注入与双语词条门禁**：前端严格通过 [`dom.js`](../../apps/steward/ui/dom.js) 的 `h()` 纯文本节点渲染，零 `innerHTML`、零内联 `style=`，且所有新增文案在中英文词表（`STRINGS.en` / `STRINGS.zh`）保持 100% 键对称。
 
 ### 3.2 明确不做（排除项）
@@ -91,7 +91,7 @@ Otto 的长期记忆（[`notes.ts`](../../apps/steward/src/notes.ts)）、主动
 
 ## 6. 模块三：Web Workspace 交互设计（保持三栏克制，按需展开）
 
-遵循 [ADR-0016](../adr/0016-dark-instrument-panel-theme.md) 暗色仪表盘美学，不挤占日常对话与代码审阅的三栏主视野，采用「侧边/顶栏轻量状态入口 + 宽屏双标签模态框」结构：
+遵循 [ADR-0002](../adr/0002-dark-instrument-panel-theme.md) 暗色仪表盘美学，不挤占日常对话与代码审阅的三栏主视野，采用「侧边/顶栏轻量状态入口 + 宽屏双标签模态框」结构：
 
 1. **轻量入口与态势徽章（[`apps/steward/ui/workspace.js`](../../apps/steward/ui/workspace.js) & [`apps/steward/ui/workspace.html`](../../apps/steward/ui/workspace.html)）**：
    - 在左侧导航底部工具区或右侧 Context 概览区提供紧凑入口按钮：「记忆与自动任务（Memory & Automations）」，实时读取 `controlPlaneSummary` 渲染活跃自动任务数（`activeRoutines + openFollowups + activePrWatches`）及待关注角标（`unconfirmedNotes + pressureCount > 0`）。

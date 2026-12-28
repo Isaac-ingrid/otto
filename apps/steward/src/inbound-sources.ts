@@ -20,7 +20,7 @@ export interface NormalizedWebhookEvent {
   url: string | null;
   externalRef: string | null;
   actionable: boolean;
-  /** Deterministic dependency-unlock signal independent of `actionable` (ADR-0025 §5.2.2, ADR-0034 Decision 1). */
+  /** Deterministic dependency-unlock signal independent of `actionable` (ADR-0011 §5.2.2, ADR-0020 Decision 1). */
   depSignal?: { kind: "pr_merged" | "issue_closed"; ref: string } | null;
   /** When true, only wake if matched by an enabled Resident Role inbound route (never wakes Home unrouted). */
   routeOnly?: boolean;

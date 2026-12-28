@@ -74,7 +74,7 @@ jobs:
             if (p.dependencies && Object.keys(p.dependencies).length > 0) { \
               console.error('runtime dependencies leaked into the manifest'); process.exit(1); }"
 
-  # ADR-0018: the Windows branches of the connector are platform-parameterized so most of them
+  # ADR-0004: the Windows branches of the connector are platform-parameterized so most of them
   # run on Linux, but the ones that must be real — the Win32_Process CIM query, taskkill, the
   # launcher's shim resolution — only run where Windows exists. This job covers the platform
   # files, not the whole connector suite (POSIX-shaped assertions elsewhere are separate debt).
@@ -100,7 +100,7 @@ jobs:
         run: pnpm vitest run test/pi-launch.test.ts test/win32.test.ts test/kill.test.ts test/watchdog.test.ts test/daemon-lock.test.ts test/service.test.ts test/install-service.test.ts test/install-command.test.ts test/supervisor.test.ts test/supervise-cli.test.ts test/connect-preflight.test.ts test/bounded-child.test.ts
       # test/windows-live.test.ts is deliberately not run here: it writes the runner's real Run
       # key and starts a hidden process. It is the real-machine acceptance test, run with
-      # OTTO_WIN_LIVE_INSTALL=1 (ADR-0018 decision 11).
+      # OTTO_WIN_LIVE_INSTALL=1 (ADR-0004 decision 11).
 
   node-24:
     runs-on: ubuntu-latest

@@ -82,7 +82,7 @@ export type ProfileResolution =
       machineName: string;
       repoId: string;
       online: boolean;
-      /** ADR-0035: true only when every healthy machine in the chain was unavailable and the fallback landed on a draining machine. */
+      /** ADR-0021: true only when every healthy machine in the chain was unavailable and the fallback landed on a draining machine. */
       draining?: boolean;
       agent: string;
       account: string | null;
@@ -119,7 +119,7 @@ export interface StoreArtifactInput {
   content: string;
 }
 
-/** Shared high-risk credential rules consumed by both `redactSensitiveText()` and ADR-0033 share scanning (Review S16). */
+/** Shared high-risk credential rules consumed by both `redactSensitiveText()` and ADR-0019 share scanning (Review S16). */
 export const SHARED_HIGH_RISK_CREDENTIAL_RULES: ReadonlyArray<{
   category: "pem_private_key" | "provider_token" | "auth_header" | "url_credentials";
   re: RegExp;
@@ -584,7 +584,7 @@ export function createProfilesAndArtifacts(deps: {
         };
       }
 
-      // ADR-0035 review SF-7: expand `fallbackProfiles` multi-hop (BFS with visited + 12-node cap)
+      // ADR-0021 review SF-7: expand `fallbackProfiles` multi-hop (BFS with visited + 12-node cap)
       // so `A -> B -> C` chains can skip past two draining/offline profiles to reach healthy `C`.
       const MAX_FALLBACK_CHAIN = 12;
       const queue: string[] = [root.profileId];
@@ -931,7 +931,7 @@ export function createProfilesAndArtifacts(deps: {
       return rows.map((r) => viewArtifactRow(r, false));
     },
 
-    /** Captures a structured `diagnosis` artifact (<= 4 KiB) from a fan-out member report (ADR-0027 §3.3). */
+    /** Captures a structured `diagnosis` artifact (<= 4 KiB) from a fan-out member report (ADR-0013 §3.3). */
     captureDiagnosisFromReport(args: {
       threadId: string;
       workerId: string;

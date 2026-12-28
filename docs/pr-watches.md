@@ -9,7 +9,7 @@ or permission to push/merge/re-run anything.
 ## Natural-language tools (deployed 2026-11-15)
 
 The source includes `create_pr_watch`, `list_pr_watches` and `cancel_pr_watch`. Creation/cancellation
-are now **two-phase** ([ADR-0019](adr/0019-pr-watch-owner-confirmation.md)): the model only proposes;
+are now **two-phase** ([ADR-0005](adr/0005-pr-watch-owner-confirmation.md)): the model only proposes;
 the owner must press the dedicated server-rendered confirmation button before any watch change.
 The preview binds the operation, PR, Thread, evidence scope, interval and lifetime. Ordinary text,
 quoted agreement and generic ask buttons cannot authorize it. Confirmations expire after ten

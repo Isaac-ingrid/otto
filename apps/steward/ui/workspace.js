@@ -4711,7 +4711,7 @@ function send() {
 }
 
 /**
- * ADR-0017 / ADR-0023 / ADR-0024: stop the turn running in the current scope (Home, Thread, or Role).
+ * ADR-0003 / ADR-0009 / ADR-0010: stop the turn running in the current scope (Home, Thread, or Role).
  */
 async function stopTurn() {
   const targetThread = state.selected ?? null;
@@ -4801,7 +4801,7 @@ async function signOut() {
   unmountViewer();
   closeDialog();
   renderFatal();
-  location.assign('/app'); // back to the shared password/passkey sign-in page (ADR-0010)
+  location.assign('/app'); // back to the shared password/passkey sign-in page (ADR-0001)
 }
 
 // ---- settings, pairing, revoking ---------------------------------------------------------------------------

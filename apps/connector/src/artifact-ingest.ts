@@ -1,4 +1,4 @@
-// ADR-0031 Decision 2: Pure local HTML + raster screenshot ingestion, path/symlink
+// ADR-0017 Decision 2: Pure local HTML + raster screenshot ingestion, path/symlink
 // containment check, secret redaction, `<img src>` attribute rewriting, and manifest assembly.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";

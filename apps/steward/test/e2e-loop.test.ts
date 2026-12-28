@@ -301,7 +301,7 @@ describe("the offline-ask card: buttons resolve the Thread via providerMsgId (§
     await waitRunsSettled();
     await waitWhileOutboundPending();
     const [askCard] = await sentCards();
-    expect(askCard?.providerMsgId).toBeTruthy(); // ADR-0003: the row id (or merged uuid) is the message id
+    expect(askCard?.providerMsgId).toBeTruthy(); // ADR-0001: the row id (or merged uuid) is the message id
     const ask = JSON.stringify(JSON.parse(askCard!.payload as string));
     expect(ask).toContain("不在线");
     expect(ask).toContain("等它上线");

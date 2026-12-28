@@ -1,4 +1,4 @@
-// ADR-0034 Decisions 2 & 3: Workspace control-plane read/write handlers for `/app/api/recipes`.
+// ADR-0020 Decisions 2 & 3: Workspace control-plane read/write handlers for `/app/api/recipes`.
 import { normalizeRecipeId } from "@isaac2ingrid/protocol";
 import { checkReplay, REQUEST_ID, saveReplay } from "./control-plane-replay.ts";
 import type { Ledger } from "./ledger.ts";

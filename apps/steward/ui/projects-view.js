@@ -1,4 +1,4 @@
-// ADR-0025 Stage 3: Workspace Project lens filter (`?project=<slug>`), Project progress &
+// ADR-0011 Stage 3: Workspace Project lens filter (`?project=<slug>`), Project progress &
 // read-only spec banner, Thread dependency pills & hover tooltips, Thread detail Dependencies
 // section (with owner control-plane edge creation), and dynamic `#slug` card/item badges.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.

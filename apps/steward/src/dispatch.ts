@@ -101,7 +101,7 @@ export interface MachineCandidate {
   deviceId: string;
   name: string;
   online: boolean;
-  /** ADR-0035: machine is online but draining for maintenance/upgrade. */
+  /** ADR-0021: machine is online but draining for maintenance/upgrade. */
   draining?: boolean;
   /** maxWorkers minus running workers. */
   freeSlots: number;
@@ -115,7 +115,7 @@ export type MachineChoice =
   | { kind: "no_match" };
 
 /**
- * ADR-0001 decision 6 + ADR-0035 decision 1: among machines that have the repo, prefer the
+ * ADR-0001 decision 6 + ADR-0021 decision 1: among machines that have the repo, prefer the
  * user-named machine > the Thread's last machine > online (non-draining) > most free worker slots.
  * While a machine drains, new work avoids it and picks another healthy machine if available;
  * otherwise returns `draining` so the command queues with `held = 1` and a quiet notice.
@@ -205,7 +205,7 @@ export interface StartWorkerInput {
   /** Issue #17: which agent runs the task (hello.agents is the menu — e.g. 'claude-code').
    *  Default 'pi'; a machine without the agent never sees the command. */
   agent?: string;
-  /** ADR-0028: optional local account slot selector ('auto' | 'default' | named slot slug). */
+  /** ADR-0014: optional local account slot selector ('auto' | 'default' | named slot slug). */
   account?: string;
   /** Stage 1 role profile ID (`architect` | `builder-fast` | `builder-deep` | `verifier` | `advisor` | custom). */
   profile?: string;
@@ -230,11 +230,11 @@ export interface StartWorkerInput {
   operationId?: string;
   /** `tool:<taskId>` — the idempotency key for replays (protocol §7.1). */
   cmdId: string;
-  /** Optional owning Resident Role id assigned on new Thread creation (ADR-0024). */
+  /** Optional owning Resident Role id assigned on new Thread creation (ADR-0010). */
   ownerRoleId?: string;
-  /** True when invoked from a Role session or Role suggestion accept (ADR-0026: explicit slugs must be bound). */
+  /** True when invoked from a Role session or Role suggestion accept (ADR-0012: explicit slugs must be bound). */
   fromRoleSession?: boolean;
-  /** Optional explicit managed role skill slugs (ADR-0026). */
+  /** Optional explicit managed role skill slugs (ADR-0012). */
   skillSlugs?: string[];
   /** Optional approved skill version refs re-verified post-await right before dispatch (SOL-M4). */
   expectedSkillVersions?: SkillVersionRef[];
@@ -296,12 +296,12 @@ export type StartWorkerOutcome =
       machineName: string;
       repoId: string;
       queued: boolean;
-      /** ADR-0035: true when queued specifically because the target machine is draining for maintenance/upgrade. */
+      /** ADR-0021: true when queued specifically because the target machine is draining for maintenance/upgrade. */
       drainingHold?: boolean;
       created: boolean;
-      /** ADR-0034: chosen recipe id (explicit or auto-matched) if any. */
+      /** ADR-0020: chosen recipe id (explicit or auto-matched) if any. */
       recipe?: SquadRecipe;
-      /** ADR-0034: parallel group id when `blueprintStage.enabled` launched a single-leg pipeline. */
+      /** ADR-0020: parallel group id when `blueprintStage.enabled` launched a single-leg pipeline. */
       blueprintPipelineGroupId?: string;
       /** Issue #8 (spec §5.3): how this dispatch continues the Thread. */
       continuation?: StartWorkerContinuation;
@@ -334,7 +334,7 @@ export interface SendToWorkerInput {
   provenance: string;
   /** `tool:<taskId>` — the idempotency key for replays (protocol §7.1). */
   cmdId: string;
-  /** Internal-only server-verified in-flight continuation token (ADR-0025 §5.1; never exposed on LLM tool schemas or `web_direct`). */
+  /** Internal-only server-verified in-flight continuation token (ADR-0011 §5.1; never exposed on LLM tool schemas or `web_direct`). */
   inFlight?: SendToWorkerInFlight;
 }
 
@@ -437,13 +437,13 @@ export interface DispatcherDeps {
   ledger: Ledger;
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
   isDeviceOnline?: (deviceId: string) => boolean;
-  /** ADR-0035: ephemeral live drain state reported by the connector. */
+  /** ADR-0021: ephemeral live drain state reported by the connector. */
   isDeviceDraining?: (deviceId: string) => boolean;
-  /** ADR-0030: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
+  /** ADR-0016: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
-  /** ADR-0030: relay `worker_superseded` to waiting web-direct WS sockets when outbox rows settle atomically. */
+  /** ADR-0016: relay `worker_superseded` to waiting web-direct WS sockets when outbox rows settle atomically. */
   onOutboxSuperseded?: (cmdId: string) => void;
-  /** ADR-0030: emits a non-critical `quiet`-tier notice to the owner (respects ADR-0029 quiet-hours policy). */
+  /** ADR-0016: emits a non-critical `quiet`-tier notice to the owner (respects ADR-0015 quiet-hours policy). */
   sendQuietNotice?: (args: { id: string; threadId: string; text: string }) => Promise<void>;
   /** Enqueues a connector command (steward.enqueue); `notAfter: null` = wait until online. */
   enqueueCommand: (
@@ -627,7 +627,7 @@ export class Dispatcher {
 
     const startRoleId = input.ownerRoleId ?? attach?.ownerRoleId ?? null;
     const rawStartRole = startRoleId ? this.ledger.roles.get(startRoleId) : null;
-    // Archived Role's former Threads revert to Home control (ADR-0024/0026);
+    // Archived Role's former Threads revert to Home control (ADR-0010/0012);
     // only enforce role_archived when explicitly called on behalf of that Role.
     const startRole =
       rawStartRole && rawStartRole.status === "archived" && !input.ownerRoleId && !input.fromRoleSession
@@ -1553,7 +1553,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0030 Decisions 1–3, 5, 7: Atomic in-place handoff (same-agent account switch OR
+   * ADR-0016 Decisions 1–3, 5, 7: Atomic in-place handoff (same-agent account switch OR
    * cross-engine switch) adopting the source worker's existing worktree/branch on the same machine.
    */
   async handoffWorker(input: InPlaceHandoffInput): Promise<InPlaceHandoffOutcome> {
@@ -1572,7 +1572,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0028 Decision 5 / Stage 2 (§4.5): Backward-compatible cold account handoff wrapper.
+   * ADR-0014 Decision 5 / Stage 2 (§4.5): Backward-compatible cold account handoff wrapper.
    */
   async coldHandoffWorker(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome> {
     return executeColdHandoffWorker(
@@ -1590,7 +1590,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0030 Decision 2 (Tier A): Deterministic zero-LLM automatic handoff when a worker settles
+   * ADR-0016 Decision 2 (Tier A): Deterministic zero-LLM automatic handoff when a worker settles
    * into `error:rate_limited` with `limitedUntil - now > autoHandoff.minWaitMinutes`.
    */
   private autoHandoffDeps() {
@@ -1656,7 +1656,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0030 Decision 2 (Tier A): deterministic zero-LLM automatic handoff when a worker is
+   * ADR-0016 Decision 2 (Tier A): deterministic zero-LLM automatic handoff when a worker is
    * rate-limit parked longer than `autoHandoff.minWaitMinutes`.
    */
   async attemptAutoRateLimitHandoff(info: {
@@ -1675,7 +1675,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0030 Decision 4 step 4: settle `handoff_source_missing` quietly and fall back to an
+   * ADR-0016 Decision 4 step 4: settle `handoff_source_missing` quietly and fall back to an
    * ordinary new-session continuation via `decideContinuation()`.
    */
   async handleHandoffSourceMissing(failedWorkerId: string): Promise<{ ok: boolean; fallbackWorkerId?: string }> {
@@ -1698,7 +1698,7 @@ export class Dispatcher {
       return;
     }
     if (command.kind === "stop") {
-      // Handled directly by Steward.handleInlineStopCommand (ADR-0017).
+      // Handled directly by Steward.handleInlineStopCommand (ADR-0003).
       return;
     }
     const url = await this.#deps.webLinkUrl("home");
@@ -1953,9 +1953,9 @@ export class Dispatcher {
       recipeReason?: string | null;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
-      /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
+      /** ADR-0016 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
       skipLocalBase?: boolean;
-      /** ADR-0030 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
+      /** ADR-0016 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
       inheritLineage?: readonly string[];
       /** Preserves parallel-group membership when falling back from a failed in-place handoff leg. */
       groupId?: string | null;
@@ -1963,7 +1963,7 @@ export class Dispatcher {
       workerRelation?: WorkerRow["workerRelation"];
       proposalDepth?: number | null;
       replaceParallelGroupWorkerId?: string | null;
-      /** ADR-0035: target machine is draining and no non-draining fallback was available. */
+      /** ADR-0021: target machine is draining and no non-draining fallback was available. */
       drainingHold?: boolean;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string } | undefined> {
@@ -2079,7 +2079,7 @@ export class Dispatcher {
       worker.deviceId,
       "send",
       { workerId, text: prompt, intent },
-      // Held while the offline ask is open (issue #14, protocol §7.3) or while draining (ADR-0035).
+      // Held while the offline ask is open (issue #14, protocol §7.3) or while draining (ADR-0021).
       {
         workerId,
         held: queued || holdForDrain,
@@ -2165,9 +2165,9 @@ export class Dispatcher {
       recipeReason?: string | null;
       contract?: WorkerContract;
       resolvedSkills?: ResolvedDispatchSkills;
-      /** ADR-0030 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
+      /** ADR-0016 Decision 4: skip passing missing local branch as `base` on `handoff_source_missing` fallback. */
       skipLocalBase?: boolean;
-      /** ADR-0030 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
+      /** ADR-0016 Decision 7: explicit prior write lineage to carry forward when continuing a thread. */
       inheritLineage?: readonly string[];
       /** Preserves parallel-group membership when falling back from a failed in-place handoff leg. */
       groupId?: string | null;
@@ -2175,7 +2175,7 @@ export class Dispatcher {
       workerRelation?: WorkerRow["workerRelation"];
       proposalDepth?: number | null;
       replaceParallelGroupWorkerId?: string | null;
-      /** ADR-0035: target machine is draining and no non-draining fallback was available. */
+      /** ADR-0021: target machine is draining and no non-draining fallback was available. */
       drainingHold?: boolean;
     } = {},
   ): Promise<StartWorkerContinuation | { refusedReason: string }> {
@@ -2205,7 +2205,7 @@ export class Dispatcher {
     const visualGuidance =
       mode === "write" && orchestration.contract?.requireVisualReport
         ? [
-            "【可视化报告与决策页指引（ADR-0031）】",
+            "【可视化报告与决策页指引（ADR-0017）】",
             "- 本任务契约开启了 `requireVisualReport`：必须在 `report` 中附带 `htmlPath`（`html_report`）及截图证据（`screenshots`）。",
             "- 仅在真正需要 Owner 拍板且超出职责范围时使用 `htmlKind: \"html_decision\"`（需搭配 `status: \"needs_decision\"` 与 2..6 项 `decisionOptions`）；提问窗口内 Steward 可自行作答。",
           ].join("\n")
@@ -2497,7 +2497,7 @@ export class Dispatcher {
   }
 
   /**
-   * ADR-0022 Stage 3 & 4 (Plan A v1 + v2): dispatches any `auto_approved` (same-machine) or
+   * ADR-0008 Stage 3 & 4 (Plan A v1 + v2): dispatches any `auto_approved` (same-machine) or
    * owner-`approved` (cross-machine) read-only proposals via standard `start_worker`
    * (`mode: "readonly"`, selected `readonly: true` agent). Strictly isolated from the Thread's
    * main `relay` chain: never closes open owner questions, never mutates `sh_thread.lastMachine`,
@@ -2705,7 +2705,7 @@ export class Dispatcher {
       threadOwnerRoleId: attach?.ownerRoleId,
     });
 
-    // Early ADR-0027 §4.3 Role fan-out check (before resolving members/profiles when count is known).
+    // Early ADR-0013 §4.3 Role fan-out check (before resolving members/profiles when count is known).
     const knownIncomingCount =
       input.members !== undefined
         ? input.members.length
@@ -2751,7 +2751,7 @@ export class Dispatcher {
       !this.#deps.isDeviceDraining?.(deviceId);
 
     const lookupCooldown = this.ledger.cooldowns.activeLookup();
-    // ADR-0030 Decision 7: exclude every engine in the thread's latest write lineage before
+    // ADR-0016 Decision 7: exclude every engine in the thread's latest write lineage before
     // falling back to an in-lineage engine when no external readonly engine is available.
     const threadWriteLineage = new Set<string>();
     if (attach) {
@@ -3006,7 +3006,7 @@ export class Dispatcher {
       }
     }
 
-    // Re-check final resolved member count against ADR-0027 §4.3 brakes (covers legacy auto-discover 2 vs 3).
+    // Re-check final resolved member count against ADR-0013 §4.3 brakes (covers legacy auto-discover 2 vs 3).
     const finalGuard = evaluateRoleFanoutGuard({
       origin: fanoutOrigin,
       action: challenge ? "start_worker" : "spawn_committee",
@@ -3105,7 +3105,7 @@ export class Dispatcher {
       }
       let thread = attach;
       if (!thread) {
-        // ADR-0027 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
+        // ADR-0013 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
         thread = this.ledger.threads.create({
           title: input.newTitle!,
           goal: input.topic,
@@ -3327,7 +3327,7 @@ export class Dispatcher {
     };
   }
 
-  /** ADR-0027 §3.5: CAS-cancels a running committee or active parallel group, interrupts all
+  /** ADR-0013 §3.5: CAS-cancels a running committee or active parallel group, interrupts all
    *  in-flight member workers, and skips any unlaunched pipeline legs. */
   async cancelFanout(input: CancelFanoutRequest): Promise<CancelFanoutOutcome> {
     const parsed = CancelFanoutInputSchema.safeParse({
@@ -3495,7 +3495,7 @@ export class Dispatcher {
     };
     const repoRow = this.ledger.repos.get(builder.repoId, builder.deviceId);
     const repoRef = repoRow?.name ?? builder.repoId;
-    // ADR-0030 Decision 7: exclude every engine in the builder's write lineage before falling back
+    // ADR-0016 Decision 7: exclude every engine in the builder's write lineage before falling back
     // to same-engine clean-session review when no external engine is available.
     const lineageSet = new Set(normalizeLineageEngines(builder.lineageEngines, builder.agent));
 
@@ -3811,7 +3811,7 @@ export class Dispatcher {
       return;
     }
     if (!target) {
-      // ADR-0035 review MF-11: if at least one online machine holding this repo is currently
+      // ADR-0021 review MF-11: if at least one online machine holding this repo is currently
       // draining (e.g. solo host in `otto upgrade --drain` while the gated builder finished),
       // keep `gateStatus = 'pending_review'` instead of prematurely escalating to the owner;
       // drain-end / reconnect `sweepOrchestration` will automatically resume the blind review.

@@ -1,6 +1,6 @@
 # Otto 从 Conductor 0.95.0 采纳的改进方案
 
-状态：已全部实施并通过验证（2026-11-18）；设计决策见 [ADR-0022](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md)，阶段 1（方案 C）、阶段 2（方案 B）、阶段 3（方案 A `v1` 同机只读探针）与阶段 4（方案 A `v2` 跨机只读探针 `Needs you` 确认卡闭环）均已落地并通过单测、类型检查与打包门禁。
+状态：已全部实施并通过验证（2026-11-18）；设计决策见 [ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)，阶段 1（方案 C）、阶段 2（方案 B）、阶段 3（方案 A `v1` 同机只读探针）与阶段 4（方案 A `v2` 跨机只读探针 `Needs you` 确认卡闭环）均已落地并通过单测、类型检查与打包门禁。
 
 范围与顺序决定（2026-11-17 已拍板）：按 **方案 C（worker report 结构化标签） → 方案 B（本地批准的 worktree 生命周期钩子） → 方案 A（只读 worker 提案协议：v1 同仓/同机只读、v2 跨机只读确认卡）** 的顺序推进；**砍掉方案 A 原草案中的 v3（写类提案）**，所有写任务一律回到 Steward 主循环派发；**Thread 归档决策留在 Steward**，不由 worker 发起。
 
@@ -150,7 +150,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 | 目标仓库未注册，或目标机器离线 | 直接拒绝（`repo_not_found` / `machine_offline`） |
 | 目标机器上**不存在 `capabilities.readonly === true` 的可用 agent** | 直接拒绝（`no_readonly_agent`） |
 | 同机器（同仓或同机跨仓）只读探查 | 自动批准，并入预算统计 |
-| 跨机器只读探查 | **默认不自动批准**，转 `pending_owner` 生成 **Needs you** 确认项（10 分钟过期，与 [ADR-0019](../adr/0019-pr-watch-owner-confirmation.md) 同构），防止静默消耗另一台机器的额度 |
+| 跨机器只读探查 | **默认不自动批准**，转 `pending_owner` 生成 **Needs you** 确认项（10 分钟过期，与 [ADR-0005](../adr/0005-pr-watch-owner-confirmation.md) 同构），防止静默消耗另一台机器的额度 |
 
 **关键能力路由规则**：`WorkerManager.startWorker` 会对 `readonly: false` 的适配器抛 `unsupported_capability`。因此当不支持 `readonly` 的本地预设 worker 发起只读提案时，Steward 裁定器**绝不能盲目继承父 worker 的 `agent`**，必须显式选择目标机器 `hello.agents` 中声明 `readonly: true` 的 agent（如 `pi`、`claude-code`、`codex` 或 `opencode`）。
 
@@ -183,7 +183,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 2. **方案 C 词表与上限**（2026-11-17 已定）。上限 3 个，匹配 `^[a-z0-9-]{1,32}$`；词表固定为 `blocked-by-env`、`needs-human-verify`、`flaky-test`、`needs-migration`、`scope-creep`（不设与 `status = done` 重叠的 `ready-for-review`）。
 3. **方案 B 钩子存储位置与能力上报**（2026-11-17 已定）。纯本机存储在 `connector.sqlite` 的 `repo` 表，入口脚本限定于 `~/.otto/hooks/` 并做配置 + 脚本字节联合 SHA-256 审批绑定；`hello.repos` 仅向 Steward 上报布尔能力摘要（`hasSetupHook`、`hasArchiveHook`、`approved` 及 `capabilityKind`），不上报脚本正文。
 4. **方案 A 范围、配额与跨机策略**（2026-11-17 已定）。收敛为纯只读探针（砍掉 v3 写类提案）；配额定为单 worker ≤ 2 次、单 Thread 在飞 `sibling` ≤ 2、全局在飞自动批准 ≤ 3、强制 `proposalDepth = 1`；跨机只读默认不自动批准（走 **Needs you** 确认按钮）。
-5. **留档方式**（2026-11-17 已定）。不单独新建 `docs/research` 对照文；本文档留存 `docs/plan/conductor-0.95-adoptions.md`，架构决策正式落入 [ADR-0022](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md)。
+5. **留档方式**（2026-11-17 已定）。不单独新建 `docs/research` 对照文；本文档留存 `docs/plan/conductor-0.95-adoptions.md`，架构决策正式落入 [ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)。
 
 ## 8. 实施顺序与阶段门禁
 
@@ -202,12 +202,12 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 ## 相关文档
 
 - [领域术语与边界](../../CONTEXT.md)
-- [ADR-0022：结构化汇报标签、本地生命周期钩子与只读探针提案](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md)
+- [ADR-0008：结构化汇报标签、本地生命周期钩子与只读探针提案](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)
 - [写策略与 worktree 隔离](../design/connector-pi.md#82-write-tasks-write-policy)
 - [Steward 架构](../design/steward.md)
-- [ADR-0017：turn 串行且可取消](../adr/0017-turns-are-serial-and-cancellable.md)
-- [ADR-0019：PR watch 变更需绑定的 owner 确认](../adr/0019-pr-watch-owner-confirmation.md)
-- [ADR-0021：本地 agent 模型默认与能力声明](../adr/0021-local-agent-model-selection.md)
+- [ADR-0003：turn 串行且可取消](../adr/0003-turns-are-serial-and-cancellable.md)
+- [ADR-0005：PR watch 变更需绑定的 owner 确认](../adr/0005-pr-watch-owner-confirmation.md)
+- [ADR-0007：本地 agent 模型默认与能力声明](../adr/0007-local-agent-model-selection.md)
 - [PR follow-up](../pr-watches.md)
 - [事件投递验证试点](../../formal/README.md)
 - [技术验证结论](../spike-conclusions.md)

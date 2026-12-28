@@ -1,4 +1,4 @@
-// Resident Roles Stage 2 runtime service (ADR-0024 §5):
+// Resident Roles Stage 2 runtime service (ADR-0010 §5):
 // - Lazy Role PiSession creation with single-flight locking & charter seeding
 // - Home -> Role explicit delegation (`delegateInstructionToRole`)
 // - Role <-> Role peer handoff (`handoffBetweenRoles`) with anti-spoof envelope & loop breaker
@@ -161,7 +161,7 @@ export class StewardRolesRuntime {
     }
   }
 
-  /** ADR-0029: allocate a fresh pi-durable conversation and atomically rotate the Role when idle. */
+  /** ADR-0015: allocate a fresh pi-durable conversation and atomically rotate the Role when idle. */
   async rotateRoleSession(
     roleId: string,
     reason: string,

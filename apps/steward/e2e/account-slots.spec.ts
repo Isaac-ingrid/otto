@@ -1,4 +1,4 @@
-// ADR-0028 Stage 4: End-to-end Chromium Playwright verification for Named Local Agent Account Slots
+// ADR-0014 Stage 4: End-to-end Chromium Playwright verification for Named Local Agent Account Slots
 // (Machines modal slot onboarding, Codex device-code prerequisite/URL/code card, async
 // `account_status` completion flipping slot badge to ready, Claude Code local CLI hint without
 // remote `login_start`, disable/remove confirmation, Control Plane Profile account binding, and
@@ -246,7 +246,7 @@ async function pairAccountSlotsConnector(srv: BrowserTestServer) {
   };
 }
 
-test.describe("ADR-0028 Stage 4: Local Agent Account Slots browser E2E", () => {
+test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
   test("onboards Codex slot via device code, settles via account_status, guides Claude local login, toggles/removes slot, binds Profile, and dispatches with args.account", async () => {
     const connector = await pairAccountSlotsConnector(server);
     try {

@@ -727,7 +727,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         return;
       }
     }
-    // ADR-0030 Decision 5: terminal fence for superseded workers. Late events advance
+    // ADR-0016 Decision 5: terminal fence for superseded workers. Late events advance
     // `worker_ack.processedUpTo` without mutating worker state/lastOutcome, opening questions,
     // marking unread, queueing wakes/notifications, or firing gate/parallel/committee/advisor hooks.
     // Two explicit exceptions: (1) late `report` records a non-authoritative timeline note;
@@ -1037,7 +1037,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             recomputeThreadState(worker.threadId);
             return { kind: "gated_builder_done", seq };
           }
-          // ADR-0022 Decision 8 & Stage 4: `sibling` probes and `parallel_leg` workers
+          // ADR-0008 Decision 8 & Stage 4: `sibling` probes and `parallel_leg` workers
           // converge through their barriers rather than spamming standalone done cards.
           if (!isSibling && !isParallelLeg) {
             if (freshWorker.gateStatus !== "none") {
@@ -1595,7 +1595,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         const sameMachineRepo = matches.find((m) => m.deviceId === worker.deviceId);
         const sameMachineDraining = sameMachineRepo ? Boolean(isDeviceDraining?.(worker.deviceId)) : false;
         if (!sameMachineRepo || sameMachineDraining) {
-          // ADR-0022 Stage 4 (v2) + ADR-0035: cross-machine `readonly_probe` NEVER auto-approves;
+          // ADR-0008 Stage 4 (v2) + ADR-0021: cross-machine `readonly_probe` NEVER auto-approves;
           // verify an online non-draining remote machine with a `readonly: true` agent exists, then
           // enter `pending_owner` and deliver a bound owner confirmation card to Needs you.
           const remoteMatches = matches.filter((m) => m.deviceId !== worker.deviceId);

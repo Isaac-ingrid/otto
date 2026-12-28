@@ -1,4 +1,4 @@
-// ADR-0031 Decisions 3 & 4: Workspace sandboxed HTML iframe controller, signed frame-url
+// ADR-0017 Decisions 3 & 4: Workspace sandboxed HTML iframe controller, signed frame-url
 // loader, and strict `postMessage` bridge validation (never auto-submits card actions).
 
 export const ARTIFACT_ANNOTATIONS_MAX_BYTES = 2048;
@@ -25,7 +25,7 @@ export function formatArtifactAnnotationsNote(notes) {
 
 /**
  * Validates a `postMessage` received by the parent Workspace window from a sandboxed
- * `html_decision` iframe (ADR-0031 Decision 4).
+ * `html_decision` iframe (ADR-0017 Decision 4).
  *
  * Security invariants enforced:
  * 1. `eventSource` MUST strictly equal `expectedContentWindow` (forged messages from other

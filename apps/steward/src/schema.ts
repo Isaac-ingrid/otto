@@ -139,8 +139,8 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE TABLE IF NOT EXISTS sh_channel_token (
         channel TEXT PRIMARY KEY, token TEXT NOT NULL, expiresAt INTEGER NOT NULL
       )`;
-      // @deprecated (ADR-0029): legacy Feishu 5 QPS-per-receiver pacing table — unused since
-      // ADR-0003; unified quiet-hours & notification pacing lives in `sh_quiet_policy` (077).
+      // @deprecated (ADR-0015): legacy Feishu 5 QPS-per-receiver pacing table — unused since
+      // ADR-0001; unified quiet-hours & notification pacing lives in `sh_quiet_policy` (077).
       sql`CREATE TABLE IF NOT EXISTS sh_channel_pace (
         channel TEXT NOT NULL, receiveId TEXT NOT NULL, lastSendAt INTEGER NOT NULL,
         PRIMARY KEY (channel, receiveId)
@@ -363,7 +363,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // The browser web (issue #22; auth superseded by ADR-0010): card/login links, the shared
+    // The browser web (issue #22; auth superseded by ADR-0001): card/login links, the shared
     // sessions they and password/passkey login open, and the deployment's public origin (links
     // and pairing commands need absolute URLs, and the DO only sees origin through requests).
     // These tables belong to web.ts. Numbered 009: #6's steward_llm took 008 first in the merge.
@@ -856,7 +856,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // The web workspace (ADR-0004): the conversation the browser draws is the owner's
+    // The web workspace (ADR-0001): the conversation the browser draws is the owner's
     // inputs (sh_inbound keeps their text from now on) plus the outbound rows; web requests
     // are made idempotent by the client's request id (sh_web_request). Existing messages
     // reappear in the transcript from the runs they started — less the routing note the
@@ -901,9 +901,9 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // The workspace's idempotent pairing mints (ADR-0004): a retried "add machine" request
+    // The workspace's idempotent pairing mints (ADR-0001): a retried "add machine" request
     // gets the same one-time code back instead of a second one. The owner needs no row; the
-    // deployment has one browser authority under ADR-0010.
+    // deployment has one browser authority under ADR-0001.
     id: "020_web_owner",
     up: (sql) => {
       sql`CREATE TABLE IF NOT EXISTS sh_web_session (
@@ -914,7 +914,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // WebAuthn/passkey login (a second proof of the same owner, ADR-0003 — not multi-user):
+    // WebAuthn/passkey login (a second proof of the same owner, ADR-0001 — not multi-user):
     // registered credentials, and the single-use nonce for the WebAuthn challenge token's own
     // HMAC (mintWebauthnChallenge/verifyWebauthnChallenge, web.ts). Unlike sh_web_link, the
     // nonce row is written once, at verify time — the challenge token is fully self-describing
@@ -995,7 +995,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // Direct worker chat (issue #84, ADR-0011, protocol §6.8): bookkeeping only — which
+    // Direct worker chat (issue #84, ADR-0001, protocol §6.8): bookkeeping only — which
     // browser connection issued a web-direct `worker_cmd`, so the real `cmd_ack`/`cmd_result`
     // (never fabricated) can be relayed back once the connector answers. Same shape and
     // lifetime idea as `history_relay` (009): short-lived, cleaned up on terminal settlement
@@ -1144,7 +1144,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0022 Stage 1 (Plan C): bounded categorical labels on worker closing reports.
+    // ADR-0008 Stage 1 (Plan C): bounded categorical labels on worker closing reports.
     // NULL = omitted (`undefined`), `"[]"` = explicitly empty `labels: []`.
     id: "039_report_labels",
     up: (sql) => {
@@ -1154,7 +1154,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0022 Stage 2 (Plan B): boolean-only capability summary for registered Directories.
+    // ADR-0008 Stage 2 (Plan B): boolean-only capability summary for registered Directories.
     // Script contents and machine-local hook paths never leave the connector.
     id: "040_repo_hook_capabilities",
     up: (sql) => {
@@ -1173,7 +1173,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0022 Stage 3 (Plan A v1): same-machine read-only worker proposals (`readonly_probe`),
+    // ADR-0008 Stage 3 (Plan A v1): same-machine read-only worker proposals (`readonly_probe`),
     // `sibling` lineage isolation (`workerRelation`, `proposalDepth`), and explicit per-agent
     // capability maps (`agentCapabilities`) so Steward routes probes strictly to `readonly: true`.
     id: "041_readonly_proposals",
@@ -1572,7 +1572,7 @@ export const MIGRATIONS: readonly Migration[] = [
     // Direction E: Cache local repository write policy (`writeIsolation`, `writeConcurrency`)
     // on `sh_repo` so the Web Control Plane and Machines view can display repo isolation &
     // concurrency badges even when a machine is offline, while keeping mutations strictly
-    // CLI-only (`otto repo-config`) per ADR-0022.
+    // CLI-only (`otto repo-config`) per ADR-0008.
     id: "048_repo_policy_and_worktree_audit",
     up: (sql) => {
       ignoringDuplicateColumn(() => {
@@ -2302,7 +2302,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0024 hardening: persist triggering threadId & event source repoId on sh_wake/sh_run
+    // ADR-0010 hardening: persist triggering threadId & event source repoId on sh_wake/sh_run
     // (binding wildcard route: provenance strictly to the triggering repository and preserving
     // routedThreadId for sessionless externalRef Threads), plus per-session usage cursors so
     // unattributed/concurrent syncUsage never drops or cross-attributes Role dailyTokenCap spend.
@@ -2329,7 +2329,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0025 Stage 1: sessionless multi-repo Projects (`sh_project`), Thread project membership
+    // ADR-0011 Stage 1: sessionless multi-repo Projects (`sh_project`), Thread project membership
     // (`sh_thread.projectId`), and deterministic Thread dependency DAG edges (`sh_thread_dep`).
     id: "072_projects_and_thread_deps",
     up: (sql) => {
@@ -2381,7 +2381,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0026 Stage 1: owner-curated managed skill library (`sh_managed_skill`) and per-Role
+    // ADR-0012 Stage 1: owner-curated managed skill library (`sh_managed_skill`) and per-Role
     // bindings (`sh_role_skill_binding`) with attachMode & priority ordering.
     id: "073_managed_role_skills",
     up: (sql) => {
@@ -2408,7 +2408,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0027: Role fan-out controls (`autoFanout`, optional `maxConcurrentWorkers`),
+    // ADR-0013: Role fan-out controls (`autoFanout`, optional `maxConcurrentWorkers`),
     // heterogeneous committee metadata (`membersJson`, `provenance`), diagnosis artifact metadata
     // (`sh_artifact.metadataJson`), and committee-to-plan draft-only turns (`draftOnly`).
     id: "074_role_fanout_controls",
@@ -2446,7 +2446,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0028 Stage 2: named local agent account slots (`sh_machine.accountsJson`,
+    // ADR-0014 Stage 2: named local agent account slots (`sh_machine.accountsJson`,
     // `sh_worker.account`, and `sh_agent_profile.account`).
     id: "075_agent_account_slots",
     up: (sql) => {
@@ -2469,7 +2469,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0028 perf: partial covering indexes on `sh_worker(deviceId, agent, account)` so active
+    // ADR-0014 perf: partial covering indexes on `sh_worker(deviceId, agent, account)` so active
     // and rate-limit-parked/lost slot counts scan only live/parked rows instead of full sh_worker.
     id: "076_agent_account_slot_indexes",
     up: (sql) => {
@@ -2483,7 +2483,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0029: Always-on session rollover (`sessionGeneration`, `sessionRotatedAt`), leased
+    // ADR-0015: Always-on session rollover (`sessionGeneration`, `sessionRotatedAt`), leased
     // `sh_wake` retries (`leaseToken`, `leaseExpiresAt`, `attempts`, `nextAttemptAt`, `lastError`),
     // unified quiet-hours policy (`sh_quiet_policy`, `sh_outbound.holdReason`/`heldUntil`), and
     // deferred routing disambiguation actions (`sh_question.deferredActionJson`/`deferredExpiresAt`).
@@ -2565,7 +2565,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0030: Cross-engine in-place handoff write lineage (`sh_worker.lineageEnginesJson`)
+    // ADR-0016: Cross-engine in-place handoff write lineage (`sh_worker.lineageEnginesJson`)
     // and persistent automatic handoff settings (`sh_auto_handoff_policy`).
     id: "078_in_place_engine_handoff",
     up: (sql) => {
@@ -2586,7 +2586,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0031: Sandboxed HTML artifacts (`html_report`, `html_decision`), immutable raster
+    // ADR-0017: Sandboxed HTML artifacts (`html_report`, `html_decision`), immutable raster
     // visual evidence assets (`sh_artifact_asset`), pre-report upload staging
     // (`sh_artifact_upload_staging`), report manifest storage (`sh_report.artifactManifestJson`),
     // and `sh_thread.archivedAt` for 7-day archived asset retention.
@@ -2633,7 +2633,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0032: Ledger-backed least-privilege Owner API tokens (`sh_api_token`) and
+    // ADR-0018: Ledger-backed least-privilege Owner API tokens (`sh_api_token`) and
     // hibernation-friendly append-only monotonic event feed (`sh_api_event`).
     id: "080_scoped_api_tokens",
     up: (sql) => {
@@ -2667,7 +2667,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0033: Expiring, revocable, redacted read-only artifact share links (`sh_artifact_share`)
+    // ADR-0019: Expiring, revocable, redacted read-only artifact share links (`sh_artifact_share`)
     // and opt-in auto-share settings (`sh_auto_share_policy`).
     id: "081_artifact_share_links",
     up: (sql) => {
@@ -2700,7 +2700,7 @@ export const MIGRATIONS: readonly Migration[] = [
     },
   },
   {
-    // ADR-0034: Pluggable inbound route filters (`sh_inbound_route.filterJson`), thread labels
+    // ADR-0020: Pluggable inbound route filters (`sh_inbound_route.filterJson`), thread labels
     // for deterministic recipe auto-selection (`sh_thread.labelsJson`), and ledger-backed
     // declarative SquadRecipes (`sh_squad_recipe`).
     id: "082_inbound_adapters_and_recipes",

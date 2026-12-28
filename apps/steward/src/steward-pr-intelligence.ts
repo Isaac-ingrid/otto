@@ -436,7 +436,7 @@ export class StewardPrIntelligenceService {
     if (!deviceId || !repoId) {
       return { ok: false, code: "git_failed", message: "该 Thread 未关联本地机器仓库，无法执行零检出盲审。" };
     }
-    // ADR-0035 review MF-12: avoid draining hosts when another healthy online machine holds the repo.
+    // ADR-0021 review MF-12: avoid draining hosts when another healthy online machine holds the repo.
     if (this.deps.connectorProto.isDeviceDraining(deviceId)) {
       const repoRef = this.deps.ledger.repos.get(repoId, deviceId)?.name ?? repoId;
       const alt = this.deps.ledger.repos.machinesHaving(repoRef).find((r) => {

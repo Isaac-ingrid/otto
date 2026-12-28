@@ -5,7 +5,7 @@ import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
 
-test("ADR-0037 no-key owner selects a read-only task and downloads exactly the diagnostic preview", async ({ page }) => {
+test("ADR-0023 no-key owner selects a read-only task and downloads exactly the diagnostic preview", async ({ page }) => {
   const server = await startBrowserTestServer(true);
   const requests: string[] = [];
   await page.route("**/*", async route => {

@@ -191,7 +191,7 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
 export const FOCUSED_BRIEF_BUDGET = 2_400;
 
 /**
- * ADR-0023 Stage 2b (§5.5): focused situation brief for a Thread-bound PiSession.
+ * ADR-0009 Stage 2b (§5.5): focused situation brief for a Thread-bound PiSession.
  * Gives full context on the bound Thread (goal, summary, workers, project notes, recent timeline)
  * plus a one-line count of other active Threads so the model stays oriented without cross-topic clutter.
  */

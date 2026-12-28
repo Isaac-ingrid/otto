@@ -1,4 +1,4 @@
-// ADR-0029 Stage 1: leased sh_wake retries/dead-letter, non-folding on live leases,
+// ADR-0015 Stage 1: leased sh_wake retries/dead-letter, non-folding on live leases,
 // and atomic Thread/Role piSessionId rotation + auto-rotation.
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -22,7 +22,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0029 sh_wake lease, backoff, dead-letter & crash idempotency", () => {
+describe("ADR-0015 sh_wake lease, backoff, dead-letter & crash idempotency", () => {
   it("claims under a lease, prevents concurrent double-claim, excludes leased wakes from folding, and reclaims after expiry", async () => {
     await runInDurableObject(ownerStub(), (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Ledger }).ledger;
@@ -173,7 +173,7 @@ describe("ADR-0029 sh_wake lease, backoff, dead-letter & crash idempotency", () 
   });
 });
 
-describe("ADR-0029 Thread & Role piSessionId rotation", () => {
+describe("ADR-0015 Thread & Role piSessionId rotation", () => {
   it("refuses rotation with 409 when an open run exists, rotates when idle, retargets pending wakes, and seeds the new session", async () => {
     let threadId = "";
     let firstSessionId = "";

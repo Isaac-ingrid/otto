@@ -1,4 +1,4 @@
-// ADR-0026 Stage 2 tests: server-side managed role skill injection across all 6 buildRepoContextPrefix
+// ADR-0012 Stage 2 tests: server-side managed role skill injection across all 6 buildRepoContextPrefix
 // call sites, blind-verifier / advisor isolation, refusal without truncation, resume non-re-injection,
 // timeline slug@sha audit, and Role suggestion version binding (`409 skill_changed`).
 import { SELF, runInDurableObject } from "cloudflare:test";
@@ -45,7 +45,7 @@ async function browser() {
   return { post, getJson };
 }
 
-describe("ADR-0026 Stage 2: Worker skill injection, gate/advisor isolation, limits, and suggestion version binding", () => {
+describe("ADR-0012 Stage 2: Worker skill injection, gate/advisor isolation, limits, and suggestion version binding", () => {
   it("injects skills across worker, committee, pipeline architect, and split legs while isolating advisor and gate_verifier", async () => {
     const mac = await pairFakeConnector("mac-rs2-all", {
       autorun: false,

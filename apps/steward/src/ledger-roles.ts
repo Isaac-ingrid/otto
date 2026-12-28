@@ -1,4 +1,4 @@
-// Resident Roles (ADR-0024): durable sh_resident_role store and transactional lifecycle
+// Resident Roles (ADR-0010): durable sh_resident_role store and transactional lifecycle
 // transitions, re-exporting suggestion, route, and template helpers for ledger consumers.
 import type { ResidentRoleUpsertInput, RoleScopeMode, RoleStatus, RoleToolPreset } from "@isaac2ingrid/protocol";
 import { jsonOrNull, type LedgerSql } from "./ledger-types.ts";
@@ -432,7 +432,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
     touchActive(roleId: string): void {
       sql`UPDATE sh_resident_role SET lastActiveAt = ${now()} WHERE roleId = ${roleId}`;
     },
-    /** ADR-0029: atomically rotate a Role's PiSessionId when idle, retargeting pending wakes. */
+    /** ADR-0015: atomically rotate a Role's PiSessionId when idle, retargeting pending wakes. */
     rotatePiSession(
       roleId: string,
       nextSessionId: string,
@@ -473,7 +473,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
         return { ok: true as const, role: roles.get(roleId)!, previousSessionId: oldSessionId };
       });
     },
-    /** ADR-0029: persist incremental compaction-scan progress guarded by current piSessionId. */
+    /** ADR-0015: persist incremental compaction-scan progress guarded by current piSessionId. */
     saveCompactionScan(roleId: string, expectedSessionId: string, compactions: number, entryCursor: number | null): void {
       sql`
         UPDATE sh_resident_role

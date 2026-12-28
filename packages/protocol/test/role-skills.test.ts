@@ -11,7 +11,7 @@ import {
   WorkerSkillSlugsSchema,
 } from "../src/index.ts";
 
-describe("ADR-0026 managed role skills protocol", () => {
+describe("ADR-0012 managed role skills protocol", () => {
   it("normalizes CRLF/CR to LF with single trailing newline", () => {
     expect(normalizeManagedSkillMarkdown("# Checklist\r\n- item 1\r- item 2\r\n\r\n")).toBe(
       "# Checklist\n- item 1\n- item 2\n",

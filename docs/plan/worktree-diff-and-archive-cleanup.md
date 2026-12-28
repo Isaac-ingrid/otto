@@ -1,6 +1,6 @@
 # Workspace Git Diff 审阅与 Thread 归档自动清理 Worktree 实施方案
 
-状态：已落地（Stage 1–3 全部完成，2026-11-19）。关联前序决策：[ADR-0004](../adr/0004-web-workspace.md)（Web Workspace）、[ADR-0022](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md)（本地批准的 `setup` / `archive` 生命周期钩子）。
+状态：已落地（Stage 1–3 全部完成，2026-11-19）。关联前序决策：[ADR-0001](../adr/0001-otto-foundation-baseline.md)（Web Workspace）、[ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)（本地批准的 `setup` / `archive` 生命周期钩子）。
 
 实施顺序：**Stage 1（Protocol + Connector 层：`worker_diff` 按需采集与 `WorktreeManager.cleanup` 边界修正） → Stage 2（Steward 账本、持久化 Outbox 归档回收与 API/工具层） → Stage 3（Web Workspace Diff 查看器与归档确认交互）**。
 
@@ -28,7 +28,7 @@
 
 ### 3.2 明确不做（排除项）
 - **不在本轮引入「自动合并回本地默认分支（auto-merge）」**：本地主分支可能正被用户在终端编辑，自动切分支合并极易引发工作区冲突；合入路径保持走现有受控 `pr_worker` 或用户本地合并。
-- **不允许 Worker 自主归档 Thread**：遵守 [ADR-0022](../adr/0022-report-labels-worktree-hooks-and-readonly-proposals.md) 边界，归档只能由 Owner 在 Workspace 操作或明确口头指示 Steward 执行。
+- **不允许 Worker 自主归档 Thread**：遵守 [ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md) 边界，归档只能由 Owner 在 Workspace 操作或明确口头指示 Steward 执行。
 - **不在前端使用任何 HTML 注入渲染 Diff**：严格遵守 [`ui-modules.test.ts`](../../apps/steward/test/ui-modules.test.ts) 门禁，禁止 `innerHTML` 与内联样式。
 
 ## 4. 模块一：Worker Git Diff 按需审阅设计

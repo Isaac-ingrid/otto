@@ -1,4 +1,4 @@
-// Resident Roles (ADR-0024): protocol constants, strict schemas, and deterministic repo/event
+// Resident Roles (ADR-0010): protocol constants, strict schemas, and deterministic repo/event
 // pattern matching shared across Steward and tests.
 import { z } from "zod";
 import {
@@ -32,7 +32,7 @@ export const ROLE_SCOPE_MODES = ["all_repos", "selected_repos"] as const;
 export const RoleScopeModeSchema = z.enum(ROLE_SCOPE_MODES);
 export type RoleScopeMode = (typeof ROLE_SCOPE_MODES)[number];
 
-// `delegated_ops` is intentionally omitted until Stage 4 evaluation (ADR-0024 decision 6).
+// `delegated_ops` is intentionally omitted until Stage 4 evaluation (ADR-0010 decision 6).
 export const ROLE_TOOL_PRESETS = ["observer", "triage_readonly"] as const;
 export const RoleToolPresetSchema = z.enum(ROLE_TOOL_PRESETS);
 export type RoleToolPreset = (typeof ROLE_TOOL_PRESETS)[number];
@@ -212,7 +212,7 @@ export const ProposedLaunchPlanActionSchema = z.strictObject({
   verifyCommands: z.array(z.string().trim().min(1).max(240)).max(8).optional(),
   keepBranchName: OttoBranchNameSchema.optional(),
   sourceCommitteeId: z.string().trim().min(1).max(128).optional(),
-  // Server-stamped target binding & audit metadata (ADR-0027 §5.2 & §5.4).
+  // Server-stamped target binding & audit metadata (ADR-0013 §5.2 & §5.4).
   resolvedRepoId: z.string().trim().min(1).max(512).optional(),
   resolvedThreadPinnedRepoId: z.string().trim().min(1).max(512).nullable().optional(),
   resolvedArchitectSkills: z.array(SkillVersionRefSchema).max(MAX_ATTACHED_SKILLS_PER_WORKER).optional(),

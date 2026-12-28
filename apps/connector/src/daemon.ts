@@ -25,7 +25,7 @@ export interface DaemonOptions {
   /** Test seam: skip proxy activation (keeps process.env and the global dispatcher clean). */
   noProxy?: boolean;
   logger?: Logger;
-  /** ADR-0035 Decision 3: service installer factory for local `autoUpgrade: "drain"`. */
+  /** ADR-0021 Decision 3: service installer factory for local `autoUpgrade: "drain"`. */
   getService?: (entryPath: string) => ServiceInstaller | null;
   currentEntry?: string;
   detachedRestart?: NonNullable<import("./connector-app.ts").ConnectorAppOptions["autoUpgrade"]>["detachedRestart"];

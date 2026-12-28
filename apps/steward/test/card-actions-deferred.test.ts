@@ -1,4 +1,4 @@
-// ADR-0029 Stage 3 regressions:
+// ADR-0015 Stage 3 regressions:
 // 1. Deferred routing action on `ask_user` candidate cards: zero-LLM direct dispatch on tap,
 //    card summary display, non-user turn refusal, and smooth fallback on expiry / archived /
 //    dependency-blocked / non-unique live worker.
@@ -43,7 +43,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0029 Stage 3: deferred routing action validation & zero-LLM tap execution", () => {
+describe("ADR-0015 Stage 3: deferred routing action validation & zero-LLM tap execution", () => {
   it("rejects forbidden target/bypass fields in parseDeferredRoutingAction", () => {
     expect(parseDeferredRoutingAction({ kind: "start_worker", prompt: "fix", threadId: "t_1" }).ok).toBe(false);
     expect(parseDeferredRoutingAction({ kind: "send_to_worker", text: "hi", intent: "now", workerId: "w_1" }).ok).toBe(false);
@@ -252,7 +252,7 @@ describe("ADR-0029 Stage 3: deferred routing action validation & zero-LLM tap ex
   }, 20_000);
 });
 
-describe("ADR-0029 Stage 3: session-scoped tool pruning & ROLE_PROMPT trimming", () => {
+describe("ADR-0015 Stage 3: session-scoped tool pruning & ROLE_PROMPT trimming", () => {
   it("hides read_role_skill when a Role has zero bound managed skills and exposes it once bound", async () => {
     await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const ledger = (instance as unknown as { ledger: Ledger }).ledger;

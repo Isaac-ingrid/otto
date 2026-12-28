@@ -10,7 +10,7 @@ import {
   detectRasterImageMime,
 } from "../src/index.ts";
 
-describe("ADR-0031 protocol schemas and raster magic-byte detection", () => {
+describe("ADR-0017 protocol schemas and raster magic-byte detection", () => {
   it("detectRasterImageMime accepts PNG, JPEG, WebP and rejects SVG, GIF, HTML, and truncated inputs", () => {
     expect(detectRasterImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))).toBe("image/png");
     expect(detectRasterImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe("image/jpeg");

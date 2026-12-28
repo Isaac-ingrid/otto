@@ -4,9 +4,9 @@
 - **文档定位**：多轮双模型联合架构研讨的完整结论与源码证据汇编（**Research Synthesis / Handoff Brief**），供后续 Agent 统一收敛内容、起草正式 ADR 或实施计划使用；本文档**不锁死实施排期，不包含代码修改或运行时测试结论**。
 - **参与方**：Antigravity + GPT-6.3-Astra（medium，4 轮交叉查证与辩论收敛）。
 - **核验基线**：
-  - **Otto 本地工作区**：`d:\project\otto`（基于提交 `041dc46 feat: implement ADR-0029 governance and ADR-0030 in-place handoff` 及其当前未提交工作区；注意 [ADR-0030](../adr/0030-cross-engine-in-place-handoff.md)、[ADR-0031](../adr/0031-sandboxed-html-artifacts-and-visual-evidence.md)、[ADR-0034](../adr/0034-pluggable-inbound-adapters-and-declarative-recipes.md) 文档头仍标 `proposed`，但相关迁移与大量运行时代码已落地于工作区，下游 Agent 不可仅凭 ADR 状态判断实现进度；[ADR-0036](../adr/0036-owner-takeover.md) 为新起草方案）。
+  - **Otto 本地工作区**：`d:\project\otto`（基于提交 `041dc46 feat: implement ADR-0015 governance and ADR-0016 in-place handoff` 及其当前未提交工作区；注意 [ADR-0016](../adr/0016-cross-engine-in-place-handoff.md)、[ADR-0017](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md)、[ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md) 文档头仍标 `proposed`，但相关迁移与大量运行时代码已落地于工作区，下游 Agent 不可仅凭 ADR 状态判断实现进度；[ADR-0022](../adr/0022-owner-takeover.md) 为新起草方案）。
   - **Orca 参照仓**：[`stablyai/orca`](https://github.com/stablyai/orca) `main` 分支真实源码与官方文档（2026-12-27 在线核对），结合用户提供的 Orca `UX Designer` Bot `SOUL.md` 真实截图。
-  - **前置关联**：延续并扩展已立项的 [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md)（ADR-0030 ~ ADR-0035）。
+  - **前置关联**：延续并扩展已立项的 [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md)（ADR-0016 ~ ADR-0021）。
 
 ---
 
@@ -108,14 +108,14 @@
   - **严格区分 `race` 与 `split`**：
     - **`race`（竞争方案）**：结构化对比表（基线 SHA、变更规模、门禁/测试结果、耗时、主要风险 + Diff 入口 + `racepick:` 采纳）；若两 leg 基线不同或跨机器，必须显式标明，不可假定能本地 `git diff A B`。
     - **`split`（互补分片）**：不做优劣排名，聚焦文件集合、意外重叠检测、依赖与集成验证结果。
-  - **与 ADR-0031 的分工**：[ADR-0031](../adr/0031-sandboxed-html-artifacts-and-visual-evidence.md) 沙箱 HTML 产物负责 UI 截图、基准图、架构/Council 决策对比页；源码 Git Diff 与行级批注留在 Workspace 原生 UI。
+  - **与 ADR-0017 的分工**：[ADR-0017](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) 沙箱 HTML 产物负责 UI 截图、基准图、架构/Council 决策对比页；源码 Git Diff 与行级批注留在 Workspace 原生 UI。
 
 ---
 
 ### 主题 3：Slack 原生双向监听与 Pick Up 闭环
 
 - **现状核对**：
-  - Otto 出站已支持 Slack Incoming Webhook（[`apps/steward/src/channel/webhooks.ts:400–409`](../../apps/steward/src/channel/webhooks.ts)，仅 `JSON.stringify({ text })`）；入站支持 GitHub / GitLab / Linear / `generic:<slug>`（[`apps/steward/src/inbound-adapters.ts`](../../apps/steward/src/inbound-adapters.ts)、[ADR-0034](../adr/0034-pluggable-inbound-adapters-and-declarative-recipes.md)），尚无原生 Slack 入站。
+  - Otto 出站已支持 Slack Incoming Webhook（[`apps/steward/src/channel/webhooks.ts:400–409`](../../apps/steward/src/channel/webhooks.ts)，仅 `JSON.stringify({ text })`）；入站支持 GitHub / GitLab / Linear / `generic:<slug>`（[`apps/steward/src/inbound-adapters.ts`](../../apps/steward/src/inbound-adapters.ts)、[ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md)），尚无原生 Slack 入站。
 - **两轮交锋收敛结论**：
   - **安全铁律（明确反对 Slack Owner DM 自动提权）**：即便验签通过且 `slackUserId` 是 Owner，Slack 仍可能含外部转发/粘贴内容且账号生命周期独立。**所有 Slack 入站一律走 `route:<routeId>` 只读权限**（分诊、只读调查、Committee、产出 `launch_plan` 建议），**一切写操作与方案确认 100% 收口回 Otto Workspace（通过回帖内深链直达审批卡）**。
   - **通道分工（放弃单频道 Incoming Webhook 硬撑双向回帖）**：
@@ -126,14 +126,14 @@
     - 严格分离 `eventKey = slack:${teamId}:${eventId}`（防 3 秒超时重试重复入队）与 `externalRef = slack:${teamId}:${channelId}:${threadTs ?? ts}`（`ts` 保字符串，用于同讨论串聚合并补充 non-Git 源路由支持）；
     - 短事务持久化去重与入队后立刻返回 HTTP 200，异步由现有 `drainWakes()` 驱动；忽略 Bot 自身/编辑/删除事件，首版不监听整频道普通聊天；
     - Slack 仅回三类克制消息（已接单 / 需负责人确认 + Workspace 深链 / 已完成 + 脱敏模板摘要），且不能仅凭单个 Worker 结束就宣称完工（需等 Race 选胜 / Split 集成 / Committee 汇总）；过程细节留在 `Activity`；
-    - **Pick Up 三层拆分**：① Pick up conversation（入 Otto Thread）与 ② Pick up result（原帖回传）归首期；③ Pick up workspace（Owner 接管本地 Worktree 继续手改）归 [ADR-0036 Owner Takeover](../adr/0036-owner-takeover.md) 独立演进，不与 Slack 身份绑定授权。
+    - **Pick Up 三层拆分**：① Pick up conversation（入 Otto Thread）与 ② Pick up result（原帖回传）归首期；③ Pick up workspace（Owner 接管本地 Worktree 继续手改）归 [ADR-0022 Owner Takeover](../adr/0022-owner-takeover.md) 独立演进，不与 Slack 身份绑定授权。
 
 ---
 
 ### 主题 4：Bot 定义 vs Resident Roles & 多模型 Team Council
 
 - **Bot 定义桥接（Role Bundle）**：
-  - 保留 Otto 单身份、单信任根（[ADR-0024](../adr/0024-resident-roles.md) SQLite 账本为运行时唯一真相源），但吸收 Orca 文件化的可移植体验，支持 **Role Bundle 声明式导入/导出**（`role.yaml` + `SOUL.md` + `skills/*.md` + `councils/*.yaml`）。导入时默认 `paused`、关闭 `autoFanout`、Repo Scope 与 Profile 由本地 Owner 重新映射，默认不导出私有 Memory、凭据、Webhook 与历史 Thread。
+  - 保留 Otto 单身份、单信任根（[ADR-0010](../adr/0010-resident-roles.md) SQLite 账本为运行时唯一真相源），但吸收 Orca 文件化的可移植体验，支持 **Role Bundle 声明式导入/导出**（`role.yaml` + `SOUL.md` + `skills/*.md` + `councils/*.yaml`）。导入时默认 `paused`、关闭 `autoFanout`、Repo Scope 与 Profile 由本地 Owner 重新映射，默认不导出私有 Memory、凭据、Webhook 与历史 Thread。
 - **Per-Role Steward Model**：**明确暂缓**。不为了 Team Council 重构 Steward 共享 Model Registry 与并发凭据切换；多模型协作留在 Worker 层最自然、收益最高。
 - **多模型 Team Council 架构设计**：
   1. **四层解耦**：`Resident Role / Home`（主持与权限边界）→ **`Council Preset`**（议题类型、认知席位 `lens`、异构策略与轮次）→ `Agent Profile`（引擎/模型/账号槽位/机器）→ `Committee Run`（本次实际快照与证据）。
@@ -146,7 +146,7 @@
      - 未来如需纯思路快评或第二轮轻挑战，再作为显式区分的 **`Context-only Advisor`（API 席位）** 扩展，并在 Matrix 中硬性标注其“仅基于提供材料、未独立查仓”，绝不伪装成独立代码验证。
   4. **有界协议与原生 `Council Matrix`**：
      - **V1 把 Round 1 盲独立会诊做到极致**：扩展现有 `diagnosis` JSON（在 4 KiB 单报告 / 6 KiB 汇总预算内），增加 `stance`、`proposal`、`evidenceRefs`、`assumptions`（前提假设）、`disconfirmingEvidence`（何种条件会证伪本结论）与离散置信度（高/中/低，不做未校准百分比加权投票）；
-     - **Chair Synthesis + 原生 `Council Matrix`**：在 [`fanout-view.js`](../../apps/steward/ui/fanout-view.js) 上呈现席位立场矩阵、共识项、核心分歧、**强制保留少数派高严重度预警**（两票赞成不可抹掉有证据的 Blocker 反例）、缺席不计共识、以及 Otto 自己的明确判断；复杂图表可挂 ADR-0031 决策页；闭环衔接 ADR-0027 的 `Draft build plan → launch_plan → Owner 审批 → dispatch_plan`（保留 Role 与 Home 工具差异）；
+     - **Chair Synthesis + 原生 `Council Matrix`**：在 [`fanout-view.js`](../../apps/steward/ui/fanout-view.js) 上呈现席位立场矩阵、共识项、核心分歧、**强制保留少数派高严重度预警**（两票赞成不可抹掉有证据的 Blocker 反例）、缺席不计共识、以及 Otto 自己的明确判断；复杂图表可挂 ADR-0017 决策页；闭环衔接 ADR-0013 的 `Draft build plan → launch_plan → Owner 审批 → dispatch_plan`（保留 Role 与 Home 工具差异）；
      - **V2 定向质询（不做全员互评）**：仅在 Round 1 出现关键冲突时，由 Chair 针对单一分歧点最多发起 1 轮定向质询；扩展 `sh_committee_run` 阶段字段（`running_round_1 → awaiting_synthesis → running_round_2 → finalizing → completed/cancelled`），确保 Round 1 未收口前不提前开放 `Draft build plan`、取消覆盖全部轮次、同行摘要用 `wrapPeerAgentMessage()` 隔离。
 
 ---
@@ -167,9 +167,9 @@
     1. **不开放模型直接自改 `SOUL.md`**：存在外部内容持久化提示词污染风险；
     2. **不把系统硬约束写成自然语言**：`never fall back silently`、`never recursively request myself`、`get approval first` 必须由系统运行时代码硬强制。
 - **Otto 演进蓝图（界面统一成一份“活岗位手册”，底层五层分权治理）**：
-  1. **Charter（`sh_resident_role.soulText`）**：岗位职责与长期定位（控制面锁定，延续 ADR-0024 红线）；
+  1. **Charter（`sh_resident_role.soulText`）**：岗位职责与长期定位（控制面锁定，延续 ADR-0010 红线）；
   2. **Playbook（拟新增概念层：可演化岗位工作法）**：带 `category (principle|workflow|deliverable)`、`appliesWhen`、`revision`、`status (proposed|active|superseded|retired)`、`evidenceRefs`、`approvedBy/At`；对话中 Owner 明确纠偏时，Role 在聊天内弹极简 Diff 修订卡（`[采纳更新] [仅本次] [编辑]`，采纳前做基准版本校验，采纳后热生效并显示 `vN 已生效 · 撤销`）；涉及放宽授权的要求不进 Playbook，转正式权限设置；
-  3. **Shared Skills（复用 ADR-0026 `sh_managed_skill`）**：产品化为跨岗位共享「团队规程」（如 `UX Review Standard`），并区分「可供参考 / 默认加载 / 执行前必须满足」；
+  3. **Shared Skills（复用 ADR-0012 `sh_managed_skill`）**：产品化为跨岗位共享「团队规程」（如 `UX Review Standard`），并区分「可供参考 / 默认加载 / 执行前必须满足」；
   4. **Runtime Policies（Profile / Council Policy / Recipe / Gate）**：硬性执行约束（🔒 标记展示在岗位手册中）；
   5. **Memory（`sh_note` 四层 + 受限语义整理）**：在现有零 Token 确定性 Maintenance（`notes.ts:1601–1757`）之上，按需叠加低权限语义整理候选（合并近义偏好、移出已完工临时状态、提示新旧决策冲突）+ 面向用户的「近期学习历史与一键撤销」。
   - **四条核心原则**：① 对话即教学、长期改变必须有来源；② Soul 统一呈现、底层分权治理（`Memory` 解释为什么，`Playbook` 规定通常怎么做，`Policy` 决定系统允许怎么做）；③ 学习可逆、遗忘受保护；④ **以行为改变为完成标准**——严格区分 **已采纳 → 已加载 → 已验证**（借助 Gate Receipt、Artifact 与 Council 验证是否真遵守，避免“写进 Prompt 就当学会”）。
@@ -200,7 +200,7 @@
   - **`Handoff`**（移交责任，换 Owner——沿用现有 `handoff_to_role`）
 - **三条工程红线**：
   1. 绕开 `roles-routing.ts:386–420` 内部 Thread Wake 重解析陷阱，给 `Consult / Review` 独立接收方路由，不授予 Reviewer 原 Thread 写入权；
-  2. 不只限 1-hop，必须同时用 **嵌套深度 + 根任务累计复核轮次 + 现有 `autoHops`** 防“改完再审、审完再改”循环；要求真正独立审查时仍须叠加 ADR-0030 写入谱系与隔离只读 Worker；
+  2. 不只限 1-hop，必须同时用 **嵌套深度 + 根任务累计复核轮次 + 现有 `autoHops`** 防“改完再审、审完再改”循环；要求真正独立审查时仍须叠加 ADR-0016 写入谱系与隔离只读 Worker；
   3. **将 `Status never wakes` 固化为事件层级**：状态流进 `Activity` 提供可见性，只有提阻塞问题、提交最终结论或需重决策时才 Wake 消耗 Token。
 
 #### 7.2 Mobile、`Needs You` 与 `Items` 交互
@@ -210,8 +210,8 @@
   1. **阻塞审批与高风险决策永不折叠**（吸收 `needs-you-fold.ts` 排序与键盘焦点保护；但在 Otto 中按「是否需要授权 / 是否阻塞执行 / 是否立即打断」重新划分，不把非阻塞的 `skilloffer:` 混进顶部阻塞区）；
   2. **Visit-locked 防拇指误触排序**（吸收 `mobile/src/activity/activity-order.ts`）：在实时 Snapshot 推送期间锁定本次访问已读行的分组位置，防止手指点审批瞬间位移；批量新事件提示“有 N 条新活动”手动刷新；
   3. **分风险等级的提交前 Undo 窗口**（改良 `needs-you-held-answers.ts`）：忽略建议、稍后提醒、普通问题可用短暂延迟 Undo；**PR 合并、写入授权、Race 选胜必须显式确认提交，绝不在 PWA 切后台/锁屏时自动提交暂存答案**；
-  4. **多问短选项合并决策卡（带推荐项）**：减少手机多轮往返打字，但严禁把高风险权限授权混进普通业务问题或由推荐项静默预选；与 ADR-0031 HTML 决策页结合时最终提交仍走原生控件。
-- **通知与隐私**：坚持 Otto [`push.ts:197–199`](../../apps/steward/src/push.ts) 的 **Content-Free 无正文 Push**（不学 Orca 将业务文本暴露给 APNs/FCM 推送链路）；同时在 ADR-0029 静默治理基础上把“普通 Agent 正常完成”默认设为仅标未读不响 Push，仅在需要 Owner 介入、高风险审批或不可恢复异常时强推送。
+  4. **多问短选项合并决策卡（带推荐项）**：减少手机多轮往返打字，但严禁把高风险权限授权混进普通业务问题或由推荐项静默预选；与 ADR-0017 HTML 决策页结合时最终提交仍走原生控件。
+- **通知与隐私**：坚持 Otto [`push.ts:197–199`](../../apps/steward/src/push.ts) 的 **Content-Free 无正文 Push**（不学 Orca 将业务文本暴露给 APNs/FCM 推送链路）；同时在 ADR-0015 静默治理基础上把“普通 Agent 正常完成”默认设为仅标未读不响 Push，仅在需要 Owner 介入、高风险审批或不可恢复异常时强推送。
 
 ---
 
@@ -248,17 +248,17 @@
 | 路径与行号 | 核验事实 |
 | :--- | :--- |
 | `CONTEXT.md:11-18, 81-84, 106-112` | 单身份 Steward、Resident Role、Fan-out、Needs you、Workspace 术语与反模式边界 |
-| `docs/plan/orca-selective-adoptions.md` | 既有 Orca 选择性采纳计划（ADR-0030 ~ 0035）及 3 项 Non-Goals（无 `node-pty`/无多租户/无内置编辑器与无头浏览器） |
+| `docs/plan/orca-selective-adoptions.md` | 既有 Orca 选择性采纳计划（ADR-0016 ~ 0021）及 3 项 Non-Goals（无 `node-pty`/无多租户/无内置编辑器与无头浏览器） |
 | `docs/plan/ambient-memory-and-skill-loop.md` | 既有三闭环（派发注入项目记忆+技能索引、收尾记项目观察+`noteconfirm`、高摩擦 `sh_skill_offer`） |
 | `docs/plan/worktree-diff-and-archive-cleanup.md` | `worker_diff` 按需中继设计、零 DO 落盘原则与 5 态归档清理矩阵 |
-| `docs/adr/0024-resident-roles.md` | Resident Role 单写者表、`route:<id>` 只读授权、模型禁改 Charter 红线、延后 Per-Role Steward Model 的原因 |
-| `docs/adr/0026-managed-role-skills.md` | `sh_managed_skill` 托管技能（`role_only`/`always_worker`/`on_demand`、800 字索引、`sha256` 绑定） |
-| `docs/adr/0027-bounded-role-fanout.md` | 异构只读 `spawn_committee`（2–4 成员、4 KiB diagnosis / 6 KiB digest）、`launch_plan` 审批、`draftOnly`、`dailyTokenCap` 不含 Worker |
-| `docs/adr/0029-always-on-governance-and-quiet-routing.md` | 统一静默时段、Critical 白名单、晨间汇总、会话轮换与 leased wake |
-| `docs/adr/0030-cross-engine-in-place-handoff.md` | 同机跨引擎冷/温原地接力、L1 Checkpoint 注入、累计写谱系 `lineageEnginesJson` |
-| `docs/adr/0031-sandboxed-html-artifacts-and-visual-evidence.md` | `html_report` / `html_decision`、独立 `artifact_upload` 帧、无 Cookie 沙箱 CSP、宿主确认桥接 |
-| `docs/adr/0034-pluggable-inbound-adapters-and-declarative-recipes.md` | Linear / `generic:<slug>` 入站源、non-Git `route.repoId` 绑定、固定三段式 `sh_squad_recipe` |
-| `docs/adr/0036-owner-takeover.md` | Owner 人工接管独立 Git worktree 的生命周期与远端 SHA 交回验收协议（Proposed） |
+| `docs/adr/0010-resident-roles.md` | Resident Role 单写者表、`route:<id>` 只读授权、模型禁改 Charter 红线、延后 Per-Role Steward Model 的原因 |
+| `docs/adr/0012-managed-role-skills.md` | `sh_managed_skill` 托管技能（`role_only`/`always_worker`/`on_demand`、800 字索引、`sha256` 绑定） |
+| `docs/adr/0013-bounded-role-fanout.md` | 异构只读 `spawn_committee`（2–4 成员、4 KiB diagnosis / 6 KiB digest）、`launch_plan` 审批、`draftOnly`、`dailyTokenCap` 不含 Worker |
+| `docs/adr/0015-always-on-governance-and-quiet-routing.md` | 统一静默时段、Critical 白名单、晨间汇总、会话轮换与 leased wake |
+| `docs/adr/0016-cross-engine-in-place-handoff.md` | 同机跨引擎冷/温原地接力、L1 Checkpoint 注入、累计写谱系 `lineageEnginesJson` |
+| `docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md` | `html_report` / `html_decision`、独立 `artifact_upload` 帧、无 Cookie 沙箱 CSP、宿主确认桥接 |
+| `docs/adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md` | Linear / `generic:<slug>` 入站源、non-Git `route.repoId` 绑定、固定三段式 `sh_squad_recipe` |
+| `docs/adr/0022-owner-takeover.md` | Owner 人工接管独立 Git worktree 的生命周期与远端 SHA 交回验收协议（Proposed） |
 | `apps/steward/src/dispatch.ts:2546-2557, 2675-2683, 2918-2950, 3037-3051` | **P0 断点**：`spawnCommittee()` 丢失 `profile.model`，未持久化也未在 `start_worker` 下发 |
 | `apps/steward/src/parallel-groups.ts:638-680, 803-843, 1325-1352` | **P0 断点**：`resolveSingleLeg()` / `StoredPendingPlanLeg`、`dispatchResolvedLegs()`、`pipeline` architect 全线丢失 `profile.model`；另 `L1700-1715` 展示 `race` 先标 `completed` 再建选胜 question |
 | `apps/steward/src/roles-routing.ts:386-420` | 非自动内部 Thread Wake 强行按 `piSessionId → ownerRoleId → Home` 重解析目标 |

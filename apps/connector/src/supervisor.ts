@@ -1,4 +1,4 @@
-// Restart-on-failure for the platforms whose service manager cannot do it (ADR-0018 decision 12,
+// Restart-on-failure for the platforms whose service manager cannot do it (ADR-0004 decision 12,
 // phase 2 step 3). launchd (`KeepAlive`) and systemd (`Restart=on-failure`) bring a crashed daemon
 // back on their own; the Windows logon launcher is a Run value, which has no such notion, so the
 // process that the launcher starts is a supervisor that owns the daemon lock and restarts the

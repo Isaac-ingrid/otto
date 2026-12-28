@@ -165,7 +165,7 @@ export class WorktreeManager {
   }
 
   /**
-   * ADR-0030 Decision 4 step 2: searches `git worktree list --porcelain` for an existing
+   * ADR-0016 Decision 4 step 2: searches `git worktree list --porcelain` for an existing
    * worktree checked out on `branch` strictly inside Otto's managed `worktreesRoot`.
    */
   async findWorktreeByBranch(repoPath: string, branch: string): Promise<string | null> {
@@ -208,7 +208,7 @@ export class WorktreeManager {
   }
 
   /**
-   * ADR-0030 Decision 4 step 3: when the branch exists locally but its worktree directory was
+   * ADR-0016 Decision 4 step 3: when the branch exists locally but its worktree directory was
    * removed, recreate a fresh worktree attached to the existing local `branch` (no `-b`).
    */
   async attachExistingBranch(repoPath: string, branch: string, threadId: string): Promise<WorktreeResult | null> {

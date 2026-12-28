@@ -1,4 +1,4 @@
-// ADR-0035: Connector drain mode, active-work tracking, 5-step drain upgrade,
+// ADR-0021: Connector drain mode, active-work tracking, 5-step drain upgrade,
 // Connector-local autoUpgrade gating, older-Steward compatibility, and CLI commands.
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -161,7 +161,7 @@ afterEach(async () => {
   vi.useRealTimers();
 });
 
-describe("ADR-0035: drain helpers, store lifecycle, semver and quiet hours", () => {
+describe("ADR-0021: drain helpers, store lifecycle, semver and quiet hours", () => {
   it("parses/formats bounded durations and compares same-major semver safely", () => {
     expect(parseDurationMs("15m")).toBe(15 * 60_000);
     expect(parseDurationMs("30s")).toBe(30_000);
@@ -199,7 +199,7 @@ describe("ADR-0035: drain helpers, store lifecycle, semver and quiet hours", () 
   });
 
   it("persists daemon_control drain lifecycle, deadline expiry, active snapshot, and autoUpgrade mode", () => {
-    expect(store.getAutoUpgradeMode()).toBe("notify"); // default per ADR-0035 Decision 3
+    expect(store.getAutoUpgradeMode()).toBe("notify"); // default per ADR-0021 Decision 3
     store.setAutoUpgradeMode("drain");
     expect(store.getAutoUpgradeMode()).toBe("drain");
 
@@ -225,7 +225,7 @@ describe("ADR-0035: drain helpers, store lifecycle, semver and quiet hours", () 
   });
 });
 
-describe("ADR-0035: active-work counting, machine_draining refusal, and older-Steward compatibility", () => {
+describe("ADR-0021: active-work counting, machine_draining refusal, and older-Steward compatibility", () => {
   it("counts running workers, setup hooks, and premerge_verify, excludes hot-idle workers, and allows in-flight sends while refusing new starts", async () => {
     const repo = await makeGitRepo(dir);
     store.addRepo({
@@ -518,7 +518,7 @@ describe("ADR-0035: active-work counting, machine_draining refusal, and older-St
   });
 });
 
-describe("ADR-0035 Decision 2: runDrainUpgrade 5-step sequence", () => {
+describe("ADR-0021 Decision 2: runDrainUpgrade 5-step sequence", () => {
   it("preflight failure leaves daemon_control untouched and never installs", async () => {
     const calls: string[][] = [];
     const exec: Exec = async (_file, args) => {
@@ -689,7 +689,7 @@ describe("ADR-0035 Decision 2: runDrainUpgrade 5-step sequence", () => {
   );
 });
 
-describe("ADR-0035 Decision 3: Connector-local autoUpgrade gating and post-upgrade report", () => {
+describe("ADR-0021 Decision 3: Connector-local autoUpgrade gating and post-upgrade report", () => {
   it("respects off / notify / drain, same-major only, active work, and quiet hours", async () => {
     let prefetchedVersion = "0.3.0";
     let preflightCalls = 0;
@@ -1001,7 +1001,7 @@ describe("ADR-0035 Decision 3: Connector-local autoUpgrade gating and post-upgra
   });
 });
 
-describe("ADR-0035 CLI smoke (built dist/cli.js)", () => {
+describe("ADR-0021 CLI smoke (built dist/cli.js)", () => {
   const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "dist", "cli.js");
 
   it("keeps read-only config side-effect-free (SF-4), rejects unpaired drain, supports --timeout=5m, and rejects --force + --drain / bad --version", () => {

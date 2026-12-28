@@ -13,7 +13,7 @@ with `threadId`, and tool-less `POST /app/api/side-ask` `/btw`) are contract-ver
 chat, `/btw` side-ask badge, and Home `focused`/`all` fold pills). Passkeys and production sign-in
 are not accepted here.
 
-The ADR-0037 alternate owner entry point has a dedicated browser journey:
+The ADR-0023 alternate owner entry point has a dedicated browser journey:
 `corepack pnpm -C apps/steward exec playwright test e2e/local-first.spec.ts --project=chromium`.
 A password-authenticated owner with no model key uses a scripted Connector hello, downloads the
 preview bytes and dispatches the first read-only template. The dual-runtime
@@ -21,8 +21,8 @@ preview bytes and dispatches the first read-only template. The dual-runtime
 proofs. The built CLI process, isolated SQLite restore and release checks run in Connector
 `local-runtime.test.ts`. These fixtures do not measure a real user's first five minutes.
 
-ADR-0043 Part A has a separate Chromium journey. Run
-`corepack pnpm -C apps/steward exec playwright test e2e/workspace-smoke.spec.ts --project=chromium --grep ADR-0043`.
+ADR-0029 Part A has a separate Chromium journey. Run
+`corepack pnpm -C apps/steward exec playwright test e2e/workspace-smoke.spec.ts --project=chromium --grep ADR-0029`.
 Submit `/to-otto` in `#message-input`, enter the owner instruction separately in
 `#handoff-instruction`, then click `#handoff-preview`. Both Cancel and Escape must leave
 the workspace empty. Only `#handoff-confirm` should create a thread with separate instruction
@@ -30,7 +30,7 @@ and untrusted material entries. Check the reply and reload without a second run.
 The dual-runtime `owner-handoff.test.ts` covers the session-bound preview, Owner API
 draft downgrade, tool refusals, replay and recovery with a scripted model.
 
-The same ADR-0043 Chromium filter covers credential creation and revocation, rendering an untrusted
+The same ADR-0029 Chromium filter covers credential creation and revocation, rendering an untrusted
 label, and Slack installation and revocation through Account → Security → Manage integrations.
 `external-bots.test.ts` and `slack-loop.test.ts` run on both runtimes. They exercise independent
 authorization, signed ingress, transaction rollback, replay, isolated triage, tool denial, aggregate

@@ -63,7 +63,7 @@ async function signIn(p: Page, srv: BrowserTestServer): Promise<void> {
   await expect(p.locator("#connection")).toHaveAttribute("data-state", "live");
 }
 
-test.describe("ADR-0031 sandboxed HTML artifacts and decision page confirmation", () => {
+test.describe("ADR-0017 sandboxed HTML artifacts and decision page confirmation", () => {
   test("renders html_report screenshot inside sandboxed iframe, blocks forged postMessage, pre-selects without auto-submit, and submits note on native click", async () => {
     const pngBytes = Buffer.from(PNG_1X1_B64, "base64");
     const pngSha = createHash("sha256").update(pngBytes).digest("hex");
@@ -249,7 +249,7 @@ test.describe("ADR-0031 sandboxed HTML artifacts and decision page confirmation"
     await expect(optBBtn).toHaveClass(/is-preselected/);
     await expect(decCard.locator("[data-artifact-draft-box]")).toBeVisible();
     await expect(decCard.locator("[data-artifact-draft-notes]")).toContainText("Keep drawer width >= 360px");
-    // Crucial ADR-0031 Decision 4 invariant: selecting in iframe NEVER triggers /app/api/actions!
+    // Crucial ADR-0017 Decision 4 invariant: selecting in iframe NEVER triggers /app/api/actions!
     expect(postedActions).toEqual([]);
 
     // E. Clicking the host's native confirmation button submits /app/api/actions with the attached note.

@@ -14,7 +14,7 @@ import type { FollowupRow, Ledger, RoutineKind, RoutineRow, RoutineSpecStored } 
 import { digestCard, digestIsEmpty, digestSection, routineOfferCard, type DigestData, type QuietSection } from "./report-template.ts";
 import { escapeMarkers, followupWakeText, routineWakeText } from "./wake-text.ts";
 
-/** ADR-0029: follow-up guardrails (bounds, open caps, 24h steward chain cap, near-window dedup). */
+/** ADR-0015: follow-up guardrails (bounds, open caps, 24h steward chain cap, near-window dedup). */
 export const MIN_FOLLOWUP_MINUTES = 2;
 export const MAX_FOLLOWUP_MINUTES = 10_080; // 7 days
 export const MAX_OPEN_FOLLOWUPS_PER_THREAD = 3;
@@ -245,7 +245,7 @@ export class RoutineService {
     );
   }
 
-  /** set_followup (steward.md §8.3 / ADR-0029): a bounded Thread alarm; the source ref is already verified. */
+  /** set_followup (steward.md §8.3 / ADR-0015): a bounded Thread alarm; the source ref is already verified. */
   async setFollowup(input: {
     followupId: string;
     threadId: string;
@@ -492,7 +492,7 @@ export class RoutineService {
     if (this.ledger.isThreadTakenOver(routine.threadId)) { await this.#deferTakenOver(routine); return; }
     if (!res.ok) {
       if (res.code === "machine_draining" && routine.scheduleKind === "once") {
-        // ADR-0035 review SF-8: defer a one-shot probe instead of permanently retiring it as `done`.
+        // ADR-0021 review SF-8: defer a one-shot probe instead of permanently retiring it as `done`.
         const retryAt = this.now() + 60_000;
         const rearmed = this.ledger.routines.rearmOnce(routine.routineId, retryAt, "probe_deferred:machine_draining");
         if (rearmed) {

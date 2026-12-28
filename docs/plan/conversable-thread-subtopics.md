@@ -1,7 +1,7 @@
 # Otto Thread 升级为可对话子话题方案（v2）
 
 状态：已实施 v2（2026-12-04，已完成 Stage 1–4 实施与审查闭环）。决策记录见
-[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（accepted）。
+[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（accepted）。
 
 参照对象：[`stablyai/orca`](https://github.com/stablyai/orca) 的 Bot 会话树（Home Chat + 子对话 +
 Worker 挂接，`src/shared/bots/bot-chat-tree.ts`）与事项路由（`src/main/bots/bot-items-*`）。
@@ -14,7 +14,7 @@ Worker 挂接，`src/shared/bots/bot-chat-tree.ts`）与事项路由（`src/main
 | 未提 `currentRunBinding()` / `pollRuns` / `stopTurn` 的单会话假设 | Stage 2 前置改造：所有 `pending / wait / abort` 显式带 session；run 绑定改为 `conversationId → session → run` |
 | 未提 extension 闭包门禁状态是全局单例 | `dispatchedTarget` 等门禁状态按 `conversationId` 分区（Stage 2 第一项） |
 | 作用域锁只锁子话题 | 增加“主对话写入已开会话 Thread”规则（转投或拒绝） |
-| 只修订 ADR-0017 | ADR-0023 同时修订 ADR-0004 决策 1、ADR-0017 决策 1/3/5 与 `CONTEXT.md` 的 Thread 定义 |
+| 只修订 ADR-0003 | ADR-0009 同时修订 ADR-0001 决策 1、ADR-0003 决策 1/3/5 与 `CONTEXT.md` 的 Thread 定义 |
 | `sh_inbound(threadId)` 索引无效 | 回填 `routedThreadId` 时同步写 `sh_inbound.threadId` |
 | 唤醒分流未处理 `sh_wake` 合并窗口 | 合并键加入目标会话 |
 | 模型切换只配根会话 | 按会话 `setModel`，`model_busy` 按会话判断 |
@@ -37,8 +37,8 @@ Worker 挂接，`src/shared/bots/bot-chat-tree.ts`）与事项路由（`src/main
 
 ## 2. 分两期交付
 
-- **第一期（Stage 1，无多会话）**：解决 G2、G3（仅创建，消息仍走根会话）、G4、G6。不碰 pi 会话模型，不需要 ADR-0023 被接受。
-- **第二期（Stage 2–4，多会话）**：解决 G1、G5。前提是 ADR-0023 被接受。
+- **第一期（Stage 1，无多会话）**：解决 G2、G3（仅创建，消息仍走根会话）、G4、G6。不碰 pi 会话模型，不需要 ADR-0009 被接受。
+- **第二期（Stage 2–4，多会话）**：解决 G1、G5。前提是 ADR-0009 被接受。
 
 ## 3. 第一期：只读分页、Home 降噪、显式创建、Worker 树
 

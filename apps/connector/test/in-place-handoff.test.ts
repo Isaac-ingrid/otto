@@ -1,4 +1,4 @@
-// ADR-0030 Connector verification suite:
+// ADR-0016 Connector verification suite:
 // - Supersede-stop: cancels timers, does not schedule auto-resume or pump serial write queue,
 //   emits settled{outcome:"aborted"} for running source, flushes deferred sends with "superseded",
 //   marks source idle/superseded:<reason>
@@ -127,7 +127,7 @@ function writePiTranscript(path: string, secret: string): void {
 }
 
 beforeEach(() => {
-  dir = tmpDir("otto-adr0030");
+  dir = tmpDir("otto-adr0016");
   stateDir = join(dir, "state");
   mkdirSync(stateDir, { recursive: true });
   store = new LocalStore(join(stateDir, "connector.sqlite"));
@@ -146,7 +146,7 @@ afterEach(() => {
   }
 });
 
-describe("ADR-0030 Connector — supersede-stop, 4-step adoption ladder, local refusal & L1 checkpoint", () => {
+describe("ADR-0016 Connector — supersede-stop, 4-step adoption ladder, local refusal & L1 checkpoint", () => {
   it("supersede-stop stops running source cleanly without pumping serial write queue, flushes deferred sends, emits aborted, injects redacted L1 checkpoint, and locally refuses superseded worker", async () => {
     const repo = await makeGitRepo(dir);
     store.addRepo({
@@ -571,7 +571,7 @@ describe("ADR-0030 Connector — supersede-stop, 4-step adoption ladder, local r
     manager.stop();
   });
 
-  it("ADR-0030 regressions: failed handoff unblocks serial queue (CM-1), duplicate/active worktree adoption refused (CM-2), async settle/exit race preserves superseded:* (CM-3), queued missing emits coded settled (CS-2), branch_lookup fills base & empty ACP skips shell (CS-3)", async () => {
+  it("ADR-0016 regressions: failed handoff unblocks serial queue (CM-1), duplicate/active worktree adoption refused (CM-2), async settle/exit race preserves superseded:* (CM-3), queued missing emits coded settled (CS-2), branch_lookup fills base & empty ACP skips shell (CS-3)", async () => {
     const repo = await makeGitRepo(dir);
     store.addRepo({
       repoId: repo,

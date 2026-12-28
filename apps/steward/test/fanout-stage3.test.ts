@@ -1,4 +1,4 @@
-// ADR-0027 Stage 3 tests: `launch_plan` Role suggestions with target-bound `planTargetToken`,
+// ADR-0013 Stage 3 tests: `launch_plan` Role suggestions with target-bound `planTargetToken`,
 // atomic fail-closed approval (blocking edge, pinnedRepoId drift, machine offline, machine
 // capacity, skill_changed, maxConcurrentWorkers, inScope overlap, idempotent replay),
 // committee-to-plan shortcut (`POST /app/api/fanouts/draft-plan`, `draftOnly` write tool blocks,
@@ -60,7 +60,7 @@ async function browser() {
   return { post, getJson };
 }
 
-describe("ADR-0027 Stage 3: launch_plan target-bound approval, committee-to-plan shortcut, and draftOnly guards", () => {
+describe("ADR-0013 Stage 3: launch_plan target-bound approval, committee-to-plan shortcut, and draftOnly guards", () => {
   it("validates launch_plan atomic fail-closed gates (deps, pinnedRepoId, offline, capacity, skill_changed, role cap) with zero partial dispatch and idempotent accept", async () => {
     const mac = await pairFakeConnector("mac-s3-plan", {
       autorun: false,

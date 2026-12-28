@@ -1,4 +1,4 @@
-// ADR-0032 Decision 3: Structured read endpoints (`/api/v1/status`, `/machines`, `/threads`,
+// ADR-0018 Decision 3: Structured read endpoints (`/api/v1/status`, `/machines`, `/threads`,
 // `/threads/:threadId`, `/workers`, `/artifacts/:artifactId`) with zero-secret machine projections,
 // SQL-pushed filtering, and read-time defense-in-depth redaction.
 import { buildMachineAccountGroups } from "./account-slots.ts";

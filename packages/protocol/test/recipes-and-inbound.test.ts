@@ -17,7 +17,7 @@ import {
   ThreadDepAddSchema,
 } from "../src/index.ts";
 
-describe("ADR-0034 protocol schemas: declarative squad recipes & pluggable inbound sources", () => {
+describe("ADR-0020 protocol schemas: declarative squad recipes & pluggable inbound sources", () => {
   it("validates custom SquadRecipeUpsertSchema and rejects built-in collisions, repair cap overflow, localVerify contradiction, and cyclic/arbitrary graph keys", () => {
     const valid = SquadRecipeUpsertSchema.safeParse({
       recipeId: "frontend-visual-verified",

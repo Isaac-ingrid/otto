@@ -260,7 +260,7 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
               )
             : 0;
 
-        // ADR-0031 Decision 1: prune raster assets of Threads archived >= 7 days while keeping
+        // ADR-0017 Decision 1: prune raster assets of Threads archived >= 7 days while keeping
         // `sh_artifact` rows/HTML, and exempting rows referenced by an active `sh_artifact_share`
         // (`revokedAt IS NULL AND expiresAt > now`).
         const archivedArtifactAssets =
@@ -284,17 +284,17 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
               )
             : 0;
 
-        // ADR-0031 Decision 2: prune unbound upload staging rows older than 24 hours.
+        // ADR-0017 Decision 2: prune unbound upload staging rows older than 24 hours.
         const expiredArtifactStaging = hasArtifactStaging
           ? countOrDelete(isDry, "sh_artifact_upload_staging", where`createdAt < ${cutoff24h}`)
           : 0;
 
-        // ADR-0032 Decision 4: prune append-only Owner API event feed rows older than 14 days.
+        // ADR-0018 Decision 4: prune append-only Owner API event feed rows older than 14 days.
         const apiEvents = hasApiEvent
           ? countOrDelete(isDry, "sh_api_event", where`ts < ${apiEventCutoff}`)
           : 0;
 
-        // ADR-0033 Decision 3: delete expired or revoked artifact share rows older than 14 days.
+        // ADR-0019 Decision 3: delete expired or revoked artifact share rows older than 14 days.
         const artifactShares = hasArtifactShare
           ? countOrDelete(
               isDry,

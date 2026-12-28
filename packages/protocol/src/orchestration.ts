@@ -256,7 +256,7 @@ export const SQUAD_RECIPES = [
   "blueprint-first",
 ] as const;
 export type BuiltInSquadRecipe = (typeof SQUAD_RECIPES)[number];
-/** Built-in recipe name or custom ledger-backed `sh_squad_recipe.recipeId` (ADR-0034). */
+/** Built-in recipe name or custom ledger-backed `sh_squad_recipe.recipeId` (ADR-0020). */
 export type SquadRecipe = BuiltInSquadRecipe | (string & {});
 
 export function normalizeSquadRecipe(raw: string | null | undefined): BuiltInSquadRecipe | undefined {

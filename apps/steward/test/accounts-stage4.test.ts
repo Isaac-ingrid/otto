@@ -1,4 +1,4 @@
-// ADR-0028 Stage 4 — Web remote account slot management over the online-only account RPC:
+// ADR-0014 Stage 4 — Web remote account slot management over the online-only account RPC:
 // - `POST /app/api/machines/:deviceId/accounts` gates: recent strong sign-in, CSRF/Origin, request-id
 //   idempotency, strict op schema (device-code login is Codex-only);
 // - offline machines fail immediately and nothing ever lands in the outbox / offline dispatch queue;
@@ -71,7 +71,7 @@ async function queuedForDevice(deviceId: string): Promise<{ outbox: number; offl
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-describe("ADR-0028 Stage 4 — remote account slot management over online-only RPC", () => {
+describe("ADR-0014 Stage 4 — remote account slot management over online-only RPC", () => {
   it("enforces recent strong sign-in and strict op schema, and fails offline machines without queueing", async () => {
     const { deviceId } = await pairDevice("acct-offline");
     const strong = await browser("password");

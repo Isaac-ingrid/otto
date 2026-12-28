@@ -34,7 +34,7 @@ export const RepoSchema = z.object({
   defaultBranch: z.string(),
   remote: z.string(),
   capability: RepoCapabilitySchema.optional(),
-  /** ADR-0022 Stage 2 (Plan B): boolean-only capability summary for worktree hooks.
+  /** ADR-0008 Stage 2 (Plan B): boolean-only capability summary for worktree hooks.
    *  Never carries script contents or machine-local hook paths. */
   capabilityKind: z.enum(["git", "plain"]).optional(),
   hasSetupHook: z.boolean().optional(),
@@ -110,7 +110,7 @@ export const HelloMessageSchema = z.object({
   agents: z.array(AgentCapabilitySchema),
   repos: z.array(RepoSchema),
   limits: z.object({ maxWorkers: z.number().int(), running: z.number().int() }),
-  /** ADR-0035: optional drain indicator when a draining connector reconnects mid-drain. */
+  /** ADR-0021: optional drain indicator when a draining connector reconnects mid-drain. */
   draining: z.boolean().optional(),
   drainingSince: z.number().int().optional(),
   workers: z.array(WorkerSnapshotSchema),
@@ -119,24 +119,24 @@ export const HelloMessageSchema = z.object({
 
 export type HelloMessage = z.infer<typeof HelloMessageSchema>;
 
-/** ADR-0030: In-place handoff reason carried on `start_worker` and `superseded:<reason>` outcomes. */
+/** ADR-0016: In-place handoff reason carried on `start_worker` and `superseded:<reason>` outcomes. */
 export const HandoffReasonSchema = z.enum(["account_handoff", "engine_handoff"]);
 export type HandoffReason = z.infer<typeof HandoffReasonSchema>;
 
-/** ADR-0030: How the connector adopted the source worktree during an in-place handoff. */
+/** ADR-0016: How the connector adopted the source worktree during an in-place handoff. */
 export const HandoffAdoptionSchema = z.enum(["row", "branch_lookup", "recreated"]);
 export type HandoffAdoption = z.infer<typeof HandoffAdoptionSchema>;
 
-/** ADR-0030: Anti-spoof prompt placeholder replaced locally by Connector L1 checkpoint injection. */
+/** ADR-0016: Anti-spoof prompt placeholder replaced locally by Connector L1 checkpoint injection. */
 export const L1_CHECKPOINT_MARKER = "⟦otto:l1-checkpoint⟧";
 
-/** ADR-0035: Error code returned when `start_worker` / probes / premerge hit a draining Connector. */
+/** ADR-0021: Error code returned when `start_worker` / probes / premerge hit a draining Connector. */
 export const MACHINE_DRAINING_ERROR_CODE = "machine_draining" as const;
 
 /** Default maximum WebSocket payload size for Connector ↔ Steward frames (512 KiB, protocol §3.6 / §6.6). */
 export const DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES = 524_288;
 
-/** ADR-0035: Optional quiet-hours schedule advertised in `welcome.features` for `autoUpgrade: "drain"`. */
+/** ADR-0021: Optional quiet-hours schedule advertised in `welcome.features` for `autoUpgrade: "drain"`. */
 export const WelcomeQuietHoursSchema = z.object({
   enabled: z.boolean(),
   timeZone: z.string().min(1).max(100),
@@ -145,7 +145,7 @@ export const WelcomeQuietHoursSchema = z.object({
 });
 export type WelcomeQuietHours = z.infer<typeof WelcomeQuietHoursSchema>;
 
-/** ADR-0035: Optional Steward capability flags advertised on `welcome`. */
+/** ADR-0021: Optional Steward capability flags advertised on `welcome`. */
 export const WelcomeFeaturesSchema = z.object({
   machineStatus: z.boolean().optional(),
   quietHours: WelcomeQuietHoursSchema.optional(),
@@ -164,7 +164,7 @@ export const WelcomeMessageSchema = z.object({
     batchMs: z.number().int(),
     batchEvents: z.number().int(),
   }),
-  /** ADR-0035: optional Steward features (`machineStatus` gates `machine_status` frames). */
+  /** ADR-0021: optional Steward features (`machineStatus` gates `machine_status` frames). */
   features: WelcomeFeaturesSchema.optional(),
   // SERVER_KEY rotation (issue #27): when the connection authenticated with a non-primary
   // key, the DO hands the connector a freshly minted primary-key token; the connector
@@ -178,14 +178,14 @@ export type WelcomeMessage = z.infer<typeof WelcomeMessageSchema>;
 const SAFE_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/;
 const SAFE_DRAIN_REASON_RE = /^[^\r\n\u27e6\u27e7]{1,120}$/;
 
-/** ADR-0035 Decision 3: Same-major update availability notice from Connector daily preflight. */
+/** ADR-0021 Decision 3: Same-major update availability notice from Connector daily preflight. */
 export const MachineUpdateAvailableSchema = z.object({
   current: z.string().regex(SAFE_VERSION_RE),
   latest: z.string().regex(SAFE_VERSION_RE),
 });
 export type MachineUpdateAvailable = z.infer<typeof MachineUpdateAvailableSchema>;
 
-/** ADR-0035 Decision 3: Post-restart report for an automatic Connector upgrade. */
+/** ADR-0021 Decision 3: Post-restart report for an automatic Connector upgrade. */
 export const MachineUpgradeReportSchema = z.object({
   from: z.string().regex(SAFE_VERSION_RE),
   to: z.string().regex(SAFE_VERSION_RE),
@@ -196,7 +196,7 @@ export const MachineUpgradeReportSchema = z.object({
 });
 export type MachineUpgradeReport = z.infer<typeof MachineUpgradeReportSchema>;
 
-/** ADR-0035 Decision 1 & 3: Connector → Steward live drain status & local upgrade notices.
+/** ADR-0021 Decision 1 & 3: Connector → Steward live drain status & local upgrade notices.
  *  Sent ONLY when Steward's `welcome` advertises `features.machineStatus: true`. */
 export const MachineStatusMessageSchema = z.object({
   t: z.literal("machine_status"),

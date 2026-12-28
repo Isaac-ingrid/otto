@@ -7,7 +7,7 @@ address as a fallback. Machine layout and ops commands live in [`deploy/NOTES.md
 Historical P1/P2 test observations below used a loopback SSH tunnel. For current sign-in and
 pairing, use the HTTPS entry point; do not use public HTTP.
 
-The product was renamed from Sig to Otto in 2026-11 ([ADR-0014](../adr/0014-rename-to-otto.md)):
+The product was renamed from Sig to Otto in 2026-11 ([ADR-0001](../adr/0001-otto-foundation-baseline.md)):
 identifiers, cookie, derivation strings and paths all changed in one break, so the deployment was
 rebuilt at `/opt/otto` with a fresh database, and the connector re-paired. Pairing, password
 login, worker dispatch and the workspace page were re-checked on the rebuilt box; the rest of the
@@ -129,17 +129,17 @@ Real behaviour observed on the VPS that is not what a reader would assume:
     ignored — only `.dev.vars` worked. And `deploy/apply-env.sh`'s `WANTED` list would have dropped
     the box's hand-set `WATCHDOG_LLM=1` on the next rewrite of `/etc/otto/.dev.vars`; it is in both
     lists now, and in `aliyun.env`, so a re-apply is idempotent rather than quietly disabling it.
-  - **CSS prune (ADR-0016 consequence).** 18 classes with no reference anywhere — `decision-*`,
+  - **CSS prune (ADR-0002 consequence).** 18 classes with no reference anywhere — `decision-*`,
     `attention-*`, `process`, `raw-entry`, `machine-help`, `machine-work`, `model-advanced`,
     `model-preview`, `live-label`, `stop-button`, `tiny-mark`, `brand-wordmark` — 43 lines, 960 → 917.
     The audit is worth re-running by hand: two classes only *look* dead (`is-*` is built as
     `` `sv-item is-${speaker}` ``, and `machine-card`/`scope-option`/`connection-result` live inside
     template literals), so a naive grep for "not found" would have deleted live rules.
   - **Smaller:** CONTEXT.md defines **Turn** (serial, durable, cancellable); spec.md's status block
-    records ADR-0016/0017; the Pip-era design sketch is marked historical; ADR-0016's consequence
+    records ADR-0002/0003; the Pip-era design sketch is marked historical; ADR-0002's consequence
     paragraph records what was pruned and why the list it contained was slightly wrong.
 
-- **2026-11-10 (later)** — **P4 item 3 resolved: turns are serial and cancellable (ADR-0017, #2).**
+- **2026-11-10 (later)** — **P4 item 3 resolved: turns are serial and cancellable (ADR-0003, #2).**
   The issue asked to start the next turn before the previous one settles; the ADR explains why that
   is the wrong trade for this steward and what replaces it. The root transcript *is* the memory
   (§1), so a forked second session would answer without the exchange it never saw and double the
@@ -165,7 +165,7 @@ Real behaviour observed on the VPS that is not what a reader would assume:
   false, `sh_run` read `cancelled/cancelled/aborted`, and exactly one `reply:` row was sent (no
   failure notice, no partial reply). Cost of the probe: one short real turn.
 
-- **2026-11-10** — **P4 item 2 finished in the UI (#4) and the workspace restyled** (ADR-0016).
+- **2026-11-10** — **P4 item 2 finished in the UI (#4) and the workspace restyled** (ADR-0002).
   `ui/thread-frames.js` is the pure half: `mergeTimeline` folds pushed rows into the snapshot by
   `sh_timeline.id` (dedupe + sort, so a row is never drawn twice), `applyThreadState` patches
   workers by `workerId` and reports `unknownWorkers`; `ui/workspace.js` subscribes on
@@ -324,7 +324,7 @@ Only after the flows above are boring:
    snapshot timeline instead of re-rendering it, and only defers `workspace_changed` refetches by
    500 ms (coalesced) instead of dropping them.
 3. **Async start/stop with speculative execution** — start the next turn before the previous one
-   is fully settled. ✅/✗ **Resolved as start-and-stop, not as speculation** (#2, ADR-0017). Turns
+   is fully settled. ✅/✗ **Resolved as start-and-stop, not as speculation** (#2, ADR-0003). Turns
    stay serial on the one root conversation, because that transcript *is* the steward's memory: a
    forked second turn would answer without the exchange it was never given, and would double the
    chance of two turns dispatching the same work. What the issue was protecting is delivered at the

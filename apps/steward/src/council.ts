@@ -1,4 +1,4 @@
-// ADR-0040. Only Connector observations are evidence. Never infer an execution model from the engine.
+// ADR-0026. Only Connector observations are evidence. Never infer an execution model from the engine.
 import { createHash } from "node:crypto";
 import {
   CommitteeMembersArraySchema,

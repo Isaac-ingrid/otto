@@ -190,11 +190,11 @@ export interface StartWorkerArgs {
   prompt: string;
   /** Which agent runs the task (issue #17); default 'pi'. Must be one of hello.agents. */
   agent?: string;
-  /** Named local account slot (ADR-0028); omitted or 'default' uses the machine's default home. */
+  /** Named local account slot (ADR-0014); omitted or 'default' uses the machine's default home. */
   account?: string;
-  /** In-place handoff source worker whose existing worktree/branch is atomically adopted (ADR-0028 / ADR-0030). */
+  /** In-place handoff source worker whose existing worktree/branch is atomically adopted (ADR-0014 / ADR-0016). */
   handoffFromWorkerId?: string;
-  /** ADR-0030: distinguishes same-agent slot handoff vs cross-engine in-place handoff. */
+  /** ADR-0016: distinguishes same-agent slot handoff vs cross-engine in-place handoff. */
   handoffReason?: HandoffReason;
   base?: string;
   reviewHead?: string;
@@ -242,7 +242,7 @@ export interface RecoveryOptions {
   findSessionHolders?: (workerId: string, sessionFile: string | null | undefined, excludePids: number[]) => Promise<Array<{ pid: number; args: string }>>;
   /** ms within which a session-entry change counts as "someone is using it right now". */
   sessionInUseWindowMs?: number;
-  /** ADR-0030 Decision 6: timeout bound for local L1 checkpoint collection during handoff (default 3 000 ms). */
+  /** ADR-0016 Decision 6: timeout bound for local L1 checkpoint collection during handoff (default 3 000 ms). */
   l1CheckpointTimeoutMs?: number;
 }
 
@@ -266,7 +266,7 @@ export interface WorkerManagerOptions {
    * Tests inject a collector or a real EventLog.
    */
   emit?: (workerId: string, fields: Record<string, unknown>) => void;
-  /** ADR-0031 Decision 2: single-frame upload channel (`artifact_upload` -> `artifact_upload_ack`) before `report`. */
+  /** ADR-0017 Decision 2: single-frame upload channel (`artifact_upload` -> `artifact_upload_ack`) before `report`. */
   uploadArtifact?: ArtifactUploaderFn;
   now?: () => number;
   recovery?: RecoveryOptions;
@@ -288,7 +288,7 @@ const IN_FLIGHT_STATES = new Set(["starting", "running", "recovering"]);
  * in-flight, awaiting an automatic resume (`lost`), or itself queued ahead of another. */
 const SERIAL_SLOT_STATES = new Set(["starting", "running", "recovering", "lost", "queued"]);
 
-/** §8.2/§13 (issue #16) + ADR-0022 Stage 2: settings that live in the connector's LocalStore
+/** §8.2/§13 (issue #16) + ADR-0008 Stage 2: settings that live in the connector's LocalStore
  * and are set only by the machine's owner via the CLI. A command carrying one is rejected
  * outright — the last line of defense against a compromised steward. */
 const LOCAL_ONLY_ARGS = [
@@ -453,7 +453,7 @@ export class WorkerManager {
     return adapter.refreshModels();
   }
 
-  /** ADR-0035 Decision 2: Active work managed by WorkerManager = workers in `starting | running | recovering`,
+  /** ADR-0021 Decision 2: Active work managed by WorkerManager = workers in `starting | running | recovering`,
    *  plus running worktree hooks and `premerge_verify` trials. Hot-idle processes (`state === "idle"`) are excluded. */
   listActiveWork(): ActiveWorkItem[] {
     const items: ActiveWorkItem[] = [];
@@ -482,7 +482,7 @@ export class WorkerManager {
     return items;
   }
 
-  /** ADR-0035: resumes pumping locally queued serial write workers & deferred auto-resumes once drain clears. */
+  /** ADR-0021: resumes pumping locally queued serial write workers & deferred auto-resumes once drain clears. */
   onDrainCleared(): void {
     this.pumpQueuedWorkers();
     if (this.deferredAutoResumes.size > 0) {
@@ -654,7 +654,7 @@ export class WorkerManager {
   }
 
   private async startUnclaimed(commandId: string, args: StartWorkerArgs): Promise<StartWorkerResult> {
-    // ADR-0035 Decision 1 race guard: refuse new `start_worker` commands while draining before
+    // ADR-0021 Decision 1 race guard: refuse new `start_worker` commands while draining before
     // acquiring locks or writing rows; Steward parks the command back to `queued` with `held = 1`.
     if (this.store.isDraining(this.now())) {
       throw new CommandError(
@@ -848,12 +848,12 @@ export class WorkerManager {
           (prev && (prev.agent ?? "pi") !== agentKind ? "engine_handoff" : "account_handoff");
         if (prev && prev.repoId === args.repoId) {
           handoffSourceSnapshot = { ...prev };
-          // ADR-0030 Decision 4: dedicated supersede-stop (no pumpQueuedWorkers, cancels timers,
+          // ADR-0016 Decision 4: dedicated supersede-stop (no pumpQueuedWorkers, cancels timers,
           // stops adapter, flushes deferred sends with "superseded", cleans orphans, forgets
           // watchdog, clears runPrompts, emits settled{aborted} if in-flight).
           await this.supersedeStopSource(prev, handoffReason);
         }
-        // ADR-0030 Decision 4: 4-step worktree adoption ladder for write handoffs (with CM-2 single-writer check).
+        // ADR-0016 Decision 4: 4-step worktree adoption ladder for write handoffs (with CM-2 single-writer check).
         if (useWorktree && args.mode === "write") {
           adoptedWorktree = await resolveHandoffWorktree(
             {
@@ -934,7 +934,7 @@ export class WorkerManager {
         throw new CommandError("aborted", "worker was stopped during startup");
       }
 
-      // ADR-0022 Stage 2 (Plan B): `setup` hook runs ONLY on newly created write-mode
+      // ADR-0008 Stage 2 (Plan B): `setup` hook runs ONLY on newly created write-mode
       // Git worktrees — never on main-checkout readonly runs, in-place write runs, or
       // detached-HEAD `createReadonlyWorktree` checkouts. Worker stays `starting` and
       // emits `progress{phase:"setup_hook"}` first to refresh Steward's `lastEventAt`.
@@ -986,7 +986,7 @@ export class WorkerManager {
         await assertReviewHead(cwd,args.reviewHead);
       }
 
-      // ADR-0039: verify the source on the current connection before any L1 injection.
+      // ADR-0025: verify the source on the current connection before any L1 injection.
       let effectivePrompt = args.prompt;
       if (args.handoffFromWorkerId || args.prompt.includes(L1_CHECKPOINT_MARKER)) {
         const source=handoffSourceSnapshot;
@@ -1259,7 +1259,7 @@ export class WorkerManager {
 
   // --- Serial write queue (connector-pi.md §8.2) --------------------------------------------
 
-  /** ADR-0030 Decision 4: dedicated supersede-stop for an in-place handoff source worker.
+  /** ADR-0016 Decision 4: dedicated supersede-stop for an in-place handoff source worker.
    *  Cancels timers, stops the adapter, flushes deferred sends with "superseded", cleans orphans,
    *  forgets watchdog, clears runPrompts, marks `idle`/`superseded:<reason>`, and NEVER calls
    *  `pumpQueuedWorkers()` (the handoff successor takes the serial slot immediately). */
@@ -2674,7 +2674,7 @@ export class WorkerManager {
 
   private async autoResume(workerId: string, reason: string): Promise<void> {
     if (this.crashed) return;
-    // ADR-0035 review U1: pause automatic resumes while draining (especially Step 5 install) so
+    // ADR-0021 review U1: pause automatic resumes while draining (especially Step 5 install) so
     // a lost worker does not spawn against half-upgraded helpers or burn its hourly resume budget.
     if (this.store.isDraining(this.now())) {
       this.deferredAutoResumes.set(workerId, reason);
@@ -3198,7 +3198,7 @@ export class WorkerManager {
       case "settled": {
         const storedWorker = this.store.getWorker(event.workerId);
         if (isSupersededWorker(storedWorker)) {
-          // ADR-0030 Decision 4: superseded source worker must never schedule auto-resume,
+          // ADR-0016 Decision 4: superseded source worker must never schedule auto-resume,
           // overwrite its terminal superseded outcome, or pump the serial queue.
           for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
           this.abortWaiters.delete(event.workerId);

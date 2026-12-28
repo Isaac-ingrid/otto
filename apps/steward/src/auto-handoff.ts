@@ -1,4 +1,4 @@
-// ADR-0030 Decisions 2, 3, 4:
+// ADR-0016 Decisions 2, 3, 4:
 // Extracted deterministic automatic in-place handoff orchestration (Tier A rate-limit auto-handoff
 // and Decision 4 step 4 `handoff_source_missing` silent new-session fallback).
 import { normalizeSlotName } from "./account-slots.ts";
@@ -91,7 +91,7 @@ export async function runAutoRateLimitHandoff(
     return { action: "skipped", reason: "disabled" };
   }
   if (deps.isDeviceDraining?.(info.deviceId)) {
-    // ADR-0035 Decision 3: rate-limit-parked workers on a draining machine stay untouched;
+    // ADR-0021 Decision 3: rate-limit-parked workers on a draining machine stay untouched;
     // their cooldown state lives in Steward and resumes cleanly after reconnect.
     return { action: "skipped", reason: "machine_draining" };
   }
@@ -318,7 +318,7 @@ export async function runAutoRateLimitHandoff(
 }
 
 /**
- * ADR-0030 Decision 4 step 4: when the connector rejects/fails a handoff `start_worker` with
+ * ADR-0016 Decision 4 step 4: when the connector rejects/fails a handoff `start_worker` with
  * `handoff_source_missing` (neither local worktree nor branch exists), settle the failed start
  * quietly and fall back automatically to an ordinary new-session continuation via
  * `decideContinuation()` with a `quiet`-tier notice — preserving blueprint, skills, write dep-gate,

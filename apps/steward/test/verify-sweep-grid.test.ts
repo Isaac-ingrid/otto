@@ -226,7 +226,7 @@ function expected(c: GridCase): Expected {
   const deliverable = c.cmdState === "queued" || c.cmdState === "sent";
   if (!gate) return KEEP(c.state);
 
-  // ADR-0035 review MF-8: `queued` now covers both (a) a Connector-local serial-queue park
+  // ADR-0021 review MF-8: `queued` now covers both (a) a Connector-local serial-queue park
   // (where `start_worker` already settled or has no deliverable outbox) and (b) a Steward-side
   // pre-delivery drain-held `start_worker`. While `start_worker` is still deliverable in the
   // outbox (`queued`/`sent`), never reap on offline clock (prevents double-dispatch on reconnect);

@@ -1,4 +1,4 @@
-// Durable storage for sh_role_suggestion and sh_inbound_route (ADR-0024).
+// Durable storage for sh_role_suggestion and sh_inbound_route (ADR-0010).
 import {
   InboundRouteFilterSchema,
   isValidInboundSource,
@@ -251,7 +251,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
             throw new Error("inspection_key_reserved");
           }
           if (existing.status === "pending" || existing.status === "snoozed") {
-            // Plan §4.2 / ADR-0024 Decision 7: while pending/snoozed, ONLY refresh rationale so a
+            // Plan §4.2 / ADR-0010 Decision 7: while pending/snoozed, ONLY refresh rationale so a
             // pre-rendered approval card can never be silently swapped to a different action.
             sql`
               UPDATE sh_role_suggestion SET

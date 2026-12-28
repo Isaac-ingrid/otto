@@ -1,4 +1,4 @@
-// ADR-0030: Persistent automatic in-place handoff policy (`sh_auto_handoff_policy`)
+// ADR-0016: Persistent automatic in-place handoff policy (`sh_auto_handoff_policy`)
 // and shared superseded-outcome / write-lineage helpers.
 
 export interface AutoHandoffPolicy {
@@ -30,7 +30,7 @@ export function isSupersededOutcome(outcome: string | null | undefined): boolean
   return typeof outcome === "string" && outcome.startsWith("superseded:");
 }
 
-/** Idle worker outcomes that are ineligible for `idle_pivot` in-place handoff (ADR-0030 Decision 1). */
+/** Idle worker outcomes that are ineligible for `idle_pivot` in-place handoff (ADR-0016 Decision 1). */
 export function isUnpivotableIdleOutcome(outcome: string | null | undefined): boolean {
   if (!outcome) return false;
   return (

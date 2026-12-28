@@ -1,4 +1,4 @@
-// ADR-0030 Decisions 2–3: Extracted `handoff_worker` Steward LLM tool definition
+// ADR-0016 Decisions 2–3: Extracted `handoff_worker` Steward LLM tool definition
 // (Tier B autonomous rescue & Tier C owner-requested warm handoff).
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
@@ -66,7 +66,7 @@ export function createHandoffWorkerTool(
         run.provenance.startsWith("user:") &&
         !run.provenance.startsWith("route:");
 
-      // ADR-0030 Decision 2 (Tier C): warm handoff strictly requires a live user run with verified
+      // ADR-0016 Decision 2 (Tier C): warm handoff strictly requires a live user run with verified
       // owner-message provenance (`user:<msgId>`). Event/routine/followup/watchdog runs are NEVER accepted.
       if (wantsWarm) {
         if (args.warm !== true) {

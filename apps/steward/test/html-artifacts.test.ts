@@ -1,4 +1,4 @@
-// ADR-0031 Steward dual-runtime integration tests (`workerd` and Node 24):
+// ADR-0017 Steward dual-runtime integration tests (`workerd` and Node 24):
 // - Migration 079 (`sh_artifact_asset`, `sh_artifact_upload_staging`) + 7d archived asset retention + active-share exemption
 // - Staging quotas (magic bytes, sha256, 6-asset limit, per-worker ceiling), cross-thread hijack prevention, dedup, replay `missing`
 // - `html_decision` rejection without `needs_decision` or 2..6 unique options
@@ -30,7 +30,7 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-describe("ADR-0031 sandboxed HTML artifacts, storage security, signed preview routes, and decision cards", () => {
+describe("ADR-0017 sandboxed HTML artifacts, storage security, signed preview routes, and decision cards", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");

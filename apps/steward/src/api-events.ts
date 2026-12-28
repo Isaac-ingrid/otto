@@ -1,4 +1,4 @@
-// ADR-0032 Decision 4: Append-only monotonic event projection (`sh_api_event`) for hibernation-friendly
+// ADR-0018 Decision 4: Append-only monotonic event projection (`sh_api_event`) for hibernation-friendly
 // polling (`GET /api/v1/events?after=<seq>`) and bounded SSE streaming.
 // Rows are written inside the same transaction at four choke points:
 // 1. `timeline.add()`

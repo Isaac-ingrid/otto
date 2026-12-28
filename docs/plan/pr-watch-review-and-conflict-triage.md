@@ -1,7 +1,7 @@
 # PR 盯盘只读评审意见与合并冲突感知闭环设计方案（Direction B）
 
 状态：已落地（Stage 1–3 全部完成，2026-11-20）
-前置依赖：[ADR-0019（PR 盯盘变更需绑定确认）](../adr/0019-pr-watch-owner-confirmation.md)、[受控改进设计方案](../design/otto-improvement.md)、[PR 盯盘说明](../pr-watches.md)、[Direction A（PR 盯盘只读 CI 失败日志诊断）](./pr-watch-ci-failure-diagnosis.md)
+前置依赖：[ADR-0005（PR 盯盘变更需绑定确认）](../adr/0005-pr-watch-owner-confirmation.md)、[受控改进设计方案](../design/otto-improvement.md)、[PR 盯盘说明](../pr-watches.md)、[Direction A（PR 盯盘只读 CI 失败日志诊断）](./pr-watch-ci-failure-diagnosis.md)
 
 实施顺序：**Stage 1（`pr-evidence.ts` 有界只读合并状态、Review 状态机与行级评论采集 + `045` 迁移） → Stage 2（`pr-watch.ts` 双目标生命周期、游标去重通知、无工具评审提炼与统一诊断接口升级） → Stage 3（工作台统一 PR 阻塞诊断抽屉、评审/冲突卡片徽章与「填入输入框修订/解冲突」闭环 + 全套回归门禁）**。
 
@@ -53,7 +53,7 @@ PR 评审正文与行级评论比 CI 日志暴露面更广——**在公开仓�
 5. **双阶段确认与既有默认契约 100% 兼容（Dual `watchGoal` Mode）**：
    - 引入显式跟进目标枚举 `watchGoal: "ci_pass" | "merged"`，默认值为 **`"ci_pass"`**：
      - **`"ci_pass"`（默认，100% 兼容现有全部单测与路由评测）**：以「当前提交 CI 通过且无现行合并冲突或当前提交上的 `CHANGES_REQUESTED`」为完成条件；一旦满足即置 `completed`，若遇冲突或当前提交被要求修改则保持 `active` 并告警。**不强制改动 `create_pr_watch` 既有必填参数与默认语义**，确保 `routing-eval` 零波动。
-     - **`"merged"`（全周期盯盘，按需显式开启）**：当用户在自然语言中明确要求「盯到合并 / 持续关注 Review 意见或冲突」（或通过 Owner API 显式传 `watchGoal: "merged"`）时启用；遵循 [ADR-0019](../adr/0019-pr-watch-owner-confirmation.md) 在专用确认卡上明确写出 **`结束条件：PR 合并或关闭（CI 通过后继续跟进评审与合并冲突）`**。在此模式下，CI 变绿仅发送一次该 `head` 的绿灯通知，盯盘继续保持 `active` 守候后续到达的 Review 意见或主干冲突，直至 PR `merged` / `closed` / 到期 / 手动取消。
+     - **`"merged"`（全周期盯盘，按需显式开启）**：当用户在自然语言中明确要求「盯到合并 / 持续关注 Review 意见或冲突」（或通过 Owner API 显式传 `watchGoal: "merged"`）时启用；遵循 [ADR-0005](../adr/0005-pr-watch-owner-confirmation.md) 在专用确认卡上明确写出 **`结束条件：PR 合并或关闭（CI 通过后继续跟进评审与合并冲突）`**。在此模式下，CI 变绿仅发送一次该 `head` 的绿灯通知，盯盘继续保持 `active` 守候后续到达的 Review 意见或主干冲突，直至 PR `merged` / `closed` / 到期 / 手动取消。
 6. **零自动写操作（Explicit Composer Prefill Only）**：
    - 严禁自动 `git rebase` / `git merge`、严禁自动 `git push --force`、严禁自动调用 GitHub API 回复或 Resolve 评论、严禁自动派发写 Worker。所有修订与解冲突一律通过「一键填入事项输入框，由本人过目后回车派发」执行。
 

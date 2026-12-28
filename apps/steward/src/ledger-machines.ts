@@ -293,7 +293,7 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
         ORDER BY r.name, r.repoId
       `.map(viewRepoSummary);
     },
-    /** All distinct repoIds matching a canonical `owner/repo` slug across registered machines (ADR-0024). */
+    /** All distinct repoIds matching a canonical `owner/repo` slug across registered machines (ADR-0010). */
     resolveBySlug(slug: string): string[] {
       const target = normalizeRemoteSlug(slug);
       if (!target) return [];
@@ -303,12 +303,12 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
       }
       return [...matched];
     },
-    /** Deterministic slug lookup across registered repos (ADR-0024). */
+    /** Deterministic slug lookup across registered repos (ADR-0010). */
     resolveUniqueBySlug(slug: string): string | null {
       const matched = repos.resolveBySlug(slug);
       return matched.length === 1 ? matched[0]! : null;
     },
-    /** All non-null remote URLs registered for a repoId across machines (ADR-0024 route verification). */
+    /** All non-null remote URLs registered for a repoId across machines (ADR-0010 route verification). */
     remotesFor(repoId: string): string[] {
       return sql<{ remote: string }>`
         SELECT DISTINCT remote FROM sh_repo WHERE repoId = ${repoId} AND remote IS NOT NULL

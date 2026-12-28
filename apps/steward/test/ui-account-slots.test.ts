@@ -48,7 +48,7 @@ function makeHarness(
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 
-describe("account-slots-controller (ADR-0028)", () => {
+describe("account-slots-controller (ADR-0014)", () => {
   it("tracks O(1) numeric signatures, isBusy() in-flight dedup, and draft/close guards", async () => {
     let releaseReq!: (v: { status: number; data: Record<string, unknown> }) => void;
     const h = makeHarness();
@@ -191,7 +191,7 @@ describe("account-slots-controller (ADR-0028)", () => {
     expect(h.toasts.at(-1)).toContain("plus-b");
   });
 
-  it("ADR-0030: requires warm confirmation before POST /app/api/workers/:id/handoff and posts profile/agent target + instruction", async () => {
+  it("ADR-0016: requires warm confirmation before POST /app/api/workers/:id/handoff and posts profile/agent target + instruction", async () => {
     const h = makeHarness();
     const ctxRev0 = h.ctrl.contextSignature();
 
@@ -217,7 +217,7 @@ describe("account-slots-controller (ADR-0028)", () => {
     expect(h.toasts.at(-1)).toContain("claude-code");
   });
 
-  it("ADR-0030 regressions: agent:slot + instruction submission, stale target pruning (WF-5), warm confirm reset (WS-2), single unified picker on upgraded connector (WF-1), and workspace.css rules (WF-2)", async () => {
+  it("ADR-0016 regressions: agent:slot + instruction submission, stale target pruning (WF-5), warm confirm reset (WS-2), single unified picker on upgraded connector (WF-1), and workspace.css rules (WF-2)", async () => {
     // 1. agent:<agent>:<slot> + instruction submission (WS-1 & WS-2 lastIndexOf(':')).
     const h = makeHarness();
     // Minimal DOM stub so renderWorkerHandoff / renderWorkerCooldownHoldBox run in workerd & Node.
@@ -356,7 +356,7 @@ describe("account-slots-controller (ADR-0028)", () => {
       else (globalThis as Record<string, unknown>).document = prevDoc;
     }
 
-    // WF-2: verify all 8 new ADR-0030 CSS classes + mobile font-size rule exist in shipped workspace.css.
+    // WF-2: verify all 8 new ADR-0016 CSS classes + mobile font-size rule exist in shipped workspace.css.
     const cssResp = await env.ASSETS.fetch(new Request("https://assets.invalid/workspace.css"));
     expect(cssResp.ok).toBe(true);
     const css = await cssResp.text();

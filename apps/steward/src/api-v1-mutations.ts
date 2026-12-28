@@ -1,4 +1,4 @@
-// ADR-0032 Decision 3: Idempotent mutation endpoints (`/api/v1/threads`, `/workers/:id/handoff`,
+// ADR-0018 Decision 3: Idempotent mutation endpoints (`/api/v1/threads`, `/workers/:id/handoff`,
 // `/workers/:id/stop`, `/threads/:id/stop`, `/turn/stop`, `/actions`, `/messages`) with concurrent
 // fingerprint conflict checking (`409 id_conflict`), approval/conversation scope enforcement, and
 // root-only slash-command fencing.
@@ -239,7 +239,7 @@ export class ApiV1MutationHandlers {
     });
 
     return this.runIdempotent(reqKey, fingerprint, async () => {
-      // ADR-0032 Decision 3: warm handoff over the API counts as an explicit owner request (ADR-0030 tier C).
+      // ADR-0018 Decision 3: warm handoff over the API counts as an explicit owner request (ADR-0016 tier C).
       const outcome = await this.deps.handoffWorker({
         workerId,
         ...(targetProfileId ? { targetProfileId } : {}),
@@ -456,11 +456,11 @@ export class ApiV1MutationHandlers {
   async handleMessages(request: Request, principal: ApiV1Principal): Promise<Response> {
     const rawBody = await readJson(request, MAX_BODY_BYTES);
     const parsed = parseApiMessage(rawBody);
-    // ADR-0032 Decision 3: every `/api/v1/*` mutation carries a client `id` for idempotency.
+    // ADR-0018 Decision 3: every `/api/v1/*` mutation carries a client `id` for idempotency.
     if (!parsed.id) {
       return json({ error: "bad_request" }, 400);
     }
-    // ADR-0032 Decision 1: admin slash commands (`/add-machine`, `/login`) stay root-key only,
+    // ADR-0018 Decision 1: admin slash commands (`/add-machine`, `/login`) stay root-key only,
     // and inline `/stop` requires `write:control`.
     return this.deps.submitApiMessage(parsed, {
       allowAdminCommands: principal.isRootKey,

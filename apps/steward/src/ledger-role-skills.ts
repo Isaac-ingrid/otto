@@ -1,4 +1,4 @@
-// ADR-0026 Stage 1: owner-curated managed skill library (`sh_managed_skill`) and
+// ADR-0012 Stage 1: owner-curated managed skill library (`sh_managed_skill`) and
 // Role-to-skill bindings (`sh_role_skill_binding`) with SHA-256 CAS and secret preflight.
 import { createHash } from "node:crypto";
 import {

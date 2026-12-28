@@ -77,7 +77,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isFro
   const jump = h('button', { type: 'button', class: 'sv-jump', hidden: true }, t('svJumpLatest'), icon('chevron-down'));
   const feed = h('div', { class: 'sv-feed', tabindex: '0', 'aria-label': t('svFeedLabel') }, h('div', { class: 'sv-inner' }, earlier, list, more));
 
-  // ---- direct worker chat (issue #84, ADR-0011, §6.8): this view already knows which worker it
+  // ---- direct worker chat (issue #84, ADR-0001, §6.8): this view already knows which worker it
   // is showing, so a send/interrupt here goes straight to the connector — no steward step.
   const composeInput = h('input', { type: 'text', class: 'sv-compose-input', placeholder: t('svComposePlaceholder'), autocomplete: 'off' });
   let lastCompositionEndAt = -Infinity;
@@ -525,7 +525,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isFro
     list.replaceChildren();
   }
 
-  // ---- direct worker chat (issue #84, ADR-0011, §6.8) -----------------------------------------------------
+  // ---- direct worker chat (issue #84, ADR-0001, §6.8) -----------------------------------------------------
 
   const pendingCmds = new Map(); // cmdId → 'send' | 'interrupt', while waiting on a terminal cmd_ack/cmd_result
   let composeBusy = false;

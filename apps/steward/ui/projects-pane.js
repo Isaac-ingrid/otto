@@ -1,4 +1,4 @@
-// ADR-0025 Stage 3 Control Plane `projects` tab:
+// ADR-0011 Stage 3 Control Plane `projects` tab:
 // Project list & creation, `expectedUpdatedAt`-guarded spec editing, status transitions,
 // 7-day dual-ledger spend, `dailyTokenCap` skip alerts, and Thread dependency DAG table
 // with two-step confirmation for loosening actions (manual satisfaction & edge removal).

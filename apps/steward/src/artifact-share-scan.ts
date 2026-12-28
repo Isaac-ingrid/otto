@@ -1,4 +1,4 @@
-// ADR-0033 Decisions 1, 2 & 4: Shareable artifact policy, mandatory TTL bounds, pre-share
+// ADR-0019 Decisions 1, 2 & 4: Shareable artifact policy, mandatory TTL bounds, pre-share
 // baseline stripping + high-risk secret scanner, frozen snapshot creation, and autoShare policy.
 import { createHash, randomBytes } from "node:crypto";
 import { findHtml5CommentEnd, findHtml5TagEnd } from "./artifact-sandbox.ts";
@@ -249,7 +249,7 @@ const BASELINE_STRIP_PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   [/(\botto\s+connect\s+https?:\/\/\S+\s+)[A-Za-z0-9_-]{6,64}/gi, "$1[REDACTED]"],
   [/(?:\/Users\/|\/home\/|\/var\/folders\/|\/root\/|\/tmp\/|\/opt\/|\/srv\/|\/etc\/|\/private\/|~\/)[^\s"'<>)\],;]+/g, "[REDACTED_PATH]"],
   [/\b[A-Za-z]:[\\/](?:[^\s"'<>)\],;]+)/g, "[REDACTED_PATH]"],
-  // Internal hostnames & localhost ports (ADR-0033 Context line 17, Review S11, MF-9 linear-time bounded labels).
+  // Internal hostnames & localhost ports (ADR-0019 Context line 17, Review S11, MF-9 linear-time bounded labels).
   [/(?<![a-z0-9.-])(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){1,8}(?:internal|local|corp|lan|home\.arpa)(?::\d{2,5})?(?![a-z0-9.-])/gi, "[REDACTED_HOST]"],
   [/\blocalhost:\d{2,5}\b/gi, "[REDACTED_HOST]"],
   // Private / reserved IPv4 (RFC1918, loopback, link-local, CGNAT 100.64–127.x.x) & IPv6 ULA/link-local.

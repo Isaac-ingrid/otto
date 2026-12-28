@@ -1,4 +1,4 @@
-// Stages 2a, 2b, 3, and 4 integration tests for conversable Thread sub-topics (ADR-0023):
+// Stages 2a, 2b, 3, and 4 integration tests for conversable Thread sub-topics (ADR-0009):
 // - Lazy per-Thread PiSession creation, transcript isolation, seed context, and focused brief
 // - Per-session write-scope lock in beforeTool (auto-fill threadId, cross-Thread write block,
 //   Home -> active Thread write block + relay_to_thread handoff)
@@ -606,7 +606,7 @@ describe("Stage 2b & 3 & 4: wake routing, archive abort, scoped stream/stopTurn,
     expect((await llmState("1")).inputs).toHaveLength(rootBeforeCrash);
     expect((await llmState(concVerify.sidX)).assistantTexts).toContain("Recovered on sidX.");
 
-    // 5. S1 / ADR-0023 Decision 6: per-session `model_busy` check
+    // 5. S1 / ADR-0009 Decision 6: per-session `model_busy` check
     await ownerStub().setModelConfig("deepseek", "saved-test-key", "deepseek-flash");
     await streamRepliesAt(10);
     await scriptModel(fauxAssistantMessage([fauxText("Long streaming turn inside topicX while switching model on idle topicY.")]));

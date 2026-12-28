@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 (§5.3): zero-token dependency unlock delivery (`deliverReadySignal`),
+// ADR-0011 Stage 2 (§5.3): zero-token dependency unlock delivery (`deliverReadySignal`),
 // crash-safe idempotent redelivery scan, `depstale:` cards on upstream archive, and
 // interactive `depready:` / `depstale:` card action handlers.
 import type { ProposedRoleAction } from "@isaac2ingrid/protocol";

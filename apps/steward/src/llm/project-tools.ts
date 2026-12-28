@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 (§5.4): Steward project & Thread dependency tools (`project_info`,
+// ADR-0011 Stage 2 (§5.4): Steward project & Thread dependency tools (`project_info`,
 // `project_create`, `project_attach_thread`, `thread_dep_add`) with strict `user:` provenance
 // verification, single-writer session boundaries, and Role scope checks.
 import { Type } from "@earendil-works/pi-ai";
@@ -20,7 +20,7 @@ const ok = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const err = (text: string) => ({ output: [{ type: "text" as const, text }], isError: true });
 
 const TWO_TIER_NOTE =
-  "两层调度规则（ADR-0025 决定 3）：同一交付物内的分片并发/架构拆解/赛马用 dispatch_plan；跨 PR 或跨发布步骤的前后置阻塞关系用 Project 与 thread_dep_add。";
+  "两层调度规则（ADR-0011 决定 3）：同一交付物内的分片并发/架构拆解/赛马用 dispatch_plan；跨 PR 或跨发布步骤的前后置阻塞关系用 Project 与 thread_dep_add。";
 
 async function verifyDirectUserTurn(
   ctx: StewardExtensionContext,

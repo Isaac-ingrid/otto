@@ -1,4 +1,4 @@
-// ADR-0028 Stage 2 verification: migration 075 idempotency, slot-scoped cooldowns & precise
+// ADR-0014 Stage 2 verification: migration 075 idempotency, slot-scoped cooldowns & precise
 // clear, `auto` sticky-fill + parallel spread, account pinning + `account_missing` fail-closed,
 // same-family blind-review invariance, and single-writer atomic cold handoff.
 import { runInDurableObject } from "cloudflare:test";
@@ -59,7 +59,7 @@ async function connectSlotMachine(opts?: { name?: string; includeNamedSlots?: bo
   return { deviceId, ...conn };
 }
 
-describe("ADR-0028 Stage 2 — local agent account slots, cooldowns, scheduling & cold handoff", () => {
+describe("ADR-0014 Stage 2 — local agent account slots, cooldowns, scheduling & cold handoff", () => {
   it("applies migrations 075 & 076 idempotently with covering partial indexes and preserves single-account behavior", async () => {
     const { deviceId, ws, reader } = await connectSlotMachine({ name: "single-box", includeNamedSlots: false });
 

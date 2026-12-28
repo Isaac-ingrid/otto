@@ -3,7 +3,7 @@
 // ambient Env here instead (both the global interface used by src and Cloudflare.Env, which
 // is what cloudflare:test's `env` is typed as). SERVER_KEY_PREVIOUS is the optional
 // rotation-window key (issue #27): while set, tokens and sealed secrets made under the old
-// SERVER_KEY keep verifying, and it also gates the owner API during the window (ADR-0003).
+// SERVER_KEY keep verifying, and it also gates the owner API during the window (ADR-0001).
 // MODEL_KEY (issue #25) is the deploy-form model provider key: consumed once to seed the
 // sealed sh_model row, deletable afterwards.
 //
@@ -32,7 +32,7 @@ interface Env {
   OTTO_PUSH_RELAY_TOKEN?: string;
   /** Optional least-privilege GitHub token for read-only PR/CI evidence. Never exposed to models. */
   OTTO_GITHUB_READ_TOKEN?: string;
-  /** Optional GitHub token with pull-request comment permission for opt-in ADR-0033 autoShare PR comments. */
+  /** Optional GitHub token with pull-request comment permission for opt-in ADR-0019 autoShare PR comments. */
   OTTO_GITHUB_WRITE_TOKEN?: string;
   STEWARD_MODEL?: string | { provider?: unknown; modelId?: unknown; baseUrl?: unknown };
   // Issue #28 (steward.md §12): USD per UTC day for the daily budget soft cap. Unset →

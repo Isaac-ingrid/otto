@@ -17,7 +17,7 @@ import {
 const httpsUrl = (host: string, path: string) => `${"https"}://${host}/${path}`;
 const httpUrl = (host: string, path: string) => `${"http"}://${host}/${path}`;
 
-describe("projects and thread dependency protocol contracts (ADR-0025 Stage 1)", () => {
+describe("projects and thread dependency protocol contracts (ADR-0011 Stage 1)", () => {
   it("normalizes HTTPS GitHub PR and GitLab MR URLs to lowercase canonical refs", () => {
     expect(normalizePrUrl(httpsUrl("github.com", "Example-Org/Otto-App/pull/42"))).toBe(
       "github:example-org/otto-app#pr:42",

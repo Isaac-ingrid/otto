@@ -1,4 +1,4 @@
-// ADR-0033 Decisions 1, 2 & 4: Pure h() DOM renderer for per-artifact read-only share modal
+// ADR-0019 Decisions 1, 2 & 4: Pure h() DOM renderer for per-artifact read-only share modal
 // (TTL, flagged-redaction preview confirmation, copy/revoke) and Settings Auto-Share panel.
 // Zero HTML sinks.
 import { h } from './dom.js';

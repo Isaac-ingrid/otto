@@ -1,11 +1,11 @@
 # Otto 项目（Projects）与跨事项依赖实施计划
 
-状态：已完成（2026-12-10，Stages 1–4 已全部落地并验收；第 2 版）。决策记录：[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)（accepted）。
-前置：[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
-[ADR-0024](../adr/0024-resident-roles.md)（迁移 `070`–`071`，[实施计划](./resident-roles.md)）、
+状态：已完成（2026-12-10，Stages 1–4 已全部落地并验收；第 2 版）。决策记录：[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)（accepted）。
+前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
+[ADR-0010](../adr/0010-resident-roles.md)（迁移 `070`–`071`，[实施计划](./resident-roles.md)）、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 
-## 0. 评审结论落地（ADR-0025 第 1 次评审）
+## 0. 评审结论落地（ADR-0011 第 1 次评审）
 
 | 评审问题 | 本计划处理 |
 | :--- | :--- |
@@ -31,7 +31,7 @@
 ## 2. 不变量
 
 1. **会话层级不变**：Project 不拥有 `piSessionId`；仍只有 Home、Role、Thread 三类 `pi` 会话。
-2. **写入方矩阵不变**：ADR-0024 决定 4 的四格表是唯一写权规则；依赖只额外拒绝写派发，从不授予写权。
+2. **写入方矩阵不变**：ADR-0010 决定 4 的四格表是唯一写权规则；依赖只额外拒绝写派发，从不授予写权。
 3. **`sh_thread.state` 不变**：`running | waiting_you | idle` 仍由归约器推导；`depStatus` 是读时投影。
 4. **`idle` 不等于完成**：边只因确定性触发（`report_done` / `pr_merged` / `manual`）而满足，且只看建边之后的事件；满足后不会再阻塞。
 5. **收紧可委托，放宽仅 Owner**：模型永远不能删边、手动满足、改 spec 或改项目状态。
@@ -115,7 +115,7 @@ CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef)
 - `deps.remove(edgeId, reqId)` / `deps.satisfyManual(edgeId, reqId)`：只给控制面调用，不暴露给工具层。
 - `deps.statusOf(threadId): { depStatus, blocking: ThreadRef[] }`：读时投影；没有边时为 `none`，有 `blocking` 边时为 `blocked`，否则为 `ready`。
 - `projects.associatedRoleIds(projectId)`：`leadRoleId` 与未归档 Thread 的 `ownerRoleId` 去重合并；已归档的 Role 不计入。
-- **`leadRoleId` 与 Role 归档**（对齐 ADR-0024 决定 4 的 `ownerRoleId` 规则）：Role 归档时不清空 `sh_project.leadRoleId`。若归档指定了 `successorRoleId`，在 `set_status` 的同一事务内把指向它的 `leadRoleId` 改为接班 Role，并在项目上记一条变更。读取时（`associatedRoleIds`、§5.3 `deliverReadySignal`、简报）若 `leadRole` 已 `archived`，视同未设置。Role 恢复后自动重新生效。
+- **`leadRoleId` 与 Role 归档**（对齐 ADR-0010 决定 4 的 `ownerRoleId` 规则）：Role 归档时不清空 `sh_project.leadRoleId`。若归档指定了 `successorRoleId`，在 `set_status` 的同一事务内把指向它的 `leadRoleId` 改为接班 Role，并在项目上记一条变更。读取时（`associatedRoleIds`、§5.3 `deliverReadySignal`、简报）若 `leadRole` 已 `archived`，视同未设置。Role 恢复后自动重新生效。
 
 ### 4.4 控制面 API
 
@@ -203,14 +203,14 @@ CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef)
 | :--- | :--- | :--- | :--- |
 | `project_info(projectId? \| slug?)` | 返回目标、仓库、spec、Thread 与依赖图摘要 | 任意（只读） | 无 |
 | `project_create(name, slug, goal?, specText?, repoIds?, leadRoleId?)` | 新建项目，可带初始 spec | `user:` | Home，或 `triage_readonly` 的 Role 会话 |
-| `project_attach_thread(projectId, threadId? \| { newTitle, goal?, pinnedRepoId? })` | 把已有 Thread 挂进项目；不传 `threadId` 而传 `newTitle` 时，新建一个 `kind = 'topic'` 的待命 Thread 并挂入（不派任何 Worker） | `user:` | 挂已有 Thread：必须是其当前写入方；新建：Home 或 `triage_readonly` 的 Role 会话（Role 新建时写入 `ownerRoleId = boundRole`，与 ADR-0024 一致） |
+| `project_attach_thread(projectId, threadId? \| { newTitle, goal?, pinnedRepoId? })` | 把已有 Thread 挂进项目；不传 `threadId` 而传 `newTitle` 时，新建一个 `kind = 'topic'` 的待命 Thread 并挂入（不派任何 Worker） | `user:` | 挂已有 Thread：必须是其当前写入方；新建：Home 或 `triage_readonly` 的 Role 会话（Role 新建时写入 `ownerRoleId = boundRole`，与 ADR-0010 一致） |
 | `thread_dep_add(dependsOnThreadId, threadId?, satisfyOn?, prUrl?)` | 加边 | `user:` | 必须是下游 Thread 当前的写入方 |
 
 - `route:` / `routine:` / 未路由 `webhook:` / `event` 回合：除 `project_info` 外全部拒绝。`observer` 预设只暴露 `project_info`。
 - 不存在任何删边、手动满足、改 spec、改状态或移出项目的工具；`project_create` 只在新建时写 `specText`。
 - **待命下游 Thread 的入口**：现有工具注册表（`extension.ts` `defineExtension.tools`）里没有独立的建 Thread 工具，模型只能借 `start_worker` / `spawn_committee` / `dispatch_plan` 的 `newTitle` 顺带创建。被阻塞的下游 Thread 恰好不能派写 Worker，所以由 `project_attach_thread` 的 `newTitle` 分支承担「先建后挂再加边」：典型流程是 `project_create` → 对阶段 A `start_worker(newTitle)` → `project_attach_thread(newTitle="阶段 B")` → `thread_dep_add(dependsOn=A, threadId=B)`。不单独新增通用的 `create_thread` 工具，以免模型在项目之外随意建空 Thread；创建复用 `workspace-subtopics-api.ts` 背后的同一个 ledger 方法，保证 `kind`、`pinnedRepoId` 校验和 `sh_thread_repo` 写入一致。
 - **Role 经建议加边**：`ProposedRoleActionSchema` 白名单新增 `{ kind: "add_thread_dep", threadId, dependsOnThreadId, satisfyOn, prUrl? }`。Role 在任何 provenance 下（含 `route:`）都只能用 `suggest_role_action` 提出加边，不能直接调用 `thread_dep_add`：加边会挡住 Owner 的写工作，不能让 webhook 内容直接触发。服务端用 `formatRoleSuggestionSummary` 渲染「谁依赖谁、满足条件、PR」。Owner 批准后以 `user:web:<reqId>` 调用 `deps.add`，重新做环检测、数量上限和上游未归档校验；校验失败时建议标记为失败，并在卡片上回显原因。
-- 工具描述写明两层调度规则（ADR-0025 决定 3）：同一交付物用 `dispatch_plan`，跨 PR 或跨发布步骤用依赖。
+- 工具描述写明两层调度规则（ADR-0011 决定 3）：同一交付物用 `dispatch_plan`，跨 PR 或跨发布步骤用依赖。
 
 ### 5.5 段落与简报
 
@@ -220,7 +220,7 @@ CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef)
 
 ## 6. Stage 3：工作台
 
-遵循 ADR-0016：只用 `dom.js` 的 `h()`，不写内联样式，中英词条保持对称。
+遵循 ADR-0002：只用 `dom.js` 的 `h()`，不写内联样式，中英词条保持对称。
 
 - 侧边栏顶部：Project 筛选器（`All` + 活跃项目），与 `?project=<slug>` 双向同步；选中后只过滤 Thread 列表和 **Needs you**，不切换渠道。
 - 选中项目时：顶部横幅显示目标、进度（Thread 按状态计数、`blocked`/`ready` 数）和 spec 折叠区（只读；编辑入口跳到控制面）。
@@ -246,7 +246,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 
 ### 7.2 项目花费口径
 
-`sh_usage_event`（Steward 用量）按 `COALESCE(sh_usage_event.threadId, sh_run.routedThreadId)`（后者经 `operationId` 关联 `sh_run`）、`sh_worker_usage`（本地编码代理用量，自带 `threadId` 列）按 `threadId` 归到 Thread，再 join `sh_thread.projectId`。不新增计数器；Thread 换项目后历史花费一并迁移（ADR-0025 Consequences 已接受）。
+`sh_usage_event`（Steward 用量）按 `COALESCE(sh_usage_event.threadId, sh_run.routedThreadId)`（后者经 `operationId` 关联 `sh_run`）、`sh_worker_usage`（本地编码代理用量，自带 `threadId` 列）按 `threadId` 归到 Thread，再 join `sh_thread.projectId`。不新增计数器；Thread 换项目后历史花费一并迁移（ADR-0011 Consequences 已接受）。
 
 ### 7.3 穷举决策表维度
 
@@ -275,12 +275,12 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 ## 8. 落地后同步
 
 - `CONTEXT.md`（Stage 2 合入后，避免词汇表先于实现）：
-  - 新增 **Project (项目)**：「A sessionless container that groups Threads of one initiative across repositories (`sh_project`, ADR-0025), carrying a goal, a shared spec rendered into its Threads' sessions, associated repositories and an optional lead Resident Role. It never has its own conversation. _Avoid_: workspace, repository, the `project` note layer.」
+  - 新增 **Project (项目)**：「A sessionless container that groups Threads of one initiative across repositories (`sh_project`, ADR-0011), carrying a goal, a shared spec rendered into its Threads' sessions, associated repositories and an optional lead Resident Role. It never has its own conversation. _Avoid_: workspace, repository, the `project` note layer.」
   - **Thread**：补「may belong to one Project (`projectId`) and depend on other Threads (`sh_thread_dep`); while any dependency is blocking, new write work on it is refused」。
   - **Note**：注明 `project` 层是「repository notes」，与 **Project** 无关。
   - **Needs you**：列表补 `depready` / `depstale`，并说明项目徽章。
   - **Workspace**：控制面改为 9 个页签（加 Projects），并写上 Project 筛选器。
-- ADR-0025 已于 2026-12-09 改为 `accepted`；Stage 2 合入后在其状态行注明实施进度。
+- ADR-0011 已于 2026-12-09 改为 `accepted`；Stage 2 合入后在其状态行注明实施进度。
 
 ## 9. 开放问题
 
@@ -291,4 +291,4 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 
 ### 9.1 非目标
 
-- **Owner API（`SERVER_KEY`）不提供 projects / thread-deps 类型化操作。** 收紧类操作已经可以经 `/api/messages` 由 Steward 在 `user:` 回合完成，符合 ADR-0003 的同一渠道；ADR-0024 的 Roles 也只在控制面管理，没有进 Owner API。出现具体的脚本放宽需求（例如部署流水线完成后标记依赖已满足）时，再单独评估一个只支持 `satisfy_manual` 的接口。
+- **Owner API（`SERVER_KEY`）不提供 projects / thread-deps 类型化操作。** 收紧类操作已经可以经 `/api/messages` 由 Steward 在 `user:` 回合完成，符合 ADR-0001 的同一渠道；ADR-0010 的 Roles 也只在控制面管理，没有进 Owner API。出现具体的脚本放宽需求（例如部署流水线完成后标记依赖已满足）时，再单独评估一个只支持 `satisfy_manual` 的接口。

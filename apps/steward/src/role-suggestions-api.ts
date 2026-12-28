@@ -1,4 +1,4 @@
-// Role suggestion approval/snooze/dismiss HTTP handler with single-flight and replay safety (ADR-0024).
+// Role suggestion approval/snooze/dismiss HTTP handler with single-flight and replay safety (ADR-0010).
 import {
   ProposedRoleActionSchema,
   ROLE_ID_RE,

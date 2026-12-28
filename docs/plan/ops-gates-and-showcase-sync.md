@@ -1,14 +1,14 @@
 # Otto 运维门禁加固与文档/Showcase 同步实施计划
 
 状态：已完成并验收（2026-12-14；Batch 1 运维/数据留存/CI 双运行时门禁与 Batch 2 双语文档/Showcase 同步全部落地并通过验证）。
-前置：[ADR-0023](../adr/0023-conversable-thread-subtopics.md)（`066`–`069`）、[ADR-0024](../adr/0024-resident-roles.md)（`070`–`071`）、[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)（`072`）、[ADR-0026](../adr/0026-managed-role-skills.md)（`073`）、[ADR-0027](../adr/0027-bounded-role-fanout.md)（`074`）。
+前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（`066`–`069`）、[ADR-0010](../adr/0010-resident-roles.md)（`070`–`071`）、[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)（`072`）、[ADR-0012](../adr/0012-managed-role-skills.md)（`073`）、[ADR-0013](../adr/0013-bounded-role-fanout.md)（`074`）。
 相关文档：[生产自托管设计](../design/node-host.md)、[岗位托管技能计划](./managed-role-skills.md)、[有界岗位扇出计划](./bounded-role-fanout.md)。
 
 ## 0. 评审结论落地（2026-12-14 源码核对）
 
 | 核对发现 / 审查问题 | 本计划处理 |
 | :--- | :--- |
-| ADR-0026 / ADR-0027 的 69 项代码改动已按 6 个原子提交（`76097a7..ab4b4eb`）合入 `main` | 本轮聚焦工作树剩余文档收尾、`site/` 同步与运维/CI 门禁加固，不再重复拆提交 |
+| ADR-0012 / ADR-0013 的 69 项代码改动已按 6 个原子提交（`76097a7..ab4b4eb`）合入 `main` | 本轮聚焦工作树剩余文档收尾、`site/` 同步与运维/CI 门禁加固，不再重复拆提交 |
 | 当前工作树已有 10 个已改文件：`README.md`、`README.zh-CN.md` 与 `assets/readme/{en,zh-CN}/*.svg`（8 张图仅做标签文案替换，未改布局） | 保留并复核这 8 张 SVG 的文案对齐、XML 合法性与 LF 换行，不重绘布局、不误回滚 |
 | `web.ts` 对 `/app/api/*` 前缀整体拦截，未登录请求任何不存在路径（如 `/app/api/nonexistent`）都会返回假阳性 `401`，导致旧包探活失真 | 在 `workspace-api.ts` 导出 `isKnownWorkspaceApiRoute(method, pathname)` 并在 `web.ts` 鉴权前拦截未知路径返 `404`；补负向测试锁定 |
 | `sh_usage_event` 已在 `telemetry.ts` 的 `pruneOldTelemetryRows()` 按日自动清理；`sh_artifact` 已在 `storageHealth()` 中 | 不在 `ledger-retention.ts` 重复删 `sh_usage_event`（仅补入 `storageHealth()` 观测）；`sh_artifact` 只补安全的归档 `diagnosis` 清理 |
@@ -27,7 +27,7 @@
   4. `.github/workflows/ci.yml`：`node-24` 切换全量 `test:node`（`STEWARD_TEST_GROUPS=3`），消除手工测试白名单；并顺手在 `apps/steward/test/helpers.ts` 与 `apps/steward/test/projects-dep-satisfy.test.ts` 新增 `FakeConnector.waitForEventsAck()` 消除 `test:node` 全量跑下的既有 WebSocket `emit` 竞态。
 - **Batch 2（双语文档与静态 Showcase 同步）**：
   1. 复核工作树中 `README.md`、`README.zh-CN.md` 及 `assets/readme/{en,zh-CN}/*.svg`（8 张）。
-  2. 同步 `site/index.html`、`site/app.js` 与 `site/og-card.svg` 至 ADR-0023 ~ ADR-0027。
+  2. 同步 `site/index.html`、`site/app.js` 与 `site/og-card.svg` 至 ADR-0009 ~ ADR-0013。
 
 ### 明确非目标
 
@@ -199,7 +199,7 @@
   - `assets/readme/en/{hero,architecture,workspace-proof,orchestration}.svg`
   - `assets/readme/zh-CN/{hero,architecture,workspace-proof,orchestration}.svg`
 - **核对清单**：
-  1. 复核中英 README 新增段落（ADR-0026 托管技能、ADR-0027 有界扇出与 `draftOnly` / `planTargetToken` 两步重确认）的事实数字、锚点链接与中英语义对称性。
+  1. 复核中英 README 新增段落（ADR-0012 托管技能、ADR-0013 有界扇出与 `draftOnly` / `planTargetToken` 两步重确认）的事实数字、锚点链接与中英语义对称性。
   2. 保留 8 张 SVG 已做的标签文案同步（不重绘图形骨架），检查 XML 合法性（无未闭合标签/非法转义字符）与纯 LF 换行。
 
 ### 4.2 静态 Showcase 同步（`site/`）
@@ -218,7 +218,7 @@
      - `05` PR 零检出盲审、双粒度限流冷却续跑与零 Token 本地探针
      - `06` 双账本费用归因、水位安全留存清理与工作树审计清理
   3. **架构 SVG 与 8 张设计取舍卡**：核对控制面真实页签数（同步自 `apps/steward/ui/control-plane.js`）、SQLite 职责项、托管技能零磁盘污染与并发制动 / `planTargetToken` 两步重确认边界。
-  4. **Docs 入口网格**：补充 ADR-0023 ~ ADR-0027 及最新核心文档链接。
+  4. **Docs 入口网格**：补充 ADR-0009 ~ ADR-0013 及最新核心文档链接。
 
 ### 4.3 Batch 2 验收门禁
 

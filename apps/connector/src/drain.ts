@@ -1,4 +1,4 @@
-// ADR-0035 Decisions 2 & 3: Local drain coordination, active-work polling, semver same-major
+// ADR-0021 Decisions 2 & 3: Local drain coordination, active-work polling, semver same-major
 // gating, quiet-hours evaluation, preflight checks, and Connector-local `autoUpgrade` ticks.
 // Zero external dependencies; pure JS + Node built-ins (identical across macOS, Linux, Windows).
 import { existsSync } from "node:fs";
@@ -19,7 +19,7 @@ export const SAFE_NPM_VERSION_RE = /^[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$/;
 export const SAFE_NPM_TARGET_RE = /^(?:@[a-z0-9._-]+\/)?[a-z0-9._-]+@[0-9A-Za-z][0-9A-Za-z._+-]{0,127}$/i;
 
 /**
- * ADR-0035 review MF-2: Resolves npm's real `npm-cli.js` entry on native Windows so `npm view`,
+ * ADR-0021 review MF-2: Resolves npm's real `npm-cli.js` entry on native Windows so `npm view`,
  * `npm root -g`, and `npm install -g` run directly via `process.execPath` without `cmd.exe`
  * (avoiding both `spawn npm ENOENT` and shell argument injection).
  */
@@ -185,7 +185,7 @@ export function compareSemver(a: ParsedSemver, b: ParsedSemver): -1 | 0 | 1 {
 }
 
 /**
- * ADR-0035 Decision 3: Automatic upgrades and update notices stay strictly within the same
+ * ADR-0021 Decision 3: Automatic upgrades and update notices stay strictly within the same
  * major version (major-version upgrades always stay manual) and reject prerelease candidates.
  */
 export function isSameMajorNewer(currentVersion: string, candidateVersion: string): boolean {
@@ -197,7 +197,7 @@ export function isSameMajorNewer(currentVersion: string, candidateVersion: strin
   return compareSemver(cand, cur) > 0;
 }
 
-/** DST-safe local quiet-hours check matching Steward's ADR-0029 quiet-policy semantics. */
+/** DST-safe local quiet-hours check matching Steward's ADR-0015 quiet-policy semantics. */
 export function isWithinQuietHours(
   quietHours: WelcomeQuietHours | null | undefined,
   nowMs = Date.now(),
@@ -221,7 +221,7 @@ export function isWithinQuietHours(
   return hour >= startHour || hour < endHour;
 }
 
-/** ADR-0035 Decision 2 step 1: verify registry reachability and target version before touching drain state. */
+/** ADR-0021 Decision 2 step 1: verify registry reachability and target version before touching drain state. */
 export async function preflightPackageVersion(
   target: string,
   exec: Exec = defaultNpmExec,
@@ -370,7 +370,7 @@ export async function waitForDrainZero(options: WaitForDrainOptions): Promise<Wa
       const remaining = options.getLiveActiveWork
         ? options.getLiveActiveWork()
         : collectCurrentActiveWork(options.store, options.daemonRunning, currentNow);
-      // ADR-0035 review MF-6: if the deadline already elapsed when the daemon cleared the row,
+      // ADR-0021 review MF-6: if the deadline already elapsed when the daemon cleared the row,
       // treat this as a timeout (not external cancellation) so `--restart-on-timeout` and
       // remaining-work reporting remain deterministic.
       if (currentNow >= deadline) {
@@ -478,7 +478,7 @@ export type AutoUpgradeTickOutcome =
   | { action: "upgrade_failed"; latest: string; error: string };
 
 /**
- * ADR-0035 Decision 3: Runs one Connector-local `autoUpgrade` evaluation cycle.
+ * ADR-0021 Decision 3: Runs one Connector-local `autoUpgrade` evaluation cycle.
  * - `off`: does nothing.
  * - `notify`: runs daily preflight; notifies Steward once per newer same-major version.
  * - `drain`: runs daily preflight + notifies, AND triggers local drain upgrade ONLY when:

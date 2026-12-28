@@ -1,15 +1,15 @@
 # Otto 岗位托管技能（Managed Role Skills）实施计划
 
-状态：已完成并验收（2026-12-12；Stage 1–3 全部落地并通过 workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0026](../adr/0026-managed-role-skills.md)（accepted）。
-前置：[ADR-0024](../adr/0024-resident-roles.md)（迁移 `070`–`071`）、[仓库技能目录](./repo-skill-sync-and-catalog.md)、
+状态：已完成并验收（2026-12-12；Stage 1–3 全部落地并通过 workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0012](../adr/0012-managed-role-skills.md)（accepted）。
+前置：[ADR-0010](../adr/0010-resident-roles.md)（迁移 `070`–`071`）、[仓库技能目录](./repo-skill-sync-and-catalog.md)、
 [多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
-后续：[ADR-0027 有界岗位扇出](./bounded-role-fanout.md) 依赖本计划 Stage 2 的注入接缝。
+后续：[ADR-0013 有界岗位扇出](./bounded-role-fanout.md) 依赖本计划 Stage 2 的注入接缝。
 
 ## 0. 评审结论落地（2026-12-12 方案审查）
 
 | 审查问题 | 本计划处理 |
 | :--- | :--- |
-| 原方案把技能与蜂群合在一份 ADR | 拆为 ADR-0026（技能，先落地）与 ADR-0027（扇出） |
+| 原方案把技能与蜂群合在一份 ADR | 拆为 ADR-0012（技能，先落地）与 ADR-0013（扇出） |
 | 注入接缝不止一处，`buildRepoContextPrefix(repoId, deviceId)` 无 Role 上下文 | 6 处调用点统一传入技能上下文，逐处回归（§4.1） |
 | `always_worker` 会污染盲审与顾问 | 门禁 `verifier`、PR 盲审、`advisor_consult` 一律不注入（§4.2） |
 | 预算数字前后不一致（600/800 字、3×16 KiB > 24 KiB） | 统一：单份 `8 KiB`、单 Worker 最多 3 份且总计 `16 KiB`，超限拒派不截断；索引 `800` 字 |
@@ -129,7 +129,7 @@ CREATE INDEX IF NOT EXISTS idx_sh_role_skill_role ON sh_role_skill_binding (role
 
 ## 5. Stage 3：工作台
 
-遵循 ADR-0016：只用 `dom.js` 的 `h()`，零 HTML sink、零内联样式、中英词条对称。
+遵循 ADR-0002：只用 `dom.js` 的 `h()`，零 HTML sink、零内联样式、中英词条对称。
 
 - 控制面 `skills` 页签：分为「托管技能（跨仓）」与「仓库技能（磁盘）」两区；托管区支持新建、编辑（`expectedSha256` 冲突提示）、删除（被绑定时显示占用的 Role）。
 - Role 编辑器：技能多选 + `attachMode` + 拖拽或数字 `priority`；显示索引字符预估是否超 800。
@@ -163,7 +163,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 ## 8. 落地后同步
 
 - `CONTEXT.md`：新增 **Managed skill（托管技能）** 词条，与 **Repository skill** 区分；**Resident Role** 词条补「may bind managed skills」。
-- ADR-0026 状态改为 accepted 并注明实施进度。
+- ADR-0012 状态改为 accepted 并注明实施进度。
 
 ## 9. 开放问题
 

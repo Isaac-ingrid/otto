@@ -1,4 +1,4 @@
-// ADR-0028 Stage 3 & 4 UI controller: drives account slot state directly from WebSocket-pushed
+// ADR-0014 Stage 3 & 4 UI controller: drives account slot state directly from WebSocket-pushed
 // workspace snapshots (`machine.accountGroups` + `machine.accountLogins`) with zero HTTP polling,
 // O(1) integer redraw signatures, online-only owner mutations (including `slot_in_use` force-confirm
 // escalation for both remove & disable), and inline worker cold-handoff orchestration.

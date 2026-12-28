@@ -1,4 +1,4 @@
-// ADR-0032 Decision 1 & 2: Ledger-backed least-privilege Owner API tokens (`sh_api_token`).
+// ADR-0018 Decision 1 & 2: Ledger-backed least-privilege Owner API tokens (`sh_api_token`).
 // Plaintext wire format: `otk_<tokenId>.<64 hex>` where `tokenId = tok_<26-char ULID>`.
 // Plaintext is returned once at creation and never stored; verification compares SHA-256 in
 // constant time and throttles `lastUsedAt` / `lastUsedIp` writes to at most once per minute.

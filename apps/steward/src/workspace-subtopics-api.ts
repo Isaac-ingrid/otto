@@ -1,4 +1,4 @@
-// ADR-0023 & ADR-0025 Stage 1: Workspace HTTP handlers for cursor-paginated message feeds,
+// ADR-0009 & ADR-0011 Stage 1: Workspace HTTP handlers for cursor-paginated message feeds,
 // explicit sub-topic Thread creation & metadata editing (including Project attachment),
 // and tool-less `/btw` side-ask requests.
 import { PROJECT_ID_RE, ROLE_ID_RE } from "@isaac2ingrid/protocol";

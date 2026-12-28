@@ -50,7 +50,7 @@ describe("Stage 1 ledger: Role lifecycle, suggestions cooldown/snooze, and notes
       expect(refreshed.outcome).toBe("refreshed");
       expect(refreshed.suggestion.suggestionId).toBe(first.suggestion.suggestionId);
       expect(refreshed.suggestion.rationale).toBe("补充理由");
-      // Plan §4.2 / ADR-0024 Decision 7 (M1): pending/snoozed refresh updates ONLY rationale, keeping action & severity immutable.
+      // Plan §4.2 / ADR-0010 Decision 7 (M1): pending/snoozed refresh updates ONLY rationale, keeping action & severity immutable.
       expect(refreshed.suggestion.severity).toBe("warn");
       expect(refreshed.suggestion.title).toBe("检查 PR #1");
       expect(refreshed.suggestion.createdAt).toBe(first.suggestion.createdAt);

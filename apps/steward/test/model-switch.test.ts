@@ -108,7 +108,7 @@ describe("per-provider keys (issue #74)", () => {
   });
 });
 
-describe("the Settings page's model switch (HTTP level, ADR-0004)", () => {
+describe("the Settings page's model switch (HTTP level, ADR-0001)", () => {
   async function browser() {
     const cookie = await webLogin();
     const workspace = await (await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } })).json() as { csrf: string };

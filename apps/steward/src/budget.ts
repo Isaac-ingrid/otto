@@ -106,7 +106,7 @@ export function createBudget({ sql, tx, now = Date.now }: LedgerDeps) {
     },
 
     /**
-     * Per-session spend attribution (ADR-0024 Stage 4 hardening): updates global `sh_usage_cursor`
+     * Per-session spend attribution (ADR-0010 Stage 4 hardening): updates global `sh_usage_cursor`
      * & `sh_usage_day` identically to `observe()`, while computing each pi conversation's isolated
      * monotonic delta via `sh_session_usage_cursor` so unattributed or concurrent syncs never drop
      * or cross-attribute Role `sh_usage_event` rows.

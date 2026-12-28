@@ -273,7 +273,7 @@ export type {
   AutoSharePolicyUpdateInput,
 };
 
-// ADR-0037 applies to the owner's direct commands only. Model-dispatched
+// ADR-0023 applies to the owner's direct commands only. Model-dispatched
 // read-only workers still use the normal wake and recovery paths.
 export function isDirectReadonlyWorker(worker: WorkerRow | null): boolean {
   return worker?.cmdId?.startsWith("readonly:") === true;
@@ -573,7 +573,7 @@ function createCoreLedger(deps: LedgerDeps) {
     resetAutoHops(threadId: string): void {
       sql`UPDATE sh_thread SET autoHops = 0 WHERE threadId = ${threadId}`;
     },
-    /** ADR-0023 Stage 2b: atomically bind a dedicated PiSessionId only if still active & not archiving/archived. */
+    /** ADR-0009 Stage 2b: atomically bind a dedicated PiSessionId only if still active & not archiving/archived. */
     setPiSessionId(threadId: string, piSessionId: string): string | null {
       sql`
         UPDATE sh_thread
@@ -594,7 +594,7 @@ function createCoreLedger(deps: LedgerDeps) {
       }
       return row.piSessionId ?? null;
     },
-    /** ADR-0029: atomically rotate a Thread's PiSessionId when idle, retargeting pending wakes. */
+    /** ADR-0015: atomically rotate a Thread's PiSessionId when idle, retargeting pending wakes. */
     rotatePiSession(
       threadId: string,
       nextSessionId: string,
@@ -634,7 +634,7 @@ function createCoreLedger(deps: LedgerDeps) {
         return { ok: true as const, thread: threads.get(threadId)!, previousSessionId: oldSessionId };
       });
     },
-    /** ADR-0029: persist incremental compaction-scan progress guarded by current piSessionId. */
+    /** ADR-0015: persist incremental compaction-scan progress guarded by current piSessionId. */
     saveCompactionScan(threadId: string, expectedSessionId: string, compactions: number, entryCursor: number | null): void {
       sql`
         UPDATE sh_thread
@@ -982,7 +982,7 @@ function createCoreLedger(deps: LedgerDeps) {
         return created;
       });
     },
-    /** ADR-0035: parks a `starting` worker back into `queued` when a draining machine refuses `start_worker`. */
+    /** ADR-0021: parks a `starting` worker back into `queued` when a draining machine refuses `start_worker`. */
     setQueuedForDrain(workerId: string): boolean {
       return tx(() => {
         const existing = workers.get(workerId);
@@ -1003,7 +1003,7 @@ function createCoreLedger(deps: LedgerDeps) {
         return changed;
       });
     },
-    /** ADR-0035 review MF-8: transitions a pre-delivery drain-held `queued` worker back to
+    /** ADR-0021 review MF-8: transitions a pre-delivery drain-held `queued` worker back to
      *  `starting` as soon as its `start_worker` command leaves the outbox over the wire. */
     markDeliveringStart(workerId: string): boolean {
       return tx(() => {
@@ -1131,7 +1131,7 @@ function createCoreLedger(deps: LedgerDeps) {
     markOutcome(workerId: string, outcome: string): void {
       sql`UPDATE sh_worker SET lastOutcome = ${outcome}, updatedAt = ${now()} WHERE workerId = ${workerId}`;
     },
-    /** Atomically marks a source worker superseded during in-place handoff (ADR-0030 Decision 1). */
+    /** Atomically marks a source worker superseded during in-place handoff (ADR-0016 Decision 1). */
     supersedeForHandoff(
       workerId: string,
       reason: HandoffReason,
@@ -1208,11 +1208,11 @@ function createCoreLedger(deps: LedgerDeps) {
         return changed;
       });
     },
-    /** Atomically marks a rate-limit-parked worker superseded during cold account handoff (ADR-0028 Decision 5). */
+    /** Atomically marks a rate-limit-parked worker superseded during cold account handoff (ADR-0014 Decision 5). */
     supersedeForAccountHandoff(workerId: string): boolean {
       return workers.supersedeForHandoff(workerId, "account_handoff", "parked_cold");
     },
-    /** Settles undelivered `send`/`interrupt`/`resume` outbox rows targeting a superseded worker (ADR-0030 Decision 1). */
+    /** Settles undelivered `send`/`interrupt`/`resume` outbox rows targeting a superseded worker (ADR-0016 Decision 1). */
     settleSupersededOutbox(workerId: string): string[] {
       const rows = sql<{ cmdId: string }>`
         SELECT cmdId FROM outbox
@@ -1238,7 +1238,7 @@ function createCoreLedger(deps: LedgerDeps) {
       `;
       return rows.map((r) => r.cmdId);
     },
-    /** Quietly settles a failed in-place handoff start when the source worktree/branch was missing (ADR-0030 Decision 4). */
+    /** Quietly settles a failed in-place handoff start when the source worktree/branch was missing (ADR-0016 Decision 4). */
     markHandoffSourceMissing(workerId: string): boolean {
       return tx(() => {
         const worker = workers.get(workerId);
@@ -1406,7 +1406,7 @@ function createCoreLedger(deps: LedgerDeps) {
       `.map(viewWorker);
     },
     /** The Thread's most recent main-chain (`relay`) worker — continuation target and relay-base
-     *  source (spec §5.3; ADR-0022 Decision 6: `sibling` probes never hijack main-chain continuations). */
+     *  source (spec §5.3; ADR-0008 Decision 6: `sibling` probes never hijack main-chain continuations). */
     latestOnThread(threadId: string): WorkerRow | null {
       const row = sql<Record<string, unknown>>`
         SELECT * FROM sh_worker
@@ -1838,7 +1838,7 @@ function createCoreLedger(deps: LedgerDeps) {
     settleWithdrawnStart(workerId: string): boolean {
       return tx(() => {
         const worker = workers.get(workerId);
-        // ADR-0035 review MF-8: allow withdrawing both `starting` and pre-delivery drain-held
+        // ADR-0021 review MF-8: allow withdrawing both `starting` and pre-delivery drain-held
         // `queued` workers (`sessionId === null`) so user stop/cancel never wedges the thread.
         if (!worker || (worker.state !== "starting" && !(worker.state === "queued" && worker.sessionId === null))) {
           return false;
@@ -1852,7 +1852,7 @@ function createCoreLedger(deps: LedgerDeps) {
     },
 
     /**
-     * ADR-0027 §3.4 (Solution A): counts active non-committee sibling workers on `threadId`
+     * ADR-0013 §3.4 (Solution A): counts active non-committee sibling workers on `threadId`
      * (advisor consults + readonly probes), excluding members of running `sh_committee_run` rows
      * so an active committee never starves in-thread advisor second-opinions.
      */
@@ -1889,7 +1889,7 @@ function createCoreLedger(deps: LedgerDeps) {
     },
 
     /**
-     * ADR-0027 §4.3: counts non-terminal or gate-held workers across all Threads currently
+     * ADR-0013 §4.3: counts non-terminal or gate-held workers across all Threads currently
      * owned by `roleId` (`queued | starting | running | recovering` or gate `pending_review | repairing`).
      * Excludes internal `sh_gate_review` verifier workers whose builder already holds the logical slot
      * via `gateStatus IN ('pending_review', 'repairing')` so `maxConcurrentWorkers=1` never deadlocks.
@@ -1992,7 +1992,7 @@ function createCoreLedger(deps: LedgerDeps) {
      * afterwards (handoff.renderHandoffBrief leaves the section open for exactly that).
      *
      * `fromWorker` names the leg to continue from; it defaults to the Thread's latest
-     * `relay` worker (`sibling` probes never override main-chain relay state, ADR-0022).
+     * `relay` worker (`sibling` probes never override main-chain relay state, ADR-0008).
      * Pointers fall back to the Thread's latest reported git facts when that leg
      * reported none (connector-pi.md §7.2: facts come from git, never the model).
      */
@@ -2291,7 +2291,7 @@ function createCoreLedger(deps: LedgerDeps) {
       }
       return openRows.length;
     },
-    /** Closes all open questions/pending decision cards attached to a superseded worker (ADR-0030 Decision 1). */
+    /** Closes all open questions/pending decision cards attached to a superseded worker (ADR-0016 Decision 1). */
     closeOpenForWorker(workerId: string, _reason = "superseded_by_handoff"): number {
       const openRows = sql<{ qid: string; threadId: string | null }>`
         SELECT qid, threadId FROM sh_question
@@ -2383,7 +2383,7 @@ function createCoreLedger(deps: LedgerDeps) {
         candidates: jsonOrNull<AskCandidates["candidates"]>(row.candidates) ?? [],
       };
     },
-    /** ask_user's insert (issue #7 / ADR-0029): threadId null for a threadless routing ask. */
+    /** ask_user's insert (issue #7 / ADR-0015): threadId null for a threadless routing ask. */
     insert(input: {
       qid: string;
       threadId: string | null;
@@ -2689,9 +2689,9 @@ function createCoreLedger(deps: LedgerDeps) {
       /** Stable dedupe key (review #6): same id → same row (INSERT OR IGNORE), never a second
        *  message; the id doubles as the provider-side uuid. Omitted: a fresh one-of message. */
       id?: string;
-      /** ADR-0023 / ADR-0024: `'thread'` and `'role'` keep non-Home replies out of Home's focused feed. */
+      /** ADR-0009 / ADR-0010: `'thread'` and `'role'` keep non-Home replies out of Home's focused feed. */
       surfaceScope?: SurfaceScope;
-      /** ADR-0024: Resident Role owner when scoped to a Role Home feed. */
+      /** ADR-0010: Resident Role owner when scoped to a Role Home feed. */
       roleId?: string | null;
     }): string {
       // Issue #11 (steward.md §6.4): `urgency: push` is due NOW; a quiet row holds for the
@@ -2843,7 +2843,7 @@ function createCoreLedger(deps: LedgerDeps) {
               sideAsk?: unknown;
               card?: { text?: unknown; title?: unknown; summary?: unknown; buttons?: unknown };
             };
-            // ADR-0032 security fence: credential/setup chatter (`private: true`, e.g. `/add-machine`
+            // ADR-0018 security fence: credential/setup chatter (`private: true`, e.g. `/add-machine`
             // pairing commands and `/login` links) must NEVER be projected into `sh_api_event`.
             if (parsed.private === true || parsed.private === 1) {
               isCredential = true;
@@ -2960,11 +2960,11 @@ function createCoreLedger(deps: LedgerDeps) {
       const candidates = [nextDue, nextReclaim, nextHeld].filter((v): v is number => v !== null);
       return candidates.length === 0 ? null : Math.min(...candidates);
     },
-    /** ADR-0029: mark a settled outbound row's external side-effects as held until quiet window end. */
+    /** ADR-0015: mark a settled outbound row's external side-effects as held until quiet window end. */
     markHeld(id: string, holdReason: "quiet_hours" | "quiet_hours:push" | "quiet_hours:webhook", heldUntil: number): void {
       sql`UPDATE sh_outbound SET holdReason = ${holdReason}, heldUntil = ${heldUntil} WHERE id = ${id}`;
     },
-    /** ADR-0029: list held rows (optionally only those whose heldUntil <= nowMs). */
+    /** ADR-0015: list held rows (optionally only those whose heldUntil <= nowMs). */
     listHeld(nowMs?: number): Array<OutboundDeliveryRow & { holdReason: string; heldUntil: number | null }> {
       const rows =
         nowMs === undefined
@@ -3009,7 +3009,7 @@ function createCoreLedger(deps: LedgerDeps) {
     },
   };
 
-  /** ADR-0029: single-row unified quiet-hours policy (`sh_quiet_policy`). */
+  /** ADR-0015: single-row unified quiet-hours policy (`sh_quiet_policy`). */
   const quietPolicy = {
     get(): QuietPolicy {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_quiet_policy WHERE id = 1`[0];
@@ -3068,7 +3068,7 @@ function createCoreLedger(deps: LedgerDeps) {
     },
   };
 
-  /** ADR-0030: single-row automatic in-place handoff settings (`sh_auto_handoff_policy`). */
+  /** ADR-0016: single-row automatic in-place handoff settings (`sh_auto_handoff_policy`). */
   const autoHandoffPolicy = {
     get(): AutoHandoffPolicy {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_auto_handoff_policy WHERE id = 1`[0];
@@ -3146,7 +3146,7 @@ function createCoreLedger(deps: LedgerDeps) {
       } = {},
     ): void {
       const ts = now();
-      // ADR-0037: the deterministic notification already carries the evidence.
+      // ADR-0023: the deterministic notification already carries the evidence.
       // Suppress the bookkeeping wake before it can merge into a model turn.
       const directWorker = kind === "event" && /^(?:report|settled|corrupt_event|event_apply_failed|queue_returned|external_activity):([^:]+):/.exec(dedupeKey);
       if (directWorker && isDirectReadonlyWorker(workers.get(directWorker[1]!))) return;
@@ -3193,9 +3193,9 @@ function createCoreLedger(deps: LedgerDeps) {
         return;
       }
       const mergeMs = opts.mergeMs ?? WAKE_MERGE_MS;
-      // Merge only within the same window class AND same (targetSession, targetRoleId) (§5.4 / ADR-0024);
+      // Merge only within the same window class AND same (targetSession, targetRoleId) (§5.4 / ADR-0010);
       // for Role-owned wakes, also match threadId so handing off one Thread never drags another Thread's
-      // merged wake along with it (M5). ADR-0029: never fold into a wake holding a live lease.
+      // merged wake along with it (M5). ADR-0015: never fold into a wake holding a live lease.
       const open = sql<{ id: number; text: string }>`
         SELECT id, text FROM sh_wake
         WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession}
@@ -3239,7 +3239,7 @@ function createCoreLedger(deps: LedgerDeps) {
     byOperationId(operationId: string): WakeRow | null {
       return sql<WakeRow>`SELECT * FROM sh_wake WHERE operationId = ${operationId} LIMIT 1`[0] ?? null;
     },
-    /** ADR-0029: atomically claim a due pending wake under a timed lease, incrementing attempts. */
+    /** ADR-0015: atomically claim a due pending wake under a timed lease, incrementing attempts. */
     claim(id: number, nowMs: number, leaseMs = 60_000): { row: WakeRow; leaseToken: string } | null {
       return tx(() => {
         const leaseToken = ulid();
@@ -3304,7 +3304,7 @@ function createCoreLedger(deps: LedgerDeps) {
         `;
       }
     },
-    /** ADR-0029: release a lease for non-failure readiness exits (optionally refunding the attempt). */
+    /** ADR-0015: release a lease for non-failure readiness exits (optionally refunding the attempt). */
     release(id: number, leaseToken: string, delayMs: number, refundAttempt: boolean, nowMs = now()): void {
       const nextAt = nowMs + Math.max(0, Math.trunc(delayMs));
       const refund = refundAttempt ? 1 : 0;
@@ -3317,7 +3317,7 @@ function createCoreLedger(deps: LedgerDeps) {
         WHERE id = ${id} AND status = 'pending' AND leaseToken = ${leaseToken}
       `;
     },
-    /** ADR-0029: record a submit failure with exponential backoff (15s, 30s, 60s) or transition to 'dead'. */
+    /** ADR-0015: record a submit failure with exponential backoff (15s, 30s, 60s) or transition to 'dead'. */
     fail(
       id: number,
       leaseToken: string,
@@ -3496,7 +3496,7 @@ function createCoreLedger(deps: LedgerDeps) {
       `;
     },
     /**
-     * ADR-0017: the owner stopped this turn. Its own terminal state, not `settled`, so nothing
+     * ADR-0003: the owner stopped this turn. Its own terminal state, not `settled`, so nothing
      * downstream mistakes the withdrawal for a failed run and the row is never resubmitted (the
      * settler only re-submits `not_found`, and only for `open` rows). Idempotent: a turn already
      * settled or cancelled keeps its row.
@@ -3557,7 +3557,7 @@ function createCoreLedger(deps: LedgerDeps) {
       sql`UPDATE sh_routine SET pausedUntil = ${pausedUntil} WHERE routineId = ${routineId}`;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
-    /** ADR-0035 review SF-8: re-arms a `once` probe routine that hit `machine_draining` so it
+    /** ADR-0021 review SF-8: re-arms a `once` probe routine that hit `machine_draining` so it
      *  retries after drain finishes instead of being permanently retired as `done`. */
     rearmOnce(routineId: string, nextOnceAt: number, resultNote: string): RoutineRow | null {
       return tx(() => {
@@ -3616,7 +3616,7 @@ function createCoreLedger(deps: LedgerDeps) {
       `;
       return followups.get(input.followupId)!;
     },
-    /** ADR-0029: atomic dedup + per-Thread/global/24h-steward cap enforcement inside one tx(). */
+    /** ADR-0015: atomic dedup + per-Thread/global/24h-steward cap enforcement inside one tx(). */
     createGuarded(
       input: {
         followupId: string;

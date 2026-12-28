@@ -4,12 +4,12 @@ Otto's primary deployment is a **Node process you own**: the steward runs beside
 
 This page covers the **alternative** shape: the whole deployment inside **your own Cloudflare account** (one Worker, with its Durable Object, no third-party service in the middle). Both shapes run the same steward, the same workspace and the same connector. This guide walks the Cloudflare path end to end: deploy → custom domain → model key → connector, then everything operational (costs, secret rotation, updates).
 
-Open the deployment URL to use the web workspace. Sign in with your deployment password or a registered passkey. Existing deployments can also use their `SERVER_KEY`-gated [owner API](usage.md#the-owner-api). [ADR-0010](adr/0010-browser-password-authentication.md) describes browser authentication and recovery.
+Open the deployment URL to use the web workspace. Sign in with your deployment password or a registered passkey. Existing deployments can also use their `SERVER_KEY`-gated [owner API](usage.md#the-owner-api). [ADR-0001](adr/0001-otto-foundation-baseline.md) describes browser authentication and recovery.
 
 ## Two ways to deploy to Cloudflare
 
-- **From a checkout** — deploy from your local clone straight into your own account. The hosted Deploy-to-Cloudflare button needs a public mirror of this repository; [ADR-0012](adr/0012-deploy-button-primary.md) records that channel.
-- **With your coding agent** — the guided channel ([ADR-0007](adr/0007-agent-driven-deploy.md)): end-to-end verification, custom domains where workers.dev is unreachable, and agent-operated setups. For the Cloudflare path, [agent-deploy.md](agent-deploy.md) deploys Otto, configures the secrets, and opens the workspace; [agent-connect.md](agent-connect.md) installs and pairs each machine separately. `npm run deploy -- --name <name>` wraps the deploy step.
+- **From a checkout** — deploy from your local clone straight into your own account.
+- **With your coding agent** — the guided channel: end-to-end verification, custom domains where workers.dev is unreachable, and agent-operated setups. For the Cloudflare path, [agent-deploy.md](agent-deploy.md) deploys Otto, configures the secrets, and opens the workspace; [agent-connect.md](agent-connect.md) installs and pairs each machine separately. `npm run deploy -- --name <name>` wraps the deploy step.
 
 ## Deploy from a checkout
 

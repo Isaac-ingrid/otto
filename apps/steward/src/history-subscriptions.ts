@@ -1,5 +1,5 @@
 // History relay, thread subscriptions and web-direct worker commands (protocol §6.6,
-// §6.8, issue #1/#23/#84, ADR-0011). Extracted from steward.ts as part of the progressive
+// §6.8, issue #1/#23/#84, ADR-0001). Extracted from steward.ts as part of the progressive
 // split (docs/plan/code-quality-and-reliability.md phase 5, sub-batch A).
 //
 // The DO is a pure pipe for history pulls: ids and byte meters in SQLite, content only ever
@@ -54,14 +54,14 @@ export interface ConnState {
   patchRelay?: boolean;
   qualityGates?: boolean;
   premergeVerify?: boolean;
-  /** ADR-0028 Stage 4: the connector accepts online-only `account_op` frames. */
+  /** ADR-0014 Stage 4: the connector accepts online-only `account_op` frames. */
   accountOps?: boolean;
-  /** ADR-0030: the connector supports cross-engine in-place handoff + local L1 checkpoint injection. */
+  /** ADR-0016: the connector supports cross-engine in-place handoff + local L1 checkpoint injection. */
   inPlaceHandoff?: boolean;
   ownerTakeover?: boolean;
-  /** ADR-0031: the connector supports single-frame `artifact_upload` HTML/screenshot uploads. */
+  /** ADR-0017: the connector supports single-frame `artifact_upload` HTML/screenshot uploads. */
   artifactUpload?: boolean;
-  /** ADR-0035: live drain state reported via `machine_status` (ephemeral per connection). */
+  /** ADR-0021: live drain state reported via `machine_status` (ephemeral per connection). */
   draining?: boolean;
   drainingSince?: number | null;
   drainingReason?: string | null;
@@ -243,7 +243,7 @@ export class HistorySubscriptions {
     }
   }
 
-  // ---- Direct worker chat from an open session view (issue #84, ADR-0011, protocol §6.8) ----
+  // ---- Direct worker chat from an open session view (issue #84, ADR-0001, protocol §6.8) ----
 
   /** browser → DO: this connection is now watching `workerId`'s session view. */
   handleSubscribe(connection: Connection, raw: unknown): void {

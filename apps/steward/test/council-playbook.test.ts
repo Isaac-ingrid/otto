@@ -160,7 +160,7 @@ async function connector() {
   return mac;
 }
 const rule = (body: string) => ({ category: "workflow" as const, body });
-describe("ADR-0040 Living Playbook", () => {
+describe("ADR-0026 Living Playbook", () => {
   it("teaches through a real role turn, loads only after Owner adoption, and keeps Charter separate", async () => {
     await db((l) => {
       setup(l);
@@ -355,7 +355,7 @@ describe("ADR-0040 Living Playbook", () => {
   });
 });
 
-describe("ADR-0040 Council", () => {
+describe("ADR-0026 Council", () => {
   it("checks observed families, aliases, slots, unknowns and downgrades runtime fallback", () =>
     db((l, sql) => {
       const items = ["pi", "claude-code", "opencode"].map((agent, i) => ({

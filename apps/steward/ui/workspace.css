@@ -881,7 +881,7 @@ code { font-size: 10px; background: rgba(255,255,255,.045); border: 0; border-ra
 .message.live .message-body { border-left: 1px solid var(--green-dark); padding-left: 12px; }
 .working { font-family: var(--mono); font-size: 10px; letter-spacing: .05em; color: var(--green-deep); }
 .working-dots i { box-shadow: 0 0 6px rgba(94,203,74,.6); }
-/* ADR-0017: the stop control lives on the working row — the one place a turn is visibly alive. */
+/* ADR-0003: the stop control lives on the working row — the one place a turn is visibly alive. */
 .working-label { margin-right: 2px; }
 .working .stop-turn {
   background: none; border: 1px solid var(--line-strong); color: var(--muted); font: inherit;
@@ -1431,7 +1431,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .link-btn:hover { text-decoration: underline; color: var(--ink-strong); }
 .link-btn:focus-visible { outline: 1px solid var(--green); outline-offset: 2px; border-radius: 2px; }
 
-/* ADR-0023: Conversable thread sub-topics, worker tree, Home focus bar, pagination, and side-ask */
+/* ADR-0009: Conversable thread sub-topics, worker tree, Home focus bar, pagination, and side-ask */
 .thread-tree-node { margin-bottom: 4px; }
 .thread-row-shell { display: flex; align-items: stretch; gap: 2px; }
 .thread-row-shell .thread-item { flex: 1; min-width: 0; margin-bottom: 0; }
@@ -1478,7 +1478,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .side-ask-badge { font: 9px/1.4 var(--mono); padding: 1px 6px; border-radius: 999px; border: 1px solid rgba(245, 180, 85, 0.4); color: var(--amber); background: var(--amber-soft); }
 .message.is-side-ask .message-body { border-left: 2px solid rgba(245, 180, 85, 0.45); padding-left: 14px; margin-left: 14px; }
 
-/* ADR-0024: Resident Roles sidebar, role header, suggestions strip, right rail & control plane */
+/* ADR-0010: Resident Roles sidebar, role header, suggestions strip, right rail & control plane */
 .sidebar-roles { padding: 6px 10px 8px; border-bottom: 1px solid var(--line); }
 .sidebar-roles-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .role-manage-link { background: none; border: 0; padding: 2px 4px; font: 10px var(--mono); color: var(--muted-dim); cursor: pointer; }
@@ -1515,7 +1515,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .role-repo-checks { display: flex; flex-wrap: wrap; gap: 10px; }
 .role-dryrun-output { margin: 8px 0 0; padding: 10px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--page); font: 11px/1.5 var(--mono); color: var(--ink); white-space: pre-wrap; max-height: 220px; overflow: auto; }
 
-/* ADR-0025: Projects sidebar lens, progress/spec banner, dependency pills, card badges & DAG pane */
+/* ADR-0011: Projects sidebar lens, progress/spec banner, dependency pills, card badges & DAG pane */
 .sidebar-projects { padding: 0 9px 10px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
 .project-lens-chips { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 5px; }
 .project-filter-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 7px; border-radius: 3px; border: 1px solid var(--line-strong); background: var(--inset); color: var(--muted); font: 10.5px/1.4 var(--mono); }
@@ -1717,7 +1717,7 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .takeover-detail pre { white-space: pre-wrap; max-height: 16rem; overflow: auto; }
 .takeover-card { border: 1px solid currentColor; border-radius: 10px; padding: 12px; }
 
-/* ADR-0038 · the wide views span the existing context column. */
+/* ADR-0024 · the wide views span the existing context column. */
 .workspace.wide .context-panel, .workspace.wide .panel-scrim { display: none; }
 .wide-view { grid-column: 2 / -1; grid-row: 2; min-width: 0; min-height: 0; overflow: auto; }
 #activity-view { display: grid; grid-template-rows: auto clamp(150px, 29dvh, 290px) 40px minmax(0, 1fr); padding: 0 22px; overflow: hidden; }

@@ -127,12 +127,12 @@ export interface ClientOptions {
   qualityGates?: boolean;
   premergeVerify?: (args: Omit<PremergeVerifyMessage, "t" | "id">) => Promise<PremergeVerifyOutcome>;
   accountOp?: (op: AccountOpArgs) => Promise<AccountOpResult>;
-  /** ADR-0030: advertises cross-engine in-place handoff + local L1 checkpoint injection support. */
+  /** ADR-0016: advertises cross-engine in-place handoff + local L1 checkpoint injection support. */
   inPlaceHandoff?: boolean;
   takeoverStateDir?: string;
-  /** ADR-0031: advertises single-frame HTML/screenshot `artifact_upload` channel support. */
+  /** ADR-0017: advertises single-frame HTML/screenshot `artifact_upload` channel support. */
   artifactUpload?: boolean;
-  /** ADR-0035: reads current local drain status so mid-drain reconnects announce draining on `hello`. */
+  /** ADR-0021: reads current local drain status so mid-drain reconnects announce draining on `hello`. */
   getDrainStatus?: () => { draining: boolean; drainingSince?: number | null };
   /** Optional async hook run right after `welcome` strictly before queued `EventLog` batches flush.
    *  Returning `false` signals a retryable pre-flush block (e.g. artifact upload timeout) and holds
@@ -284,7 +284,7 @@ export class ConnectorClient {
     return stored.seq;
   }
 
-  /** ADR-0035: true only when the active Steward advertised `welcome.features.machineStatus`. */
+  /** ADR-0021: true only when the active Steward advertised `welcome.features.machineStatus`. */
   get supportsMachineStatus(): boolean {
     return this.welcomed && this.stewardFeatures.machineStatus === true;
   }
@@ -294,13 +294,13 @@ export class ConnectorClient {
     return this.welcomed;
   }
 
-  /** ADR-0035: deployment quiet-hours window advertised on `welcome.features.quietHours`, falling
+  /** ADR-0021: deployment quiet-hours window advertised on `welcome.features.quietHours`, falling
    *  back to the persisted cache across transient disconnects (MF-5). */
   get quietHours(): WelcomeQuietHours | null {
     return this.stewardFeatures.quietHours ?? (this.store.isOpen ? this.store.getLastKnownQuietHours() : null);
   }
 
-  /** ADR-0035 Decision 1 & 3: sends `machine_status` ONLY when Steward advertised `features.machineStatus`. */
+  /** ADR-0021 Decision 1 & 3: sends `machine_status` ONLY when Steward advertised `features.machineStatus`. */
   sendMachineStatus(payload: Omit<MachineStatusMessage, "t">): boolean {
     const ws = this.ws;
     if (!ws || ws.readyState !== this.WebSocketImpl.OPEN || !this.welcomed || this.stewardFeatures.machineStatus !== true) {
@@ -310,7 +310,7 @@ export class ConnectorClient {
     return true;
   }
 
-  /** Sends an online-only `account_status` frame for an async device-code login settlement (ADR-0028). */
+  /** Sends an online-only `account_status` frame for an async device-code login settlement (ADR-0014). */
   sendAccountStatus(payload: Omit<AccountStatusMessage, "t">): void {
     const ws = this.ws;
     if (!ws || ws.readyState !== this.WebSocketImpl.OPEN) return;
@@ -318,7 +318,7 @@ export class ConnectorClient {
   }
 
   /**
-   * ADR-0031 Decision 2: uploads one HTML document or raster screenshot asset outside the ordered
+   * ADR-0017 Decision 2: uploads one HTML document or raster screenshot asset outside the ordered
    * `events` stream (`artifact_upload` -> `artifact_upload_ack`), strictly bounded under `maxMessageBytes`.
    */
   uploadArtifact(
@@ -741,7 +741,7 @@ export class ConnectorClient {
   }
 
   private handleCmd(ws: WebSocket, cmd: CmdMessage): void {
-    // ADR-0036 has its own transactional log. Never answer from cmdId alone.
+    // ADR-0022 has its own transactional log. Never answer from cmdId alone.
     if (isTakeoverCommand(cmd.kind) && this.options.takeoverStateDir && this.options.handleCommand) {
       // The result follows a durable phase write. Do not acknowledge an unlogged preflight.
       void this.options.handleCommand(cmd).then(result => {
@@ -761,7 +761,7 @@ export class ConnectorClient {
       }
       return;
     }
-    // ADR-0035 review MF-3: reject `start_worker` at the door BEFORE writing `command` or sending
+    // ADR-0021 review MF-3: reject `start_worker` at the door BEFORE writing `command` or sending
     // `cmd_ack { accepted }`, so a socket drop right after refusal can never strand Steward's outbox
     // in `'accepted'`. Steward's `handleCmdAck(rejected, machine_draining)` parks the row cleanly.
     if (
@@ -798,7 +798,7 @@ export class ConnectorClient {
         ? (result.error as { code?: unknown }).code
         : undefined;
     try {
-      // ADR-0035 Decision 1: a `start_worker` refused at the door with `machine_draining`
+      // ADR-0021 Decision 1: a `start_worker` refused at the door with `machine_draining`
       // performed zero local work; drop the dedup record so Steward's retry after drain ends
       // executes cleanly instead of looping on `duplicate`.
       if (cmd.kind === "start_worker" && errCode === MACHINE_DRAINING_ERROR_CODE) {

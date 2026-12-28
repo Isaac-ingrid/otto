@@ -1,5 +1,5 @@
 // Local Agent Account Slots CRUD, history-preserving soft removal, worker deletion guards,
-// fail-closed slot resolution, and wire summary projection (ADR-0028 Stage 1).
+// fail-closed slot resolution, and wire summary projection (ADR-0014 Stage 1).
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";

@@ -1,4 +1,4 @@
-// ADR-0025 Stage 2 Step 1 regression tests (§5.1 & §5.4):
+// ADR-0011 Stage 2 Step 1 regression tests (§5.1 & §5.4):
 // - Dispatcher write-dispatch gate across startWorker, dispatchPlan, sendToWorker, interruptWorker,
 //   Role suggestion accepts (start_worker & add_thread_dep), and web_direct WebSocket commands.
 // - Server-verified `inFlight` tokens (`answer`, `advisor`, `premerge`) and gateStatus exemptions.
@@ -40,7 +40,7 @@ async function browser() {
   return { cookie, csrf, post };
 }
 
-describe("ADR-0025 Stage 2 Step 1: Dispatcher write gate, inFlight verification, and add_thread_dep suggestions", () => {
+describe("ADR-0011 Stage 2 Step 1: Dispatcher write gate, inFlight verification, and add_thread_dep suggestions", () => {
   it("does not launch Pipeline write legs when a dependency is added during the readonly architect phase", async () => {
     const mac = await pairFakeConnector("mac-pipeline", {
       autorun: false, agents: ["pi", "codex"],

@@ -1,4 +1,4 @@
-// §6.8 direct worker chat (issue #84, ADR-0011): a browser viewing a specific worker's session
+// §6.8 direct worker chat (issue #84, ADR-0001): a browser viewing a specific worker's session
 // may `send`/`interrupt` it directly — dispatched through the same Dispatcher path a steward
 // tool call uses, with the real cmd_ack/cmd_result relayed back (never a fabricated optimistic
 // one), and the target server-verified by `subscribe` state rather than trusted from the message.

@@ -1,4 +1,4 @@
-// ADR-0025 Stage 3 & Slice 2: Control Plane Projects DAG table renderer with PR/MR observer
+// ADR-0011 Stage 3 & Slice 2: Control Plane Projects DAG table renderer with PR/MR observer
 // blocks and two-step loosening confirmation (manual satisfaction & edge removal).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';

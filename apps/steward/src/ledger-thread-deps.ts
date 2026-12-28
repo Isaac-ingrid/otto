@@ -1,5 +1,5 @@
 // Thread dependency DAG (`sh_thread_dep`) ledger store and synchronous blocking-edge
-// cycle detection (ADR-0025 Stage 1, §4.3).
+// cycle detection (ADR-0011 Stage 1, §4.3).
 import {
   MAX_DEPS_PER_THREAD,
   resolveCanonicalIssueRef,

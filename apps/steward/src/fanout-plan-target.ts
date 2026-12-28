@@ -1,4 +1,4 @@
-// ADR-0027 Stage 3 (§5.2–§5.4): Pure target resolution, finding-reference validation,
+// ADR-0013 Stage 3 (§5.2–§5.4): Pure target resolution, finding-reference validation,
 // machine capacity pre-flight, and SHA-256 `planTargetToken` computation for `launch_plan`.
 import { createHash } from "node:crypto";
 import {

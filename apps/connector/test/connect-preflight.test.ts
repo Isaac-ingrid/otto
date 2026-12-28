@@ -2,7 +2,7 @@
 // service. The code is single-use (protocol §5.2: the first successful /pair redeems it), so a
 // failure found *after* pairing costs the owner a freshly generated code — which is what a
 // Windows machine did on every retry before the preflight existed (Windows had no installer at
-// all then; ADR-0018 decision 11 gave it one, so the printing below is the Run-key preflight).
+// all then; ADR-0004 decision 11 gave it one, so the printing below is the Run-key preflight).
 //
 // The URL points at a closed local port, so where the run stopped is visible from the error:
 // the preflight's refusal (no traffic was attempted) versus `fetch failed` from a /pair call

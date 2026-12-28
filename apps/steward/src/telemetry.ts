@@ -852,7 +852,7 @@ export function createTelemetry({
       };
     },
 
-    /** Today's (UTC) Steward token and USD usage grouped by Resident Role via `sh_usage_event ⋈ sh_run.roleId` (ADR-0024 Stage 3/4). */
+    /** Today's (UTC) Steward token and USD usage grouped by Resident Role via `sh_usage_event ⋈ sh_run.roleId` (ADR-0010 Stage 3/4). */
     roleUsageToday(at = now()): Map<string, { costUsd: number; tokens: number }> {
       const day = budgetDay(at);
       const rows = sql<{ roleId: string; costUsd: number; tokens: number }>`
@@ -885,7 +885,7 @@ export function createTelemetry({
     },
 
     /** Today's (UTC) Worker tokens attributed to each Resident Role via `sh_worker_usage ⋈ sh_thread.ownerRoleId`
-     *  (ADR-0027 §4.2: strictly read-only telemetry display; never enforced in any guard). */
+     *  (ADR-0013 §4.2: strictly read-only telemetry display; never enforced in any guard). */
     roleWorkerTokensToday(at = now()): Map<string, number> {
       const day = budgetDay(at);
       const rows = sql<{ roleId: string; tokens: number }>`

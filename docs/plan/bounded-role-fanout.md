@@ -1,8 +1,8 @@
 # Otto 有界岗位扇出（Bounded Role Fan-out，蜂群式多子 Agent 派工）实施计划
 
-状态：已完成并验收（2026-12-12；Stage 1–4 全部落地并通过 360 格守卫穷举、3,120 格 ADR-0025 扩展决策表、workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0027](../adr/0027-bounded-role-fanout.md)（accepted）。
-前置：[ADR-0026 岗位托管技能](./managed-role-skills.md)（至少完成其 Stage 2 注入接缝）、
-[ADR-0025](../adr/0025-projects-and-thread-dependencies.md)、[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
+状态：已完成并验收（2026-12-12；Stage 1–4 全部落地并通过 360 格守卫穷举、3,120 格 ADR-0011 扩展决策表、workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0013](../adr/0013-bounded-role-fanout.md)（accepted）。
+前置：[ADR-0012 岗位托管技能](./managed-role-skills.md)（至少完成其 Stage 2 注入接缝）、
+[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)、[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 
 ## 0. 评审与 Owner 决定落地
 
@@ -12,7 +12,7 @@
 | :--- | :--- |
 | `route:` 自动拉起 4–6 个成员会放大成本 | `autoFanout` 默认关，开启后自动会诊最多 3 人（§4） |
 | 「零 Connector 改动」与 report 新增 `findings` 字段矛盾 | 不改 report schema，Steward 侧从 `answer` 的 JSON 围栏块解析，失败回落 `summary`（§3.3） |
-| 未对接 ADR-0025 依赖满足语义 | 只读会诊永不满足边；写扇出只经现有 `group:<groupId>` 事件；决策表补维度（§5.3） |
+| 未对接 ADR-0011 依赖满足语义 | 只读会诊永不满足边；写扇出只经现有 `group:<groupId>` 事件；决策表补维度（§5.3） |
 | 新建 `sh_swarm_*` 三张表与 committee / parallel group 重复 | 不建新编排表：扩展 `spawn_committee` 与 `dispatch_plan`，发现板复用 `sh_artifact(kind='diagnosis')` |
 | 新增 `dispatch_swarm` 工具增加 Schema 成本 | 不新增；只扩展现有两个工具参数 |
 | `cancel` 权限未定义 | `cancel_fanout` 属收紧操作，所有 provenance / 预设放行（§3.5） |
@@ -26,7 +26,7 @@
 | :--- | :--- |
 | 会诊成员占用 sibling 名额，挡住顾问二诊 | **方案 A**：会诊成员不计入 `MAX_IN_FLIGHT_SIBLINGS_PER_THREAD`，会诊自有上限（§3.4） |
 | Role 并发上限 | **默认不限**，只受机器 `maxWorkers` 约束；Owner 可在 Role 上手动填上限（§4.3） |
-| 每日 Worker token 上限 | **不做**。只在控制面显示 Role 今日 Worker token，不拦截任何派发；ADR-0024 的 `dailyTokenCap` 语义不变（§4.2） |
+| 每日 Worker token 上限 | **不做**。只在控制面显示 Role 今日 Worker token，不拦截任何派发；ADR-0010 的 `dailyTokenCap` 语义不变（§4.2） |
 | 会诊结论转施工 | **加入 V1**：会诊结论一键起草 `launch_plan` 建议，仍需 Owner 批准（§5.4） |
 
 ## 1. 不变量
@@ -42,7 +42,7 @@
 
 - **Stage 1**：异构只读会诊（`members[]`）、多仓成员、sibling 计数调整（方案 A）、发现板解析、`cancel_fanout`。
 - **Stage 2**：Role 扇出控制：迁移 `074`、`autoFanout` 与可选 `maxConcurrentWorkers` 守卫、Worker token 只读展示。出口：穷举守卫决策表。
-- **Stage 3**：写扇出：`dispatch_plan` 分片 `skillSlugs`（依赖 ADR-0026 Stage 2）、`launch_plan` 建议与目标绑定批准、会诊结论转施工快捷入口、ADR-0025 决策表扩展。
+- **Stage 3**：写扇出：`dispatch_plan` 分片 `skillSlugs`（依赖 ADR-0012 Stage 2）、`launch_plan` 建议与目标绑定批准、会诊结论转施工快捷入口、ADR-0011 决策表扩展。
 - **Stage 4**：工作台扇出指挥卡、建议审批清单、Role 扇出配置；Playwright E2E。
 
 ## 3. Stage 1：异构只读会诊
@@ -57,7 +57,7 @@ members?: Array<{
   lens: string;            // 该成员自包含的只读视角指令，<= 4000 字
   profile?: string;        // 只读画像；写画像被拒
   repoRef?: string;        // 缺省用顶层 repoRef
-  skillSlugs?: string[];   // ADR-0026，<= 3
+  skillSlugs?: string[];   // ADR-0012，<= 3
 }>; // minItems 2, maxItems 4
 ```
 
@@ -123,7 +123,7 @@ WHERE u.day = ? AND t.ownerRoleId IS NOT NULL
 GROUP BY t.ownerRoleId
 ```
 
-口径与 ADR-0025 项目花费一致：归属跟随 Thread 当前 `ownerRoleId`，不新增计数器。控制面 Roles 页显示「今日 Steward / Worker token」两列。**不参与任何守卫判断。**
+口径与 ADR-0011 项目花费一致：归属跟随 Thread 当前 `ownerRoleId`，不新增计数器。控制面 Roles 页显示「今日 Steward / Worker token」两列。**不参与任何守卫判断。**
 
 ### 4.3 守卫（`llm/role-guard.ts` + `dispatch.ts`）
 
@@ -136,13 +136,13 @@ GROUP BY t.ownerRoleId
 
 - 并发计数：该 Role 拥有的 Thread 上非终态 Worker 数（`starting | running | recovering`，以及门禁持有中的 `pending_review | repairing`）。未设置上限时不计算。
 - 机器层不变：每台机器 `maxWorkers` 满则按现有规则选别的机器或拒绝。
-- ADR-0024 的 `dailyTokenCap`（Steward token，只拦自动唤醒）保持原样，不扩展到派发。
+- ADR-0010 的 `dailyTokenCap`（Steward token，只拦自动唤醒）保持原样，不扩展到派发。
 
 ## 5. Stage 3：写扇出与建议审批
 
 ### 5.1 `dispatch_plan` 扩展
 
-- `legs[].skillSlugs?`、顶层 `architectSkillSlugs?`，经 ADR-0026 接缝注入（`purpose = 'leg' | 'architect'`）。
+- `legs[].skillSlugs?`、顶层 `architectSkillSlugs?`，经 ADR-0012 接缝注入（`purpose = 'leg' | 'architect'`）。
 - 拓扑与波次不变：`split` / `race` 单写波，`pipeline` = 只读 architect + 写波。
 
 ### 5.2 `launch_plan` 建议
@@ -152,7 +152,7 @@ GROUP BY t.ownerRoleId
 - 批准（`role-suggestions-api.ts`）：客户端回传 token；服务端重算并逐项复验 Role 状态与作用域、Thread 未归档、`checkThreadWriteBlocked`、`inScope` 不重叠、机器在线与容量、技能 hash、§4.3 并发上限。任一失败 → 整体拒绝（`plan_target_changed` / `blocked_by_dependencies` / `skill_changed` / `capacity_exceeded` …），**不部分派发、不离线排队**。成功后以 `user:web:<reqId>` 调 `dispatchPlan`，幂等键为建议 ID。
 - `formatRoleSuggestionSummary` 渲染完整编队清单。
 
-### 5.3 ADR-0025 对接
+### 5.3 ADR-0011 对接
 
 - 只读会诊成员（`sibling`）不触发任何 `report_done` 满足（现状即如此，补回归）。
 - 写扇出：只经现有 `group:<groupId>`（split / pipeline premerge 通过）与 `group:<groupId>:winner:<workerId>`（race 选胜者）满足。
@@ -177,7 +177,7 @@ GROUP BY t.ownerRoleId
 
 ## 6. Stage 4：工作台
 
-遵循 ADR-0016（`dom.js` `h()`、零 HTML sink、零内联样式、中英对称）。
+遵循 ADR-0002（`dom.js` `h()`、零 HTML sink、零内联样式、中英对称）。
 
 - **扇出指挥卡**（Thread 详情顶部，不把成员平铺进侧边栏）：主题、类型徽章（只读会诊 / 并行施工）、阶段（蓝图 / 施工 / 预合并）、「停止」按钮；成员行显示 `memberId`、状态、仓库、画像、技能徽章，点开看该成员输出；发现板按 severity 折叠展示 diagnosis 行。
 - **`launch_plan` 审批卡**：编队表格 + 技能版本 + 依赖 / 容量状态；失效时显示原因并提供「刷新」。来自会诊的建议额外显示来源会诊链接、每个分片对应的发现条目，以及「依据含外部内容」标记（如适用）。
@@ -190,7 +190,7 @@ GROUP BY t.ownerRoleId
 | :--- | :--- | :--- |
 | Stage 1 | `corepack pnpm -r typecheck`、`typecheck:node-host`、steward 测试 | 旧 `spawn_committee` 形态回归；`members[]` 2–4 人、成员 lens 互不相同；多仓成员不写 `sh_thread_repo`；`route:` 下成员越出触发仓库被拒；同 Thread 第二个会诊被拒；**§3.4 方案 A 四条回归**；JSON 围栏解析成功 / 失败回落；digest ≤ 6 KiB；成员超时标「未返回」；`cancel_fanout` 在 `observer` / `route:` 放行、对无权 Thread 拒绝、premerge 晚到不覆盖 `cancelled` |
 | Stage 2 | 上述 + `STEWARD_TEST_RUNTIME=node` | **穷举守卫决策表**：发起方式（route / routine / user / launch_plan accept）× `autoFanout`（2）× 会诊人数（1–5）× `maxConcurrentWorkers`（未设置 / 未超 / 超出）× Role 状态（active / paused / archived），断言放行或拒绝；`roleWorkerTokensToday` 随 Thread 换 Role 迁移，且不影响任何守卫结果 |
-| Stage 3 | 上述 | `launch_plan`：批准前加阻塞边、换 `pinnedRepoId`、机器下线、技能被改、`inScope` 重叠、并发超限各自整体拒绝且零命令入队；重复批准不重复派发；ADR-0025 决策表补「只读会诊 done」「plan premerge 通过」「race 选胜」事件；`route:` 回合直接调 `dispatch_plan` 仍被拒；**快捷入口**：`committee_ready` 回合 Role 起草带 `sourceCommitteeId` 的建议成功；未完成会诊、跨 Thread、越出成员仓库集合被拒；同会诊第二条待审被去重；`addressesFindings` 悬空引用被拒；`draftOnly` 回合三类写派发工具被拒；Home 会诊不出按钮；`route:` 来源建议带外部内容标记 |
+| Stage 3 | 上述 | `launch_plan`：批准前加阻塞边、换 `pinnedRepoId`、机器下线、技能被改、`inScope` 重叠、并发超限各自整体拒绝且零命令入队；重复批准不重复派发；ADR-0011 决策表补「只读会诊 done」「plan premerge 通过」「race 选胜」事件；`route:` 回合直接调 `dispatch_plan` 仍被拒；**快捷入口**：`committee_ready` 回合 Role 起草带 `sourceCommitteeId` 的建议成功；未完成会诊、跨 Thread、越出成员仓库集合被拒；同会诊第二条待审被去重；`addressesFindings` 悬空引用被拒；`draftOnly` 回合三类写派发工具被拒；Home 会诊不出按钮；`route:` 来源建议带外部内容标记 |
 | Stage 4 | `node --check apps/steward/ui/*.js`、`test/ui-modules.test.ts`、`test/web-workspace.test.ts`、Playwright | Role 触发异构会诊 → 指挥卡显示成员与发现 → 点「起草施工方案」→ 出现 `launch_plan` 建议且没有任何写命令入队；另一会诊中途停止；Role 提 `launch_plan` → 审批卡核对编队 → 批准后 Connector 实际收到 N 条写启动命令（检查命令，不看 toast） |
 
 TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行。若后续改动 report 投递或重放顺序，重新评估。
@@ -198,7 +198,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 ## 8. 落地后同步
 
 - `CONTEXT.md`：新增 **Fan-out（扇出）** 词条（"a Role-coordinated committee or parallel plan; members never message each other"）；**Resident Role** 补 `autoFanout` / `maxConcurrentWorkers`；**Needs you** 补 `launch_plan` 建议说明。
-- ADR-0027 状态改为 accepted 并注明实施进度。
+- ADR-0013 状态改为 accepted 并注明实施进度。
 
 ## 9. 开放问题
 
@@ -213,5 +213,5 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 - **UX-3 变化清单与“按最新版本重新确认”**：
   - 卡片预检、批准 409 都附带 `changes`（技能 slug 的 sha 变化，以及逐分片的机器 / agent / 仓库 / 画像变化）；`start_worker` 建议在控制面返回 `skillDrift`。
   - 建议接口新增 `action: "restamp"`（Owner 显式动作，需要 CSRF 与 `expectedCreatedAt`）：只重新盖章服务端字段（`resolvedPlanSummary`、`resolvedArchitectDeviceId`、`resolved*Skills`、`planTargetToken`；`start_worker` 的 `skillVersions`），**不改**模型撰写的字段（prompt、范围、拓扑、标题）。优先沿用原机器，原机器离线或满载时在在线机器中重新挑选；解析失败不改动。成功后步进 `createdAt`（旧卡片批准得到 `suggestion_stale`），写审计 `role_suggestion_restamped`，**不派发**，Owner 需核对新卡片后再点批准。
-  - 这与 ADR-0024 决策 7（模型刷新不得替换待批卡片的动作）不冲突：restamp 只能由 Owner 发起，且只重盖服务端盖章字段。dep-ready 建议不支持 restamp（返回 `restamp_unsupported`）。
+  - 这与 ADR-0010 决策 7（模型刷新不得替换待批卡片的动作）不冲突：restamp 只能由 Owner 发起，且只重盖服务端盖章字段。dep-ready 建议不支持 restamp（返回 `restamp_unsupported`）。
 - **UX-4 停止写入施工组前确认**：只读会诊仍一键停止；写入施工组（split / pipeline / race）弹确认，写明将中断的运行中成员数，且已产生的改动保留在各自 worktree（`cancel_fanout` 不触发 `cleanup_worktree`）。停止成功提示附带中断人数。

@@ -1,4 +1,4 @@
-// ADR-0030 Decisions 4 & 6:
+// ADR-0016 Decisions 4 & 6:
 // Extracted Connector in-place handoff helpers: canonical single-writer worktree ownership guard,
 // 4-step worktree adoption ladder, and bounded (<= 3 s) local L1 checkpoint injection.
 import { existsSync, realpathSync } from "node:fs";
@@ -70,7 +70,7 @@ export interface ResolveHandoffWorktreeDeps {
 }
 
 /**
- * ADR-0030 Decision 4: 4-step worktree adoption ladder for write handoffs with single-writer
+ * ADR-0016 Decision 4: 4-step worktree adoption ladder for write handoffs with single-writer
  * occupancy validation and `defaultBranch` fallback when adopting via `branch_lookup` without
  * a local source row.
  */
@@ -170,7 +170,7 @@ export interface CollectAndInjectL1Deps {
 }
 
 /**
- * ADR-0030 Decision 6: collects a bounded (<= timeoutMs, default 3 s) local L1 checkpoint from
+ * ADR-0016 Decision 6: collects a bounded (<= timeoutMs, default 3 s) local L1 checkpoint from
  * the superseded source worker and injects it at `⟦otto:l1-checkpoint⟧`. Skips empty-shell
  * blocks when neither history entries nor git facts exist (CS-3).
  */

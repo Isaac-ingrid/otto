@@ -1,4 +1,4 @@
-// ADR-0031 Decisions 3 & 4: Cookie-blind HMAC-signed `/artifact-frame` and `/artifact-asset`
+// ADR-0017 Decisions 3 & 4: Cookie-blind HMAC-signed `/artifact-frame` and `/artifact-asset`
 // helpers, dynamic `./assets/<relKey>` URL rewriting, opaque-origin CSP headers, and the
 // frozen decision/annotation `postMessage` bridge script.
 import {
@@ -305,7 +305,7 @@ function parseValidExpiry(expRaw: string | null, nowMs: number): number | null {
   const exp = Number(expRaw);
   if (!Number.isSafeInteger(exp)) return null;
   if (exp < nowMs) return null;
-  // Enforce ADR-0031 <= 15 min TTL bound (+60s clock skew tolerance) on verification as well.
+  // Enforce ADR-0017 <= 15 min TTL bound (+60s clock skew tolerance) on verification as well.
   if (exp - nowMs > ARTIFACT_FRAME_URL_MAX_TTL_MS + 60_000) return null;
   return exp;
 }
@@ -428,7 +428,7 @@ function safeJsonForInlineScript(value: unknown): string {
 }
 
 /**
- * Frozen decision & annotation bridge injected by Steward into `html_decision` frames (ADR-0031 Decision 4).
+ * Frozen decision & annotation bridge injected by Steward into `html_decision` frames (ADR-0017 Decision 4).
  * Uses inline DOM controls (never `window.prompt`, which is blocked without `allow-modals`) and posts
  * strictly structured messages to the parent Workspace origin.
  */

@@ -1,4 +1,4 @@
-// The Otto MCP report + propose server (issue #17, ADR-0022 Stage 3): stdio JSON-RPC 2.0,
+// The Otto MCP report + propose server (issue #17, ADR-0008 Stage 3): stdio JSON-RPC 2.0,
 // two tools (`report` + `propose`), separate out-of-band files (`argv[2]` JSON report and
 // `argv[3]` JSONL proposals) — driven over its real stdio pipe exactly like Claude Code,
 // Codex CLI, and ACP v1 agents drive it.
@@ -41,7 +41,7 @@ function lines(stdout: string): Array<Record<string, unknown>> {
     .map((line) => JSON.parse(line) as Record<string, unknown>);
 }
 
-describe("otto MCP report + propose server (issue #17, ADR-0022 Stage 3)", () => {
+describe("otto MCP report + propose server (issue #17, ADR-0008 Stage 3)", () => {
   it("initializes, lists both report and propose tools, and answers ping", () => {
     const { stdout } = drive([
       { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {} } },

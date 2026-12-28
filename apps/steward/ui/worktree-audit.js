@@ -120,7 +120,7 @@ export function selectSafeWorktreeKeys(items) {
 }
 
 /**
- * Summarizes the owner's current checkbox selection and enforces the ADR-0022 safety gate:
+ * Summarizes the owner's current checkbox selection and enforces the ADR-0008 safety gate:
  * if ANY selected worktree is `dirty` or `unmerged`, `canDirectBatchClean` is `false` and
  * `requiresRiskModal` is `true`.
  */

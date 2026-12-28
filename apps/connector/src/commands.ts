@@ -77,7 +77,7 @@ export class CommandLog {
     );
   }
 
-  /** ADR-0035: removes a command rejected at the door (`machine_draining`) with zero side effects
+  /** ADR-0021: removes a command rejected at the door (`machine_draining`) with zero side effects
    *  so Steward's retry of the same `cmdId` once drain finishes is accepted fresh. Guarded to
    *  never remove already-settled rows or commands with an armed write-ahead marker (MF-3). */
   forget(cmdId: string): void {

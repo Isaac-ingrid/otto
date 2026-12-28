@@ -1,4 +1,4 @@
-// Named Local Agent Account Slots protocol schemas (ADR-0028).
+// Named Local Agent Account Slots protocol schemas (ADR-0014).
 // Credentials, emails, local filesystem paths, and identity fingerprints never cross the wire;
 // Steward receives opaque slot metadata and device-code verification challenges only.
 import { z } from "zod";
@@ -66,7 +66,7 @@ export type AgentAccountSummary = z.infer<typeof AgentAccountSummarySchema>;
 
 const AccountSummaries = z.array(AgentAccountSummarySchema).max(64);
 
-// --- Online-only Account RPC & async login status frames (ADR-0028 Decision 2 / Stage 4) ---
+// --- Online-only Account RPC & async login status frames (ADR-0014 Decision 2 / Stage 4) ---
 
 export const AccountOpArgsSchema = z.discriminatedUnion("action", [
   z.strictObject({

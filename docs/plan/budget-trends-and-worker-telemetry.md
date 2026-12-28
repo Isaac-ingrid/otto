@@ -1,7 +1,7 @@
 # 多日预算消费趋势与 Worker 上下文遥测实施方案
 
 状态：已落地（Stage 1–3 全部完成，2026-11-22）
-前置依赖：[ADR-0004（Web Workspace）](../adr/0004-web-workspace.md)、[ADR-0010（浏览器认证与会话门禁）](../adr/0010-browser-password-authentication.md)、[ADR-0016（暗色仪表盘视觉体系）](../adr/0016-dark-instrument-panel-theme.md)、[2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)、[Worker 断点快照与技能沉淀](./worker-checkpoint-and-skill-extraction.md)、[PR 盯盘 CI 失败诊断闭环](./pr-watch-ci-failure-diagnosis.md)
+前置依赖：[ADR-0001（基础架构、Web Workspace 与浏览器认证）](../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../adr/0002-dark-instrument-panel-theme.md)、[2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)、[Worker 断点快照与技能沉淀](./worker-checkpoint-and-skill-extraction.md)、[PR 盯盘 CI 失败诊断闭环](./pr-watch-ci-failure-diagnosis.md)
 
 实施顺序：**Stage 1（`047_telemetry_and_worker_context` 迁移 + Steward 用途分类明细账本与 Worker 幂等结算账本） → Stage 2（Connector 四后端运行期轻量遥测扩展 + `GET /app/api/telemetry` 只读聚合接口与路由审计门禁） → Stage 3（控制面原生 SVG 预算趋势面板、实时上下文水位预警与双语安全门禁）**。
 

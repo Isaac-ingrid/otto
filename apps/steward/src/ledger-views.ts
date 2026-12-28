@@ -815,7 +815,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
       questions: QuestionRow[];
       /** The consent gate's rows (issue #21) — what the user tapped and what came back. */
       prConsent: PrConsentRow[];
-      /** ADR-0022 Stage 3: worker read-only proposals and their deterministic verdicts. */
+      /** ADR-0008 Stage 3: worker read-only proposals and their deterministic verdicts. */
       proposals: ProposalRow[];
       pendingNotifications: NotifyRow[];
       runs: RunRow[];

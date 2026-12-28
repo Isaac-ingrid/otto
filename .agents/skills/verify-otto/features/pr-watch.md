@@ -4,7 +4,7 @@
 
 Conversational proposal, dedicated confirmation, ordinary-text refusal, expired/stale action refusal,
 and a polling callback with fixed waiting evidence. Explicit Owner API create/cancel is a separate,
-authenticated programmatic path, not a bypass bug (ADR-0019).
+authenticated programmatic path, not a bypass bug (ADR-0005).
 
 ## How to get to it (user POV)
 

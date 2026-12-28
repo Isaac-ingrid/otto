@@ -1,4 +1,4 @@
-// ADR-0026 Stage 1: `otto-role-skills-index` cached system-prompt section and
+// ADR-0012 Stage 1: `otto-role-skills-index` cached system-prompt section and
 // on-demand `read_role_skill(slug)` read-only tool for Resident Role sessions.
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";

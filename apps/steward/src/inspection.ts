@@ -1,4 +1,4 @@
-// ADR-0041. Missing evidence cannot establish either a failure or a recovery.
+// ADR-0027. Missing evidence cannot establish either a failure or a recovery.
 export type ObservationState = "observed" | "offline" | "stale" | "unconfigured" | "error";
 export type Observation = {
   watchId: string;

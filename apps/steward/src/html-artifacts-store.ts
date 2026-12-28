@@ -1,4 +1,4 @@
-// ADR-0031 Decisions 1 & 2: HTML artifact upload staging (`sh_artifact_upload_staging`),
+// ADR-0017 Decisions 1 & 2: HTML artifact upload staging (`sh_artifact_upload_staging`),
 // quota-bounded raster asset storage (`sh_artifact_asset`), and report-reduction binding.
 // Extracted from `profiles-artifacts.ts` to keep artifact storage modular and dual-runtime safe.
 import { createHash } from "node:crypto";

@@ -1,5 +1,5 @@
 // Stage 2 Slice 3 Resident Roles routing, wake-target matrix, externalRef lifecycle,
-// and Routine Role status tests (ADR-0024 §5.3–§5.6).
+// and Routine Role status tests (ADR-0010 §5.3–§5.6).
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";

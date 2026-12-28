@@ -1,4 +1,4 @@
-// ADR-0027 Stage 1 tests: heterogeneous readonly committees (members[] 2–4, multi-repo without
+// ADR-0013 Stage 1 tests: heterogeneous readonly committees (members[] 2–4, multi-repo without
 // writing sh_thread_repo, route: cross-repo rejection, active committee cap), sibling quota
 // Solution A (4 regressions), findings board diagnosis artifact parsing/fallback & <= 6 KiB digest
 // with timeout "未返回", and cancel_fanout across observer / route: / unauthorized / late premerge.
@@ -56,7 +56,7 @@ async function browser() {
   return { post };
 }
 
-describe("ADR-0027 Stage 1: Heterogeneous committees, Solution A sibling quota, findings board, and cancel_fanout", () => {
+describe("ADR-0013 Stage 1: Heterogeneous committees, Solution A sibling quota, findings board, and cancel_fanout", () => {
   it("supports heterogeneous 2–4 members[] with distinct lenses, skills, multi-repo without polluting sh_thread_repo, and blocks write profiles & duplicate active committees", async () => {
     const mac = await pairFakeConnector("mac-fanout-1", {
       autorun: false,

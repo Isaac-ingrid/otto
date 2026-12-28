@@ -1,4 +1,4 @@
-// Bounded Role Fan-out (ADR-0027): committee member specifications, Steward-side
+// Bounded Role Fan-out (ADR-0013): committee member specifications, Steward-side
 // structured findings parsing, UTF-8 byte truncation, and cancel_fanout contracts.
 // Strictly acyclic with roles.ts (imports only zod, orchestration.ts, role-skills.ts).
 import { z } from "zod";

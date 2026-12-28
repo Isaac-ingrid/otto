@@ -1,4 +1,4 @@
-// ADR-0027 Stage 4: Thread Fan-out Command Card (committees + parallel groups, member rows,
+// ADR-0013 Stage 4: Thread Fan-out Command Card (committees + parallel groups, member rows,
 // severity-grouped diagnosis Findings Board, Stop button, and Committee-to-Plan shortcut).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
 import { h, icon } from './dom.js';

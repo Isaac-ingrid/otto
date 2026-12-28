@@ -1,6 +1,6 @@
 // Deterministic Thread dependency write-dispatch gate & server-verified `inFlight`
 // checks for `Dispatcher` (`startWorker`, `sendToWorker`, `interruptWorker`, `dispatchPlan`;
-// ADR-0025 Decision 4 & Plan §5.1).
+// ADR-0011 Decision 4 & Plan §5.1).
 import { READONLY_LOCKED_ROLE_KINDS, type DepSatisfyOn } from "@isaac2ingrid/protocol";
 import type { Ledger, WorkerRow } from "./ledger.ts";
 

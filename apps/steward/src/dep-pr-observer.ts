@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slice 2: read-time PR/MR dependency observer attribution across
+// ADR-0011 Owner Workflow Slice 2: read-time PR/MR dependency observer attribution across
 // `sh_pr_watch`, `sh_inbound_source`, `sh_skipped_event`, `sh_thread`, `sh_timeline`, and `sh_wake`,
 // plus idempotent `watch_pr_until_merged` Control Plane recovery helper.
 import { normalizePrUrl, resolveCanonicalPrRef, ulid } from "@isaac2ingrid/protocol";

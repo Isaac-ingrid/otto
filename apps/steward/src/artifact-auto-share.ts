@@ -1,4 +1,4 @@
-// ADR-0033 Decision 4: Opt-in automatic sharing coordinator (`autoShare`) for clean artifacts
+// ADR-0019 Decision 4: Opt-in automatic sharing coordinator (`autoShare`) for clean artifacts
 // on Threads with active PR watches or matching enabled outbound webhooks, plus flagged-scan
 // owner fallback alerts and GitHub PR comment delivery.
 import type { ServerKey } from "@isaac2ingrid/protocol";
@@ -79,7 +79,7 @@ export class ArtifactAutoShareCoordinator {
   }
 
   /**
-   * ADR-0033 Decision 4: Opt-in automatic sharing when a configured artifact kind lands on a
+   * ADR-0019 Decision 4: Opt-in automatic sharing when a configured artifact kind lands on a
    * Thread with a deliverable PR watch or a matching enabled outbound webhook. Never publishes
    * flagged scans; falls back to a single owner card (unread + critical tier; external webhooks
    * strip preview snippet) instead. Never leaves an orphan active share if delivery fails.
@@ -239,7 +239,7 @@ export class ArtifactAutoShareCoordinator {
         }
 
         if (hasWebhookTarget) {
-          // ADR-0033 Decision 4 + Review UX #10: mark outbound auto-share explicitly `quiet`.
+          // ADR-0019 Decision 4 + Review UX #10: mark outbound auto-share explicitly `quiet`.
           this.deps.enqueueOutbound({
             id: `autoshare:webhook:${artifact.artifactId}`,
             kind: "card",

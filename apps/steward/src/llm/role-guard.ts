@@ -1,4 +1,4 @@
-// Resident Roles Stage 2 tool exposure filtering and preset/repo hard guards (ADR-0024 §5.2).
+// Resident Roles Stage 2 tool exposure filtering and preset/repo hard guards (ADR-0010 §5.2).
 import type { Ledger, ResidentRoleRow, ThreadRow } from "../ledger.ts";
 import { classifyFanoutOrigin, evaluateRoleFanoutGuard } from "../fanout-guards.ts";
 import { resolveStartWorkerRepoTarget, roleCoversRepo } from "../role-templates.ts";
@@ -88,7 +88,7 @@ export function exposedToolRemovalNames(ledger: Ledger, session: string, tools: 
     remove.add("read_role_skill");
   } else {
     remove.add("thread_dep_add");
-    // ADR-0029: when a Role has zero bound managed skills, `read_role_skill` is unconditionally
+    // ADR-0015: when a Role has zero bound managed skills, `read_role_skill` is unconditionally
     // rejected by `enforceRoleToolBoundary` — hide its schema until a skill is bound.
     if (ledger.roleSkills.forRole(boundRole.roleId).length === 0) {
       remove.add("read_role_skill");
@@ -150,7 +150,7 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
   return false;
 }
 
-/** Strict whitelist for ADR-0027 §5.4 `draftOnly` committee-to-plan turns:
+/** Strict whitelist for ADR-0013 §5.4 `draftOnly` committee-to-plan turns:
  *  ONLY readonly inspection, `suggest_role_action`, user communication, and readonly `start_worker`
  *  are permitted; `relay_to_thread`, `dispatch_plan`, write `start_worker`, and all mutating tools are blocked. */
 export function isToolPermittedInDraftOnlyTurn(callName: string, args: Record<string, unknown>): boolean {
@@ -376,7 +376,7 @@ export function enforceRoleToolBoundary(
     }
   }
 
-  // ADR-0027 §4.3: defense-in-depth Role fan-out brakes in beforeTool.
+  // ADR-0013 §4.3: defense-in-depth Role fan-out brakes in beforeTool.
   if (callName === "spawn_committee" || callName === "start_worker" || callName === "dispatch_plan") {
     const origin = classifyFanoutOrigin(run?.provenance ?? "user:", {
       runKind: run?.kind,

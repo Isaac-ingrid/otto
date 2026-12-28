@@ -1,4 +1,4 @@
-// ADR-0033: Expiring, Revocable, Redacted Read-Only Artifact Share Links (`/s/:token`)
+// ADR-0019: Expiring, Revocable, Redacted Read-Only Artifact Share Links (`/s/:token`)
 // Dual-runtime (`workerd` + Node 24) regression suite:
 // - Pre-share scan classification (`clean` baseline stripping vs `flagged` high-risk patterns)
 // - Owner share creation, flagged preview confirmation, recent strong-auth gate (`reauth_required`),
@@ -9,7 +9,7 @@
 // - 60s `viewCount`/`lastViewedAt` throttling, generic `404` parity (malformed/unknown/revoked/expired),
 //   and edge `LOGIN_RATE_LIMITER` (`share:<ip>`) throttling
 // - Active-share asset retention exemption + 14-day expired/revoked share retention cleanup
-// - Opt-in `autoShare` (default off, PR comment + outbound webhook, ADR-0029 quiet-hours hold,
+// - Opt-in `autoShare` (default off, PR comment + outbound webhook, ADR-0015 quiet-hours hold,
 //   flagged-scan owner card fallback, and 20-active-auto cap enforcement)
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -115,7 +115,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-describe("ADR-0033: pre-share scan classification & autoShare policy validation", () => {
+describe("ADR-0019: pre-share scan classification & autoShare policy validation", () => {
   it("strips baseline internal markers cleanly without flagging, flags all high-risk categories, and rejects patch", () => {
     expect(isShareableArtifactKind("blueprint")).toBe(true);
     expect(isShareableArtifactKind("diagnosis")).toBe(true);
@@ -242,7 +242,7 @@ describe("ADR-0033: pre-share scan classification & autoShare policy validation"
   });
 });
 
-describe("ADR-0033: owner share API, flagged reauth gate, public delivery, immutability & 404 parity", () => {
+describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immutability & 404 parity", () => {
   it("enforces shareable kinds, TTL bounds, Origin check, flagged preview + reauth, secretbox listing, and revocation", async () => {
     let bpId = "";
     let patchId = "";
@@ -735,7 +735,7 @@ describe("ADR-0033: owner share API, flagged reauth gate, public delivery, immut
   });
 });
 
-describe("ADR-0033: retention exemption for active shares & 14-day share pruning", () => {
+describe("ADR-0019: retention exemption for active shares & 14-day share pruning", () => {
   it("exempts archived sh_artifact_asset while share is active, deletes after revoke, and prunes >14d expired/revoked shares", async () => {
     const id = env.Steward.idFromName(`test-081-ret-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
@@ -817,7 +817,7 @@ describe("ADR-0033: retention exemption for active shares & 14-day share pruning
   });
 });
 
-describe("ADR-0033 Decision 4: opt-in autoShare, PR comments, quiet-hours webhook routing, flagged fallback & 20-cap", () => {
+describe("ADR-0019 Decision 4: opt-in autoShare, PR comments, quiet-hours webhook routing, flagged fallback & 20-cap", () => {
   it("defaults off, auto-shares clean artifacts to PR + webhook, holds webhook during quiet hours, never auto-shares flagged, and enforces cap=20", async () => {
     const { cookie, csrf } = await passwordLogin();
 
@@ -1062,7 +1062,7 @@ describe("ADR-0033 Decision 4: opt-in autoShare, PR comments, quiet-hours webhoo
   });
 });
 
-describe("ADR-0033 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
+describe("ADR-0019 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
   it("catches JSON/quoted high-entropy keys, DB/Redis URLs, cross-120-char summary secrets without double-count, prevents ReDoS, and preserves HTML/assets against common machine names", () => {
     const jsonSecret = "Tr9$kLm2#xQ8vPz4!wN7qB5";
     const apiKeyVal = "Xy7#mK9$vP2qL5!nW8rT3aB";
@@ -1595,7 +1595,7 @@ describe("ADR-0033 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
     expect(new Uint8Array(await autoAssetRes.arrayBuffer())).toEqual(pngBytes);
   });
 
-  it("enforces ADR-0033 review fixes (M1 anchored placeholder, M2 HTML attr stripping, M3 auto-share reauth, S11/S12/S13/S14)", async () => {
+  it("enforces ADR-0019 review fixes (M1 anchored placeholder, M2 HTML attr stripping, M3 auto-share reauth, S11/S12/S13/S14)", async () => {
     // M1: mixed-class high-entropy value containing placeholder substring (`example_...`) is FLAGGED!
     const m1Scan = scanAndFreezeArtifactForShare({
       artifact: {
@@ -1733,7 +1733,7 @@ describe("ADR-0033 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
     });
   });
 
-  it("enforces ADR-0033 security hardening: linear-time ReDoS immunity (MF-9), HTML5 parser differentials (MF-10), entity-encoded secret bypasses (MF-11), strict placeholders & script-safe viewport injection", async () => {
+  it("enforces ADR-0019 security hardening: linear-time ReDoS immunity (MF-9), HTML5 parser differentials (MF-10), entity-encoded secret bypasses (MF-11), strict placeholders & script-safe viewport injection", async () => {
     const now = 1_750_000_000_000;
     // MF-9: Adversarial backtracking inputs complete in linear time (<250 ms).
     const redosHost = "a.".repeat(1_500) + "notinternal";

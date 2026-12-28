@@ -1,4 +1,4 @@
-// ADR-0025 Owner Workflow Slices 1–2 end-to-end & fault-injection regressions.
+// ADR-0011 Owner Workflow Slices 1–2 end-to-end & fault-injection regressions.
 import { createHmac } from "node:crypto";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -25,7 +25,7 @@ async function browser() {
   return { getJson, post };
 }
 
-describe("ADR-0025 Owner Workflow Slices 1–2: adversarial & fault-injection regressions", () => {
+describe("ADR-0011 Owner Workflow Slices 1–2: adversarial & fault-injection regressions", () => {
   it("blocks unrefreshed explicit pin swaps, exact-repoId name collisions, cross-machine export disconnects, offline stored Role profiles, and local /api/actions mismatches with zero table residue", async () => {
     const macDecoy = await pairFakeConnector("mac-decoy", {
       autorun: false,

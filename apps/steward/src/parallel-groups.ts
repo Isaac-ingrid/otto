@@ -389,7 +389,7 @@ export function createParallelGroups(deps: { sql: SqlExecutor; now: () => number
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
 
-    /** ADR-0027 §3.5: CAS cancel by ID across active statuses so late premerge_verify cannot overwrite. */
+    /** ADR-0013 §3.5: CAS cancel by ID across active statuses so late premerge_verify cannot overwrite. */
     cancel(groupId: string): ParallelGroupRow | null {
       const ts = now();
       sql`
@@ -895,7 +895,7 @@ function prepareAndRegisterParallelWriteLegs(
       });
       const visualGuidance = leg.contract?.requireVisualReport
         ? [
-            "【可视化报告与决策页指引（ADR-0031）】",
+            "【可视化报告与决策页指引（ADR-0017）】",
             "- 本任务契约开启了 `requireVisualReport`：必须在 `report` 中附带 `htmlPath`（`html_report`）及截图证据（`screenshots`）。",
             "- 仅在真正需要 Owner 拍板且超出职责范围时使用 `htmlKind: \"html_decision\"`（需搭配 `status: \"needs_decision\"` 与 2..6 项 `decisionOptions`）；提问窗口内 Steward 可自行作答。",
           ].join("\n") + "\n\n"
@@ -1574,7 +1574,7 @@ export async function settleParallelGroupWorker(
       }
     }
     const depGate = checkThreadWriteBlocked(ledger, group.threadId);
-    // Re-check owning Role status & maxConcurrentWorkers before fanning out downstream write wave (ADR-0027).
+    // Re-check owning Role status & maxConcurrentWorkers before fanning out downstream write wave (ADR-0013).
     let roleGateBlockReason: string | null = null;
     if (thread.ownerRoleId) {
       const ownerRole = ledger.roles.get(thread.ownerRoleId);
@@ -1690,7 +1690,7 @@ export async function settleParallelGroupWorker(
 
   if (group.status !== "running") return;
 
-  // ADR-0027 §3.3: capture diagnosis artifact for settling plan legs that emitted diagnostic answer text
+  // ADR-0013 §3.3: capture diagnosis artifact for settling plan legs that emitted diagnostic answer text
   // (skip plain summary-only write/race completions so Thread artifacts stay clean).
   if (group.legWorkerIds.includes(workerId)) {
     const legWorker = ledger.workers.get(workerId);
@@ -1909,7 +1909,7 @@ async function runClaimedPremerge(
     return;
   }
 
-  // ADR-0035 review MF-9: check integration host draining BEFORE exporting leg patches so
+  // ADR-0021 review MF-9: check integration host draining BEFORE exporting leg patches so
   // we neither waste patch exports/artifacts nor leave redundant premerge artifacts while draining.
   let hostDeviceId = refreshedGroup.integrationDeviceId ?? legSummaries[0]!.worker.deviceId;
   let hostRepoId = refreshedGroup.integrationRepoId ?? legSummaries[0]!.worker.repoId!;
@@ -2005,7 +2005,7 @@ async function runClaimedPremerge(
 
   if (!premergeRes.ok) {
     if (premergeRes.code === "machine_draining") {
-      // ADR-0035 Decision 1: host started draining mid-flight; stay in premerging until drain ends
+      // ADR-0021 Decision 1: host started draining mid-flight; stay in premerging until drain ends
       // without burning the one-shot integrationAttempts repair budget.
       ledger.parallelGroups.deferPremergeForDrain(group.groupId);
       return;

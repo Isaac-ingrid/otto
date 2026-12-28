@@ -42,7 +42,7 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_parallel_group",
     "sh_pr_blind_review",
     "sh_skipped_event",
-    // 070–073 (ADR-0024, ADR-0025, ADR-0026)
+    // 070–073 (ADR-0010, ADR-0011, ADR-0012)
     "sh_resident_role",
     "sh_role_suggestion",
     "sh_inbound_route",
@@ -51,20 +51,20 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_thread_dep",
     "sh_managed_skill",
     "sh_role_skill_binding",
-    // 077 (ADR-0029)
+    // 077 (ADR-0015)
     "sh_quiet_policy",
-    // 078 (ADR-0030)
+    // 078 (ADR-0016)
     "sh_auto_handoff_policy",
-    // 079 (ADR-0031)
+    // 079 (ADR-0017)
     "sh_artifact_asset",
     "sh_artifact_upload_staging",
-    // 080 (ADR-0032)
+    // 080 (ADR-0018)
     "sh_api_token",
     "sh_api_event",
-    // 081 (ADR-0033)
+    // 081 (ADR-0019)
     "sh_artifact_share",
     "sh_auto_share_policy",
-    // 082 (ADR-0034)
+    // 082 (ADR-0020)
     "sh_squad_recipe",
     "sh_thread_constraint", "sh_continuation_brief", "sh_context_policy", "sh_context_state",
     "sh_owner_takeover", "sh_takeover_phase", "sh_takeover_review", "sh_takeover_reminder",
@@ -98,7 +98,7 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     ...["scopeKind","scopeId","sessionGeneration","sourceCursor","constraintRevision","dependencyManifestJson",
       "dependencyDigest","sourceRevision","policyRevision","briefJson","createdAt","expiresAt"]
       .map(column => ({ table: "sh_continuation_brief", column })),
-    // 084: ADR-0038 workflow display fields
+    // 084: ADR-0024 workflow display fields
     { table: "sh_thread", column: "doneMeans" },
     { table: "sh_thread", column: "nextAction" },
     { table: "sh_thread", column: "workflowRevision" },
@@ -131,17 +131,17 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_routine", column: "roleId" },
     { table: "sh_note", column: "scope_roleId" },
     { table: "sh_outbound_webhook", column: "roleFilterJson" },
-    // 074: ADR-0027 fan-out controls & diagnosis metadata
+    // 074: ADR-0013 fan-out controls & diagnosis metadata
     { table: "sh_resident_role", column: "autoFanout" },
     { table: "sh_resident_role", column: "maxConcurrentWorkers" },
     { table: "sh_committee_run", column: "membersJson" },
     { table: "sh_committee_run", column: "provenance" },
     { table: "sh_artifact", column: "metadataJson" },
-    // 075: ADR-0028 local agent account slots
+    // 075: ADR-0014 local agent account slots
     { table: "sh_machine", column: "accountsJson" },
     { table: "sh_worker", column: "account" },
     { table: "sh_agent_profile", column: "account" },
-    // 077: ADR-0029 always-on governance
+    // 077: ADR-0015 always-on governance
     { table: "sh_wake", column: "leaseToken" },
     { table: "sh_wake", column: "leaseExpiresAt" },
     { table: "sh_wake", column: "attempts" },
@@ -159,12 +159,12 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_outbound", column: "heldUntil" },
     { table: "sh_question", column: "deferredActionJson" },
     { table: "sh_question", column: "deferredExpiresAt" },
-    // 078: ADR-0030 cross-engine in-place handoff
+    // 078: ADR-0016 cross-engine in-place handoff
     { table: "sh_worker", column: "lineageEnginesJson" },
-    // 079: ADR-0031 HTML artifacts, raster assets, and archived Thread timestamp
+    // 079: ADR-0017 HTML artifacts, raster assets, and archived Thread timestamp
     { table: "sh_thread", column: "archivedAt" },
     { table: "sh_report", column: "artifactManifestJson" },
-    // 082: ADR-0034 pluggable inbound adapters, thread labels, and frozen worker recipe snapshots
+    // 082: ADR-0020 pluggable inbound adapters, thread labels, and frozen worker recipe snapshots
     { table: "sh_inbound_route", column: "filterJson" },
     { table: "sh_thread", column: "labelsJson" },
     { table: "sh_worker", column: "recipeSpecJson" },
@@ -189,22 +189,22 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_thread_dep_down",
     "idx_sh_thread_dep_pr",
     "idx_sh_role_skill_role",
-    // 076: ADR-0028 partial covering indexes on sh_worker
+    // 076: ADR-0014 partial covering indexes on sh_worker
     "idx_sh_worker_active_slot",
     "idx_sh_worker_parked_slot",
-    // 077: ADR-0029 quiet-hours held outbound rows
+    // 077: ADR-0015 quiet-hours held outbound rows
     "idx_sh_outbound_held",
-    // 079: ADR-0031 artifact asset & staging indexes
+    // 079: ADR-0017 artifact asset & staging indexes
     "idx_sh_artifact_asset_thread",
     "idx_sh_artifact_staging_created",
-    // 080: ADR-0032 scoped API token & event feed indexes
+    // 080: ADR-0018 scoped API token & event feed indexes
     "idx_sh_api_token_active",
     "idx_sh_api_event_ts",
     "idx_sh_timeline_kind_ts",
-    // 081: ADR-0033 artifact share indexes
+    // 081: ADR-0019 artifact share indexes
     "idx_sh_artifact_share_artifact",
     "idx_sh_artifact_share_active_origin",
-    // 082: ADR-0034 declarative squad recipe index
+    // 082: ADR-0020 declarative squad recipe index
     "idx_sh_squad_recipe_enabled",
     "sh_takeover_active_thread", "sh_takeover_active_branch",
   ],

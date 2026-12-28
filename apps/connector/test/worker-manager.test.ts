@@ -370,7 +370,7 @@ describe("WorkerManager over fake-pi (connector-pi.md §4–§8, §11)", () => {
     expect(readFileSync(prompt, "utf8")).toContain("report");
   }, 30_000);
 
-  it("persists validated propose tool calls as monotonic proposal events before report and settled (ADR-0022 Stage 3)", async () => {
+  it("persists validated propose tool calls as monotonic proposal events before report and settled (ADR-0008 Stage 3)", async () => {
     setup([
       [
         { emit: { type: "agent_start" } },

@@ -173,7 +173,7 @@ export interface ConnectorProtocolDeps {
   onGateVerifierSettled?: (verifierWorkerId: string) => Promise<unknown> | void;
   onParallelGroupWorkerSettled?: (workerId: string) => Promise<unknown> | void;
   onWorkerStartFailed?: (workerId: string) => Promise<unknown> | void;
-  /** ADR-0030 Decision 2 (Tier A): fires when a worker settles into `error:rate_limited`. */
+  /** ADR-0016 Decision 2 (Tier A): fires when a worker settles into `error:rate_limited`. */
   onWorkerRateLimited?: (info: {
     workerId: string;
     deviceId: string;
@@ -182,16 +182,16 @@ export interface ConnectorProtocolDeps {
     scopeLabel: string;
     reason: string | null;
   }) => Promise<unknown> | void;
-  /** ADR-0030 Decision 4 step 4: fires when a handoff `start_worker` fails with `handoff_source_missing`. */
+  /** ADR-0016 Decision 4 step 4: fires when a handoff `start_worker` fails with `handoff_source_missing`. */
   onHandoffSourceMissing?: (workerId: string) => Promise<unknown> | void;
   onMachineOnline?: () => Promise<unknown> | void;
-  /** ADR-0035: fires when a machine's draining state changes or a start is held for drain. */
+  /** ADR-0021: fires when a machine's draining state changes or a start is held for drain. */
   onMachineStatusChanged?: (deviceId: string, draining: boolean) => void;
-  /** ADR-0035 Decision 1: quiet notice when a racing `start_worker` is parked for `machine_draining`. */
+  /** ADR-0021 Decision 1: quiet notice when a racing `start_worker` is parked for `machine_draining`. */
   onStartHeldForDrain?: (info: { cmdId: string; deviceId: string; workerId: string | null; threadId: string | null }) => Promise<unknown> | void;
-  /** ADR-0035 Decision 3: daily same-major update notice from Connector. */
+  /** ADR-0021 Decision 3: daily same-major update notice from Connector. */
   onMachineUpdateAvailable?: (deviceId: string, info: MachineUpdateAvailable) => Promise<unknown> | void;
-  /** ADR-0035 Decision 3: post-restart report from an automatic Connector upgrade. */
+  /** ADR-0021 Decision 3: post-restart report from an automatic Connector upgrade. */
   onMachineUpgradeReport?: (deviceId: string, report: MachineUpgradeReport) => Promise<unknown> | void;
   cancelDirectoryReadsForConnection: (connectionId: string, result: DirectoryReadResult) => void;
   cancelDirectoryReadsForDevice: (deviceId: string, result: DirectoryReadResult) => void;
@@ -295,7 +295,7 @@ export class ConnectorProtocol {
     connection.send(JSON.stringify({ t: "pong", re: parsed.data.id, observeTakeovers } satisfies PongMessage));
   }
 
-  /** ADR-0035: live drain view read from the active connector connection state (survives DO hibernation). */
+  /** ADR-0021: live drain view read from the active connector connection state (survives DO hibernation). */
   getMachineDrainState(deviceId: string): { draining: boolean; drainingSince: number | null; reason: string | null } {
     const conn = this.deps.connFor(deviceId);
     const st = conn?.state as unknown as ConnState | null;
@@ -313,14 +313,14 @@ export class ConnectorProtocol {
     return this.getMachineDrainState(deviceId).draining;
   }
 
-  /** ADR-0035 Decision 1 & 3: handles Connector → Steward `machine_status` frames. */
+  /** ADR-0021 Decision 1 & 3: handles Connector → Steward `machine_status` frames. */
   handleMachineStatus(connection: Connection, raw: unknown): void {
     const auth = connection.state as unknown as ConnState | null;
     if (!auth?.deviceId || auth.role === "web") {
       this.deps.sendError(connection, "unauthorized", "unauthenticated machine_status frame");
       return;
     }
-    // ADR-0035 review SF-6: require completed handshake (`connEpoch`) and active device connection
+    // ADR-0021 review SF-6: require completed handshake (`connEpoch`) and active device connection
     // so pre-handshake or superseded sockets cannot mutate draining state or forge upgrade notices.
     if (auth.connEpoch === undefined || this.deps.connFor(auth.deviceId)?.id !== connection.id) {
       this.deps.sendError(connection, "unauthorized", "stale or pre-handshake machine_status frame");
@@ -405,7 +405,7 @@ export class ConnectorProtocol {
     return drainHeld.length;
   }
 
-  /** ADR-0035 Decision 1 race guard: parks a `start_worker` rejected with `machine_draining` back
+  /** ADR-0021 Decision 1 race guard: parks a `start_worker` rejected with `machine_draining` back
    *  into `queued` with `held = 1` and keeps the worker `queued` instead of `markStartFailed()`.
    *  Idempotent and strictly guarded against resurrecting terminal (`failed`/`done`/`expired`) rows (MF-10). */
   private parkStartForDraining(command: OutboxRow, cmdId: string): void {
@@ -573,7 +573,7 @@ export class ConnectorProtocol {
     // operator can drop SERVER_KEY_PREVIOUS.
     const [primary] = await this.deps.serverKeys();
     const rotatedToken = primary && auth.keyId !== primary.id ? await mintToken(primary, auth.deviceId, auth.epoch) : undefined;
-    // ADR-0035 review SF-6: guard against this socket being superseded or closed during the awaits above.
+    // ADR-0021 review SF-6: guard against this socket being superseded or closed during the awaits above.
     if (connection.readyState !== WebSocket.OPEN || this.deps.connFor(auth.deviceId)?.id !== connection.id) {
       return;
     }
@@ -645,7 +645,7 @@ export class ConnectorProtocol {
         }
       }
     }
-    // ADR-0035 Decision 1: when a machine reconnects without draining, clear `held` on rows that
+    // ADR-0021 Decision 1: when a machine reconnects without draining, clear `held` on rows that
     // were held for draining BEFORE queued-start replay so they deliver cleanly on this hello.
     if (hello.draining !== true) {
       this.releaseDrainHeldCommands(auth.deviceId, { deliverNow: false });
@@ -695,7 +695,7 @@ export class ConnectorProtocol {
       if (isTakeoverCommand(row.kind)) continue; // wait for a read-only status reply
       if (row.kind === "start_worker" && row.cmdId.startsWith("takeover-review:") &&
           !this.deps.ownerTakeovers?.capable(deviceId)) continue;
-      // ADR-0035 Decision 1 + review SF-7: queued-start replay on reconnect skips a draining machine
+      // ADR-0021 Decision 1 + review SF-7: queued-start replay on reconnect skips a draining machine
       // AND promotes any unheld `start_worker` into standard drain-hold (`notAfter = NULL`) so a
       // 15–30m drain never kills it with `not_after` or `ack_timeout`.
       if (draining && row.kind === "start_worker") {
@@ -809,7 +809,7 @@ export class ConnectorProtocol {
     const command = this.sql<OutboxRow>`SELECT * FROM outbox WHERE cmdId = ${result.re}`[0];
     if (!command || command.deviceId !== deviceId) return;
     if (command.kind === "register_repo") return this.settleDirectoryRegistration(command, result);
-    // ADR-0035 Decision 1 race guard: a `start_worker` that raced into a draining Connector
+    // ADR-0021 Decision 1 race guard: a `start_worker` that raced into a draining Connector
     // returns `machine_draining` — park it back in `queued` with `held = 1` instead of breaking it.
     if (!result.ok && command.kind === "start_worker") {
       const errObj = (result.error ?? {}) as { code?: unknown };
@@ -1321,7 +1321,7 @@ export class ConnectorProtocol {
         // Events catching up can release a parked hello-snapshot verdict for a reaped
         // worker (issue #13 review finding 2) — resolve before anything reads the state.
         this.deps.ledger.workers.resolveReapPending();
-        // ADR-0022 Stage 3 + Stage 2: auto-approved readonly probes and advisor consults.
+        // ADR-0008 Stage 3 + Stage 2: auto-approved readonly probes and advisor consults.
         void this.deps.dispatchApprovedProposals();
         for (const advisorWorkerId of completedAdvisorWorkers) {
           void this.deps.onAdvisorWorkerReportedDone?.(advisorWorkerId);
@@ -1335,7 +1335,7 @@ export class ConnectorProtocol {
         for (const missingWorkerId of handoffSourceMissingWorkers) {
           void this.deps.onHandoffSourceMissing?.(missingWorkerId);
         }
-        // ADR-0030 Decision 2 (Tier A) & MF-3: run rate-limit auto-handoff BEFORE parallel-group
+        // ADR-0016 Decision 2 (Tier A) & MF-3: run rate-limit auto-handoff BEFORE parallel-group
         // settlement so a rate-limited leg can be replaced atomically before any barrier marks the
         // group failed/completed. Parallel settlement for parked rate-limited legs runs inside
         // `onWorkerRateLimited` only if Tier A does not dispatch a replacement.

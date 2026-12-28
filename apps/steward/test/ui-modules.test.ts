@@ -381,7 +381,7 @@ describe("cards as the workspace reads them", () => {
     expect(canAnswerCard({ kind: "consent" }, "notify:report:w:1", true)).toBe(false);
     expect(await asset("workspace.js")).toContain("const canAnswer = canAnswerCard(card, cardId, open)");
   });
-  it("turns a flat question message into a title, answers and the Thread note (ADR-0003 shape)", () => {
+  it("turns a flat question message into a title, answers and the Thread note (ADR-0001 shape)", () => {
     const view = cardView(askUserCard({ question: "Which approach?", threadTitle: "Fix login", buttons: [{ label: "A", action: "ask:q1:0" }, { label: "B", action: "ask:q1:1", primary: true }] }));
     expect(view).toMatchObject({ tone: "attention", title: "Which approach?", note: "Fix login" });
     expect(view.body).toEqual(["点按钮即可回答；也可以直接回复这条消息。"]); // the hint stays: it is the message's own copy
@@ -1302,7 +1302,7 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
   });
 });
 
-describe("conversable sub-topics helpers (ADR-0023)", () => {
+describe("conversable sub-topics helpers (ADR-0009)", () => {
   it("guards bare /btw from submitting as a normal chat message while allowing valid questions", () => {
     expect(isSideAskInput("/btw")).toBe(true);
     expect(isSideAskInput("  /BTW   ")).toBe(true);
@@ -1437,7 +1437,7 @@ describe("conversable sub-topics helpers (ADR-0023)", () => {
   });
 });
 
-describe("ADR-0026 Stage 3 managed role skills UI helpers", () => {
+describe("ADR-0012 Stage 3 managed role skills UI helpers", () => {
   it("estimates Role skills index characters accurately against server renderer, passes skills on timelineEntry, and keeps CONTROL_PLANE_TABS at 10", async () => {
     expect(CONTROL_PLANE_TABS).toHaveLength(10);
     expect(CONTROL_PLANE_TABS).toContain("recipes");
@@ -1481,7 +1481,7 @@ describe("ADR-0026 Stage 3 managed role skills UI helpers", () => {
   });
 });
 
-describe("ADR-0027 Stage 4 fan-out & Role brakes UI helpers", () => {
+describe("ADR-0013 Stage 4 fan-out & Role brakes UI helpers", () => {
   it("reconciles draftRequestedCommittees against bare roleId busyScopes and grace expiry (M2)", () => {
     const reqs = new Map([
       ["cmt_1", { roleId: "role_a", requestedAt: 1000, sawBusy: false }],
@@ -1672,7 +1672,7 @@ describe("ADR-0027 Stage 4 fan-out & Role brakes UI helpers", () => {
   });
 });
 
-describe("ADR-0031 UI artifact-frame postMessage validation and zero-auto-submit controller", () => {
+describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit controller", () => {
   it("ignores forged event.source, unknown options, mismatched artifactId, and >2 KiB UTF-8 notes; never calls /app/api/actions", async () => {
     const {
       createArtifactFrameController,

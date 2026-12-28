@@ -1,5 +1,5 @@
 // The web pages over real data (issue #22): the done-report card carries a 查看详情 one-time
-// link that lands in the workspace with that Thread selected (ADR-0004; the timeline is in
+// link that lands in the workspace with that Thread selected (ADR-0001; the timeline is in
 // the workspace snapshot, `views.workspace`); the machine page lists devices with live online state; its revoke button bumps the device
 // epoch and closes the live connector connection with 4403 (protocol §5.1); /加机器 in chat
 // issues the pairing code and answers with the npx connect command, redeemable exactly once.

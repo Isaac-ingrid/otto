@@ -99,7 +99,7 @@ const COPY = {
   qsTabConnect: ["Connect computers", "接入电脑"],
   docsKicker: ["Reference", "参考资料"],
   docsTitle: ["Guides and design decisions", "操作指南与架构决策"],
-  docsSub: ["Read the setup guides or follow the design record through ADR-0043.", "查阅运行手册，或按主题阅读截至 ADR-0043 的架构决策。"],
+  docsSub: ["Read the setup guides or follow the design record through ADR-0029.", "查阅运行手册，或按主题阅读截至 ADR-0029 的架构决策。"],
   footerCopy: ["Otto · MIT License", "Otto · MIT 许可证"]
 };
 
@@ -329,83 +329,83 @@ const DOCS_ITEMS = [
     desc: ["How Node and Cloudflare Workers run the same Steward.", "Node 和 Cloudflare Workers 如何运行同一套管家逻辑。"]
   },
   {
-    path: "docs/adr/0037-local-first-onboarding-and-model-optional.md",
-    title: ["ADR-0037 · Local runtime", "ADR-0037 · 本地运行"],
+    path: "docs/adr/0023-local-first-onboarding-and-model-optional.md",
+    title: ["ADR-0023 · Local runtime", "ADR-0023 · 本地运行"],
     desc: ["Delegate a read-only check without a Steward key.", "无需管家密钥即可发起只读检查。"]
   },
   {
-    path: "docs/adr/0038-activity-surface-diff-review-and-decision-economy.md",
-    title: ["ADR-0038 · Activity & review", "ADR-0038 · 动态与审阅"],
+    path: "docs/adr/0024-activity-surface-diff-review-and-decision-economy.md",
+    title: ["ADR-0024 · Activity & review", "ADR-0024 · 动态与审阅"],
     desc: ["Keep approvals visible and anchor comments to a revision.", "保留阻塞审批，让行级批注绑定到所审版本。"]
   },
   {
-    path: "docs/adr/0036-owner-takeover.md",
-    title: ["ADR-0036 · Owner Takeover", "ADR-0036 · 人工接管"],
+    path: "docs/adr/0022-owner-takeover.md",
+    title: ["ADR-0022 · Owner Takeover", "ADR-0022 · 人工接管"],
     desc: ["Freeze automation and return a pushed commit for review.", "冻结自动写入，按已推送的提交验收。"]
   },
   {
-    path: "docs/adr/0043-external-delegation-scoped-bots-and-slack-loop.md",
-    title: ["ADR-0043 · External delegation", "ADR-0043 · 外部委托"],
+    path: "docs/adr/0029-external-delegation-scoped-bots-and-slack-loop.md",
+    title: ["ADR-0029 · External delegation", "ADR-0029 · 外部委托"],
     desc: ["Separate /to-otto, scoped bots and Slack from owner approval.", "区分交入资料、外部 Bot 和 Slack 消息的权限。"]
   },
   {
-    path: "docs/adr/0039-durable-thread-constraints-and-idle-context.md",
-    title: ["ADR-0039 · Durable constraints", "ADR-0039 · 持久约束"],
+    path: "docs/adr/0025-durable-thread-constraints-and-idle-context.md",
+    title: ["ADR-0025 · Durable constraints", "ADR-0025 · 持久约束"],
     desc: ["Carry confirmed decisions into a fresh session.", "换会话后继续遵守已确认的决定。"]
   },
   {
-    path: "docs/adr/0040-verified-team-council-and-living-playbook.md",
-    title: ["ADR-0040 · Council & Playbook", "ADR-0040 · 会诊与岗位工作法"],
+    path: "docs/adr/0026-verified-team-council-and-living-playbook.md",
+    title: ["ADR-0026 · Council & Playbook", "ADR-0026 · 会诊与岗位工作法"],
     desc: ["Verify independent evidence and revise role rules.", "核对会诊依据，修订岗位规则。"]
   },
   {
-    path: "docs/adr/0041-intent-watches-and-look-around-inspection.md",
-    title: ["ADR-0041 · Intent Watches", "ADR-0041 · 意图巡检"],
+    path: "docs/adr/0027-intent-watches-and-look-around-inspection.md",
+    title: ["ADR-0027 · Intent Watches", "ADR-0027 · 意图巡检"],
     desc: ["Decide when a change deserves attention.", "设定哪些变化值得提醒。"]
   },
   {
-    path: "docs/adr/0042-bounded-inter-agent-consultation-and-cross-role-review.md",
-    title: ["ADR-0042 · Bounded consultation", "ADR-0042 · 有界咨询"],
+    path: "docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md",
+    title: ["ADR-0028 · Bounded consultation", "ADR-0028 · 有界咨询"],
     desc: ["Limit requests, review rounds, cost and lifetime.", "限制请求数、复核轮次、费用和有效期。"]
   },
   {
-    path: "docs/adr/0028-local-agent-account-slots.md",
-    title: ["ADR-0028 · Account slots", "ADR-0028 · 账号槽位"],
+    path: "docs/adr/0014-local-agent-account-slots.md",
+    title: ["ADR-0014 · Account slots", "ADR-0014 · 账号槽位"],
     desc: ["Isolate local sign-ins and quota cooldowns.", "隔离本机登录状态与额度冷却。"]
   },
   {
-    path: "docs/adr/0029-always-on-governance-and-quiet-routing.md",
-    title: ["ADR-0029 · Quiet routing", "ADR-0029 · 安静时段"],
+    path: "docs/adr/0015-always-on-governance-and-quiet-routing.md",
+    title: ["ADR-0015 · Quiet routing", "ADR-0015 · 安静时段"],
     desc: ["Route notifications and recover scheduled work.", "按时段分发通知，恢复定时任务。"]
   },
   {
-    path: "docs/adr/0030-cross-engine-in-place-handoff.md",
-    title: ["ADR-0030 · In-place handoff", "ADR-0030 · 原地接力"],
+    path: "docs/adr/0016-cross-engine-in-place-handoff.md",
+    title: ["ADR-0016 · In-place handoff", "ADR-0016 · 原地接力"],
     desc: ["Switch engines on the same machine with a single writer.", "在同一台机器上更换引擎，保持单写者。"]
   },
   {
-    path: "docs/adr/0031-sandboxed-html-artifacts-and-visual-evidence.md",
-    title: ["ADR-0031 · HTML evidence", "ADR-0031 · HTML 证据"],
+    path: "docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md",
+    title: ["ADR-0017 · HTML evidence", "ADR-0017 · HTML 证据"],
     desc: ["Inspect visual reports in a restricted frame.", "在沙箱中查看可视化报告。"]
   },
   {
-    path: "docs/adr/0032-scoped-owner-api-and-event-stream.md",
-    title: ["ADR-0032 · Scoped Owner API", "ADR-0032 · 分权 Owner API"],
+    path: "docs/adr/0018-scoped-owner-api-and-event-stream.md",
+    title: ["ADR-0018 · Scoped Owner API", "ADR-0018 · 分权 Owner API"],
     desc: ["Use scoped tokens and resume an event stream.", "按权限签发令牌，断线后续读事件。"]
   },
   {
-    path: "docs/adr/0033-redacted-artifact-share-links.md",
-    title: ["ADR-0033 · Share links", "ADR-0033 · 分享链接"],
+    path: "docs/adr/0019-redacted-artifact-share-links.md",
+    title: ["ADR-0019 · Share links", "ADR-0019 · 分享链接"],
     desc: ["Scan, redact, expire and revoke artifact links.", "扫描并脱敏产物，设置有效期或撤销链接。"]
   },
   {
-    path: "docs/adr/0034-pluggable-inbound-adapters-and-declarative-recipes.md",
-    title: ["ADR-0034 · Adapters & recipes", "ADR-0034 · 适配器与配方"],
+    path: "docs/adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md",
+    title: ["ADR-0020 · Adapters & recipes", "ADR-0020 · 适配器与配方"],
     desc: ["Route signed events to repeatable workflows.", "接收签名事件，复用声明式流程。"]
   },
   {
-    path: "docs/adr/0035-connector-graceful-drain-upgrade.md",
-    title: ["ADR-0035 · Drain upgrades", "ADR-0035 · 排空升级"],
+    path: "docs/adr/0021-connector-graceful-drain-upgrade.md",
+    title: ["ADR-0021 · Drain upgrades", "ADR-0021 · 排空升级"],
     desc: ["Let active work finish before restarting a Connector.", "等在途任务结束后再重启连接器。"]
   }
 ];

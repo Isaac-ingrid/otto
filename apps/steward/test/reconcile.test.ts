@@ -86,7 +86,7 @@ const threadOf = (snap: Awaited<ReturnType<typeof ownerStubDebug>>, workerId: st
 const workerIn = (snap: Awaited<ReturnType<typeof ownerStubDebug>>, workerId: string) =>
   threadOf(snap, workerId).workers.find((w) => w.workerId === workerId)!;
 
-/** The local channel's "pushes": sent outbound rows (ADR-0003). */
+/** The local channel's "pushes": sent outbound rows (ADR-0001). */
 async function sentOutbound(): Promise<string[]> {
   return (await ownerStub().outboundRows(50)).filter((r) => r.status === "sent").map((r) => String(r.payload));
 }
