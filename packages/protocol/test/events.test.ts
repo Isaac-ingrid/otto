@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { EventsAckMessageSchema, EventsGapMessageSchema, EventsMessageSchema, ResyncMessageSchema, WorkerEventSchema } from "../src/events.ts";
 
+import { quotaSettlement, quotaSettlements } from "./quota-settlements.ts";
+
 describe("WorkerEventSchema", () => {
+  it.each(quotaSettlements)("preserves the exact reset fields for $errorMessage", input => {
+    const ts = Date.now();
+    const event = {workerId:"w",seq:2,ts,type:"settled",...quotaSettlement(input,ts)};
+    const message = {t:"events",id:"quota",batch:[event]};
+    expect(EventsMessageSchema.parse(JSON.parse(JSON.stringify(message)))).toStrictEqual(message);
+  });
+
   it("accepts a progress event with extra fields", () => {
     const e = { workerId: "w1", seq: 1, ts: 1, type: "progress", phase: "tool", tool: "edit", target: "a.ts", turn: 1 };
     expect(WorkerEventSchema.safeParse(e).success).toBe(true);

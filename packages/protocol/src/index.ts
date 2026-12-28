@@ -30,3 +30,5 @@ export * from "./recipes.ts";
 export * from "./local-runtime.ts";
 export * from "./diagnostic-bundle.ts";
 export * from "./owner-handoff.ts";
+export * from "./evidence.ts";
+export * from "./video.ts";

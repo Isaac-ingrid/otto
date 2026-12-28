@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { CmdAckMessageSchema, CmdMessageSchema, CmdResultMessageSchema } from "../src/commands.ts";
+import { WorkerCmdMessageSchema } from "../src/direct-worker-cmd.ts";
 
 describe("CmdMessageSchema", () => {
+  it("preserves the interrupt follow-up field from a browser frame", () => {
+    const frame = JSON.parse('{"t":"worker_cmd","id":"i","workerId":"w","kind":"interrupt","args":{"then":"retry"}}');
+    expect(WorkerCmdMessageSchema.parse(frame).args?.then).toBe("retry");
+  });
+
   it("accepts a well-formed cmd", () => {
     const cmd = { t: "cmd", id: "cmd_1", cseq: 1, kind: "start_worker", workerId: "w1", notAfter: 1791966296285, args: { prompt: "go" } };
     expect(CmdMessageSchema.safeParse(cmd).success).toBe(true);

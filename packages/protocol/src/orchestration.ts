@@ -35,6 +35,7 @@ export const AgentProfileSchema = z.strictObject({
   model: z.string().trim().min(1).max(160).nullable().optional(),
   reasoningEffort: z.enum(REASONING_EFFORTS).nullable().optional(),
   defaultMode: z.enum(["readonly", "write"]).default("write"),
+  fallbackModels: z.array(z.string().trim().min(1).max(160)).max(6).optional(),
   fallbackProfiles: z.array(z.string().trim().regex(PROFILE_ID_RE)).max(6).default([]),
   enabled: z.boolean().default(true),
   updatedAt: z.number().int().optional(),
@@ -408,14 +409,14 @@ export function sanitizePeerContent(text: string): string {
   return text
     .replace(/⟦/g, "[\u27e6]")
     .replace(/⟧/g, "[\u27e7]")
-    .replace(/[\[［]\s*(\/?)\s*PEER_AGENT_([A-Z_]+)[^\]］\r\n]{0,64}[\]］]/gi, (_m, slash: string, kind: string) => {
+    .replace(/[[［]\s*(\/?)\s*PEER_AGENT_([A-Z_]+)[^\]］\r\n]{0,64}[\]］]/gi, (_m, slash: string, kind: string) => {
       const cleanKind = kind.toUpperCase().replace(/(?:_ESCAPED)+$/, "");
       return `[${slash ? "/" : ""}PEER_AGENT_${cleanKind}_ESCAPED]`;
     })
-    .replace(/[【\[［]\s*(\/?)\s*同伴顾问意见[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
+    .replace(/[【[［]\s*(\/?)\s*同伴顾问意见[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
       return `【${slash ? "/" : ""}同伴顾问意见_ESCAPED】`;
     })
-    .replace(/[【\[［]\s*(\/?)\s*同伴代理回执[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
+    .replace(/[【[［]\s*(\/?)\s*同伴代理回执[^】\]］\r\n]{0,64}[】\]］]/g, (_m, slash: string) => {
       return `【${slash ? "/" : ""}同伴代理回执_ESCAPED】`;
     })
     .trim();
@@ -545,3 +546,29 @@ export type PremergeVerifyResultMessage = z.infer<typeof PremergeVerifyResultMes
 export type PremergeVerifyOutcome =
   | { ok: true; result: PremergeVerifyPayload }
   | { ok: false; code: PremergeVerifyErrorCode; message?: string };
+
+// ADR-0030. Only Owner-approved selections, never credentials.
+export const BackupSchema = z.strictObject({
+  provider: z.string().min(1).max(128), modelId: z.string().min(1).max(256),
+  baseUrl: z.string().max(2048).nullable(),
+  thinkingLevel:z.enum(["auto","off","minimal","low","medium","high","xhigh","max"]),
+  allowCrossProvider: z.boolean(), enabled: z.boolean(),
+  dailyBudgetUsd: z.number().positive().max(10000),
+});
+export type Backup = z.infer<typeof BackupSchema>;
+
+export const ReviewMarkSchema = z.strictObject({
+    kind:z.enum(["pin","rect","arrow"]),
+    region:z.array(z.number().min(0).max(1)).length(4),
+    fromRight:z.boolean(),fromBottom:z.boolean(),
+  }).refine(({kind,region:[x,y,w,h]})=>x!+w!<=1.000001 && y!+h!<=1.000001 &&
+    (kind==="pin" ? !w&&!h : kind==="rect" ? !!w&&!!h : !!w||!!h));
+export const ScreenshotReviewSchema = z.strictObject({
+  requestId:z.string().uuid(),artifactId:z.string().regex(/^art_[a-zA-Z0-9_-]{4,80}$/),
+  relKey:z.string().regex(/^[a-z0-9][a-z0-9_-]{0,47}\.(png|webp|jpg)$/),
+  assetSha256:z.string().regex(/^[a-f0-9]{64}$/),
+  width:z.number().int().positive().max(65535),height:z.number().int().positive().max(65535),
+  comment:z.string().trim().min(1).max(1500),
+  marks:z.array(ReviewMarkSchema).min(1).max(32)
+});
+export type ScreenshotReview = z.infer<typeof ScreenshotReviewSchema>;

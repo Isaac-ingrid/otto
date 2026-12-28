@@ -4,7 +4,7 @@ import { z } from 'zod';
 // One bounded argv value. Opaque CLI IDs may contain colons, @ version tags (Vertex), or
 // trailing context suffixes like `[1m]` (Claude); strict qualified provider/model IDs exclude
 // those. Never concatenate a shell command.
-export const AgentModelIdSchema = z.string().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._/@:\[\]-]*$/);
+export const AgentModelIdSchema = z.string().min(1).max(256).regex(/^[A-Za-z0-9][A-Za-z0-9._/@:[\]-]*$/);
 export const AgentModelCapabilitiesSchema = z.object({
   selection: z.enum(['none', 'launch', 'idle']),
   discovery: z.enum(['none', 'suggested', 'enumerated']),
@@ -27,7 +27,7 @@ export const AgentModelCatalogSchema = z.object({
   truncated: z.boolean().optional(),
 });
 export const AgentModelObservationSchema = z.object({
-  id: z.string().min(1).max(256).refine(value => !/[\x00-\x1f\x7f]/.test(value)),
+  id: z.string().min(1).max(256).refine(value => !/[^\x20-\x7e\x80-\uffff]/.test(value)),
   source: z.enum(['state', 'init', 'session']),
   observedAt: z.number().int().nonnegative().max(8_640_000_000_000_000),
 });

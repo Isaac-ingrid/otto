@@ -41,7 +41,7 @@ describe("HelloMessageSchema", () => {
   });
 
   it("rejects a hello missing required fields", () => {
-    const { deviceId, ...withoutDeviceId } = validHello;
+    const { deviceId: _deviceId, ...withoutDeviceId } = validHello;
     expect(HelloMessageSchema.safeParse(withoutDeviceId).success).toBe(false);
   });
 
@@ -78,7 +78,7 @@ describe("WelcomeMessageSchema", () => {
   });
 
   it("rejects a missing re", () => {
-    const { re, ...withoutRe } = validWelcome;
+    const { re: _re, ...withoutRe } = validWelcome;
     expect(WelcomeMessageSchema.safeParse(withoutRe).success).toBe(false);
   });
 });
@@ -254,4 +254,35 @@ describe("ADR-0021: machine drain protocol additions", () => {
     expect(PremergeVerifyErrorCodeSchema.safeParse("machine_draining").success).toBe(true);
     expect((PROPOSAL_REJECT_CODES as readonly string[]).includes("machine_draining")).toBe(true);
   });
+});
+
+it("rejects remote paths, invalid percentages and identifying process fields",async()=>{
+  const {MachineStatsMessageSchema:req,MachineStatsResultMessageSchema:res}=await import("../src/messages.ts");
+  expect(req.safeParse({t:"machine_stats",id:"one",path:"/tmp"}).success).toBe(false);
+  const stats={t:"machine_stats_result",re:"one",sampledAt:1,cpuPercent:65,memory:{totalMB:32,availableMB:8},workers:[],disks:[]};
+  expect(res.safeParse(stats).success).toBe(true);
+  expect(res.safeParse({...stats,cpuPercent:101}).success).toBe(false);
+  expect(res.safeParse({...stats,workers:[{workerId:"w",rssMB:1,cpuPercent:1,argv:"secret"}]}).success).toBe(false);
+  expect(MachineStatusMessageSchema.safeParse({t:"machine_status",draining:false,pressure:"very-high"}).success).toBe(false);
+});
+
+import { inspectVideo,ArtifactManifestSchema,WelcomeFeaturesSchema,FeedbackSubmissionSchema } from "../src/index.ts";
+import { clipBase64 } from "./clip.ts";
+
+it("bounds video receipts, timestamped evidence and normalized marks",()=>{
+  const clip=Uint8Array.from(atob(clipBase64),c=>c.charCodeAt(0));
+  expect(inspectVideo(clip)).toEqual({mimeType:"video/webm",durationMs:1000});
+  expect(inspectVideo(clip.subarray(0,80))).toBeNull();
+  expect(WelcomeFeaturesSchema.parse({mediaUpload:true})).toMatchObject({mediaUpload:true});
+  const manifest={artifactId:"art_clip",kind:"html_report",sha256:"a".repeat(64),relKeys:["a.png"],
+    video:{mediaId:crypto.randomUUID(),sha256:"a".repeat(64),durationMs:15000,byteLength:8388608,mimeType:"video/mp4"},
+    keyframes:{"a.png":0}};
+  expect(ArtifactManifestSchema.safeParse(manifest).success).toBe(true);
+  for(const patch of [{byteLength:8388609},{durationMs:15001},{bytes:"video"}])
+    expect(ArtifactManifestSchema.safeParse({...manifest,video:{...manifest.video,...patch}}).success).toBe(false);
+  expect(FeedbackSubmissionSchema.safeParse({note:"here",requestId:"retry-1"}).success).toBe(true);
+  for (const requestId of ["", "a".repeat(129), "bad/key", 3])
+    expect(FeedbackSubmissionSchema.safeParse({note:"here",requestId}).success).toBe(false);
+  expect(FeedbackSubmissionSchema.safeParse({note:"here",mark:{relKey:"a.png",assetSha256:"a".repeat(64),
+    shape:{kind:"rect",region:[0.9,0,0.3,1],fromRight:false,fromBottom:false}}}).success).toBe(false);
 });

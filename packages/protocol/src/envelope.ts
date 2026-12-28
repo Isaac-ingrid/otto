@@ -3,7 +3,7 @@ const ENCODING = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 export function ulid(timestamp = Date.now()): string {
   let t = timestamp;
-  const timeChars = new Array<string>(10);
+  const timeChars: string[] = [];
   for (let i = 9; i >= 0; i--) {
     timeChars[i] = ENCODING[t % 32]!;
     t = Math.floor(t / 32);

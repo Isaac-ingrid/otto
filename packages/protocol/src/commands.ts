@@ -3,6 +3,9 @@ import { z } from "zod";
 export * from "./owner-takeover.ts";
 import { RepoSchema } from "./messages.ts";
 
+// The wire key denotes follow-up text or its delivery result. It is never a Promise callback.
+export const INTERRUPT_THEN = "then";
+
 export const RegisterRepoArgsSchema = z.strictObject({
   path: z.string().min(1).max(4096).regex(/^[^\0]+$/),
 });

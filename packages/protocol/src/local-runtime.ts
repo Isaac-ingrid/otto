@@ -38,7 +38,7 @@ export const DirectReadonlyDelegationSchema = z.strictObject({
   requestId: z.string().regex(/^[\w-]{8,128}$/),
   threadId: z.string().regex(/^[\w-]{1,128}$/).optional(),
   deviceId: id,
-  repoId: z.string().min(1).max(256).regex(/^[^\x00-\x1f]+$/),
+  repoId: z.string().min(1).max(256).regex(/^[\x20-\uffff]+$/),
   agent: id,
   slotId: AccountSlotSchema.optional(),
   templateId: z.enum(["inspect_recent_changes", "inspect_repo_status", "custom_readonly"]),

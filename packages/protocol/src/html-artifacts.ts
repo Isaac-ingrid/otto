@@ -120,7 +120,20 @@ export const ArtifactOmittedItemSchema = z.strictObject({
 });
 export type ArtifactOmittedItem = z.infer<typeof ArtifactOmittedItemSchema>;
 
+export const ReportVideoSchema=z.strictObject({
+  path:z.string().trim().min(1).max(512),durationMs:z.number().int().positive().max(15000),
+  mimeType:z.enum(["video/mp4","video/webm"]).optional()
+});
+export const ReportKeyframeSchema=ReportScreenshotInputSchema.extend({timestampMs:z.number().int().min(0).max(15000)});
+export const MediaReceiptSchema=z.strictObject({
+  mediaId:z.string().uuid(),sha256:z.string().regex(SHA256_HEX_RE),durationMs:z.number().int().positive().max(15000),
+  mimeType:z.enum(["video/mp4","video/webm"]),byteLength:z.number().int().positive().max(8388608)
+});
+export type MediaReceipt=z.infer<typeof MediaReceiptSchema>;
 export const ArtifactManifestSchema = z.strictObject({
+  video:MediaReceiptSchema.optional(),
+  keyframes:z.record(z.string().regex(ARTIFACT_REL_KEY_RE),z.number().int().min(0).max(15000))
+    .refine(frames=>Object.keys(frames).length<=ARTIFACT_MAX_ASSETS).optional(),
   artifactId: z.string().regex(ARTIFACT_ID_RE),
   kind: ArtifactHtmlKindSchema,
   sha256: z.string().regex(SHA256_HEX_RE).nullable(),

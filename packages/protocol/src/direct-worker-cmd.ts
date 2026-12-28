@@ -4,6 +4,7 @@
 // conversation. v1 scope is deliberately the mechanical subset of §6.2 that already has a
 // deterministic, LLM-free dispatch path — `resume`/`stop_process` are not included.
 import { z } from "zod";
+import { INTERRUPT_THEN } from "./commands.ts";
 
 /** browser → DO: declare which worker's session view is open. Required before `worker_cmd`;
  *  tracked on the connection itself, never inferred from any other state. */
@@ -25,7 +26,7 @@ const WorkerCmdArgsSchema = z.object({
   text: z.string().optional(),
   intent: z.enum(["now", "after", "auto"]).optional(),
   /** `kind: "interrupt"`: "停，然后……" */
-  then: z.string().optional(),
+  [INTERRUPT_THEN]: z.string().optional(),
 });
 
 /** browser → DO → connector: dispatched exactly like a steward-issued `cmd` (§4.2), with no

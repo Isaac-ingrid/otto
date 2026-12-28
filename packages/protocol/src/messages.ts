@@ -79,6 +79,23 @@ const PendingAckSchema = z.object({
   code: z.string().optional(),
 });
 
+export const PressureSchema = z.enum(["unknown","normal","high","critical"]);
+export type Pressure = z.infer<typeof PressureSchema>;
+const pressureFields = {pressure:PressureSchema.optional(),pressureAt:z.number().int().nonnegative().optional()};
+const percent = z.number().min(0).max(100);
+const mb = z.number().nonnegative();
+export const MachineStatsMessageSchema = z.strictObject({t:z.literal("machine_stats"),id:z.string().min(1).max(128)});
+export const MachineStatsResultMessageSchema = z.strictObject({
+  t:z.literal("machine_stats_result"),re:z.string().min(1).max(128),sampledAt:z.number().int().positive(),
+  cpuPercent:percent,
+  memory:z.strictObject({totalMB:mb,availableMB:mb}).refine(m=>m.totalMB>0 && m.availableMB<=m.totalMB),
+  disks:z.array(z.strictObject({scope:z.string().regex(/^volume-[0-9]{1,4}$/),freeMB:mb,totalMB:mb})
+    .refine(d=>d.totalMB>0 && d.freeMB<=d.totalMB)).max(128),
+  workers:z.array(z.strictObject({workerId:z.string().min(1).max(128),cpuPercent:percent,rssMB:mb})).max(512),
+});
+export type MachineStatsMessage = z.infer<typeof MachineStatsMessageSchema>;
+export type MachineStatsResultMessage = z.infer<typeof MachineStatsResultMessageSchema>;
+
 export const HelloMessageSchema = z.object({
   t: z.literal("hello"),
   id: z.string(),
@@ -94,6 +111,7 @@ export const HelloMessageSchema = z.object({
     workerCheckpoint: z.boolean().optional(),
     repoSkills: z.boolean().optional(),
     worktreeAudit: z.boolean().optional(),
+    machineStats: z.boolean().optional(),
     localProbes: z.boolean().optional(),
     gitPrDiff: z.boolean().optional(),
     patchRelay: z.boolean().optional(),
@@ -111,6 +129,7 @@ export const HelloMessageSchema = z.object({
   repos: z.array(RepoSchema),
   limits: z.object({ maxWorkers: z.number().int(), running: z.number().int() }),
   /** ADR-0021: optional drain indicator when a draining connector reconnects mid-drain. */
+  ...pressureFields,
   draining: z.boolean().optional(),
   drainingSince: z.number().int().optional(),
   workers: z.array(WorkerSnapshotSchema),
@@ -147,6 +166,7 @@ export type WelcomeQuietHours = z.infer<typeof WelcomeQuietHoursSchema>;
 
 /** ADR-0021: Optional Steward capability flags advertised on `welcome`. */
 export const WelcomeFeaturesSchema = z.object({
+  mediaUpload: z.boolean().optional(),
   machineStatus: z.boolean().optional(),
   quietHours: WelcomeQuietHoursSchema.optional(),
 });
@@ -200,6 +220,7 @@ export type MachineUpgradeReport = z.infer<typeof MachineUpgradeReportSchema>;
  *  Sent ONLY when Steward's `welcome` advertises `features.machineStatus: true`. */
 export const MachineStatusMessageSchema = z.object({
   t: z.literal("machine_status"),
+  ...pressureFields,
   draining: z.boolean(),
   drainingSince: z.number().int().optional(),
   reason: z.string().regex(SAFE_DRAIN_REASON_RE).optional(),

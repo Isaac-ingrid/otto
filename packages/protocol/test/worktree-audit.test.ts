@@ -79,7 +79,7 @@ describe("worktree_audit / worktree_cleanup protocol schemas & managed key valid
         audit: {
           scannedAt: 1,
           repos: [],
-          worktrees: new Array(WORKTREE_AUDIT_MAX_ITEMS + 1).fill(null),
+          worktrees: Array.from({ length: WORKTREE_AUDIT_MAX_ITEMS + 1 }, () => null),
         },
       }).success,
     ).toBe(false);
