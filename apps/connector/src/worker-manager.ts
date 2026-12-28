@@ -1,4 +1,4 @@
-import { COMMITTEE_MEMBER_ID_RE, ReviewGuardSchema, type ReviewGuard } from "@isaac2ingrid/protocol";
+import { COMMITTEE_MEMBER_ID_RE, INTERRUPT_THEN, ReviewGuardSchema, type ReviewGuard } from "@isaac2ingrid/protocol";
 import { observeCouncilTree } from "./council-baseline.ts";
 import { boundedIdle, idleGitSnapshot, verifiedIdleBlock, injectL1CheckpointIntoPrompt, type CheckpointVersion, ownerCheckpointFiles } from "./worker-checkpoint.ts";
 // WorkerManager, docs/design/connector-pi.md §2/§4.4/§5/§6/§8/§9/§11: worker lifecycle,
@@ -11,7 +11,7 @@ import { boundedIdle, idleGitSnapshot, verifiedIdleBlock, injectL1CheckpointInto
 // settle as error:stall.
 import type { AgentAdapter, Delivery, ErrorClass, RawAdapterEvent, StartSpec, WorkerHandle, WorkerLiveTelemetry, WorkerMode } from "./agent.ts";
 import { PartialInterruptError } from "./agent.ts";
-import { classifyError } from "./adjudication.ts";
+import { classifyError, stewardQuotaError } from "./adjudication.ts";
 import { killOrphans, listDescendants, type ProcRef } from "./descendants.ts";
 import { isTakeoverCommand } from "@isaac2ingrid/protocol";
 import { assertReviewHead, stopTakeoverWriter, protectedTarget, withWorkspaceMutation, handleTakeover } from "./owner-takeover.ts";
@@ -90,8 +90,6 @@ import { collectWorkerCheckpoint } from "./worker-checkpoint.ts";
 import { collectWorkerDiff } from "./worker-diff.ts";
 import { collectWorktreeAudit, executeWorktreeCleanup } from "./worktree-audit.ts";
 import { WorktreeManager, createReadonlyWorktree } from "./worktree.ts";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -268,6 +266,7 @@ export interface WorkerManagerOptions {
   emit?: (workerId: string, fields: Record<string, unknown>) => void;
   /** ADR-0017 Decision 2: single-frame upload channel (`artifact_upload` -> `artifact_upload_ack`) before `report`. */
   uploadArtifact?: ArtifactUploaderFn;
+  uploadMedia?: import("./artifact-upload.ts").MediaUploader;
   now?: () => number;
   recovery?: RecoveryOptions;
   /** §6.3: persist a command's write-ahead marker expectation. The app wires this to the
@@ -323,6 +322,7 @@ export class WorkerManager {
   /** Workers whose automatic resume fired while draining and should be re-armed once drain clears (U1). */
   private readonly deferredAutoResumes = new Map<string, string>();
   private readonly emit?: (workerId: string, fields: Record<string, unknown>) => void;
+  private readonly uploadMediaFn?: import("./artifact-upload.ts").MediaUploader;
   private readonly uploadArtifactFn?: ArtifactUploaderFn;
   private readonly now: () => number;
   private readonly throttles = new Map<string, ProgressThrottle>();
@@ -335,6 +335,8 @@ export class WorkerManager {
   private readonly autoResumeBackoffMs: number;
   private readonly maxAutoResumes: number;
   private readonly resumeWindowMs: number;
+  resourceRoots() { return [...this.adapters.values()].flatMap(a=>a.workerPids?.() ?? []); }
+
   private readonly listDescendantsFn: (pid: number) => Promise<ProcRef[]>;
   private readonly killOrphansFn: (refs: ProcRef[]) => Promise<ProcRef[]>;
   private readonly inspectTailFn: (sessionFile: string | null | undefined) => SessionTail;
@@ -408,6 +410,7 @@ export class WorkerManager {
     this.hookOptions = options.hooks;
     this.emit = options.emit;
     this.uploadArtifactFn = options.uploadArtifact;
+    this.uploadMediaFn = options.uploadMedia;
     this.now = options.now ?? Date.now;
     const recovery = options.recovery ?? {};
     this.snapshotIntervalMs = recovery.snapshotIntervalMs ?? 5000;
@@ -988,18 +991,13 @@ export class WorkerManager {
 
       // ADR-0025: verify the source on the current connection before any L1 injection.
       let effectivePrompt = args.prompt;
+      let checkpoint: Awaited<ReturnType<WorkerManager['verifyIdleCheckpoint']>> = null;
       if (args.handoffFromWorkerId || args.prompt.includes(L1_CHECKPOINT_MARKER)) {
         const source=handoffSourceSnapshot;
-        const saved=source && this.store.takeIdleCheckpoint(source.workerId);
-        if (saved && source) {
-          const block=await boundedIdle(async signal=>{
-            if (!this.checkpointVersion || protectedTarget(this.store,source)) return null;
-            const current=await idleGitSnapshot(source,cwd,this.redactionSecrets(),signal);
-            return verifiedIdleBlock(saved,source,current,this.checkpointVersion);
-          },this.l1CheckpointTimeoutMs);
-          if (!block && args.mode==="write" && args.prompt.includes("【交接简报】"))
-            throw new CommandError("checkpoint_unverified","Worktree or checkpoint changed. Start a fresh task.");
-          effectivePrompt=injectL1CheckpointIntoPrompt(args.prompt,block);
+        if (source && args.handoffFromWorkerId)
+          checkpoint = await this.verifyIdleCheckpoint(source, cwd, args.mode === "write");
+        if (checkpoint) {
+          effectivePrompt = injectL1CheckpointIntoPrompt(args.prompt, checkpoint.block);
         } else {
           effectivePrompt = await collectAndInjectL1HandoffCheckpoint(
             {
@@ -1052,7 +1050,7 @@ export class WorkerManager {
           if (sessionFile) this.store.setSessionObservation(args.workerId, sessionFile, lastKnownEntryId);
           this.expectCommandMarker(commandId, args.workerId, sessionFile, lastKnownEntryId);
         },
-        onPromptAccepted: () => this.store.setPromptAccepted(args.workerId, true),
+        onPromptAccepted: () => this.store.setPromptAccepted(args.workerId, true, checkpoint?.receipt),
         onSessionId: (sid) => {
           if (sid) this.store.setWorkerSessionId(args.workerId, sid);
         },
@@ -1398,7 +1396,7 @@ export class WorkerManager {
       // Parked sends (§8.2 serial, the deliverSend guard above): a slot that freed with no
       // queued worker may still owe a send-relaunch. Idle workers only — entries parked for
       // a starting/lost run drain from their own transition's finally, not from here.
-      for (const workerId of [...this.pendingSends.keys()]) {
+      for (const workerId of Array.from(this.pendingSends.keys())) {
         const worker = this.store.getWorker(workerId);
         if (worker?.state === "idle" && !this.serialSlotHeldByAnother(worker)) {
           void this.drainPendingSends(workerId);
@@ -1579,6 +1577,7 @@ export class WorkerManager {
       throw new CommandError("worktree_dirty", message);
     }
     this.store.clearWorkerWorktree(workerId);
+    this.store.clearCheckpointAfterWorktreeRemoval(workerId);
     return { removed: worker.worktree };
   }
 
@@ -1998,6 +1997,8 @@ export class WorkerManager {
     }
     // idle: prompt starts the next run in the same session. State flips first so a
     // concurrent send cannot double-prompt; on failure it rolls back to idle.
+    if (hot && worker.mode === "write" && this.store.getIdleCheckpoint(workerId))
+      throw new CommandError("checkpoint_unverified", "Idle reclaim is not complete.");
     if (hot) return this.deliverHotPrompt(worker, commandId, input);
     // idle-cold relaunch is a tracked transition exactly like a resume: a send racing the
     // cold-start window queues on the `starting` row and drains when the relaunch settles
@@ -2053,6 +2054,24 @@ export class WorkerManager {
     return { delivery: "prompt" };
   }
 
+  /** Retain the fence across failed verification, launch failure and restart.
+   * Call consume only after the adapter has accepted the new session. */
+  private async verifyIdleCheckpoint(worker: WorkerRow, cwd: string, write: boolean) {
+    const saved = this.store.getIdleCheckpoint(worker.workerId);
+    if (!saved) return null;
+    const block = await boundedIdle(async signal => {
+      if (saved.failed || !this.checkpointVersion || protectedTarget(this.store, worker)) return null;
+      const current = await idleGitSnapshot(worker, cwd, this.redactionSecrets(), signal);
+      return verifiedIdleBlock(saved, worker, current, this.checkpointVersion);
+    }, this.l1CheckpointTimeoutMs);
+    if (protectedTarget(this.store, worker)) throw new CommandError("owner_takeover", "owner_takeover");
+    if (!block && write) {
+      this.store.rejectIdleCheckpoint(worker.workerId, saved.capturedAt);
+      throw new CommandError("checkpoint_unverified", "Worktree or checkpoint changed. Start a fresh task.");
+    }
+    return { block, receipt: block ? { workerId: worker.workerId, capturedAt: saved.capturedAt } : undefined };
+  }
+
   /** §6.2 idle-cold row: relaunch the process with the same `--session-id` and deliver the
    *  text as its prompt — same lock discipline as a resume (§4.3/§9.2), session untouched. */
   private async relaunchForSend(
@@ -2066,26 +2085,21 @@ export class WorkerManager {
     }
     const accountSpec = await this.requireWorkerAccountForContinuation(worker);
     const repo = this.store.getRepo(worker.repoId);
+    if (worker.mode === "write" && !worker.worktree && worker.worktreeCleanedAt && repo?.writePolicy.isolation !== "in-place")
+      throw new CommandError("no_worktree", "Worktree was removed. Start a fresh task.");
     const cwd = worker.worktree ?? repo?.path;
     if (!cwd) throw new CommandError("startup_failed", `no worktree or repo path to reach worker ${workerId} in`);
     const lock = acquireLock(this.stateDir, workerId);
     if (!lock.ok) throw new CommandError("lock_held", `worker ${workerId} is locked by pid ${lock.pid}`, true);
+    let checkpoint: Awaited<ReturnType<WorkerManager["verifyIdleCheckpoint"]>> = null;
     // §10 gate before any state claim: a refusal (session_in_use) must leave the worker
     // exactly as it was — idle, lock released — so a retry after the holder exits works.
     try {
       await this.checkSessionBeforeRelaunch(worker);
-      const saved = this.store.takeIdleCheckpoint(workerId);
-      if (saved && this.checkpointVersion) {
-        const block=await boundedIdle(async signal=>{
-          const current=await idleGitSnapshot(worker,cwd,this.redactionSecrets(),signal);
-          return verifiedIdleBlock(saved,worker,current,this.checkpointVersion!);
-        },this.l1CheckpointTimeoutMs);
-        if (protectedTarget(this.store,worker)) throw new CommandError("owner_takeover","owner_takeover");
-        if (!block && worker.mode==="write")
-          throw new CommandError("checkpoint_unverified","Worktree or checkpoint changed. Start a fresh task.");
-        if (block) input={...input,text:block+"\n\n"+input.text};
-      }
+      checkpoint = await this.verifyIdleCheckpoint(worker, cwd, worker.mode !== "readonly");
+      if (checkpoint?.block) input = {...input, text: checkpoint.block + "\n\n" + input.text};
       if (input.reviewGuard) await this.verifyReview(worker, input.reviewGuard);
+      if (protectedTarget(this.store, worker)) throw new CommandError("owner_takeover", "owner_takeover");
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       throw err;
@@ -2121,7 +2135,7 @@ export class WorkerManager {
         if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
         this.expectCommandMarker(commandId, workerId, sessionFile, lastKnownEntryId);
       },
-      onPromptAccepted: () => this.store.setPromptAccepted(workerId, true),
+      onPromptAccepted: () => this.store.setPromptAccepted(workerId, true, checkpoint?.receipt),
       onSessionId: (sid) => {
         if (sid) this.store.setWorkerSessionId(workerId, sid);
       },
@@ -2294,7 +2308,7 @@ export class WorkerManager {
       // nothing else would bring it back.
       this.rearmIdleReclaimIfIdle(args.workerId);
     }
-    return { aborted, queueReturned: returned.length, ...(then !== undefined ? { then } : {}) };
+    return { aborted, queueReturned: returned.length, ...(then !== undefined ? { [INTERRUPT_THEN]: then } : {}) };
   }
 
   /**
@@ -2623,7 +2637,7 @@ export class WorkerManager {
         cwd: reportCwd,
         report: tail.report,
         secrets: this.redactionSecrets(),
-        upload: this.uploadArtifactFn,
+        upload: this.uploadArtifactFn, uploadMedia: this.uploadMediaFn,
         onOfflineQueue: (batch) => this.enqueuePendingArtifactUpload(batch),
       });
       await this.emitEvent(worker.workerId, "report", { ...wireReport, ...(git ? { git } : {}) });
@@ -2751,6 +2765,8 @@ export class WorkerManager {
       );
     }
     if (adapter.isRunning?.(workerId)) {
+      if (worker.mode === "write" && this.store.getIdleCheckpoint(workerId))
+        throw new CommandError("checkpoint_unverified", "Idle reclaim is not complete.");
       const commandId = options.commandId;
       if (commandId) this.expectCommandMarker(commandId, workerId);
       await adapter.resume(workerId, reason, commandId ? { commandId } : undefined);
@@ -2783,8 +2799,10 @@ export class WorkerManager {
     // must find `launching` set (review N2's invariant), including across the §10 pre-launch
     // check's awaits — otherwise it settles the worker while the relaunch still spawns.
     this.launching.add(workerId);
+    let checkpoint: Awaited<ReturnType<WorkerManager["verifyIdleCheckpoint"]>> = null;
     try {
       await this.checkSessionBeforeRelaunch(worker);
+      checkpoint = await this.verifyIdleCheckpoint(worker, cwd, worker.mode !== "readonly");
       if (this.stopRequested.has(workerId)) {
         // The stop landed during the §10 check's awaits: bail before spawning, leaving the
         // stop's bookkeeping (it settled the worker) as the final word.
@@ -2800,7 +2818,7 @@ export class WorkerManager {
       threadId: worker.threadId,
       cwd,
       mode: worker.mode === "readonly" ? "readonly" : "write",
-      prompt: RESUME_PROMPT,
+      prompt: checkpoint?.block ? checkpoint.block + "\n\n" + RESUME_PROMPT : RESUME_PROMPT,
       commandId: options.commandId ?? `resume-${count}-${this.now()}`,
       ...this.workerModelSpec(worker),
       ...accountSpec,
@@ -2808,7 +2826,7 @@ export class WorkerManager {
         if (sessionFile) this.store.setSessionObservation(workerId, sessionFile, lastKnownEntryId);
         this.expectCommandMarker(options.commandId, workerId, sessionFile, lastKnownEntryId);
       },
-      onPromptAccepted: () => this.store.setPromptAccepted(workerId, true),
+      onPromptAccepted: () => this.store.setPromptAccepted(workerId, true, checkpoint?.receipt),
       onSessionId: (sid) => {
         if (sid) this.store.setWorkerSessionId(workerId, sid);
       },
@@ -3300,7 +3318,7 @@ export class WorkerManager {
             cwd: reportCwd,
             report: event.report,
             secrets: this.redactionSecrets(),
-            upload: this.uploadArtifactFn,
+            upload: this.uploadArtifactFn, uploadMedia: this.uploadMediaFn,
             onOfflineQueue: (batch) => this.enqueuePendingArtifactUpload(batch),
           });
           // CM-3: re-verify superseded fence after async git collection and artifact upload.
@@ -3334,6 +3352,10 @@ export class WorkerManager {
           this.runPrompts.delete(event.workerId);
           return;
         }
+        // Keep bare 429s under the same Steward gate as explicit quota errors.
+        // A local transient retry would race a model handoff.
+        const quota = event.outcome === "error" ? stewardQuotaError(event) : null;
+        if (quota) event = { ...event, ...quota };
         const mergedTelemetry = mergeWorkerTelemetry(
           this.pendingTelemetry.get(event.workerId),
           event.telemetry,
@@ -3638,7 +3660,7 @@ function parseInterruptArgs(args: Record<string, unknown>, envelopeWorkerId: str
     String((args.then as { text: unknown }).text).length > 0
       ? String((args.then as { text: unknown }).text)
       : undefined;
-  return { workerId: commandWorkerId(args, envelopeWorkerId, "interrupt"), ...(then !== undefined ? { then } : {}) };
+  return { workerId: commandWorkerId(args, envelopeWorkerId, "interrupt"), ...(then !== undefined ? { [INTERRUPT_THEN]: then } : {}) };
 }
 
 function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {

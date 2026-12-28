@@ -8,7 +8,7 @@ import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, realpath } from "node:fs/promises";
-import { basename, isAbsolute, join, normalize, relative, resolve } from "node:path";
+import { basename, isAbsolute, join, normalize, relative } from "node:path";
 import { promisify } from "node:util";
 import type { RepoCapability } from "@isaac2ingrid/protocol";
 

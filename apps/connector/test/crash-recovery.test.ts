@@ -14,7 +14,6 @@ import type { StartSpec } from "../src/agent.ts";
 import { LocalStore } from "../src/store.ts";
 import { startMockSteward, type MockSteward } from "./mock-steward.ts";
 import {
-  fakePiAdapter,
   makeGitRepo,
   reportRun,
   tmpDir,
@@ -72,7 +71,7 @@ let sessionsDir: string;
 let repo: string;
 let store: LocalStore;
 let mock: MockSteward;
-const apps: ConnectorApp[] = [];
+const apps: { app: ConnectorApp; adapter: CrashWindowAdapter }[] = [];
 
 beforeEach(async () => {
   dir = tmpDir("otto-crash-recovery");
@@ -87,9 +86,13 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
-  for (const app of apps) app.stop();
-  apps.length = 0;
+  for (const { app } of apps) app.stop();
   await mock.close();
+  // A launch already preparing its worktree can spawn after simulateCrash().
+  // Reap each boot's own children before removing their working directories.
+  for (const { adapter } of apps.splice(0)) {
+    for (const { workerId } of adapter.workerPids()) await adapter.stopProcess(workerId);
+  }
   store.close();
   await removeTree(dir);
 });
@@ -113,7 +116,7 @@ async function removeTree(path: string): Promise<void> {
 
 function bootApp(adapter: CrashWindowAdapter): ConnectorApp {
   const app = new ConnectorApp({ store, stateDir, adapter });
-  apps.push(app);
+  apps.push({ app, adapter });
   return app;
 }
 

@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { comparableProcessStartTime, parseProcStatIdentity, pidAlive, processStartTime } from "./locks.ts";
+import { comparableProcessStartTime, parseProcStatIdentity, pidAlive } from "./locks.ts";
 import { terminateProcess } from "./kill.ts";
 import { win32Table, type Win32Deps, type Win32Row } from "./win32.ts";
 

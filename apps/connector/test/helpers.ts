@@ -1,5 +1,5 @@
 // Shared helpers for connector tests: real git fixtures, fake-pi wiring, and polling waits.
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -27,9 +27,16 @@ export async function makeGitRepo(parent: string, name = "repo-a"): Promise<stri
   await git(repo, ["init", "-b", "main"]);
   await git(repo, ["config", "user.email", "test@otto.local"]);
   await git(repo, ["config", "user.name", "Otto Test"]);
-  writeFileSync(join(repo, "README.md"), `# ${basename(repo)}\n`);
-  await git(repo, ["add", "."]);
-  await git(repo, ["commit", "-m", "init"]);
+  // Import a deterministic snapshot without relying on Git hooks or signing config.
+  const body = "# " + basename(repo) + "\n";
+  execFileSync("git", ["fast-import", "--quiet"], {
+    cwd: repo,
+    input: [
+      "commit refs/heads/main", "committer Otto Test <test@otto.local> 1700000000 +0000",
+      "data 4", "init", "M 100644 inline README.md", "data " + Buffer.byteLength(body), body, "", "done\n",
+    ].join("\n"),
+  });
+  await git(repo, ["read-tree", "-u", "--reset", "HEAD"]);
   return repo;
 }
 
@@ -87,7 +94,7 @@ export function writeScenario(
   extra?: Record<string, unknown>,
 ): string {
   const path = join(dir, `${name}.scenario.json`);
-  writeFileSync(path, JSON.stringify({ ...(startup ? { startup } : {}), ...(extra ?? {}), runs }));
+  writeFileSync(path, JSON.stringify({ ...(startup ? { startup } : {}), ...extra, runs }));
   return path;
 }
 

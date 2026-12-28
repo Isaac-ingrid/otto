@@ -106,7 +106,7 @@ describe("connector restart fault injection (issue #12, connector-pi.md §9/§14
 
     // Boot B over the same store: reconcile BEFORE hello, then the resume completes the task.
     const scenarioB = writeScenario(dir, "scenario-b", [reportRun({ status: "done", summary: "resumed and finished" })]);
-    const appB = await bootApp(scenarioB, { autoResumeBackoffMs: 500 });
+    await bootApp(scenarioB, { autoResumeBackoffMs: 500 });
     await mock.waitConnected();
 
     // bootId changed and the hello snapshot already reflects the reconciliation (§6.1).
@@ -185,7 +185,7 @@ describe("connector restart fault injection (issue #12, connector-pi.md §9/§14
 
     // Boot C finishes the reconciliation; the persisted budget keeps resumes bounded (§9.2).
     const scenarioC = writeScenario(dir, "scenario-c", [reportRun({ status: "done", summary: "recovered on boot C" })]);
-    const appC = await bootApp(scenarioC, { autoResumeBackoffMs: 40 });
+    await bootApp(scenarioC, { autoResumeBackoffMs: 40 });
     await mock.waitConnected();
     await waitFor(
       () =>

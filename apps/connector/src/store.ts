@@ -65,6 +65,7 @@ export class LocalStore {
       workerId TEXT PRIMARY KEY, threadId TEXT NOT NULL, revision INTEGER NOT NULL,
       capturedAt INTEGER NOT NULL, payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB))<=8192)
     )`);
+    this.addColumnIfMissing("idle_checkpoint", "failed", "INTEGER NOT NULL DEFAULT 0");
     this.db.exec(`CREATE TABLE IF NOT EXISTS owner_takeover (
       takeoverId TEXT PRIMARY KEY,
       threadId TEXT NOT NULL,
@@ -639,13 +640,28 @@ export class LocalStore {
 
   saveIdleCheckpoint(workerId:string,threadId:string,revision:number,payload:string) {
     const ts=Date.now();
-    this.db.prepare("DELETE FROM idle_checkpoint WHERE capturedAt<?").run(ts-86400000);
-    this.db.prepare("INSERT OR REPLACE INTO idle_checkpoint VALUES(?,?,?,?,?)").run(workerId,threadId,revision,ts,payload);
+    // Expiry is a verification failure, never permission to drop a write fence.
+    this.db.prepare("UPDATE idle_checkpoint SET failed=1,payload='' WHERE capturedAt<? AND payload<>''").run(ts-86400000);
+    this.db.prepare("INSERT OR IGNORE INTO idle_checkpoint(workerId,threadId,revision,capturedAt,payload) VALUES(?,?,?,?,?)")
+      .run(workerId,threadId,revision,ts,payload);
   }
 
-  takeIdleCheckpoint(workerId:string) {
-    return this.db.prepare("DELETE FROM idle_checkpoint WHERE workerId=? RETURNING *").get(workerId) as
-      {workerId:string;threadId:string;revision:number;capturedAt:number;payload:string}|undefined;
+  getIdleCheckpoint(workerId: string) {
+    return this.db.prepare("SELECT * FROM idle_checkpoint WHERE workerId=?").get(workerId) as
+      {workerId:string;threadId:string;revision:number;capturedAt:number;payload:string;failed:number}|undefined;
+  }
+
+  rejectIdleCheckpoint(workerId: string, capturedAt: number) {
+    this.db.prepare("UPDATE idle_checkpoint SET failed=1 WHERE workerId=? AND capturedAt=?").run(workerId,capturedAt);
+  }
+
+  clearCheckpointAfterWorktreeRemoval(workerId: string) {
+    this.db.prepare("DELETE FROM idle_checkpoint WHERE workerId=? AND EXISTS " +
+      "(SELECT 1 FROM worker WHERE workerId=? AND worktree IS NULL AND worktreeCleanedAt IS NOT NULL)").run(workerId,workerId);
+  }
+
+  deleteIdleCheckpoint(workerId: string, capturedAt: number) {
+    this.db.prepare("DELETE FROM idle_checkpoint WHERE workerId=? AND capturedAt=? AND failed=0").run(workerId,capturedAt);
   }
 
   upsertWorker(worker: WorkerRow): void {
@@ -708,10 +724,19 @@ export class LocalStore {
     return row?.localGateAttempts ?? 1;
   }
 
-  setPromptAccepted(workerId: string, accepted = true): void {
-    this.db
-      .prepare("UPDATE worker SET promptAccepted = ?, updatedAt = ? WHERE workerId = ?")
-      .run(accepted ? 1 : 0, Date.now(), workerId);
+  setPromptAccepted(workerId: string, accepted = true, checkpoint?: { workerId: string; capturedAt: number }): void {
+    // Handoffs consume the source's checkpoint only with the successor's durable receipt.
+    this.db.exec("SAVEPOINT prompt_receipt");
+    try {
+      const result = this.db.prepare("UPDATE worker SET promptAccepted = ?, updatedAt = ? WHERE workerId = ?")
+        .run(accepted ? 1 : 0, Date.now(), workerId);
+      if (accepted && result.changes && checkpoint)
+        this.deleteIdleCheckpoint(checkpoint.workerId, checkpoint.capturedAt);
+      this.db.exec("RELEASE prompt_receipt");
+    } catch (err) {
+      this.db.exec("ROLLBACK TO prompt_receipt; RELEASE prompt_receipt");
+      throw err;
+    }
   }
 
   setWorkerSessionId(workerId: string, sessionId: string): void {

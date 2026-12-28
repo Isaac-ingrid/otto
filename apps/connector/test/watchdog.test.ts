@@ -415,7 +415,7 @@ describe("worker stalls through the manager (fake-pi)", () => {
     store.addRepo({ repoId: repo, name: "repo-a", path: repo, capability: { kind: "git", gitRoot: repo, defaultBranch: "main", remote: null } });
     treeScript = [coldTree()];
 
-    const result = await manager.startWorker("cmd-stall", args());
+    await manager.startWorker("cmd-stall", args());
     await waitFor(() => settledEvent(), 15_000, "settled after respawn");
     expect(settledEvent()).toMatchObject({ outcome: "reported" });
     expect(events.find((e) => e.type === "report")).toMatchObject({ summary: "Recovered after the restart" });

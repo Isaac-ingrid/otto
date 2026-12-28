@@ -782,6 +782,8 @@ export function normalizeReport(args: unknown, options?: NormalizeReportOptions)
   } else if (typeof raw.htmlKind === "string" && raw.htmlKind.trim().length > 0) {
     payload.rawHtmlKind = raw.htmlKind.trim().slice(0, 64);
   }
+  if(raw.video && typeof raw.video==="object") payload.video=raw.video as ReportPayload["video"];
+  if(Array.isArray(raw.keyframes)) payload.keyframes=raw.keyframes.slice(0,32) as ReportPayload["keyframes"];
   if (Array.isArray(raw.screenshots)) {
     payload.screenshots = raw.screenshots.slice(0, 32).map((item) => {
       const rec = typeof item === "object" && item !== null ? (item as Record<string, unknown>) : {};

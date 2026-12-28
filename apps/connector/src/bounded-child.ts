@@ -176,7 +176,7 @@ export async function runBoundedChild(opts: BoundedChildOptions): Promise<Bounde
 
   const envExtra: Record<string, string | undefined> = {
     ...(opts.proxy ? proxyEnvFor(opts.proxy) : {}),
-    ...(opts.extraEnv ?? {}),
+    ...opts.extraEnv,
   };
   if (opts.ensureNodeInPath !== false) {
     const nodeBinDir = dirname(process.execPath);

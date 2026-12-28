@@ -111,7 +111,7 @@ function fresh(entry: CacheEntry | null, deps: Win32Deps): boolean {
   return (deps.now ?? Date.now)() - entry.at < (deps.cacheMs ?? 1000);
 }
 
-function shells(deps: Win32Deps): string[] {
+function shells(): string[] {
   return workingShell ? [workingShell, ...SHELLS.filter((s) => s !== workingShell)] : SHELLS;
 }
 
@@ -123,7 +123,7 @@ export async function win32Table(deps: Win32Deps = {}, opts: { commandLine?: boo
   if (fresh(cached, deps)) return cached!.rows;
   const script = win32Script(opts.commandLine === true);
   const run = deps.exec ?? ((file, args) => execFileAsync(file, args, { encoding: "utf8", windowsHide: true, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }));
-  for (const shell of shells(deps)) {
+  for (const shell of shells()) {
     try {
       const { stdout } = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", script]);
       const rows = parseWin32Table(String(stdout));
@@ -148,7 +148,7 @@ export function win32TableSync(deps: Win32Deps = {}, opts: { commandLine?: boole
     deps.execSync ??
     ((file: string, args: string[]) =>
       spawnSync(file, args, { encoding: "utf8", windowsHide: true, timeout: 15_000, maxBuffer: 32 * 1024 * 1024 }));
-  for (const shell of shells(deps)) {
+  for (const shell of shells()) {
     const res = run(shell, ["-NoProfile", "-NonInteractive", "-Command", script]);
     if (typeof res?.stdout !== "string" || res.stdout.trim() === "") continue;
     try {

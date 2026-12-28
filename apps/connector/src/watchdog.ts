@@ -11,7 +11,7 @@
 import { execFile } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
-import { listDescendants, collectDescendants, win32RowsToPsRows, type DescendantDeps, type ProcRef } from "./descendants.ts";
+import { listDescendants, collectDescendants, win32RowsToPsRows, type DescendantDeps } from "./descendants.ts";
 import { win32Table, type Win32Deps } from "./win32.ts";
 
 const exec = promisify(execFile);
@@ -80,7 +80,7 @@ export interface WatchdogSampleDeps extends DescendantDeps {
  * cached snapshot is exactly zero, which reads as a stone-cold tree and would strike a busy
  * worker — the one outcome the watchdog must never produce. */
 async function sampleTreeCpuWin32(pid: number, deps: WatchdogSampleDeps): Promise<TreeCpuSample | undefined> {
-  const table = await (deps.win32Table ?? win32Table)({ ...(deps.win32Deps ?? {}), cacheMs: 0 }, {});
+  const table = await (deps.win32Table ?? win32Table)({ ...deps.win32Deps, cacheMs: 0 }, {});
   if (table.length === 0) return undefined;
   const rows = win32RowsToPsRows(table);
   // The root's own creation time is in the same table, so its identity key is as verifiable as

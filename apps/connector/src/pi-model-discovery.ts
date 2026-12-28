@@ -65,7 +65,7 @@ export class PiModelDiscovery {
         if (!id || seen.has(id)) continue;
         seen.add(id); count++;
         if (models.length >= 100) continue;
-        const name = typeof raw.name === 'string' && raw.name.length > 0 && raw.name.length <= 256 && !/[\x00-\x1f\x7f]/.test(raw.name) ? raw.name : id;
+        const name = typeof raw.name === 'string' && raw.name.length > 0 && raw.name.length <= 256 && !/[^\x20-\x7e\x80-\uffff]/.test(raw.name) ? raw.name : id;
         // Deliberately reconstruct: no base URL, headers, key, auth or other CLI fields travel.
         models.push({ id, name });
       }

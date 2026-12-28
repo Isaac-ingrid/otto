@@ -247,7 +247,7 @@ describe("B1: LocalStore hook columns, path containment, and SHA-256 approval bi
       "node-hook.mjs",
     );
 
-    store.setRepoHooks(repo, { setupHook: "noexec.sh" }).valueOf;
+    store.setRepoHooks(repo, { setupHook: "noexec.sh" });
     // Even if SQLite held a script that later lost +x on Linux, verifyRepoHooks fails closed.
     registerGitRepo();
     store.setRepoHooks(repo, { setupHook: "noexec.sh" });

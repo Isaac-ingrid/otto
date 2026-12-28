@@ -1,3 +1,6 @@
+import { createHash } from "node:crypto";
+import { MediaReceiptSchema, type MediaReceipt } from "@isaac2ingrid/protocol";
+export type MediaUploader=(input:{workerId:string;artifactId:string;bytes:Buffer;durationMs:number;mimeType:string})=>Promise<MediaReceipt|null>;
 // ADR-0017 Decision 2: Single-frame `artifact_upload` -> `artifact_upload_ack` relay strictly
 // prior to emitting `report`, with HTML fail-fast and offline startup-replay queueing.
 import type {
@@ -97,6 +100,7 @@ export async function ingestAndUploadReportArtifacts(args: {
   report: ReportPayload;
   secrets?: Iterable<string>;
   upload?: ArtifactUploaderFn;
+  uploadMedia?: MediaUploader;
   onOfflineQueue?: (batch: QueuedArtifactUploadBatch) => void;
   artifactId?: string;
 }): Promise<{ wireReport: Record<string, unknown>; artifactManifest?: ArtifactManifest }> {
@@ -249,6 +253,20 @@ export async function ingestAndUploadReportArtifacts(args: {
     decisionOptions,
     omitted,
   });
+  const frames=assets.filter(a=>a.timestampMs!==undefined && relKeys.includes(a.relKey));
+  if(frames.length) manifest.keyframes=Object.fromEntries(frames.map(a=>[a.relKey,a.timestampMs!]));
+  if(prepared.video) {
+    const video=prepared.video;
+    let receipt:MediaReceipt|null=null;
+    try {
+      const result=MediaReceiptSchema.safeParse(await args.uploadMedia?.({workerId,artifactId,...video}));
+      if(result.success) receipt=result.data;
+    } catch { /* Optional evidence never blocks a report. */ }
+    if(receipt && receipt.sha256===createHash("sha256").update(video.bytes).digest("hex") &&
+      receipt.byteLength===video.bytes.length && receipt.durationMs===video.durationMs && receipt.mimeType===video.mimeType)
+      manifest.video=receipt;
+    else pushOmitted(omitted,{path:"<video>",reason:"upload_failed",detail:"mediaUpload unavailable or refused, using available keyframes"});
+  }
   return {
     wireReport: { ...wireReport, artifactManifest: manifest },
     artifactManifest: manifest,

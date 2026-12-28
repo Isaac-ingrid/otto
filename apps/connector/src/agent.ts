@@ -158,6 +158,8 @@ export interface ReportPayload {
   /** Preserves an unrecognized string `htmlKind` from file-based adapters so ingest rejects typos explicitly. */
   rawHtmlKind?: string;
   screenshots?: ReportScreenshotInput[];
+  video?: {path:string;durationMs:number;mimeType?:"video/mp4"|"video/webm"};
+  keyframes?: (ReportScreenshotInput & {timestampMs:number})[];
   decisionOptions?: ArtifactDecisionOption[];
   /** Stage 3 local deterministic gate receipt attached by Connector when contracted. */
   gateReceipt?: GateReceipt;

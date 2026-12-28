@@ -1,5 +1,5 @@
 // On-demand Worker Git Diff collection (`worker_diff` / `worker_diff_result`),
-// docs/plan/worktree-diff-and-archive-cleanup.md §4.
+// docs/plan/archive/worktree-diff-and-archive-cleanup.md §4.
 //
 // Collects changed file summaries (`base` vs working tree + untracked files) and unified
 // diff patches with strict byte budgets, `execFile("git", ..., ["--", filePath])` argv

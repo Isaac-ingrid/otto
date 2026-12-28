@@ -150,11 +150,11 @@ describe("whichWindows", () => {
 describe("checkLaunchSpawnable", () => {
   it("accepts an existing path and reports a truncated one", () => {
     const deps = fsDeps({ [NODE]: "" });
-    expect(checkLaunchSpawnable([NODE, "C:\bin\pi-launcher.js"], deps)).toMatchObject({ ok: true, detail: NODE });
+    expect(checkLaunchSpawnable([NODE, "C:\\bin\\pi-launcher.js"], deps)).toMatchObject({ ok: true, detail: NODE });
     // The 2026-11-10 shape: OTTO_PI_COMMAND split at the space, so argv[0] is "C:\Program".
-    const broken = checkLaunchSpawnable(["C:\Program", "Files\nodejs\node.exe"], deps);
+    const broken = checkLaunchSpawnable(["C:\\Program", "Files\\nodejs\\node.exe"], deps);
     expect(broken.ok).toBe(false);
-    expect(broken.detail).toContain("C:\Program");
+    expect(broken.detail).toContain("C:\\Program");
   });
 
   it("treats a bare name that only resolves to a shim as unspawnable", () => {

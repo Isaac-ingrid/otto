@@ -83,6 +83,10 @@ const reportParameters = Type.Object({
         "Optional HTML artifact kind (default 'html_report'; 'html_decision' requires status 'needs_decision' and 2..6 decisionOptions).",
     }),
   ),
+  video: Type.Optional(Type.Object({path:Type.String(),durationMs:Type.Integer({minimum:1,maximum:15000})},
+    {description:"Finalized local WebM/MP4 up to 8 MiB. Supply keyframes for fallback."})),
+  keyframes: Type.Optional(Type.Array(Type.Object({path:Type.String(),caption:Type.Optional(Type.String()),
+    timestampMs:Type.Integer({minimum:0,maximum:15000})}),{maxItems:6})),
   screenshots: Type.Optional(
     Type.Array(
       Type.Object({

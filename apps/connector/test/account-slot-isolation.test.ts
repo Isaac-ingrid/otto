@@ -62,7 +62,7 @@ async function createCodexHarness(opts: {
 }
 
 beforeEach(() => {
-  dir = tmpDir("otto-accounts-stage1");
+  dir = tmpDir("otto-account-slots");
   stateDir = join(dir, "state");
   sourceCodexHome = join(dir, "home-codex");
   mkdirSync(sourceCodexHome, { recursive: true });

@@ -138,7 +138,7 @@ async function playRun(steps, runIndex, transcriptPath, parentEntryUuid) {
       session_id: sessionId,
       usage: { input_tokens: 900, output_tokens: 120, cache_read_input_tokens: 0 },
       total_cost_usd: 0.012,
-      ...(resultOverride ?? {}),
+      ...resultOverride,
     });
   }
   process.exit(0);

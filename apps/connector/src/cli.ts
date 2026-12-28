@@ -29,7 +29,7 @@
 //                          lock is held by this process and the daemon runs as its child, so a
 //                          crash is restarted with backoff (decision 12) — what the Windows
 //                          logon launcher starts, since a Run value cannot restart anything.
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, writeSync } from "node:fs";
 import { hostname, homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -506,7 +506,6 @@ function describeOptionalAgentLaunch(
  *  to the steward works. */
 async function doctorCommand(): Promise<void> {
   let healthy = true;
-  const dir = stateDir();
   console.log(`otto ${VERSION} · node ${process.version} · ${process.platform}/${process.arch}`);
 
   const [major, minor] = process.versions.node.split(".").map(Number) as [number, number, ...number[]];

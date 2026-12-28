@@ -701,9 +701,10 @@ describe("CommandError surface for the new paths", () => {
     // The stop's synchronous chunk (marker + settle) lands while the launch is still in its
     // first await — the worktree creation. The launch must bail AND undo the allocation.
     const launch = manager.startWorker("cmd-n3-pre", args({ workerId: id }));
-    const expectation = expect(launch).rejects.toMatchObject({ code: "aborted" });
-    await manager.stopProcess(id);
-    await expectation;
+    await Promise.all([
+      expect(launch).rejects.toMatchObject({ code: "aborted" }),
+      manager.stopProcess(id),
+    ]);
 
     expect(store.getWorker(id)).toMatchObject({ state: "idle", lastOutcome: "stopped" });
     expect(store.getWorker(id)?.worktree).toBeNull();

@@ -12,7 +12,7 @@ export const MAX_COOLDOWN_WINDOW_MS = 8 * 86_400_000;
  *  without a concrete reset timestamp in the CLI output. */
 export const DEFAULT_USAGE_LIMIT_COOLDOWN_MS = 60 * 60_000;
 
-/** Minimum relative wait (2 minutes) for generic 429/rate-limit messages to park on a
+/** Minimum relative wait (2 minutes) for generic non-429 rate-limit messages to park on a
  *  cooldown instead of using the 30 s transient retry. */
 const MIN_EXPLICIT_RATE_LIMIT_COOLDOWN_MS = 2 * 60_000;
 
@@ -216,6 +216,15 @@ export function adjudicate(window: RunWindow, nowMs = Date.now()): Adjudication 
   return { outcome: "unreported", lastText: window.lastAssistant?.text || undefined };
 }
 
+/** Some adapters emit a transient result directly. Keep any explicit
+ * deadline when routing 429s to Steward instead of retrying locally. */
+export function stewardQuotaError(event: Pick<Adjudication,"errorClass"|"errorMessage"|"limitedUntil">, now = Date.now()) {
+  if (event.errorClass !== "transient" || !/\b429\b/.test(event.errorMessage ?? "")) return null;
+  const reset = inspectRateLimitReset(event.errorMessage ?? "", now, event.limitedUntil);
+  const errorClass: ErrorClass = reset.sawExplicitTimestamp && !reset.limitedUntil ? "unknown" : "rate_limited";
+  return { errorClass, limitedUntil: reset.limitedUntil };
+}
+
 /** Error classification, connector-pi.md §5.2 item 2 + Stage 1 quota/cooldown split. */
 export function classifyError(
   message: string,
@@ -230,9 +239,10 @@ export function classifyError(
   }
 
   // 2. Subscription / Coding-Plan usage window exhausted, or rate-limit carrying an explicit
-  //    cooldown reset window (> 2 minutes and <= 8 days).
+  //    cooldown reset window. Even a short explicit 429 belongs to Steward:
+  //    dropping the reset would make it indistinguishable from a bare 429.
   const resetInfo = inspectRateLimitReset(message, nowMs, options?.explicitResetAt);
-  if (USAGE_WINDOW_LIMIT_RE.test(msg)) {
+  if (USAGE_WINDOW_LIMIT_RE.test(msg) || (/\b429\b/.test(msg) && resetInfo.sawExplicitTimestamp)) {
     if (resetInfo.sawExplicitTimestamp && resetInfo.limitedUntil === undefined) {
       return "unknown";
     }
@@ -253,7 +263,7 @@ export function classifyError(
   // 3. context: context overflow; suggest a new session with a handoff brief.
   if (/context|token limit|maximum context|context_length|too many tokens|overflow/.test(msg)) return "context";
 
-  // 4. transient (short 429, 5xx, overload, network): one automatic 30 s resume allowed.
+  // 4. transient (unqualified 429, 5xx, overload, network): one automatic 30 s resume allowed.
   if (/\b429\b|rate.?limit|\b5\d\d\b|overload|network|econn|timeout|timed out|fetch failed|socket/.test(msg)) {
     return "transient";
   }

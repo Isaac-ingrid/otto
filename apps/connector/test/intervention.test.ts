@@ -5,7 +5,8 @@
 // prompt, superseding connector-queued sends; and idle reclamation closes the process after
 // the idle window while the session stays on disk. fake-pi models the pi side: steer/
 // follow_up queue, clear_queue hands them back, abort ends the scripted run.
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { INTERRUPT_THEN } from "@isaac2ingrid/protocol";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WorkerManager, type RecoveryOptions } from "../src/worker-manager.ts";
@@ -181,7 +182,7 @@ describe("review round 1 regressions (races around the cold start and the settle
 
     const result = (await manager.handleCommand("cmd-interv-1", "interrupt", {
       workerId: "w-interv-1",
-      then: { text: "停；改按新方案重做" },
+      [INTERRUPT_THEN]: { text: "停；改按新方案重做" },
     })) as { then?: { delivery: string; effect?: string } };
     // §6.2: then = prompt. A steer here would park the text in pi's queue with no run left
     // to apply it, while the outcome claimed after_current_tools.
@@ -418,7 +419,7 @@ describe("interrupt: clear_queue → abort → settle → optional then (§6.2)"
 
     const result = (await manager.handleCommand("cmd-interv-1", "interrupt", {
       workerId: "w-interv-1",
-      then: { text: "停；改用 pnpm install 重来" },
+      [INTERRUPT_THEN]: { text: "停；改用 pnpm install 重来" },
     })) as { aborted: boolean; queueReturned: number; then?: { delivery: string } };
     expect(result.aborted).toBe(true);
     expect(result.then).toMatchObject({ delivery: "prompt" });
@@ -467,7 +468,7 @@ describe("interrupt: clear_queue → abort → settle → optional then (§6.2)"
 
     const result = (await manager.handleCommand("cmd-interv-1", "interrupt", {
       workerId: "w-interv-1",
-      then: { text: "其实停下来后请补做这个" },
+      [INTERRUPT_THEN]: { text: "其实停下来后请补做这个" },
     })) as { aborted: boolean; queueReturned: number; then?: { delivery: string; relaunched?: boolean } };
     expect(result.aborted).toBe(false);
     expect(result.then).toMatchObject({ delivery: "prompt", relaunched: true });
@@ -565,11 +566,11 @@ describe("intervention over the real transport (mock steward)", () => {
     await waitFor(() => mock.resultsFor(sendId), 10_000, "send cmd_result");
     expect(mock.resultsFor(sendId)).toMatchObject({ ok: true, data: { delivery: "steer", effect: "after_current_tools" } });
 
-    const interruptId = mock.sendCmd("interrupt", { workerId: "w-interv-1", then: { text: "停，改用 pnpm install" } });
+    const interruptId = mock.sendCmd("interrupt", { workerId: "w-interv-1", [INTERRUPT_THEN]: { text: "停，改用 pnpm install" } });
     await waitFor(() => mock.resultsFor(interruptId), 15_000, "interrupt cmd_result");
     expect(mock.resultsFor(interruptId)).toMatchObject({
       ok: true,
-      data: { aborted: true, queueReturned: 1, then: { delivery: "prompt" } },
+      data: { aborted: true, queueReturned: 1, [INTERRUPT_THEN]: { delivery: "prompt" } },
     });
 
     // Events ride their own 250 ms batch, so poll the wire rather than snapshotting it.

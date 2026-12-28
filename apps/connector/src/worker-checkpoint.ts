@@ -447,12 +447,13 @@ export async function boundedIdle<T>(fn: (signal: AbortSignal) => Promise<T>, ms
 }
 
 export async function verifiedIdleBlock(
-  saved: { workerId: string; threadId: string; revision: number; capturedAt: number; payload: string },
+  saved: { workerId: string; threadId: string; revision: number; capturedAt: number; payload: string; failed?: number },
   w: WorkerRow,
   current: string | null,
   check: CheckpointVersion,
 ) {
   if (
+    saved.failed ||
     !current ||
     saved.workerId !== w.workerId ||
     saved.threadId !== w.threadId ||

@@ -2,7 +2,7 @@
 // prompt delivery, the `__report` suffix match, stop_reason mapping, the shared adjudication
 // path, resume with `--resume <uuid>`, and the kill-based interrupt — all against
 // fake-claude (connector-pi.md §14's fake-agent strategy, second agent).
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ClaudeAdapter, claudeSessionId, isProposalTool, isReportTool, mapStopReason } from "../src/claude-adapter.ts";

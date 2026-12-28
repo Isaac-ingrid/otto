@@ -9,7 +9,7 @@
 // test ever stops refusing, the run dies before it can write this machine's real Run value: a test
 // that removes a guard must not be able to install anything (see the comments in the cases).
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";

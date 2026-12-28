@@ -1,9 +1,10 @@
 // ADR-0017 Decision 2: Pure local HTML + raster screenshot ingestion, path/symlink
 // containment check, secret redaction, `<img src>` attribute rewriting, and manifest assembly.
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, openSync, readSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { isAbsolute, posix, relative, resolve, sep } from "node:path";
 import {
+  MEDIA_MAX_BYTES, inspectVideo, ReportVideoSchema, ReportKeyframeSchema,
   ARTIFACT_ASSET_MAX_BYTES,
   ARTIFACT_DECISION_OPTIONS_MAX,
   ARTIFACT_DECISION_OPTIONS_MIN,
@@ -26,6 +27,7 @@ import type { ReportPayload } from "./agent.ts";
 import { redactText } from "./redact.ts";
 
 export interface ValidatedScreenshotAsset {
+  timestampMs?: number;
   originalPath: string;
   relKey: string;
   mimeType: ArtifactRasterMime;
@@ -41,6 +43,7 @@ export interface PreparedReportArtifacts {
   htmlBytes: Buffer | null;
   htmlSha256: string | null;
   assets: ValidatedScreenshotAsset[];
+  video?: {bytes:Buffer;durationMs:number;mimeType:"video/webm"|"video/mp4"};
   decisionOptions?: ArtifactDecisionOption[];
   omitted: ArtifactOmittedItem[];
   rejectedReason?: string;
@@ -101,7 +104,7 @@ function resolveContainedFile(
   cwdReal: string,
   rawRelPath: string,
 ):
-  | { ok: true; realPath: string; size: number; normalizedRel: string }
+  | { ok: true; realPath: string; size: number; dev: number; ino: number; normalizedRel: string }
   | { ok: false; reason: "invalid_path" | "outside_worktree" | "not_found" } {
   const trimmed = normalizeRepoRelativeInput(rawRelPath);
   if (!isSafeRepoRelativePath(trimmed)) {
@@ -134,10 +137,29 @@ function resolveContainedFile(
     if (!st.isFile()) {
       return { ok: false, reason: "invalid_path" };
     }
-    return { ok: true, realPath: targetReal, size: st.size, normalizedRel: trimmed };
+    return { ok: true, realPath: targetReal, size: st.size, dev: st.dev, ino: st.ino, normalizedRel: trimmed };
   } catch {
     return { ok: false, reason: "not_found" };
   }
+}
+
+function readVideo(file: Extract<ReturnType<typeof resolveContainedFile>, {ok:true}>) {
+  const fd = openSync(file.realPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.dev !== file.dev || st.ino !== file.ino || st.size !== file.size ||
+        st.size > MEDIA_MAX_BYTES || realpathSync(file.realPath) !== file.realPath)
+      throw new Error("video changed before read");
+    const bytes = Buffer.alloc(st.size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const n = readSync(fd, bytes, used, bytes.length - used, null);
+      if (!n) break;
+      used += n;
+    }
+    if (used !== st.size) throw new Error("video changed during read");
+    return bytes.subarray(0, used);
+  } finally { closeSync(fd); }
 }
 
 function escapeHtmlText(text: string): string {
@@ -407,6 +429,7 @@ export function stripLocalReportArtifactInputs(report: ReportPayload): Record<st
     htmlPath: _htmlPath,
     htmlKind: _htmlKind,
     rawHtmlKind: _rawHtmlKind,
+    video:_video,keyframes:_keyframes,
     screenshots: _screenshots,
     decisionOptions: _decisionOptions,
     ...wireFields
@@ -422,18 +445,23 @@ export function prepareReportArtifacts(args: {
 }): PreparedReportArtifacts | null {
   const { cwd, report, secrets } = args;
   const hasHtmlPath = typeof report.htmlPath === "string" && report.htmlPath.trim().length > 0;
-  const rawScreenshots: ReportScreenshotInput[] = Array.isArray(report.screenshots) ? report.screenshots : [];
+  const rawScreenshots: (ReportScreenshotInput & {timestampMs?:number})[] =
+    Array.isArray(report.screenshots) ? [...report.screenshots] : [];
+  const omitted: ArtifactOmittedItem[] = [];
+  if (Array.isArray(report.keyframes)) for(const frame of report.keyframes) {
+    const parsed=ReportKeyframeSchema.safeParse(frame);
+    if(parsed.success) rawScreenshots.push(parsed.data);
+    else pushOmitted(omitted,{path:"<keyframe>",reason:"invalid_path",detail:"invalid keyframe or timestamp"});
+  }
   const hasInvalidHtmlKind = typeof report.rawHtmlKind === "string" && report.rawHtmlKind.trim().length > 0;
   const explicitDecisionKind = report.htmlKind === "html_decision";
 
-  if (!hasHtmlPath && rawScreenshots.length === 0 && !explicitDecisionKind && !hasInvalidHtmlKind) {
+  if (!report.video && !omitted.length && !hasHtmlPath && rawScreenshots.length === 0 && !explicitDecisionKind && !hasInvalidHtmlKind) {
     return null;
   }
 
   const kind: ArtifactHtmlKind = explicitDecisionKind ? "html_decision" : "html_report";
   const artifactId = args.artifactId ?? `art_${ulid()}`;
-  const omitted: ArtifactOmittedItem[] = [];
-
   if (hasInvalidHtmlKind) {
     const detail = `unsupported htmlKind '${report.rawHtmlKind!.slice(0, 60)}'`;
     pushOmitted(omitted, { path: report.htmlPath ?? "<html_report>", reason: "invalid_decision_options", detail });
@@ -472,6 +500,7 @@ export function prepareReportArtifacts(args: {
     }
   }
   if (!cwdReal) {
+    if(report.video) pushOmitted(omitted,{path:"<video>",reason:"not_found"});
     if (hasHtmlPath) {
       pushOmitted(omitted, { path: report.htmlPath, reason: "not_found", detail: "worktree cwd unavailable" });
     }
@@ -488,6 +517,24 @@ export function prepareReportArtifacts(args: {
       omitted,
       ...(kind === "html_decision" ? { rejectedReason: "html_decision HTML missing or invalid" } : {}),
     };
+  }
+
+  let video:PreparedReportArtifacts["video"];
+  if(report.video) {
+    const parsed=ReportVideoSchema.safeParse(report.video);
+    const resolved=parsed.success && resolveContainedFile(cwdReal,parsed.data.path);
+    if(!parsed.success || !resolved) pushOmitted(omitted,{path:"<video>",reason:"invalid_magic",detail:"invalid duration or metadata"});
+    else if(!resolved.ok) pushOmitted(omitted,{path:"<video>",reason:resolved.reason});
+    else if(resolved.size>MEDIA_MAX_BYTES) pushOmitted(omitted,{path:"<video>",reason:"too_large"});
+    else {
+      try {
+        const bytes=readVideo(resolved);
+        const info=inspectVideo(bytes);
+        if(!info || info.durationMs!==parsed.data.durationMs || (parsed.data.mimeType && parsed.data.mimeType!==info.mimeType))
+          pushOmitted(omitted,{path:"<video>",reason:"invalid_magic",detail:"container or duration mismatch"});
+        else video={bytes,...info};
+      } catch { pushOmitted(omitted,{path:"<video>",reason:"not_found"}); }
+    }
   }
 
   // 1. Validate screenshots (dedup, containment, cap check before read, size, magic bytes).
@@ -536,6 +583,7 @@ export function prepareReportArtifacts(args: {
         : undefined;
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     acceptedAssets.push({
+      ...(Number.isInteger(shot.timestampMs) && shot.timestampMs!>=0 && shot.timestampMs!<=15000 ? {timestampMs:shot.timestampMs}:{}),
       originalPath: resolved.normalizedRel,
       relKey,
       mimeType,
@@ -571,7 +619,7 @@ export function prepareReportArtifacts(args: {
         pushOmitted(omitted, { path: resolvedHtml.normalizedRel, reason: "not_found" });
       }
     }
-  } else if (kind === "html_report" && acceptedAssets.length > 0) {
+  } else if (kind === "html_report" && (acceptedAssets.length > 0 || video)) {
     const gallery = buildFallbackGalleryHtml(report.summary, acceptedAssets, secrets);
     const buf = Buffer.from(gallery, "utf8");
     if (buf.byteLength > ARTIFACT_HTML_MAX_BYTES) {
@@ -590,6 +638,7 @@ export function prepareReportArtifacts(args: {
     htmlBytes: finalHtmlBytes,
     htmlSha256: finalHtmlSha256,
     assets: finalHtmlBytes ? acceptedAssets : [],
+    video,
     ...(validatedOptions ? { decisionOptions: validatedOptions } : {}),
     omitted,
     ...(!finalHtmlBytes && kind === "html_decision" ? { rejectedReason: "html_decision HTML missing or invalid" } : {}),

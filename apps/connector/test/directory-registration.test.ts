@@ -15,7 +15,8 @@ let app: ConnectorApp;
 
 beforeEach(async () => {
   dir = realpathSync(tmpDir("otto-register-directory"));
-  repo = await makeGitRepo(dir);
+  // Git reports its top-level path with forward slashes on Windows as well.
+  repo = (await makeGitRepo(dir)).replaceAll("\\", "/");
   const stateDir = join(dir, "state");
   store = new LocalStore(join(stateDir, "connector.sqlite"));
   mock = startMockSteward();
@@ -25,6 +26,7 @@ beforeEach(async () => {
   app = new ConnectorApp({ store, stateDir, adapter: fakePiAdapter(stateDir, scenario) });
   await app.start();
   await mock.waitHello();
+  expect(mock.hellos()[0]).toMatchObject({pressure:"unknown",pressureAt:0});
 });
 
 afterEach(async () => {

@@ -31,7 +31,7 @@ import {
   PROTOCOL_VERSION,
   reconnectOn,
   RepoSkillOpMessageSchema,
-  RunProbeMessageSchema,
+  MachineStatsMessageSchema, RunProbeMessageSchema,
   ulid,
   WorkerCheckpointMessageSchema,
   WorkerDiffMessageSchema,
@@ -133,6 +133,8 @@ export interface ClientOptions {
   /** ADR-0017: advertises single-frame HTML/screenshot `artifact_upload` channel support. */
   artifactUpload?: boolean;
   /** ADR-0021: reads current local drain status so mid-drain reconnects announce draining on `hello`. */
+  machineStats?: () => Promise<Omit<import("@isaac2ingrid/protocol").MachineStatsResultMessage,"t"|"re">>;
+  getPressure?: () => {pressure:import("@isaac2ingrid/protocol").Pressure;pressureAt:number};
   getDrainStatus?: () => { draining: boolean; drainingSince?: number | null };
   /** Optional async hook run right after `welcome` strictly before queued `EventLog` batches flush.
    *  Returning `false` signals a retryable pre-flush block (e.g. artifact upload timeout) and holds
@@ -190,6 +192,7 @@ export class ConnectorClient {
   private lastFrameAt = 0;
   private sendQueue: StoredEvent[] = [];
   private flushTimer?: NodeJS.Timeout;
+  private statsBusy = false;
   private directoryReads = 0;
   private readonly rpcInFlight = new Map<string, number>();
   private readonly pendingArtifactUploads = new Map<
@@ -358,6 +361,16 @@ export class ConnectorClient {
     });
   }
 
+  readonly uploadMedia:import("./artifact-upload.ts").MediaUploader=async item=>{
+    const credentials=this.store.getCredentials();
+    if(!this.welcomed || this.stewardFeatures.mediaUpload!==true || !credentials) return null;
+    const url=new URL("/media-upload",credentials.serverUrl);
+    url.search=new URLSearchParams({workerId:item.workerId,artifactId:item.artifactId,durationMs:String(item.durationMs)}).toString();
+    const response=await fetch(url,{method:"POST",redirect:"error",signal:AbortSignal.timeout(15000),
+      headers:{authorization:"Bearer "+credentials.token,"content-type":item.mimeType},body:new Uint8Array(item.bytes)});
+    return response.ok ? await response.json() as import("@isaac2ingrid/protocol").MediaReceipt : null;
+  };
+
   private connectOnce(): void {
     const credentials = this.store.getCredentials();
     if (!credentials) throw new Error("no credentials saved; pair with `connect <url> <code>` first");
@@ -397,6 +410,7 @@ export class ConnectorClient {
             workerCheckpoint: Boolean(this.options.checkpointWorker),
             repoSkills: Boolean(this.options.repoSkillOp),
             worktreeAudit: Boolean(this.options.auditWorktrees && this.options.cleanupWorktrees),
+            machineStats: Boolean(this.options.machineStats),
             localProbes: Boolean(this.options.runProbe),
             gitPrDiff: Boolean(this.options.gitPrDiff),
             patchRelay: Boolean(this.options.exportWorkerPatch),
@@ -415,6 +429,7 @@ export class ConnectorClient {
           agents: snap?.agents ?? [],
           repos: snap?.repos ?? [],
           limits: snap?.limits ?? { maxWorkers: 1, running: 0 },
+          ...this.options.getPressure?.(),
           ...(drainStatus?.draining
             ? {
                 draining: true,
@@ -598,6 +613,15 @@ export class ConnectorClient {
         }).finally(() => { this.directoryReads--; });
         return;
       }
+      case "machine_stats": {
+        const req=MachineStatsMessageSchema.safeParse(message);
+        if (!this.welcomed || this.ws!==ws || !req.success || this.statsBusy || !this.options.machineStats) return;
+        this.statsBusy=true;
+        void this.options.machineStats().then(data=>{
+          if (this.ws===ws && this.welcomed) this.send(ws,{t:"machine_stats_result",re:req.data.id,...data});
+        }).catch(()=>{}).finally(()=>{this.statsBusy=false;});
+        return;
+      }
       case "worker_diff":
         return this.dispatchBoundedRpc(ws, message, WorkerDiffMessageSchema, this.options.diffWorker, (r) => ({ workerId: r.workerId, filePath: r.filePath, contextLines: r.contextLines }), "worker_diff_result", "diff", 4, "diff_failed");
       case "worker_checkpoint":
@@ -605,7 +629,7 @@ export class ConnectorClient {
       case "repo_skill_op":
         return this.dispatchBoundedRpc(ws, message, RepoSkillOpMessageSchema, this.options.repoSkillOp, (r) => r.op, "repo_skill_result", "repo_skill", 4, "io_failed");
       case "worktree_audit":
-        return this.dispatchBoundedRpc(ws, message, WorktreeAuditMessageSchema, this.options.auditWorktrees, (r) => ({ ...(r.repoId !== undefined ? { repoId: r.repoId } : {}) }), "worktree_audit_result", "worktree", 2, "audit_failed");
+        return this.dispatchBoundedRpc(ws, message, WorktreeAuditMessageSchema, this.options.auditWorktrees, (r) => (r.repoId !== undefined ? { repoId: r.repoId } : {}), "worktree_audit_result", "worktree", 2, "audit_failed");
       case "worktree_cleanup":
         return this.dispatchBoundedRpc(ws, message, WorktreeCleanupMessageSchema, this.options.cleanupWorktrees, (r) => r.op, "worktree_cleanup_result", "worktree", 2, "cleanup_failed");
       case "run_probe":

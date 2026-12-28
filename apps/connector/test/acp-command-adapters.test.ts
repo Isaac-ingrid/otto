@@ -40,7 +40,7 @@ let worktreeDir: string;
 let outsideDir: string;
 
 beforeEach(() => {
-  rootDir = mkdtempSync(join(tmpdir(), "otto-stage2-"));
+  rootDir = mkdtempSync(join(tmpdir(), "otto-acp-command-"));
   stateDir = join(rootDir, "state");
   worktreeDir = join(rootDir, "worktree");
   outsideDir = join(rootDir, "outside");
@@ -57,7 +57,7 @@ describe("Stage 2 — Generic AcpAdapter (`opencode`, `agentica`)", () => {
   it("ignores replayed history during `session/load`, enforces worktree `realpath` permission confinement (`allow_once` vs `reject_once`), and settles with report", async () => {
     // Create a symlink inside worktree pointing outside to verify `realpathSync` confinement!
     writeFileSync(join(outsideDir, "secret.txt"), "top-secret");
-    symlinkSync(outsideDir, join(worktreeDir, "escaped-link"));
+    symlinkSync(outsideDir, join(worktreeDir, "escaped-link"), process.platform === "win32" ? "junction" : "dir");
     expect(isPathInsideWorktree(join(worktreeDir, "src", "new-file.ts"), worktreeDir)).toBe(true);
     expect(isPathInsideWorktree(join(worktreeDir, "escaped-link", "secret.txt"), worktreeDir)).toBe(false);
     expect(isPathInsideWorktree(join(outsideDir, "secret.txt"), worktreeDir)).toBe(false);

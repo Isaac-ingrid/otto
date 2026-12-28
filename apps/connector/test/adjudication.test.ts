@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import {
   adjudicate,
+  stewardQuotaError,
   classifyError,
   DEFAULT_USAGE_LIMIT_COOLDOWN_MS,
   extractRateLimitResetAt,
   MAX_COOLDOWN_WINDOW_MS,
   normalizeLimitedUntil,
 } from "../src/adjudication.ts";
+
+import { quotaSettlement, quotaSettlements } from "@isaac2ingrid/protocol/test/quota-settlements.ts";
 
 const report = { status: "done" as const, summary: "fixed" };
 
@@ -106,6 +109,18 @@ describe("adjudicate (connector-pi.md §5.2 order)", () => {
     expect(adjudicate({ aborted: false, lastAssistant: { stopReason: 'error', errorMessage: message, text: '' }, report })).toEqual({ outcome: 'error', errorClass: 'unknown', errorMessage: message });
   });
 
+  it.each(quotaSettlements)("emits the expected wire fields for $errorMessage", input => {
+    const now = Date.now();
+    const result = adjudicate({aborted:false,lastAssistant:{
+      stopReason:"error",errorMessage:input.errorMessage,text:"",
+    }},now);
+    if (input.waitMs) expect(result.limitedUntil).toBe(now+input.waitMs);
+    const wire = JSON.parse(JSON.stringify({...result,...stewardQuotaError(result,now)}));
+    expect(wire).toEqual(quotaSettlement(input, now));
+    expect(stewardQuotaError({errorClass:"transient",errorMessage:input.errorMessage},now))
+      .toMatchObject({errorClass:"rate_limited",limitedUntil:input.waitMs?now+input.waitMs:undefined});
+  });
+
   it("3. report called in the window → reported", () => {
     expect(adjudicate({ aborted: false, report })).toEqual({ outcome: "reported", report });
   });
@@ -127,6 +142,7 @@ describe("classifyError & extractRateLimitResetAt (§5.2 + Stage 1 cooldown)", (
     ["403 forbidden", "auth"],
     ["Invalid API key provided", "auth"],
     ["429 Too Many Requests", "transient"],
+    ["429 retry after 60s", "rate_limited"],
     ["503 Service Unavailable", "transient"],
     ["529 overloaded", "transient"],
     ["network error: ECONNRESET", "transient"],

@@ -1150,7 +1150,7 @@ export class AcpAdapter implements AgentAdapter {
         const size = typeof update.size === "number" ? update.size : undefined;
         const costObj =
           typeof update.cost === "object" && update.cost !== null ? (update.cost as Record<string, unknown>) : null;
-        const usage: SessionUsage = { ...(runtime.latestUsage ?? {}) };
+        const usage: SessionUsage = { ...runtime.latestUsage };
         if (used !== undefined || size !== undefined) {
           usage.contextUsage = {
             tokens: used ?? null,
@@ -1445,7 +1445,7 @@ function mergeAcpPromptUsage(
       ? (meta.usage as Record<string, unknown>)
       : undefined);
   if (!latestUsage && !rawUsage) return undefined;
-  const out: SessionUsage = { ...(latestUsage ?? {}) };
+  const out: SessionUsage = { ...latestUsage };
   if (rawUsage) {
     const baseIn =
       typeof rawUsage.input_tokens === "number"

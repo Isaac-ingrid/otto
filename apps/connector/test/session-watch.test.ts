@@ -191,7 +191,7 @@ describe("command recovery (§6.3: delivered / not_delivered / ambiguous, never 
   }, 30_000);
 
   it("a command with no marker expectation stays honestly ambiguous; an unstarted one is not delivered", async () => {
-    const sessionFile = writeChainedSession("w-rec-3", [userEntry("u0", null, "x")]);
+    writeChainedSession("w-rec-3", [userEntry("u0", null, "x")]);
     const log = new CommandLog(store.database);
     log.begin("cmd-stop", { kind: "stop_process", workerId: "w-rec-3" }); // no marker possible
     log.markSending("cmd-stop");
@@ -269,6 +269,7 @@ describe("external-change detection (§10)", () => {
     events.length = 0;
     await manager.handleCommand("cmd-resume-2", "resume", { workerId: "w-ext-1", reason: "manual" }).catch(() => undefined);
     expect(events.find((e) => e.type === "external_activity")).toBeUndefined();
+    await manager.stopProcess("w-ext-1");
     manager.stop();
   }, 60_000);
 
@@ -289,7 +290,7 @@ describe("external-change detection (§10)", () => {
 });
 
 describe("session_in_use (§10: another live pi process holds the session)", () => {
-  function managerWithHolders(recovery: RecoveryOptions, holders: Array<{ pid: number; args: string }>) {
+  function managerWithHolders(recovery: RecoveryOptions) {
     return new WorkerManager({
       store,
       stateDir,
@@ -310,7 +311,7 @@ describe("session_in_use (§10: another live pi process holds the session)", () 
       assistantEntry("a0", "u0", [textBlock("done")]),
     ]);
     seededWorker("w-inuse-1", sessionFile, observeSession(sessionFile).lastEntryId);
-    const manager = managerWithHolders({ findSessionHolders: async () => [{ pid: 424242, args: "pi --session ..." }] }, []);
+    const manager = managerWithHolders({ findSessionHolders: async () => [{ pid: 424242, args: "pi --session ..." }] });
 
     await expect(
       manager.handleCommand("cmd-inuse-1", "resume", { workerId: "w-inuse-1", reason: "manual" }),
@@ -332,7 +333,7 @@ describe("session_in_use (§10: another live pi process holds the session)", () 
         assistantEntry("a0", "u0", [textBlock("done")]),
       ]);
       seededWorker("w-inuse-2", sessionFile, observeSession(sessionFile).lastEntryId);
-      const manager = managerWithHolders({}, []);
+      const manager = managerWithHolders({});
       await expect(
         manager.handleCommand("cmd-inuse-2", "resume", { workerId: "w-inuse-2", reason: "manual" }),
       ).rejects.toMatchObject({ code: "session_in_use" });

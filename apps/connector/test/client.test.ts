@@ -364,3 +364,25 @@ describe("ConnectorClient", () => {
     client.stop();
   });
 });
+
+it("answers stats only after welcome, refusing paths and overlapping reads",async()=>{
+  const read=vi.fn(async()=>({sampledAt:42,cpuPercent:5,memory:{totalMB:512,availableMB:300},disks:[],workers:[]}));
+  const client=new ConnectorClient({store,WebSocketImpl:FakeWebSocket as never,machineStats:read,
+    getPressure:()=>({pressure:"normal",pressureAt:42})});
+  client.start();
+  try {
+    const ws=FakeWebSocket.instances[0]!;
+    ws.simulateOpen();
+    expect(JSON.parse(ws.sent[0]!)).toMatchObject({pressure:"normal",capabilities:{machineStats:true}});
+    const req={t:"machine_stats",id:"stats"};
+    ws.simulateMessage(req);
+    ws.simulateMessage({t:"welcome",re:"x",protocol:1,serverTime:1,sessionId:"s",acks:{},limits:{}});
+    ws.simulateMessage({...req,path:"C:/"});
+    expect(read).not.toHaveBeenCalled();
+    ws.simulateMessage(req);
+    ws.simulateMessage({...req,id:"next"});
+    await vi.waitFor(()=>expect(ws.sent.map(line=>JSON.parse(line))).toContainEqual(
+      expect.objectContaining({t:"machine_stats_result",re:"stats",cpuPercent:5})));
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {client.stop();}
+});

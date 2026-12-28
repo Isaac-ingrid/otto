@@ -5,6 +5,7 @@
 // interrupt failure (clear_queue ok, abort failed) still surfacing queue_returned.
 // These need precise interleaving control, so they drive a fully scriptable AgentAdapter
 // instead of fake-pi's real process boundary.
+import { INTERRUPT_THEN } from "@isaac2ingrid/protocol";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -107,7 +108,7 @@ let adapter: ScriptedAdapter;
 let manager: WorkerManager;
 
 beforeEach(() => {
-  dir = tmpDir("otto-review-round2-test");
+  dir = tmpDir("otto-interrupt-recovery");
   const stateDir = join(dir, "state");
   const repoDir = join(dir, "repo-a");
   mkdirSync(repoDir, { recursive: true });
@@ -180,13 +181,13 @@ describe("review round 2 regressions (R2-1..R2-3)", () => {
 
     const cmd = manager.handleCommand("cmd-int-1", "interrupt", {
       workerId: "w-r2",
-      then: { text: "停；换新方向重做" },
+      [INTERRUPT_THEN]: { text: "停；换新方向重做" },
     });
     // The settle wait times out (nothing settles), the forced prompt hits the dead process
     // — and the fall-through cold-relaunches with the then-text as its prompt.
     await waitFor(() => (adapter.pendingStarts.length === 1 ? true : undefined), 5000, "cold relaunch started");
     resolveStart(adapter);
-    await expect(cmd).resolves.toMatchObject({ aborted: false, then: { delivery: "prompt", relaunched: true } });
+    await expect(cmd).resolves.toMatchObject({ aborted: false, [INTERRUPT_THEN]: { delivery: "prompt", relaunched: true } });
     expect(adapter.startSpecs[0]!.prompt).toBe("停；换新方向重做");
   }, 15_000);
 

@@ -409,6 +409,29 @@ describe("automatic resume policy (connector-pi.md §9.2)", () => {
     expect(eventTypesOf("w-loop-1").filter((t) => t === "resumed")).toHaveLength(2);
   }, 30_000);
 
+  it.each(["429 retry after 60s", "429 too many requests"])("parks %s without a local retry and preserves only explicit deadlines", async errorMessage => {
+    const manager = setupManager([[
+      { emit: { type: "agent_start" } },
+      { emit: { type: "turn_start" } },
+      { emit: { type: "message_end", message: { role:"assistant", content:[], stopReason:"error", errorMessage } } },
+      { emit: { type: "agent_settled", aborted:false } },
+    ]]);
+    store.addRepo({repoId:repo,name:"repo-a",path:repo,capability:{kind:"git",gitRoot:repo,defaultBranch:"main",remote:null}});
+    const workerId = "w-quota-1";
+    const before = Date.now();
+    await manager.startWorker("cmd-quota", {workerId,threadId:"quota",repoId:repo,mode:"readonly",prompt:"Review"});
+    await waitFor(() => eventTypesOf(workerId).includes("settled"), 15_000, "quota settlement");
+    const event = eventsOf(workerId).find(e => e.type === "settled")!;
+    expect(event).toMatchObject({outcome:"error",errorClass:"rate_limited",errorMessage});
+    if (errorMessage.includes("60s")) {
+      expect(event.limitedUntil).toBeGreaterThanOrEqual(before+60_000);
+      expect(event.limitedUntil).toBeLessThanOrEqual(Date.now()+60_000);
+    } else expect(event.limitedUntil).toBeUndefined();
+    expect(store.getWorker(workerId)).toMatchObject({state:"idle",lastOutcome:"error:rate_limited"});
+    expect(store.countResumes(workerId)).toBe(0);
+    manager.simulateCrash();
+  }, 30_000);
+
   it("transient errors auto-resume the still-live process with the fixed prompt", async () => {
     const transientError: ScenarioStep[] = [
       { emit: { type: "agent_start" } },
@@ -420,7 +443,7 @@ describe("automatic resume policy (connector-pi.md §9.2)", () => {
             role: "assistant",
             content: [{ type: "text", text: "" }],
             stopReason: "error",
-            errorMessage: "429 Too Many Requests",
+            errorMessage: "503 Service Unavailable",
           },
         },
       },
@@ -442,6 +465,7 @@ describe("automatic resume policy (connector-pi.md §9.2)", () => {
     const resumed = eventsOf("w-trans-1").find((e) => e.type === "resumed")!;
     expect(resumed).toMatchObject({ reason: "error:transient", count: 1 });
     expect(store.getWorker("w-trans-1")).toMatchObject({ state: "idle", lastOutcome: "reported" });
+    manager.simulateCrash();
   }, 30_000);
 
   it("auth errors never auto-resume: the worker breaks immediately", async () => {

@@ -445,7 +445,7 @@ export class CommandAdapter implements AgentAdapter {
     const reportInstruction =
       `\n\n[Otto Report Contract]: When finished, write a single JSON object matching ` +
       `{"status":"done"|"blocked"|"needs_decision","summary":"...","changes":[...],"answer":"...",` +
-      `"htmlPath":"optional/rel.html","htmlKind":"html_report"|"html_decision","screenshots":[{"path":"rel.png","caption":"..."}],` +
+      `"htmlPath":"optional/rel.html","htmlKind":"html_report"|"html_decision","video":{"path":"clip.webm","durationMs":1000},"keyframes":[{"path":"a.png","timestampMs":0}],"screenshots":[{"path":"rel.png","caption":"..."}],` +
       `"decisionOptions":[{"id":"opt_a","label":"...","summary":"..."}]} ` +
       `to the file path in env OTTO_REPORT_FILE (${reportFile}), or include a final JSON block with "otto_report".`;
 
@@ -514,7 +514,7 @@ export class CommandAdapter implements AgentAdapter {
       child,
       cwd: spec.cwd,
       sessionId: knownSid,
-      promptAcceptedNotified: acceptOnSpawn,
+      promptAcceptedNotified: false,
       finalSeen: false,
       parsedStructuredCount: 0,
       reportFile,
@@ -562,13 +562,11 @@ export class CommandAdapter implements AgentAdapter {
 
     try {
       spec.onSession?.(null, null);
-      if (acceptOnSpawn) {
-        spec.onPromptAccepted?.();
-      }
     } catch {
       // bookkeeping must never fail launch
     }
 
+    if (acceptOnSpawn) child.once("spawn", () => this.markPromptAccepted(runtime));
     this.emit({ type: "progress", workerId: spec.workerId, phase: "thinking", turn: 1 });
     const handle: WorkerHandle = {
       workerId: spec.workerId,
@@ -717,21 +715,14 @@ export class CommandAdapter implements AgentAdapter {
         // bookkeeping must never break stream parsing
       }
     }
-    if (!runtime.promptAcceptedNotified) {
-      runtime.promptAcceptedNotified = true;
-      try {
-        runtime.spec.onPromptAccepted?.();
-      } catch {
-        // bookkeeping must never break stream parsing
-      }
-    }
+    this.markPromptAccepted(runtime);
   }
 
   private markPromptAccepted(runtime: CommandWorkerRuntime): void {
     if (runtime.promptAcceptedNotified) return;
-    runtime.promptAcceptedNotified = true;
     try {
       runtime.spec.onPromptAccepted?.();
+      runtime.promptAcceptedNotified = true;
     } catch {
       // bookkeeping must never break stream parsing
     }

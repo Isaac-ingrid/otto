@@ -91,7 +91,7 @@ The deployment and connector runbooks live in the Otto repository checkout:
 - Deploy Otto on your own server (primary) — `docs/self-hosted.md`
 - Deploy on Cloudflare Workers (alternative) — `docs/deploy.md`
 - Connect a machine — `docs/agent-connect.md`
-- Multi-agent orchestration & quality gates — `docs/plan/multi-agent-orchestration-and-gates.md`
+- Multi-agent orchestration & quality gates — `docs/plan/archive/multi-agent-orchestration-and-gates.md`
 - Usage and agent behavior — `docs/usage.md`
 
 ---

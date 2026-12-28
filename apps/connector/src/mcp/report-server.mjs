@@ -79,6 +79,9 @@ const REPORT_TOOL = {
         description:
           "Optional HTML artifact kind (default 'html_report'; 'html_decision' requires status 'needs_decision' and 2..6 decisionOptions).",
       },
+      video: {type:"object",required:["path","durationMs"],properties:{path:{type:"string"},durationMs:{type:"integer",minimum:1,maximum:15000}}},
+      keyframes:{type:"array",maxItems:6,items:{type:"object",required:["path","timestampMs"],properties:{
+        path:{type:"string"},caption:{type:"string"},timestampMs:{type:"integer",minimum:0,maximum:15000}}}},
       screenshots: {
         type: "array",
         maxItems: 6,

@@ -7,6 +7,7 @@
 import { spawn } from "node:child_process";
 import os from "node:os";
 import { isAbsolute, join } from "node:path";
+import { machineStats, resources, PressureDetector } from "./machine-stats.ts";
 import { ConnectorClient, type ClientOptions } from "./client.ts";
 import { CommandLog, type CommandResult } from "./commands.ts";
 import {
@@ -195,7 +196,7 @@ export function defaultAdapters(
   const effectiveCommands: Partial<Record<CommandAgentKind, StoredCommandAdapterConfig>> = {
     ...(dshEnv ? { dsh: { enabled: true, command: dshEnv } } : {}),
     ...(zcodeEnv ? { zcode: { enabled: true, command: zcodeEnv } } : {}),
-    ...(commandConfigs ?? {}),
+    ...commandConfigs,
   };
   for (const kind of ["dsh", "zcode", "command"] as const) {
     const entry = effectiveCommands[kind];
@@ -229,6 +230,24 @@ export class ConnectorApp {
   private readonly drainPollMs: number;
   private readonly autoUpgradeOpts: ConnectorAppOptions["autoUpgrade"];
   private readonly now: () => number;
+  private readonly pressure = new PressureDetector();
+  private sampleTime=0;
+  private lastPressureSent=0;
+  private sampling=false;
+  private async pollPressure() {
+    if (this.sampling || this.now()-this.sampleTime<30000 && this.sampleTime>0) return;
+    this.sampling=true;
+    try {
+      const prev=this.pressure.value;
+      const pressure=this.pressure.observe(await resources(this.store.listRepos()));
+      this.sampleTime=this.now();
+      if (!this.stopped && (prev!==pressure || this.sampleTime-this.lastPressureSent>=120000)) {
+        if (this.client.sendMachineStatus({draining:this.store.isDraining(this.sampleTime),pressure,pressureAt:this.sampleTime}))
+          this.lastPressureSent=this.sampleTime;
+      }
+    } finally { this.sampling=false; }
+  }
+
   private drainPollTimer?: NodeJS.Timeout;
   private autoUpgradeTimer?: NodeJS.Timeout;
   private lastAnnouncedDraining: boolean | null = null;
@@ -242,7 +261,6 @@ export class ConnectorApp {
     this.drainPollMs = Math.max(20, options.drainPollMs ?? 1_000);
     this.autoUpgradeOpts = options.autoUpgrade;
     this.now = options.autoUpgrade?.now ?? Date.now;
-    const events = new EventLog(options.store.database);
     this.commandLog = new CommandLog(options.store.database);
     const adapters =
       options.adapters ??
@@ -277,6 +295,7 @@ export class ConnectorApp {
         this.client.emit(workerId, fields);
         this.maybeNotifyDesktop(workerId, fields, options.desktopNotifyExec);
       },
+      uploadMedia:item=>this.client.uploadMedia(item),
       uploadArtifact: (item) => this.client.uploadArtifact(item),
       onExpectMarker: (cmdId, meta) => this.commandLog.expectMarker(cmdId, meta),
     });
@@ -316,6 +335,8 @@ export class ConnectorApp {
       wsAgent: options.wsAgent,
       handleCommand: (cmd: CmdMessage) => this.runCommand(cmd),
       snapshot: () => this.snapshot(),
+      machineStats:()=>machineStats(this.store.listRepos(),()=>this.manager.resourceRoots()),
+      getPressure:()=>({pressure:this.pressure.value,pressureAt:this.sampleTime}),
       workersSnapshot: () => this.workersSnapshot(),
       discoverModels: agent => this.manager.refreshAgentModels(agent),
       reviewGuardV1: true,
@@ -415,6 +436,7 @@ export class ConnectorApp {
         if (!this.stopped && this.store.isOpen) {
           this.store.setLastConnectionError(null);
           this.announceMachineStatusOnWelcome();
+          void this.pollPressure().catch(() => {});
         }
         options.onWelcome?.(welcome);
       },
@@ -504,10 +526,8 @@ export class ConnectorApp {
     if (this.stopped || !this.store.isOpen) return;
     const nowMs = this.now();
     const control = this.store.getDrainControl();
-    let expiredNow = false;
     if (control && control.drainRequestedAt !== null && control.drainDeadline !== null && control.drainDeadline <= nowMs) {
       this.store.clearDrain();
-      expiredNow = true;
       this.log?.("drain_expired", { reason: control.drainReason ?? null });
     }
     const draining = this.store.isDraining(nowMs);
@@ -696,6 +716,7 @@ export class ConnectorApp {
     this.drainPollTimer = setInterval(() => {
       try {
         this.pollDrainControl();
+        if (this.client.isWelcomed) void this.pollPressure().catch(()=>{});
       } catch (err) {
         this.log?.("drain_poll_error", { error: err instanceof Error ? err.message : String(err) });
       }

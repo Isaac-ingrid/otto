@@ -1,8 +1,7 @@
 // Issue #27: the connector passes none of its credentials to agents. The connector's
 // credentials (serverUrl / deviceId / device token) live in `~/.otto/connector.sqlite`
 // (0600) and in OTTO_* environment variables — the child env must carry neither.
-import { readFileSync, rmSync, existsSync, mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { childEnv, PiAdapter } from "../src/pi-adapter.ts";

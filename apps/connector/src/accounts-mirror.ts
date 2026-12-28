@@ -75,13 +75,13 @@ function pathWithinDir(candidatePath: string, rootDir: string): boolean {
 
 /** Evicts stat-cache entries tied to `dirPath` (used on slot removal / recreation). */
 export function invalidateAccountDirCaches(dirPath: string): void {
-  for (const key of [...mirrorFileCache.keys()]) {
+  for (const key of mirrorFileCache.keys()) {
     const [srcPath, dstPath] = key.split("\0");
     if ((srcPath && pathWithinDir(srcPath, dirPath)) || (dstPath && pathWithinDir(dstPath, dirPath))) {
       mirrorFileCache.delete(key);
     }
   }
-  for (const key of [...credInspectCache.keys()]) {
+  for (const key of credInspectCache.keys()) {
     const colon = key.indexOf(":");
     const filePath = colon >= 0 ? key.slice(colon + 1) : key;
     if (pathWithinDir(filePath, dirPath)) credInspectCache.delete(key);
