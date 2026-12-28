@@ -169,7 +169,7 @@ export default {
     const url = new URL(request.url);
 
     if ((request.method === "GET" || request.method === "HEAD") &&
-        (url.pathname === LOGO_PATH || url.pathname === AVATAR_PATH || url.pathname === "/i18n.js" || url.pathname === "/feedback.js" || url.pathname === "/feedback.css" || url.pathname === LOGIN_SCRIPT_PATH)) {
+        (url.pathname === LOGO_PATH || url.pathname === AVATAR_PATH || url.pathname === "/i18n.js" || url.pathname === "/dom.js" || url.pathname === "/feedback.js" || url.pathname === "/feedback.css" || url.pathname === LOGIN_SCRIPT_PATH)) {
       const asset = await env.ASSETS.fetch(request);
       const headers = new Headers(asset.headers);
       headers.set("cache-control", "public, max-age=0, must-revalidate");

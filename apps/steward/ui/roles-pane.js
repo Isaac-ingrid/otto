@@ -8,12 +8,12 @@ import {
   emptyRoleDraft,
   emptyRouteDraft,
   renderRoleEditorForm,
-  renderRoleListCard,
   renderRouteEditorForm,
   routeDraftFromRow,
   validateRoleDraft,
   validateRouteDraft,
 } from './roles-pane-forms.js';
+import { renderRoleListCard } from './roles-pane-cards.js';
 
 export const ROLES_PANE_I18N_KEYS = [
   'pbExport', 'pbImport', 'pbPreview', 'pbCollision',
@@ -116,6 +116,20 @@ export function createRolesPane(deps) {
     busyKey: null,
   };
 
+  async function changePlaybook(payload) {
+    if (st.busyKey) return;
+    if (payload.action === 'once') return deps.onPlaybook(payload);
+    st.busyKey = payload.entryId;
+    touch();
+    try {
+      await deps.onPlaybook(payload);
+    } finally {
+      st.busyKey = null;
+      touch();
+    }
+  }
+
+  const collapsedProposals = new Set();
   let loadSeq = 0;
   let openGen = 0;
   let dryRunSeq = 0;
@@ -460,6 +474,7 @@ export function createRolesPane(deps) {
       return Boolean(st.editor || st.routeEditor || st.sourceEditor);
     },
     discardUnsavedChanges() {
+      collapsedProposals.clear();
       openGen += 1;
       dryRunSeq += 1;
       dryRunAbort?.abort();
@@ -472,6 +487,7 @@ export function createRolesPane(deps) {
     },
     render() {
       const busy = Boolean(st.busyKey);
+      const snapshots = new Map((deps.getSnapshot?.()?.roles ?? []).map(r => [r.roleId, r]));
       const activeRoles = st.roles.filter((r) => r.status !== 'archived');
       return h('div', { class: 'cp-pane cp-roles-root' },
         h('div', { class: 'cp-toolbar' },
@@ -508,6 +524,9 @@ export function createRolesPane(deps) {
             : h('div', { class: 'cp-list' },
               st.roles.map((r) => renderRoleListCard({
                 role: r,
+                snapshot: snapshots.get(r.roleId),
+                onPlaybook: changePlaybook,
+                collapsedProposals,
                 busy,
                 onOpenRole: openRole,
                 onEditRole: (target) => { st.editor = draftFromRole(target); touch(); },

@@ -136,7 +136,7 @@ test.describe("ADR-0012 Stage 3: Managed Role Skills browser E2E", () => {
       const dialog = page.locator("#dialog");
 
       // 1. Open Control Plane -> Skills tab; verify all tabs including Recipes and Managed Skills pane renders.
-      await page.locator('button[data-action="roles"]').first().click();
+      await page.locator('#threads-panel [data-action="control-plane"]').click();
       const tabs = dialog.locator(".cp-tabs button");
       await expect(tabs).toHaveCount(10);
       expect(await tabs.evaluateAll(buttons => buttons.map(b => b.id))).toEqual(
@@ -188,6 +188,7 @@ test.describe("ADR-0012 Stage 3: Managed Role Skills browser E2E", () => {
       // 5. Close dialog and open `@e2e-sk` Role view from sidebar.
       await dialog.locator('button[data-action="close-dialog"]').click();
       await expect(dialog).toBeHidden();
+      await page.locator("#sidebar-roles summary").click();
       await page.locator('a[data-nav-role="role_e2e_sk"]').click();
       await expect(page).toHaveURL(/\/app\/roles\/role_e2e_sk$/);
 

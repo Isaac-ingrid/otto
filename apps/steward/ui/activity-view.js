@@ -55,7 +55,7 @@ export function createUndoWindow(events, doc, online, display) {
 
 export function decisionVersion(item) {
   return JSON.stringify([item.at, item.threadId, item.kind, item.title, item.body, item.buttons,
-    item.hasDeferredAction, item.readOnlyQuestion, item.skillOffer, item.depReady, item.htmlDecision]);
+    item.note, item.takeover, item.projectId, item.roleId, item.hasDeferredAction, item.readOnlyQuestion, item.skillOffer, item.depReady, item.htmlDecision]);
 }
 
 export function liveDecision(snapshot, id, version) {
@@ -84,6 +84,8 @@ export function activityRows(snapshot, filter, projectId, roleId) {
   };
   const cards = snapshot.attention.filter(visible);
   const pinned = cards.filter(isBlocking);
+  const counts = { needs: cards.length, running: 0, waiting: 0, review: 0, all: 0 };
+  let external = 0;
   const ordinary = ['needs', 'all'].includes(filter) ? cards.filter(c => !isBlocking(c)) : [];
   const rows = [];
   const byThread = new Map();
@@ -116,9 +118,12 @@ export function activityRows(snapshot, filter, projectId, roleId) {
       review: readyWorkers(thread, snapshot.now).length > 0,
       all: true,
     };
+    for (const id of ['running', 'waiting', 'review', 'all']) if (match[id]) counts[id]++;
+    if (thread.workflow?.waitingOn.some(wait =>
+      ['dependency', 'pr_external', 'quota_cooldown', 'machine_offline'].includes(wait.kind))) external++;
     if (match[filter]) add(thread, items);
   }
-  return { pinned, rows };
+  return { pinned, rows, counts, external };
 }
 
 // Anchors contain identities and versions only. A removed or replaced decision
@@ -151,7 +156,7 @@ export function mergeVisit(anchors, rows) {
   return { order, slots, count };
 }
 
-const waitLabels = {
+export const waitLabels = {
   owner_question: 'waitQuestion', owner_approval: 'waitApproval', dependency: 'waitDependency',
   pr_external: 'waitPr', quota_cooldown: 'waitQuota', machine_offline: 'waitMachine',
   owner_takeover: 'waitOwner', quality_gate: 'waitGate', race_pick: 'waitPick',
@@ -161,6 +166,11 @@ export const ACTIVITY_KEYS = [...Object.values(filters), ...Object.values(waitLa
 function threadNode(thread, now, filter, edit) {
   if (!thread) return h('h2', null, t('allMessages'));
   const flow = thread.workflow;
+  const waits = new Map();
+  for (const wait of flow?.waitingOn ?? []) {
+    if (!waits.has(wait.kind)) waits.set(wait.kind, []);
+    waits.get(wait.kind).push(wait.sourceRef);
+  }
   const workers = new Map(thread.workers.map(w => [w.id, w]));
   const ready = readyWorkers(thread, now);
   const groups = [...(thread.fanouts?.committees ?? []), ...(thread.fanouts?.parallelGroups ?? [])]
@@ -177,17 +187,20 @@ function threadNode(thread, now, filter, edit) {
   }
   const grouped = new Set(groups.flatMap(g => g.members.map(m => m.workerId)));
   return h('article', { class: 'activity-thread' },
-    h('header', null, h('button', { class: 'activity-title', dataset: { select: thread.id } }, thread.title),
+    h('header', null, h('h2', null, h('button', { class: 'activity-title', dataset: { select: thread.id } }, thread.title)),
       h('button', { class: 'button quiet', onclick: () => edit(thread) }, t('activityEdit')),
       filter === 'review' && ready.length && !ready.some(canInspectWorkerDiff)
         ? h('button', { class: 'button', dataset: { select: thread.id } }, t('showInChat')) : null),
-    flow ? h('dl', { class: 'activity-facets' },
-      h('dt', null, t('activityDone')), h('dd', null, flow.doneMeans || '—'),
-      h('dt', null, t('activityOn')), h('dd', null, flow.waitingOn.length
-        ? flow.waitingOn.map(w => h('span', { class: 'cp-badge', title: w.sourceRef }, t(waitLabels[w.kind]))) : '—'),
-      h('dt', null, t('activityNext')), h('dd', null, flow.nextAction || '—')) : null,
+    flow && (flow.doneMeans || flow.nextAction || (filter !== 'needs' && waits.size)) ? h('dl', { class: 'activity-facets' },
+      flow.doneMeans ? [h('dt', null, t('activityDone')), h('dd', null, flow.doneMeans)] : null,
+      waits.size ? [h('dt', null, t('activityOn')), h('dd', null, [...waits].map(([kind, refs]) =>
+        h('span', { class: 'cp-badge', title: refs.join(' · ') }, t(waitLabels[kind]), refs.length > 1 ? ' ×' + refs.length : '')))] : null,
+      flow.nextAction ? [h('dt', null, t('activityNext')), h('dd', null, flow.nextAction)] : null) : null,
     groups.map(g => h('section', { class: 'activity-group' },
       h('header', null, h('strong', null, g.committeeId ? t('fanoutTypeCommittee') : t(`fanoutTopo_${g.topology}`)),
+        h('span', { class: 'group-returned' }, t('activityReturned', {
+          done: g.members.filter(m => m.summary != null || m.answer != null).length, total: g.members.length,
+        })),
         g.topic ?? g.repoRef, tOr('fanoutPhase_' + g.status, g.status),
         ['race', 'split'].includes(g.topology) ? reviewButton(thread.id, null, g.groupId) : null),
       g.members.map(m => workerRow(workers.get(m.workerId))))),
@@ -200,18 +213,138 @@ export function reviewButton(thread, worker, group) {
   } }, t('reviewChanges'));
 }
 
-export function renderActivity(root, { snapshot, filter, project, roleId, focusRole, visit, navigate, refresh, cardNode, edit }) {
-  const { pinned, rows } = activityRows(snapshot, filter, project?.projectId, roleId);
+// Only simple, fully visible approvals may expose actions in the strip.
+// Role suggestions can represent launch plans without carrying a plan type.
+export function requiresReview(card) {
+  return Boolean(card.takeover || card.depReady || card.htmlDecision || card.note ||
+    card.id.startsWith('roleurgent:') || card.buttons.length > 3 ||
+    card.buttons.some(b => /^(rolesug:|launch_plan)/.test(b.action ?? '')) ||
+    /launch_plan/i.test([card.id, card.title, ...card.body].join(' ')) ||
+    [card.title, ...card.body].join(' ').length > 120);
+}
+
+function scopePicker(label, all, values, selected, change) {
+  return h('select', { 'aria-label': t(label), dataset: { focus: label },
+    onchange: e => change(e.target.value || null) },
+    h('option', { value: '' }, t(all)),
+    values.map(([value, name]) => h('option', { value, selected: value === selected }, name)));
+}
+
+const previews = new WeakMap();
+let zoneObserver;
+function checkFit(rail) {
+  if (!rail.clientWidth) return;
+  for (const node of rail.children) {
+    const preview = previews.get(node);
+    if (preview && (node.scrollHeight > node.clientHeight || node.scrollWidth > node.clientWidth)) {
+      previews.delete(node);
+      preview();
+    }
+  }
+}
+
+function renderZone(root, { snapshot, visit, cardNode, review, heading }, pinned, scope, counts, external) {
+  const rail = root.querySelector('.activity-pinned');
+  const bar = root.querySelector('.decision-bar');
+  const byId = new Map(pinned.map(c => [c.id, c]));
+  const arrivals = pinned.filter(c => !visit.pins?.includes(c.id)).reverse();
+  visit.pins = [...arrivals.map(c => c.id), ...(visit.pins ?? []).filter(id => byId.has(id))];
+  rail.onscroll = null;
+  if (!pinned.length) {
+    bar.replaceChildren(icon('check'), t('activityScope'), h('strong', { title: scope }, scope));
+    rail.replaceChildren(h('dl', { class: 'decision-summary' },
+      [['activityClear', 0], ['activityExternal', external], ['activityReview', counts.review]].map(([key, n]) =>
+        h('div', null, h('dt', null, t(key)), h('dd', null, n)))));
+    return;
+  }
+
+  const last = pinned.length - 1;
+  const position = h('span', { class: 'decision-index', 'aria-live': 'polite' });
+  const move = delta => {
+    const next = (visit.pins.indexOf(visit.current) + delta + pinned.length) % pinned.length;
+    rail.scrollLeft = next * rail.clientWidth;
+    syncPosition();
+  };
+  function syncPosition() {
+    const index = Math.min(last, Math.max(0, Math.round(rail.scrollLeft / rail.clientWidth) || 0));
+    visit.current = visit.pins[index];
+    for (const [i, child] of [...rail.children].entries()) child.inert = i !== index;
+    position.textContent = (index + 1) + ' / ' + pinned.length;
+  }
+  const arrow = (key, direction, delta) => h('button', { type: 'button', class: 'icon-button',
+    'aria-label': t(key), dataset: { focus: key }, onclick: () => move(delta) }, icon(direction));
+  bar.replaceChildren(icon('alert'), t('activityPinned'), position);
+  if (last) bar.append(arrow('activityPrev', 'chevron-left', -1), arrow('activityFollowing', 'chevron-right', 1));
+
+  const compact = id => {
+    const c = byId.get(id);
+    const article = h('article', { class: 'activity-decision', dataset: { decision: id } });
+    if (!liveDecision(snapshot, id)) {
+      article.append(t('activityStale'));
+      return article;
+    }
+    const thread = snapshot.threads.find(th => th.id === c.threadId);
+    const lines = c.body.join('\n').split('\n').filter(Boolean);
+    const urgent = id.startsWith('roleurgent:');
+    const title = urgent && lines.length ? lines.shift() : heading(c);
+    const detail = urgent ? [lines.pop(), ...lines].filter(Boolean).join(' · ') :
+      c.body.slice(c.title ? 0 : 1).join(' ');
+    const preview = () => {
+      const impact = [detail, c.note, c.projectName ?? thread?.title ?? c.roleName].filter(Boolean);
+      article.classList.add('decision-preview');
+      article.replaceChildren(h('strong', null, title),
+        h('span', null, impact.join(' · ') || t('activityWhy')),
+        h('button', { class: 'button primary', dataset: { focus: 'review:' + id },
+          onclick: () => review(c) }, t('activityDecide'), icon('chevron-right')));
+    };
+    if (requiresReview(c)) preview();
+    else {
+      const actions = cardNode(c).querySelector('.card-actions');
+      article.append(h('strong', null, title),
+        h('span', null, [detail, t('activityHeld', { source: thread?.title ?? c.id })].filter(Boolean).join(' · ')));
+      if (actions) article.append(actions);
+      previews.set(article, preview);
+    }
+    return article;
+  };
+  rail.replaceChildren(...visit.pins.map(compact));
+  rail.scrollLeft = arrivals.length ? 0 : Math.max(0, visit.pins.indexOf(visit.current)) * rail.clientWidth;
+  syncPosition();
+  rail.onscroll = syncPosition;
+  checkFit(rail);
+  zoneObserver ??= new ResizeObserver(entries => entries.forEach(entry => checkFit(entry.target)));
+  zoneObserver.observe(rail);
+}
+
+export function renderActivity(root, options) {
+  const { snapshot, filter, project, roleId, focusRole, focusProject, viewAll, visit, navigate, refresh, cardNode, edit } = options;
+  const { pinned, rows, counts, external } = activityRows(snapshot, filter, project?.projectId, roleId);
   const result = mergeVisit(visit.order, rows);
   visit.order = result.order;
-  const rail = root.querySelector('.activity-pinned');
   const list = root.querySelector('.activity-list');
-  const bar = root.querySelector('.activity-filters');
-  bar.replaceChildren(...Object.entries(filters).map(([id, key]) => h('button', {
-    'aria-pressed': String(id === filter), dataset: { filter: id }, onclick: () => navigate(id),
-  }, t(key))), h('select',{'aria-label':'聚焦岗位',onchange:e=>focusRole(e.target.value || null)},
-    h('option',{value:''},'全部岗位'),(snapshot.roles ?? []).map(role=>
-      h('option',{value:role.roleId,selected:role.roleId===roleId},role.name))),project ? h('strong', null, project.name ?? project.slug) : '');
+  const tabs = root.querySelector('.activity-tabs');
+  const offset = tabs.scrollLeft;
+  tabs.replaceChildren(...Object.entries(filters).map(([id, key]) => h('button', {
+    'aria-pressed': String(id === filter), dataset: { filter: id, focus: 'filter:' + id }, onclick: () => navigate(id),
+  }, t(key), h('span', null, counts[id]))));
+  tabs.scrollLeft = offset;
+  if (tabs.dataset.active !== filter) {
+    tabs.dataset.active = filter;
+    tabs.querySelector('[aria-pressed=true]').scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+  const projects = (snapshot.projects ?? []).filter(p => p.status !== 'archived');
+  const roles = snapshot.roles ?? [];
+  root.querySelector('.activity-project').replaceChildren(scopePicker('projectsFilterHeading', 'activityProjects',
+    projects.map(p => [p.slug, p.name ?? p.slug]), project?.slug, focusProject));
+  root.querySelector('.activity-filters').replaceChildren(scopePicker('activityRole', 'cpAllRoles',
+    roles.map(r => [r.roleId, r.name]), roleId, focusRole));
+  const range = root.querySelector('.activity-range');
+  range.hidden = !project && !roleId;
+  range.replaceChildren(t('activityRange', { local: counts.needs, other: snapshot.attention.length - counts.needs }),
+    h('button', { class: 'text-button', dataset: { focus: 'view-all' }, onclick: viewAll }, t('activityAll')));
+  const scope = [project?.name ?? project?.slug ?? t('activityProjects'),
+    roles.find(r => r.roleId === roleId)?.name ?? roleId ?? t('cpAllRoles')].join(' · ');
+  renderZone(root, options, pinned, scope, counts, external);
   const banner = root.querySelector('.activity-new');
   banner.disabled = result.count === 0;
   banner.textContent = result.count ? t(result.count === 1 ? 'activityOne' : 'activityNew', { count: result.count }) : t('activityLocked');
@@ -219,24 +352,12 @@ export function renderActivity(root, { snapshot, filter, project, roleId, focusR
   const stale = () => h('p', { class: 'activity-stale', role: 'status' }, t('activityStale'));
   const renderCard = c => {
     if (!liveDecision(snapshot, c.id)) return stale();
-    const thread = snapshot.threads.find(th => th.id === c.threadId);
-    return h('article', { class: 'activity-decision', dataset: { decision: c.id } },
-      thread ? h('button', { class: 'activity-title', dataset: { select: thread.id } }, thread.title) : null,
-      cardNode(c));
+    return h('article', { class: 'activity-decision', dataset: { decision: c.id } }, cardNode(c));
   };
-  const byId = new Map(pinned.map(c => [c.id, c]));
-  const arrivals = pinned.filter(c => !visit.pins?.includes(c.id)).reverse();
-  visit.pins = [...arrivals.map(c => c.id), ...(visit.pins ?? []).filter(id => byId.has(id))];
-  const sortedPins = visit.pins.map(id => byId.get(id));
-  const offsets = new Map([...rail.children].map(node => [node.dataset.decision, node.scrollTop]));
-  rail.replaceChildren(...(pinned.length ? sortedPins.map(renderCard) :
-    [h('p', { class: 'activity-clear' }, icon('check'), t('activityClear'))]));
-  for (const node of rail.children) node.scrollTop = offsets.get(node.dataset.decision) ?? 0;
-  if (arrivals.length) rail.scrollLeft = 0;
   const previous = new Map([...list.children].map(node => [node.dataset.slot, node]));
   const nodes = result.slots.map(row => {
     const old = previous.get(row.key);
-    const height = old?.offsetHeight;
+    const height = old?.getBoundingClientRect().height;
     const node = h('div', { dataset: { slot: row.key } }, row.stale ? stale() :
       row.card ? renderCard(row.card) : threadNode(row.thread, snapshot.now, filter, edit));
     if (height && visit.width === list.clientWidth) node.style.height = height + 'px';

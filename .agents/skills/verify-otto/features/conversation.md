@@ -58,7 +58,14 @@ The existing `apps/steward/e2e/workspace-smoke.spec.ts` scenarios 1, 2, 5 and 15
 3. While a reply streams, click `button[data-action="stop-turn"]`; require the stop notice and
    disappearance of the active stop control.
 4. Reload and reconnect; require retained messages and exactly one model run for the original turn.
-5. Sub-topic modal creation, isolated sub-topic chat, `/btw` side-ask, and Home `focused`/`all` fold pills.
+5. Expand `#context-strip > summary` to reach the sub-topic form, return to Home, and switch
+   `focused`/`all` modes. Check isolated sub-topic chat, `/btw` side-ask, and Home fold pills.
+
+The separate Chromium case `--grep Thread.navigation` in `workspace-smoke.spec.ts` exercises
+local search, cross-day resumption, Account language switching, Review routing, global Running
+and the mobile feed. With 150 seeded messages, a reported Worker and a prior-day timestamp,
+`#thread-resume .resume-card` sits above `#feed`. Desktop entry and mobile reload show the latest
+message without requesting an older page. The summary toggle survives redraws and locale changes.
 
 The public workspace snapshot and final screenshots are captured before fixture teardown; traces
 retain the actions. Passing means the reply actually arrived, stop converged, and the run count did

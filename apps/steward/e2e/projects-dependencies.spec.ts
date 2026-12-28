@@ -152,7 +152,8 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       const dialog = page.locator("#dialog");
 
       // 1. Control Plane -> Projects tab: create #auth-v2 linked to m-api & z-web (excluding a-docs).
-      await page.locator('button[data-action="projects"]').first().click();
+      await page.locator('#threads-panel [data-action="control-plane"]').click();
+      await page.locator("#cp-tab-projects").click();
       await expect(dialog.locator(".cp-projects-root")).toBeVisible();
       await dialog.locator('button[data-focus="cp-projects-new"]').click();
       await dialog.locator('input[data-focus="proj-ed-name"]').fill("Auth V2 Rollout");
@@ -204,6 +205,14 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(page).toHaveURL(/\/app\?project=auth-v2$/);
 
       const projBanner = page.locator("#project-banner");
+      const lens = page.locator("#sidebar-projects select");
+      await expect(lens).toHaveValue("auth-v2");
+      await lens.selectOption("");
+      await expect(page).toHaveURL(/\/app$/);
+      await lens.selectOption("auth-v2");
+      await expect(page).toHaveURL(/\/app\?project=auth-v2$/);
+      await page.locator("#context-strip > summary").click();
+      await expect(projBanner).toBeVisible();
       await expect(projBanner).toContainText("#auth-v2");
       await expect(projBanner).toContainText("Auth V2 Rollout");
       await projBanner.locator(`summary[data-focus="project-spec-toggle:${projectId}"]`).click();
@@ -245,11 +254,15 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       const stageBRow = page.locator("#thread-list .thread-item", { hasText: "Stage B Web" });
       await expect(depsSection.locator(".section-title .dep-status-pill.is-blocked")).toHaveText("blocked");
       await expect(stageBRow.locator(".dep-status-pill.is-blocked")).toHaveText("blocked");
+      await page.locator("#context-strip > summary").click();
+      await expect(projBanner).toBeVisible();
       await expect(projBanner).toContainText("blocked 1");
 
       await page.reload();
       await expect(page.locator("#workspace")).toBeVisible();
       await expect(page).toHaveURL(new RegExp(`/app/threads/${stageBId}\\?project=auth-v2$`));
+      await page.locator("#context-strip > summary").click();
+      await expect(projBanner).toBeVisible();
       await expect(page.locator("#project-banner")).toContainText("blocked 1");
       await expect(stageBRow.locator(".dep-status-pill.is-blocked")).toHaveText("blocked");
 
@@ -306,10 +319,13 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(projBanner).toContainText("blocked 0");
       await expect(projBanner).toContainText("ready 1");
 
+      await page.locator("#context-strip > summary").click();
       await page.locator('#scope-banner button[data-action="all"]').click();
       await expect(page).toHaveURL(/\/app\?project=auth-v2$/);
 
       // Slice 3 Project home shows Stage B Web under "Ready to confirm & start" (choose from 2 candidate repos).
+      await page.locator("#context-strip > summary").click();
+      await expect(projBanner).toBeVisible();
       await expect(projBanner.locator('[data-project-group="ready"]')).toContainText("Stage B Web");
       await expect(projBanner.locator('[data-project-group="ready"]')).toContainText("Choose target repository (2)");
 
@@ -361,7 +377,8 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       expect(projAfter.spend7d).toMatchObject({ workerTokens: 2500, workerReportedCostUsd: 0.03 });
       expect(projAfter.spend7d.stewardTokens).toBeGreaterThan(0);
 
-      await page.locator('button[data-action="projects"]').first().click();
+      await page.locator('#threads-panel [data-action="control-plane"]').click();
+      await page.locator("#cp-tab-projects").click();
       await expect(dialog.locator(".cp-projects-root .cp-card", { hasText: "#auth-v2" })).toContainText("Agents 2.5k ($0.03)");
     } finally {
       connector.close();
@@ -453,6 +470,7 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       }
 
       await page.goto(`${server.baseUrl}/app?project=proj-a`);
+      await page.locator("#context-strip > summary").click();
       const projBanner = page.locator("#project-banner");
       await expect(projBanner).toContainText("No to-dos in this project");
       await expect(projBanner.locator('[data-project-group="ready"]')).toHaveCount(0);

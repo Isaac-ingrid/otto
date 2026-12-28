@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { WATCH_KEYS } from "../ui/intent-watches.js";
+import { createResumeTracker, reportedDone, resumeFacts } from "../ui/model.js";
 import { ACTIVITY_KEYS } from "../ui/activity-view.js";
 import { h, svg, renderMobileCount } from "../ui/dom.js";
 // The workspace's browser code, tested where it can be: the pure modules (format.js, model.js,
@@ -68,11 +69,7 @@ async function fetchAsset(name: string): Promise<Response> {
 
 const asset = async (name: string): Promise<string> => (await fetchAsset(name)).text();
 
-// login.js is the pre-session sign-in script: it ships as its own public asset (not under the
-// session-gated /app/assets/* tree) and deliberately does not import i18n.js (candidate-2
-// design §6) — it is included here for the import-export check (it has no
-// imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
-// own file list is separate and intentionally does not reach it.
+// Discover all shipped modules for the import and workspace copy checks.
 const SCRIPTS = Object.keys(import.meta.glob("../ui/*.js")).map(path => path.split("/").pop()!).sort();
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
@@ -203,14 +200,22 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["machine-resources-view.js", "model-resilience-view.js", "share-redaction-editor.js", "feedback-inbox-view.js", "feedback.js", "workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of [...SCRIPTS, "workspace.html"]) {
+      if (name === "login.js") continue; // The sign-in page carries its own dictionary.
       const source = await asset(name);
-      for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
+      for (const args of callArguments(source, "t")) {
+        // Ignore a comparison operand or a dynamic prefix. Both branches of a ternary still count.
+        for (const key of args.matchAll(/'([A-Za-z_:]+)'(?!\s*[?+])/g)) used.add(key[1]!);
+      }
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
     }
+    for (const status of ["PREPARING", "ACTIVE", "RETURNING", "RELEASED", "ABANDONED", "REFUSED"])
+      used.add(`take${status}`);
     for (const state of ["pending","accepted","rejected","private","published","withdrawn","unassigned","dispatched","resolved"])
       used.add(`feedbackState_${state}`);
     // Keys built from data: card kinds, worker states, connection states, and the copy tables.
+    for (const level of ["auto", "off", "minimal", "low", "medium", "high", "xhigh", "max"]) used.add(`thinking_${level}`);
+    for (const mode of ["always_worker", "on_demand", "role_only"]) used.add(`cpRoleSkillMode_${mode}`);
     for (const mode of ['on_demand', 'idle_prepare', 'idle_smart']) used.add(mode);
     for (const status of ['saved', 'verification_failed', 'verified', 'busy', 'conflict']) used.add(`modelDraft_${status}`);
     for (const kind of ["question", "consent", "offline", "offer", "memory"]) used.add(`kind${kind[0]!.toUpperCase()}${kind.slice(1)}`);
@@ -371,6 +376,36 @@ describe("what the page derives from a snapshot", () => {
   it("puts messages under one divider per day", () => {
     const keyOf = (ts: number) => (ts < 100 ? "day-1" : "day-2");
     expect(groupByDay([{ at: 1 }, { at: 50 }, { at: 150 }, { at: 160 }], keyOf).map((group: { key: string; messages: unknown[] }) => [group.key, group.messages.length])).toEqual([["day-1", 2], ["day-2", 2]]);
+  });
+
+  it("derives resumption from facts without turning a report into verification", () => {
+    expect(resumeFacts({ goal: "  ", state: "idle", workflow: { waitingOn: [] } })).toBeNull();
+    const worker = { id: "b", state: "idle", outcome: "reported:done", lastEventAt: 7, gateStatus: "none" };
+    const facts = resumeFacts({
+      goal: " Verify ", workers: [worker, { id: "a", createdAt: 5, gateStatus: "passed" }],
+      workflow: { waitingOn: [{ kind: "owner_question", sourceRef: "q" }], doneMeans: "Green", nextAction: "Ask" },
+    });
+    expect(facts).toMatchObject({ goal: "Verify", worker: { id: "b", gateStatus: "none" },
+      waits: [{ kind: "owner_question", sourceRef: "q" }], done: "Green", next: "Ask" });
+    expect(reportedDone(worker)).toBe(true);
+    expect(reportedDone({ ...worker, state: "running" })).toBe(false);
+  });
+
+  it("shows changed facts across visits and days without treating streaming or a read receipt as a new visit", () => {
+    const visit = createResumeTracker();
+    const topic = { id: "a", state: "idle", goal: "Ship" };
+    const facts = resumeFacts(topic);
+    expect(visit(topic, facts, "today", "today")).toBe(false);
+    expect(visit(topic, facts, "today", "today")).toBe(false);
+    const update = { ...facts, summary: "Updated" };
+    expect(visit(topic, update, "today", "today")).toBe(true);
+    expect(visit(topic, update, "today", "today")).toBe(true);
+    visit(null, null, "today", null);
+    expect(visit(topic, update, "today", "today")).toBe(false);
+    expect(visit(topic, update, "tomorrow", "today")).toBe(true);
+    expect(visit({ id: "b" }, facts, "today", "yesterday")).toBe(true);
+    expect(visit({ id: "c", unread: true }, facts, "today", "today")).toBe(true);
+    expect(visit({ id: "d", unread: true }, null, "today", "today")).toBe(false);
   });
 
   it("counts what the header shows, ignoring revoked machines", () => {
@@ -1273,11 +1308,6 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
     const apiTokViewSource = await asset("api-tokens-view.js");
     expect(apiTokViewSource).toContain("apiTokensCopyFailed");
     expect(apiTokViewSource).toContain("badge api-token-status");
-    const shareViewSource = await asset("artifact-share-view.js");
-    expect(shareViewSource).toContain("artifactShareConfirmRedactedBtn");
-    expect(shareViewSource).toContain("artifactSharePixelWarning");
-    expect(shareViewSource).toContain("excludedRelKeys: [...excluded]");
-    expect(shareViewSource).toContain("draft?.includeAssets === true");
     const wsSource = await asset("workspace.js");
     expect(wsSource).toContain("toast(t('apiTokensCopyFailed'))");
     expect(wsSource).toContain("state.apiTokenBusy");
@@ -1833,36 +1863,7 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     expect(calls).toHaveLength(2);
   });
 
-  it("validates MF-16 recipes-pane schema, MF-17 functional draft updaters, route draft preservation, and diagnosis artifact label", async () => {
-    // Diagnosis artifact kind has i18n label
-    expect(ARTIFACT_KIND_KEYS.diagnosis).toBe("artifactKindDiagnosis");
-
-    // Route draft preserves disabled enabled/priority and clears hidden non-git repoId/filter when switching to github
-    const disabledRoute = routeDraftFromRow({
-      routeId: "rt_keep",
-      source: "linear",
-      repoId: "repo-1",
-      repoPattern: "*",
-      eventTypes: ["issue.create"],
-      targetRoleId: "qa_bot",
-      threadStrategy: "by_external_ref",
-      priority: 42,
-      enabled: false,
-      filter: { teams: ["ENG"] },
-    });
-    const linearRes = validateRouteDraft(disabledRoute);
-    expect(linearRes).toMatchObject({
-      ok: true,
-      payload: { routeId: "rt_keep", enabled: false, priority: 42, repoId: "repo-1", filter: { teams: ["ENG"] } },
-    });
-    const switchedToGitHub = validateRouteDraft({ ...disabledRoute, source: "github", repoPattern: "acme/app" });
-    expect(switchedToGitHub).toMatchObject({
-      ok: true,
-      payload: { source: "github", repoId: null, enabled: false, priority: 42 },
-    });
-    expect(switchedToGitHub.ok && Boolean(switchedToGitHub.payload) && "filter" in switchedToGitHub.payload!).toBe(false);
-
-    // Lightweight DOM stub to render recipes-pane.js, artifact-share-view.js, and api-tokens-view.js in unit test.
+  function stubDom() {
     type StubEl = {
       tag: string;
       props: Record<string, unknown>;
@@ -1902,6 +1903,103 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       }
       return out;
     };
+    return { walk, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
+  }
+
+  it("requires pixel opt-in, records exclusions and reuses the feedback inbox for a listed Account share", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { renderAutoShareSettingsPanel, renderArtifactShareDialog } = await import("../ui/artifact-share-view.js");
+      const renderShareDialog = renderArtifactShareDialog as unknown as (opts: Record<string, unknown>) => unknown;
+      let imageDraft: { includeAssets?: boolean; excludedRelKeys?: string[] } = {};
+      const renderImages = () => walk(renderShareDialog({
+        artifact: { kind: "html_report", images: [{ relKey: "private.png" }, { relKey: "public.png" }] },
+        draft: imageDraft, flagged: { findings: [], preview: "Redacted" },
+        onDraftChange: (patch: typeof imageDraft) => { imageDraft = { ...imageDraft, ...patch }; },
+      }));
+      const dialog = renderImages();
+      expect(dialog.some(el => el.children.includes(t("artifactSharePixelWarning")))).toBe(true);
+      expect(dialog.find(el => el.dataset.action === "artifact-share-confirm-flagged")?.children)
+        .toContain(t("artifactShareConfirmRedactedBtn"));
+      const include = dialog.find(el => el.dataset.focus === "share-include-assets")!;
+      expect(include.props).not.toHaveProperty("checked");
+      expect(dialog.find(el => el.props.name === "image")?.props).toHaveProperty("disabled");
+      include.listeners.change!({ currentTarget: { checked: true } });
+      const images = renderImages().filter(el => el.props.name === "image");
+      expect(images.every(el => "checked" in el.props)).toBe(true);
+      images[0]!.listeners.change!({ currentTarget: { checked: false } });
+      expect(imageDraft).toEqual({ includeAssets: true, excludedRelKeys: ["private.png"] });
+      expect(renderImages().filter(el => el.props.name === "image" && "checked" in el.props)
+        .map(el => el.props.value)).toEqual(["public.png"]);
+
+      const renderSharePanel = renderAutoShareSettingsPanel as unknown as (opts: Record<string, unknown>) => unknown;
+      const inboxes = new Map();
+      const populated = {
+        shares: [{ shareId: "s1", active: true, title: "Report", expiresAt: Date.now() + 1000 }],
+        request: async () => ({ status: 200, data: { links: [] } }), inboxes,
+      };
+      const rows = walk(renderSharePanel(populated));
+      expect(rows.some(el => el.dataset.shareId === "s1")).toBe(true);
+      const inbox = rows.find(el => el.tag === "details" && walk(el).some(child => child.children.includes(t("feedbackInboxTitle"))));
+      expect(inbox).toBeDefined();
+      expect(walk(renderSharePanel(populated)).some(el => el === inbox)).toBe(true);
+    } finally {
+      restore();
+    }
+  });
+
+  it("keeps the stale diff warning until the last stale comment is removed", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { commentPanel } = await import("../ui/diff-review-view.js");
+      const anchor = { path: "main.ts", side: "new", line: 1, quotedLines: ["line"], comment: "Check" };
+      const draft = { items: [
+        { anchor, status: "moved", next: { ...anchor, line: 3, hunkHeader: "@@" } },
+        { anchor, status: "stale" }, { anchor, status: "stale" },
+      ], error: t("reviewStale") };
+      const buttons = (label: string) => walk(commentPanel(null, null, draft, () => {}, () => {}))
+        .filter(el => el.tag === "button" && el.children.includes(label));
+      buttons(t("anchorConfirm", { n: 3 }))[0]!.listeners.click!();
+      expect(draft.error).toBe(t("reviewStale"));
+      buttons(t("reviewRemove"))[1]!.listeners.click!();
+      expect(draft.error).toBe(t("reviewStale"));
+      buttons(t("reviewRemove"))[1]!.listeners.click!();
+      expect(draft.error).toBe("");
+    } finally {
+      restore();
+    }
+  });
+
+  it("validates MF-16 recipes-pane schema, MF-17 functional draft updaters, route draft preservation, and diagnosis artifact label", async () => {
+    // Diagnosis artifact kind has i18n label
+    expect(ARTIFACT_KIND_KEYS.diagnosis).toBe("artifactKindDiagnosis");
+
+    // Route draft preserves disabled enabled/priority and clears hidden non-git repoId/filter when switching to github
+    const disabledRoute = routeDraftFromRow({
+      routeId: "rt_keep",
+      source: "linear",
+      repoId: "repo-1",
+      repoPattern: "*",
+      eventTypes: ["issue.create"],
+      targetRoleId: "qa_bot",
+      threadStrategy: "by_external_ref",
+      priority: 42,
+      enabled: false,
+      filter: { teams: ["ENG"] },
+    });
+    const linearRes = validateRouteDraft(disabledRoute);
+    expect(linearRes).toMatchObject({
+      ok: true,
+      payload: { routeId: "rt_keep", enabled: false, priority: 42, repoId: "repo-1", filter: { teams: ["ENG"] } },
+    });
+    const switchedToGitHub = validateRouteDraft({ ...disabledRoute, source: "github", repoPattern: "acme/app" });
+    expect(switchedToGitHub).toMatchObject({
+      ok: true,
+      payload: { source: "github", repoId: null, enabled: false, priority: 42 },
+    });
+    expect(switchedToGitHub.ok && Boolean(switchedToGitHub.payload) && "filter" in switchedToGitHub.payload!).toBe(false);
+
+    const { walk, restore } = stubDom();
     try {
       // MF-16: recipes-pane.js submits strict `spec.match` (`labels`, `pathsTouched`, `repoPatterns`),
       // preserves priority=0, enabled=false, and non-UI spec fields, and passes SquadRecipeUpsertSchema!
@@ -2000,7 +2098,7 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       scConv?.listeners.change?.({ currentTarget: { checked: true } });
       expect(tokDraft.scopes).toEqual(["read:status", "write:control", "write:conversations"]);
     } finally {
-      (globalThis as { document?: unknown }).document = origDoc;
+      restore();
     }
   });
 

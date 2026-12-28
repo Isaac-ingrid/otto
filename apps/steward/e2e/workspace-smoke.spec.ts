@@ -417,7 +417,7 @@ test.describe("Workspace browser smoke suite", () => {
     expect(await server.steward.modelConfig()).toMatchObject({ provider: 'faux', modelId: 'faux-1' });
     await page.reload();
     await expect(page.locator('#workspace')).toBeVisible();
-    await page.locator('[data-action="machines"]').first().click();
+    await page.locator('#threads-panel [data-action="machines"]').click();
     const machineForm = page.locator('#dialog form[data-agent-model="codex"]');
     await expect(machineForm.locator('[name="model"]')).toHaveValue('custom/model');
     await machineForm.locator('[name="model"]').fill('');
@@ -577,7 +577,7 @@ test.describe("Workspace browser smoke suite", () => {
 
     // Open Machines modal: clean top-level modal allows backdrop click, blocks drag-out dismiss,
     // and promotes #toast into Top Layer while mirroring to #dialog-announcer.
-    await page.locator('[data-action="machines"]').first().click();
+    await page.locator('#threads-panel [data-action="machines"]').click();
     const dialog = page.locator("#dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog).toHaveAttribute("closedby", "any");
@@ -695,6 +695,95 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(page.locator("#password-form")).toBeVisible();
   });
 
+  test("Thread navigation, scoped search and cross-day resumption stay distinct from review", async () => {
+    const l = server.ledger;
+    const { threadId } = l.threads.create({ title: "Restore Windows startup", goal: "One process after reboot" });
+    l.threads.create({ title: "Other thread", goal: "" });
+    const insert = server.db.prepare(`INSERT INTO sh_inbound
+      (channel, msgId, eventId, eventType, receivedAt, ownerAuthorized, text, threadId, surfaceScope)
+      VALUES ('local', ?, ?, 'message', ?, 1, ?, ?, 'thread')`);
+    for (let i = 0; i < 150; i++) {
+      insert.run("resume-" + i, "resume-" + i, Date.now() - 90_001_000 + i, "Startup check " + i, threadId);
+    }
+    const olderReads: string[] = [];
+    page.on("request", req => {
+      const url = new URL(req.url());
+      if (url.pathname.endsWith("/messages") && url.searchParams.has("before")) olderReads.push(req.url());
+    });
+    l.workers.register({ workerId: "w_resume", threadId, deviceId: "dev", mode: "write", repoId: "repo",
+      branch: "otto/startup", agent: "pi" });
+    server.db.exec("UPDATE sh_worker SET state='idle', lastOutcome='reported:done', requestedModel='local-model' WHERE workerId='w_resume'");
+    l.recomputeThreadState(threadId);
+    server.db.prepare("UPDATE sh_thread SET unread=0, lastActivityAt=? WHERE threadId=?").run(Date.now() - 90_000_000, threadId);
+    await signInToWorkspace(page, server);
+    const search = page.locator("#thread-search");
+    await expect(search).toBeHidden();
+    await page.keyboard.press("/");
+    await expect(search).toBeFocused();
+    await search.fill("otto/startup");
+    await expect(page.locator("#thread-list .thread-item")).toHaveCount(1);
+    await search.press("Escape");
+    await expect(search).toBeHidden();
+    await expect(page.locator("#thread-list .thread-item")).toHaveCount(2);
+    await page.locator('[data-action="thread-search"]').click();
+    await expect(search).toBeFocused();
+    await search.press("Escape");
+    await page.locator('[data-action="toggle-thread-workers"]').click();
+    await expect(page.locator(".thread-worker-row")).toContainText("otto/startup");
+    await page.locator("#thread-list .thread-item").filter({ hasText: "Restore Windows" }).click();
+    const card = page.locator("#thread-resume .resume-card");
+    const atLatest = async () => {
+      await expect(card).toBeVisible();
+      await expect(page.locator("#feed")).toContainText("Startup check 149");
+      await expect.poll(() => page.locator("#feed").evaluate(feed =>
+        feed.scrollTop > 36 && feed.scrollHeight - feed.clientHeight - feed.scrollTop < 2 &&
+        document.querySelector("#thread-resume")!.getBoundingClientRect().bottom <= feed.getBoundingClientRect().top + 1
+      )).toBe(true);
+      expect(olderReads).toEqual([]);
+    };
+    await atLatest();
+    await expect(card).toHaveJSProperty("open", true);
+    await expect(card).toContainText("One process after reboot");
+    await expect(card).toContainText("No verification recorded");
+    await expect(page.locator("#context-panel .worker-state")).toHaveText("Reported");
+    await expect(page.locator("#context-panel .worker-card")).toContainText("Requested: local-model");
+    await expect(page.locator("#context-panel .worker-card")).toContainText("Last observed: Unknown");
+    await card.locator("summary").click();
+    await server.scriptModel(fauxAssistantMessage([fauxText("Ready for a reboot check.")]));
+    await page.locator("#message-input").fill("Summarize the remaining check.");
+    await page.locator("#send-button").click();
+    await expect(page.locator("#feed")).toContainText("Ready for a reboot check.");
+    await expect(card).toHaveJSProperty("open", false);
+    await page.locator('[data-action="account"]').click();
+    await page.locator('#dialog .language-switch [data-locale="zh"]').click();
+    await expect(card.locator("summary")).toContainText("事项接续摘要");
+    await page.locator('#dialog .language-switch [data-locale="en"]').click();
+    await page.keyboard.press("Escape");
+    await expect(card).toHaveJSProperty("open", false);
+    await page.locator('#view-tabs [data-action="review-changes"]').click();
+    await expect(page.locator("#review-view")).toBeVisible();
+    await expect(page.locator("#session-view")).toBeHidden();
+    await page.locator('.topbar [data-action="running"]').click();
+    await expect(page).toHaveURL(/view=activity&filter=running$/);
+    await expect(page.locator("#activity-view")).toBeVisible();
+    await page.locator("#thread-list .thread-item").filter({ hasText: "Restore Windows" }).click();
+    await expect(card).toHaveCount(0);
+    await expect(page.locator("#context-panel .resume-card")).toBeVisible();
+    await page.setViewportSize({ width: 1180, height: 900 });
+    await expect(card).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.reload();
+    await atLatest();
+    await expect(card).toHaveJSProperty("open", false);
+    await card.locator("summary").click();
+    await expect(card.locator("dd").first()).toBeVisible();
+    await page.locator('.mobile-tabs [data-mobile-view="threads"]').click();
+    await page.locator("#thread-list .thread-item").filter({ hasText: "Other thread" }).click();
+    await expect(page.locator("#conversation-title")).toHaveText("Other thread");
+    await expect(card).toHaveCount(0);
+    await page.setViewportSize({ width: 1280, height: 720 });
+  });
+
   test("15. conversable thread subtopics: create subtopic modal, isolated thread session chat, /btw side-ask, and Home focused/all fold pills", async () => {
     await server.scriptModel(
       fauxAssistantMessage([fauxText("Subtopic isolated reply: schema plan ready.")]),
@@ -704,6 +793,7 @@ test.describe("Workspace browser smoke suite", () => {
     await signInToWorkspace(page, server);
 
     // 1. Open create-subtopic modal from the Home banner and create a pure discussion subtopic.
+    await page.locator("#context-strip > summary").click();
     await page.locator('#scope-banner button[data-action="new"]').click();
     const dialog = page.locator("#dialog");
     await expect(dialog).toBeVisible();
@@ -730,7 +820,9 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(page.locator("#feed")).toContainText("Side-ask read-only summary: goal is zero-downtime migration.");
 
     // 4. Return to Home (default focused mode): thread-only chat is folded into a pill, not inline.
+    await page.locator("#context-strip > summary").click();
     await page.locator('#scope-banner button[data-action="all"]').click();
+    await page.locator("#context-strip > summary").click();
     await expect(page.locator('[data-action="set-home-mode"][data-mode="focused"]')).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator("#feed")).not.toContainText("Subtopic isolated reply: schema plan ready.");
     const foldPill = page.locator("#feed .home-fold-pill");
@@ -788,7 +880,8 @@ test.describe("Workspace browser smoke suite", () => {
     await signInToWorkspace(page, server);
 
     // 1. Open Control Plane -> Roles tab and seed pr-gatekeeper using stable data-template-id.
-    await page.locator('button[data-action="roles"]').first().click();
+    await page.locator('#threads-panel [data-action="control-plane"]').click();
+    await page.locator("#cp-tab-roles").click();
     const dialog = page.locator("#dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog.locator(".cp-roles-root")).toBeVisible();
@@ -822,6 +915,8 @@ test.describe("Workspace browser smoke suite", () => {
     // 4. Close Control Plane, enter /app/roles/role_pr_gatekeeper, and verify cold page.reload() works.
     await dialog.locator('button[data-action="close-dialog"]').click();
     await expect(dialog).toBeHidden();
+    await expect(page.locator("#sidebar-roles details")).not.toHaveAttribute("open", "");
+    await page.locator("#sidebar-roles summary").click();
     const sidebarRole = page.locator('#sidebar-roles a[data-nav-role="role_pr_gatekeeper"]');
     await expect(sidebarRole).toBeVisible();
     await sidebarRole.click();
@@ -833,6 +928,8 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(page.locator("#scope-banner")).toContainText("@pr-gatekeeper");
 
     // 5. Pause & Resume toggle in Role Header.
+    await expect(sidebarRole).toBeVisible();
+    await page.locator("#context-strip > summary").click();
     const pauseBtn = page.locator('button[data-focus="role-pause:role_pr_gatekeeper"]');
     await pauseBtn.click();
     await expect(page.locator("#scope-banner .status-paused")).toBeVisible();
@@ -888,6 +985,7 @@ test.describe("Workspace browser smoke suite", () => {
 
     // 12. Archive role_pr_gatekeeper with successor handoff to release_watch (@rel-watch) ->
     // owned Thread transfers its @rel-watch pill, Role status becomes archived, and composer locks.
+    await page.locator("#context-strip > summary").click();
     await page.locator('button[data-focus="role-archive:role_pr_gatekeeper"]').click();
     await expect(dialog).toBeVisible();
     await dialog.locator("#role-archive-successor").selectOption("release_watch");
@@ -945,6 +1043,7 @@ for (const intent of ["return","abandon"] as const) {
       await page.locator('[data-takeover="prepare"]').click();
       await expect(page.locator('[data-takeover-status="ACTIVE"]')).toBeVisible();
       expect(l.isThreadTakenOver("t_owner")).toBe(true);
+      await expect(page.locator("#thread-alerts")).toContainText("Execution frozen");
       page.once("dialog",dialog=>dialog.accept());
       await page.locator('[data-takeover="'+intent+'"]').click();
       const terminal = intent==="return" ? "RELEASED" : "ABANDONED";

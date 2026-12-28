@@ -225,14 +225,16 @@ export async function publicFeedback(ledger: Ledger, request: Request) {
     sql<Link>`SELECT * FROM sh_artifact_feedback_link WHERE tokenSha256=${hash(path.token)}
     AND revokedAt IS NULL AND expiresAt>${Date.now()}`[0];
   const link = active();
-  if (!link) return buildShareNotFoundResponse();
   const asJson = request.headers.get("accept") === "application/json";
+  const unavailable = () => !asJson && !path.submit && !path.key && request.headers.get("accept")?.includes("text/html")
+    ? page(404) : buildShareNotFoundResponse();
+  if (!link) return unavailable();
   if (link.passwordHash) {
     const supplied = request.headers.get("x-feedback-password");
     const result = await checkPassword(ledger,link.linkId,link.passwordHash,supplied);
     if (result !== 200) return result===401 && !supplied && !path.key && !path.submit && !asJson
       ? page(401) : deny(result);
-    if (!active()) return buildShareNotFoundResponse();
+    if (!active()) return unavailable();
   }
   const share = ledger.artifactShares.getById(link.shareId);
   const snapshot = share && parseSnapshot(share.frozenSnapshotJson);
@@ -245,7 +247,7 @@ export async function publicFeedback(ledger: Ledger, request: Request) {
     snapshot.artifactId !== link.artifactId ||
     hash(share.frozenSnapshotJson) !== link.snapshotSha256
   )
-    return buildShareNotFoundResponse();
+    return unavailable();
   if (path.key) {
     const asset = frozenAsset(ledger, share, snapshot, path.key);
     return asset

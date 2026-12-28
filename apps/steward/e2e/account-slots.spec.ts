@@ -254,7 +254,7 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
       const dialog = page.locator("#dialog");
 
       // 1. Open Machines modal and verify existing default slots render.
-      await page.locator('#machine-list button[data-action="machines"]').first().click();
+      await page.locator('#threads-panel [data-action="machines"]').click();
       await expect(dialog).toBeVisible();
       const acctSection = dialog.locator(`[data-machine-accounts="${connector.deviceId}"]`);
       await expect(acctSection).toBeVisible();
@@ -317,7 +317,7 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
       expect(accountGetRequests).toEqual([]);
 
       // 6. Open Control Plane -> Profiles tab -> create Codex profile bound to `plus-b`.
-      await page.locator('button[data-action="roles"]').first().click();
+      await page.locator('#threads-panel [data-action="control-plane"]').click();
       await expect(dialog).toBeVisible();
       await dialog.locator("#cp-tab-profiles").click();
       await dialog.locator(".cp-toolbar .cp-primary-btn").click();

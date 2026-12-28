@@ -98,35 +98,31 @@ export function roleDotColor(role, busyScopes, attention) {
   return 'gray';
 }
 
-export function renderSidebarRoles({ roles, selectedRoleId, busyScopes, attention, onManage }) {
+export function renderSidebarRoles({ roles, selectedRoleId, busyScopes, attention, open }) {
   const visible = (roles ?? []).filter((r) => r.status === 'active' || r.status === 'paused');
-  return h('section', { class: 'sidebar-roles-section', 'aria-label': t('rolesHeading') },
-    h('div', { class: 'sidebar-roles-head' },
-      h('span', { class: 'eyebrow' }, t('rolesHeading')),
-      h('button', {
-        type: 'button',
-        class: 'role-manage-link',
-        dataset: { action: 'roles', focus: 'sidebar-roles-manage' },
-        onclick: onManage ? () => onManage() : null,
-      }, t('rolesManageBtn'))),
-    visible.length === 0
-      ? h('p', { class: 'sidebar-roles-empty' }, t('rolesEmptyHint'))
-      : h('nav', { class: 'sidebar-roles-list' },
-        visible.map((role) => {
-          const active = selectedRoleId === role.roleId;
-          const dot = roleDotColor(role, busyScopes, attention);
-          const pending = Number(role.pendingSuggestions ?? 0);
-          return h('a', {
-            class: `sidebar-role-item${active ? ' active' : ''}${role.status === 'paused' ? ' is-paused' : ''}`,
-            href: `/app/roles/${role.roleId}`,
-            dataset: { navRole: role.roleId, focus: `role:${role.roleId}` },
-            'aria-current': active ? 'page' : null,
-          },
-          h('span', { class: `status-dot ${dot}` }),
-          h('span', { class: 'sidebar-role-name' }, role.name),
-          h('code', { class: 'sidebar-role-slug' }, `@${role.slug}`),
-          pending > 0 ? h('span', { class: 'sidebar-role-badge' }, String(pending)) : null);
-        })));
+  if (!visible.length) return null;
+  const urgent = visible.some(role => role.hasOpenAttention ||
+    (Array.isArray(attention) ? attention : []).some(item => item?.roleId === role.roleId && String(item.id ?? '').startsWith('roleurgent:')));
+  return h('details', { open, dataset: { role: selectedRoleId ?? '' } },
+    h('summary', { dataset: { focus: 'sidebar-roles' } },
+      t('rolesHeading'), ` (${visible.length})`,
+      urgent ? h('span', { class: 'status-dot amber', role: 'img', 'aria-label': t('needsYou') }) : null),
+    h('nav', { class: 'sidebar-roles-list' },
+      visible.map((role) => {
+        const active = selectedRoleId === role.roleId;
+        const dot = roleDotColor(role, busyScopes, attention);
+        const pending = Number(role.pendingSuggestions ?? 0);
+        return h('a', {
+          class: `sidebar-role-item${active ? ' active' : ''}${role.status === 'paused' ? ' is-paused' : ''}`,
+          href: `/app/roles/${role.roleId}`,
+          dataset: { navRole: role.roleId, focus: `role:${role.roleId}` },
+          'aria-current': active ? 'page' : null,
+        },
+        h('span', { class: `status-dot ${dot}` }),
+        h('span', { class: 'sidebar-role-name' }, role.name),
+        h('code', { class: 'sidebar-role-slug' }, `@${role.slug}`),
+        pending > 0 ? h('span', { class: 'sidebar-role-badge' }, String(pending)) : null);
+      })));
 }
 
 export function renderRoleHeaderBar({ role, busyAction, onTogglePause, onOpenArchive, onRestore, onEdit, onRotateSession }) {

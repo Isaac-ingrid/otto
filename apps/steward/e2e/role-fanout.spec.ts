@@ -148,7 +148,8 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       const dialog = page.locator("#dialog");
 
       // 1. Control Plane -> Roles tab: configure Role with autoFanout + maxConcurrentWorkers = 4.
-      await page.locator('button[data-action="roles"]').first().click();
+      await page.locator('#threads-panel [data-action="control-plane"]').click();
+      await page.locator("#cp-tab-roles").click();
       await expect(dialog.locator(".cp-roles-root")).toBeVisible();
       await dialog.locator('button[data-focus="cp-roles-new"]').click();
       await dialog.locator('input[data-focus="role-ed-id"]').fill("role_fanout_e2e");
@@ -187,6 +188,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       ]);
 
       // 2. Open @fanout Role view and launch a 2-member heterogeneous committee.
+      await page.locator("#sidebar-roles summary").click();
       await page.locator('a[data-nav-role="role_fanout_e2e"]').click();
       await expect(page).toHaveURL(/\/app\/roles\/role_fanout_e2e$/);
 
@@ -238,6 +240,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
 
       // 3. Navigate to Thread -> verify Fan-out Command Card, member rows, Findings Board, and Draft build plan button.
       await page.goto(`${server.baseUrl}/app/threads/${auditThreadId}`);
+      await page.locator("#context-strip > summary").click();
       await expect(page.locator("#workspace")).toBeVisible();
       const commandCard = page.locator('[data-fanout-command-card="1"]');
       await expect(commandCard).toBeVisible();
@@ -258,6 +261,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       await page.goto(`${server.baseUrl}/app/roles/role_fanout_e2e`);
       await expect(page.locator("#feed")).toContainText("Committee audit synthesized.");
       await page.goto(`${server.baseUrl}/app/threads/${auditThreadId}`);
+      await page.locator("#context-strip > summary").click();
       await expect(page.locator('[data-fanout-command-card="1"]')).toBeVisible();
 
       // 4. Script the draftOnly Role turn: attempts write start_worker (MUST BE BLOCKED) + drafts launch_plan suggestion!
@@ -273,7 +277,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
             }),
             fauxToolCall("suggest_role_action", {
               dedupeKey: `fanout-plan:${committeeId}`,
-              severity: "warn",
+              severity: "urgent",
               title: "Fix CSRF & index findings",
               rationale: "Parallel disjoint remediation plan",
               threadId: auditThreadId,
@@ -301,8 +305,25 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       await expect(viewPlanBtn).toBeVisible();
       expect(connector.startCmds).toHaveLength(2); // ZERO write commands dispatched!
 
+      // The urgent channel summary must never expose approval before both legs are reviewed.
+      await page.locator('#threads-panel [data-nav="activity"]').click();
+      const preview = page.locator('.activity-pinned [data-decision^="roleurgent:"]');
+      await expect(preview.getByRole("button")).toHaveText("Review & decide");
+      await preview.getByRole("button").click();
+      const decision = page.locator("#decision-dialog");
+      await expect(decision.locator("[data-plan-leg-id]")).toHaveCount(2);
+      await expect(decision).toContainText("Add CSRF guard on fallback");
+      await expect(decision).toContainText("Add SQLite worker index");
+      await expect(decision.getByRole("button", { name: "Approve & run" })).toBeEnabled();
+      await page.keyboard.press("Escape");
+      expect(connector.startCmds).toHaveLength(2);
+      await page.goBack();
+      await page.locator("#context-strip > summary").click();
+      await expect(viewPlanBtn).toBeVisible();
+
       // 5. Click View build suggestion -> lands on Role view -> inspect squad table & approve -> verify 2 REAL write start_worker cmds!
       await viewPlanBtn.click();
+      await page.locator("#context-strip > summary").click();
       await expect(page).toHaveURL(/\/app\/roles\/role_fanout_e2e$/);
       const planCard = page.locator('[data-launch-plan-card="1"]');
       await expect(planCard).toBeVisible();
@@ -320,6 +341,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
         expectedSha256: ux3Skill.sha256,
       });
       await page.reload();
+      await page.locator("#context-strip > summary").click();
       await expect(planCard).toBeVisible();
       const changeBox = planCard.locator("[data-sug-changes]");
       await expect(changeBox).toBeVisible();
@@ -351,6 +373,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       connector.startMember(writeCmds[0]!);
       connector.startMember(writeCmds[1]!);
       await page.goto(`${server.baseUrl}/app/threads/${auditThreadId}`);
+      await page.locator("#context-strip > summary").click();
       const groupCard = page.locator("[data-fanout-group-id]").first();
       await expect(groupCard).toBeVisible();
       await expect(groupCard).toHaveAttribute("data-fanout-status", "running");
@@ -405,6 +428,7 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       connector.startMember(connector.startCmds[5]!);
 
       await page.goto(`${server.baseUrl}/app/threads/${stopCmt.threadId}`);
+      await page.locator("#context-strip > summary").click();
       const stopCard = page.locator(`[data-fanout-committee-id="${stopCmt.committeeId}"]`);
       await expect(stopCard).toBeVisible();
       await expect(stopCard).toHaveAttribute("data-fanout-status", "running");

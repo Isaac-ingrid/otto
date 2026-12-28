@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="robots" content="noindex">
-  <meta name="theme-color" content="#070a08">
+  <meta name="theme-color" content="#0B0E0D">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Otto">
   <link rel="manifest" href="/app/manifest.webmanifest">
@@ -18,54 +18,51 @@
 <body>
   <div class="workspace" id="workspace" hidden data-mobile="chat" data-ready="false">
     <header class="topbar">
-      <a href="/app" class="brand" data-nav="all" data-i18n-label="brandHome" aria-label="Otto · All messages"><img class="brand-mark" src="/brand/otto.svg" width="32" height="32" alt=""><span class="brand-word">Otto</span><span class="workspace-label" data-i18n="personalAgent">your personal agent</span></a>
+      <a href="/app" class="brand" data-nav="all" data-i18n-label="brandHome" aria-label="Otto · All messages"><img class="brand-mark" src="/brand/otto.svg" width="32" height="32" alt=""><span class="brand-word">Otto</span><span class="workspace-label"></span></a>
+      <button type="button" class="status-button global-search-trigger" data-action="global-search" data-i18n-label="globalSearchOpen" data-i18n-title="globalSearchOpen" aria-label="Search workspace (⌘K)" title="Search workspace (⌘K)"><span data-icon="search"></span><span class="search-trigger-label" data-i18n="globalSearchBtn">Search</span><kbd class="shortcut">⌘ K</kbd></button>
       <div class="global-status">
-        <button class="status-button machine-status" data-action="machines"><span class="status-dot gray" id="machine-dot"></span><span data-i18n="machines">Machines</span><strong id="machine-summary">–</strong></button>
-        <span class="status-divider"></span>
-        <span class="running-status"><span class="status-dot gray" id="running-dot"></span><span data-i18n="running">Running</span><strong id="running-count">0</strong></span>
         <button class="status-button waiting-status all-clear" data-action="attention"><span class="status-dot amber"></span><span data-i18n="needsYou">Needs you</span><strong id="waiting-count">0</strong></button>
-        <span class="status-divider"></span>
-        <button class="status-button control-status" data-action="control-plane"><span class="status-dot gray" id="control-dot"></span><span data-i18n="controlPlaneShort">Memory &amp; Auto</span><strong id="control-count">0</strong></button>
-      </div>
-      <div class="topbar-end">
-        <button type="button" class="status-button global-search-trigger" data-action="global-search" data-i18n-label="globalSearchOpen" data-i18n-title="globalSearchOpen" aria-label="Search workspace (⌘K)" title="Search workspace (⌘K)"><span data-icon="search"></span><span class="search-trigger-label" data-i18n="globalSearchBtn">Search</span><kbd class="shortcut">⌘ K</kbd></button>
+        <button class="status-button running-status" data-action="running"><span class="status-dot gray" id="running-dot"></span><span data-i18n="running">Running</span><strong id="running-count">0</strong></button>
         <button type="button" class="status-button spend" id="spend" data-action="telemetry" hidden><span data-i18n="today">Today</span> <strong id="spend-value">$0.00</strong></button>
-        <div class="language-switch" role="group" data-i18n-label="language" aria-label="Language"><button type="button" data-locale="en" lang="en" aria-label="English" aria-pressed="true">EN</button><button type="button" data-locale="zh" lang="zh-CN" aria-label="简体中文" aria-pressed="false">中文</button></div>
-        <button class="avatar" data-action="account" data-i18n-label="account" data-i18n-title="account" aria-label="Account" title="Account" data-icon="user"></button>
       </div>
+      <button class="avatar" data-action="account" data-i18n-label="account" data-i18n-title="account" aria-label="Account" title="Account" data-icon="user"></button>
     </header>
 
     <aside class="sidebar" id="threads-panel" data-i18n-label="threads" aria-label="Threads">
-      <div class="sidebar-top"><button type="button" class="icon-button sidebar-mobile-close" data-mobile-view="chat" data-i18n-label="backToChat" aria-label="Back to chat" data-icon="chevron-left"></button><span class="eyebrow" data-i18n="threads">Threads</span><button class="icon-button" data-action="new" data-i18n-title="newThread" data-i18n-label="newThread" title="New task" aria-label="New task" data-icon="plus"></button></div>
-      <div id="sidebar-projects" class="sidebar-projects" hidden></div>
       <a class="all-conversation active" href="/app" data-nav="all"><span data-icon="chat"></span><span data-i18n="allMessages">All messages</span></a>
       <a class="all-conversation activity-link" href="/app?view=activity&amp;filter=needs" data-nav="activity"><span data-icon="clock"></span><span data-i18n="activityTitle">Activity</span></a>
-      <div id="sidebar-roles" class="sidebar-roles"></div>
-      <label class="search-box"><span data-icon="search"></span><input id="thread-search" type="search" data-i18n-placeholder="searchThreads" data-i18n-label="searchThreads" placeholder="Search threads" aria-label="Search threads" autocomplete="off"></label>
+      <div class="sidebar-lenses">
+        <div id="sidebar-projects" class="sidebar-projects" hidden></div>
+        <div id="sidebar-roles" class="sidebar-roles" hidden></div>
+      </div>
+      <div class="sidebar-top"><button type="button" class="icon-button sidebar-mobile-close" data-mobile-view="chat" data-i18n-label="backToChat" aria-label="Back to chat" data-icon="chevron-left"></button><span class="eyebrow" data-i18n="threads">Threads</span>
+        <button type="button" class="icon-button" data-action="thread-search" aria-controls="thread-search" aria-expanded="false" aria-keyshortcuts="/" data-i18n-label="searchThreads" data-i18n-title="searchThreads" data-icon="search"></button>
+        <button class="icon-button" data-action="new" data-i18n-title="newThread" data-i18n-label="newThread" title="New task" aria-label="New task" data-icon="plus"></button></div>
+      <label class="search-box" hidden><span data-icon="search"></span><input id="thread-search" type="search" data-i18n-placeholder="searchThreads" data-i18n-label="searchThreads" placeholder="Search threads" aria-label="Search threads" autocomplete="off"></label>
       <nav id="thread-list" class="thread-list" data-i18n-label="threadNavigation" aria-label="Threads by status"></nav>
       <div class="sidebar-bottom">
-        <button class="machine-heading" data-action="control-plane"><span class="eyebrow"><span data-i18n="controlPlaneShort">Memory &amp; Auto</span><span id="sidebar-control-count"></span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="roles"><span class="eyebrow"><span data-i18n="cpTabRoles">Roles</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="projects"><span class="eyebrow"><span data-i18n="cpTabProjects">Projects</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="profiles"><span class="eyebrow"><span data-i18n="cpTabProfiles">Profiles</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="telemetry"><span class="eyebrow"><span data-i18n="cpTabTelemetry">Budget &amp; Telemetry</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="repo-skills"><span class="eyebrow"><span data-i18n="cpTabSkills">Skills</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="worktree-audit"><span class="eyebrow"><span data-i18n="cpTabWorktrees">Worktree Audit</span></span><span data-icon="chevron-right"></span></button>
-        <button class="machine-heading" data-action="machines"><span class="eyebrow"><span data-i18n="machines">Machines</span><span id="online-count"></span></span><span data-icon="chevron-right"></span></button>
-        <div id="machine-list"></div>
+        <button class="machine-heading" data-action="control-plane"><span data-icon="layers"></span><span data-i18n="manage">Manage</span><strong id="control-count" hidden></strong><span data-icon="chevron-right"></span></button>
+        <button class="machine-heading" data-action="machines"><span data-icon="monitor"></span><span data-i18n="machines">Machines</span><span id="machine-summary"></span><span class="status-dot gray" id="machine-dot"></span></button>
         <div class="sidebar-footnote"><span id="connection" class="connection" data-state="connecting"><span class="status-dot gray"></span><span id="connection-label" data-i18n="connecting">Connecting…</span></span></div>
       </div>
     </aside>
 
     <main class="conversation" data-i18n-label="chatLabel" aria-label="Conversation with Otto">
-      <header class="conversation-header"><button class="icon-button sidebar-toggle" type="button" data-action="sidebar" data-i18n-label="sidebarToggle" data-i18n-title="sidebarToggle" aria-label="Toggle threads" aria-controls="threads-panel" aria-expanded="true" data-icon="panel-left"></button><div class="conversation-heading"><div class="heading-line"><h1 id="conversation-title">All messages</h1></div><p id="conversation-subtitle"></p></div><button class="button quiet" id="thread-review" data-action="review-changes" data-i18n="reviewChanges" hidden>Review changes</button><button class="icon-button detail-toggle" data-action="details" data-i18n-label="detailToggle" data-i18n-title="detailToggle" aria-label="Toggle details" aria-controls="context-panel" aria-expanded="true" title="Toggle details" data-icon="panel"></button></header>
-      <div class="view-tabs" id="view-tabs" role="group" data-i18n-label="viewTabs" aria-label="Thread views" hidden></div>
-      <div id="local-onboarding"></div>
-      <div class="setup-banner" id="setup-banner" hidden></div>
-      <div class="project-banner" id="project-banner" hidden></div>
-      <div class="scope-banner" id="scope-banner" hidden></div>
-      <div class="role-suggestions-strip" id="role-suggestions-strip" hidden></div>
-      <div class="fanout-command-strip" id="fanout-command-strip" hidden></div>
+      <header class="conversation-header"><button class="icon-button sidebar-toggle" type="button" data-action="sidebar" data-i18n-label="sidebarToggle" data-i18n-title="sidebarToggle" aria-label="Toggle threads" aria-controls="threads-panel" aria-expanded="true" data-icon="panel-left"></button><div class="conversation-heading"><div class="heading-line"><h1 id="conversation-title">All messages</h1></div></div><div class="view-tabs" id="view-tabs" role="group" data-i18n-label="viewTabs" aria-label="Thread views" hidden></div><button class="icon-button detail-toggle" data-action="details" data-i18n-label="detailToggle" data-i18n-title="detailToggle" aria-label="Toggle details" aria-controls="context-panel" aria-expanded="true" title="Toggle details" data-icon="panel"></button></header>
+      <div id="thread-alerts" role="status" hidden></div>
+      <div id="local-onboarding" hidden></div>
+      <details id="context-strip">
+        <summary><span id="context-brief"></span><span data-icon="chevron-down"></span></summary>
+        <div class="context-drawer">
+          <div class="scope-banner" id="scope-banner" hidden></div>
+          <div class="project-banner" id="project-banner" hidden></div>
+          <div class="role-suggestions-strip" id="role-suggestions-strip" hidden></div>
+          <div class="fanout-command-strip" id="fanout-command-strip" hidden></div>
+          <div class="setup-banner" id="setup-banner" hidden></div>
+          <div id="local-tools"></div>
+        </div>
+      </details>
+      <div id="thread-resume" hidden></div>
       <div class="feed" id="feed" tabindex="0" data-i18n-label="history" aria-label="Message history"></div>
       <div class="composer-area">
         <div class="queued-message" id="queue" hidden></div>
@@ -80,15 +77,19 @@
     </main>
 
     <main class="session-view" id="session-view" data-i18n-label="sessionLabel" aria-label="Agent session" hidden>
-      <header class="conversation-header"><button class="icon-button sidebar-toggle" type="button" data-action="sidebar" data-i18n-label="sidebarToggle" data-i18n-title="sidebarToggle" aria-label="Toggle threads" aria-controls="threads-panel" aria-expanded="true" data-icon="panel-left"></button><div class="conversation-heading"><div class="heading-line"><h1 id="session-title">Agent session</h1></div><p id="session-subtitle"></p></div><button class="icon-button detail-toggle" data-action="details" data-i18n-label="detailToggle" data-i18n-title="detailToggle" aria-label="Toggle details" aria-controls="context-panel" aria-expanded="true" title="Toggle details" data-icon="panel"></button></header>
-      <div class="view-tabs" id="session-tabs" role="group" data-i18n-label="viewTabs" aria-label="Thread views"></div>
+      <header class="conversation-header"><button class="icon-button sidebar-toggle" type="button" data-action="sidebar" data-i18n-label="sidebarToggle" data-i18n-title="sidebarToggle" aria-label="Toggle threads" aria-controls="threads-panel" aria-expanded="true" data-icon="panel-left"></button><div class="conversation-heading"><div class="heading-line"><h1 id="session-title">Agent session</h1></div></div><div class="view-tabs" id="session-tabs" role="group" data-i18n-label="viewTabs" aria-label="Thread views"></div><button class="icon-button detail-toggle" data-action="details" data-i18n-label="detailToggle" data-i18n-title="detailToggle" aria-label="Toggle details" aria-controls="context-panel" aria-expanded="true" title="Toggle details" data-icon="panel"></button></header>
       <div class="session-toolbar" id="session-toolbar"></div>
       <div class="session-body" id="session-body"></div>
     </main>
 
     <main class="wide-view" id="activity-view" hidden>
-      <header><button class="icon-button sidebar-toggle" data-action="sidebar" data-icon="panel-left" data-i18n-label="sidebarToggle"></button><h1 data-i18n="activityTitle">Activity</h1><nav class="activity-filters"></nav></header>
-      <section class="activity-pinned" data-i18n-label="activityPinned"></section>
+      <header><button class="icon-button sidebar-toggle" data-action="sidebar" data-icon="panel-left" data-i18n-label="sidebarToggle"></button><h1 data-i18n="activityTitle">Activity</h1><div class="activity-project"></div><div class="activity-filters"></div><button class="button activity-fleet" data-action="machines"><span data-icon="monitor"></span><span data-i18n="activityFleet">Fleet</span></button></header>
+      <nav class="activity-tabs" data-i18n-label="activityTitle"></nav>
+      <div class="activity-range" hidden></div>
+      <section class="decision-zone" data-i18n-label="activityPinned">
+        <div class="decision-bar"></div>
+        <div class="activity-pinned"></div>
+      </section>
       <button class="activity-new" type="button"></button>
       <section class="activity-list"></section>
     </main>
@@ -100,6 +101,7 @@
   <main id="onboarding" class="onboarding"><div class="onboarding-content"><p data-i18n="settingsLoading" role="status">Loading…</p></div></main>
   <dialog id="dialog" aria-labelledby="dialog-title"><div class="dialog-shell"><header class="dialog-header"><h2 id="dialog-title"></h2><button class="icon-button" data-action="close-dialog" data-i18n-label="close" aria-label="Close" data-icon="close"></button></header><div id="dialog-body"></div><div class="sr-only" id="dialog-announcer" role="status" aria-live="polite"></div></div></dialog>
   <div class="decision-undo" role="status" hidden><span data-i18n="activityPending"></span><button class="button" data-action="undo-decision" data-i18n="activityUndo"></button></div>
+  <dialog id="decision-dialog" data-i18n-label="activityDecide"></dialog>
   <dialog id="workflow-dialog" data-i18n-label="activityEdit"></dialog>
   <div class="toast" id="toast" popover="manual" role="status" aria-live="polite" hidden></div>
   <div class="sr-only" id="announcer" role="status" aria-live="polite"></div>

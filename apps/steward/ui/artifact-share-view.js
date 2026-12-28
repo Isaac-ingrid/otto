@@ -241,6 +241,7 @@ export function renderArtifactShareDialog({
     'div',
     { class: 'artifact-share-dialog' },
     h('p', { class: 'dialog-copy' }, t('artifactShareDialogHelp')),
+    h('p', { class: 'share-boundary' }, t('shareBoundary')),
     h(
       'form',
       { id: 'artifact-share-form', class: 'model-form' },
@@ -340,7 +341,7 @@ export function renderArtifactShareDialog({
     h(
       'div',
       { class: 'sessions-panel' },
-      h('h4', null, t('artifactShareListHeading', { count: sortedShares.length })),
+      h('h3', null, t('artifactShareListHeading', { count: sortedShares.length })),
       loading
         ? h('p', { class: 'dialog-hint' }, t('artifactShareLoading'))
         : loadError
@@ -360,7 +361,7 @@ export function renderArtifactShareDialog({
             )
           : sortedShares.length > 0
             ? [
-                visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),feedbackInbox(s,request,inboxes)]),
+                visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),request ? feedbackInbox(s, request, inboxes) : null]),
                 sortedShares.length > 12
                   ? h(
                       'button',
@@ -381,6 +382,7 @@ export function renderArtifactShareDialog({
 }
 
 export function renderAutoShareSettingsPanel({
+  request, inboxes = new Map(),
   policy,
   draft = null,
   shares = [],
@@ -539,7 +541,7 @@ export function renderAutoShareSettingsPanel({
           'div',
           { class: 'artifact-share-list' },
           h('h4', null, t('artifactShareListHeading', { count: sortedShares.length })),
-          visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),feedbackInbox(s,request,inboxes)]),
+          visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),request ? feedbackInbox(s, request, inboxes) : null]),
           sortedShares.length > 12
             ? h(
                 'button',

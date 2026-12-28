@@ -1,0 +1,88 @@
+import { h } from './dom.js';
+import { t, tOr } from './i18n.js';
+import { GATE_STATUS_KEYS, reportedDone } from './model.js';
+import { waitLabels, isBlocking } from './activity-view.js';
+import { formatThreadDepTooltip } from './projects-view.js';
+
+export const agentName = (agent) => ({ pi: 'pi', 'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agentica: 'Agentica' }[agent] ?? agent);
+
+export function createThreadResumeView({ state, stateLabel, cap, openDetails }) {
+  const phoneMedia = matchMedia('(max-width: 650px)');
+
+  function workerStatus(worker) {
+    return reportedDone(worker) ? t('workerReported') : tOr(`worker${cap(worker.state)}`, worker.state);
+  }
+
+  function waitingLabels(waits) {
+    return [...new Set(waits.map(w => t(waitLabels[w.kind] ?? 'resumeUnknown')))].join(' · ');
+  }
+
+  function resumeNode(facts, threadId, collapsible = false) {
+    if (!facts) return null;
+    const worker = facts.worker;
+    const current = [facts.summary, worker && `${agentName(worker.agent)} · ${workerStatus(worker)}`].filter(Boolean).join(' · ');
+    const evidence = [];
+    if (facts.artifacts.length) evidence.push(t('resumeArtifacts', { count: facts.artifacts.length }));
+    if (worker) {
+      const gate = GATE_STATUS_KEYS[worker.gateStatus];
+      const scope = [worker.changed != null && t('resumeChanges', { count: worker.changed }),
+        gate ? t(gate) : t('resumeUnverified')].filter(Boolean).join(' · ');
+      evidence.push(`${agentName(worker.agent)} · ${scope}`);
+    }
+    const rows = [
+      ['goal', facts.goal], ['resumeCurrent', current || t('resumeUnknown')],
+      ['resumeEvidence', evidence.join(' · ') || t('resumeUnknown')],
+      ['activityOn', waitingLabels(facts.waits)], ['activityNext', facts.next], ['activityDone', facts.done],
+    ];
+    const list = h('dl', { class: 'resume-facts' }, rows.filter(([, value]) => value).map(([key, value]) =>
+      [h('dt', null, t(key)), h('dd', null, value)]));
+    if (!collapsible) return h('div', { class: 'resume-card' }, h('h3', null, t('threadResume')), list);
+    const prior = document.querySelector('#thread-resume details[data-resume]');
+    const open = prior?.dataset.resume === threadId ? prior.open : !phoneMedia.matches;
+    return h('details', { class: 'resume-card', open, dataset: { resume: threadId } },
+      h('summary', { dataset: { focus: 'resume:' + threadId } }, t('threadResume'),
+        h('span', null, current || facts.goal || facts.next || facts.done || waitingLabels(facts.waits) || evidence.join(' · '))), list);
+  }
+
+  function renderContextStrip(thread, role, project, failed) {
+    const strip = document.querySelector('#context-strip');
+    const scope = JSON.stringify([thread?.id, role?.roleId, project?.projectId]);
+    if (strip.dataset.scope !== scope) {
+      strip.open = false;
+      strip.dataset.scope = scope;
+    }
+    const waits = thread?.workflow?.waitingOn ?? [];
+    const homeMode = state.homeMode === 'focused' ? t('homeModeFocused') : t('homeModeAll');
+    const fanout = (thread?.fanouts?.committees?.length ?? 0) + (thread?.fanouts?.parallelGroups?.length ?? 0);
+    const brief = [
+      waits.length && waitingLabels(waits),
+      role && `@${role.slug} · ${tOr('roleStatus_' + role.status, role.status)}`,
+      role?.pendingSuggestions && `${t('roleSuggestionsTitle')} · ${role.pendingSuggestions}`,
+      fanout && t('contextFanout', { count: fanout }),
+      project && `#${project.slug}`,
+      thread ? stateLabel(thread.archived ? 'archived' : thread.state) : !role && homeMode,
+      t('contextMore'),
+    ].filter(Boolean).join(' · ');
+    document.querySelector('#context-brief').textContent = brief;
+    document.querySelector('#context-brief').title = brief;
+    const blocking = state.snapshot.attention.filter(card => isBlocking(card) && !card.takeover &&
+      (thread ? card.threadId === thread.id : role ? card.roleId === role.roleId : !card.threadId && !card.roleId));
+    const alerts = document.querySelector('#thread-alerts');
+    const reveal = selector => {
+      openDetails();
+      document.querySelector(selector)?.scrollIntoView({ block: 'nearest' });
+    };
+    const occupation = thread?.takeover?.status;
+    const issues = [
+      failed && h('button', { class: 'failed', dataset: { retry: failed.id.slice('user:web:'.length) } }, t('sendFailed'), ' · ', t('retry')),
+      thread?.frozen && h('button', { onclick: () => reveal('#context-panel .owner-takeover') },
+        [t('contextFrozen'), occupation && t(`take${occupation}`)].filter(Boolean).join(' · ')),
+      thread?.depStatus === 'blocked' && h('button', { onclick: () => reveal('#context-panel .thread-deps-section'), title: formatThreadDepTooltip(thread) }, t('depBadgeBlocked')),
+      blocking.length && h('button', { dataset: { action: 'attention' } }, t('contextBlocking', { count: blocking.length })),
+    ].filter(Boolean);
+    alerts.hidden = !issues.length;
+    alerts.replaceChildren(...issues);
+  }
+
+  return { renderContextStrip, resumeNode, workerStatus };
+}

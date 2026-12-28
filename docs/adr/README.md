@@ -43,3 +43,4 @@ The [schema](../../apps/steward/src/schema.ts) and [verification manifest](../..
 | [ADR-0031: 按需机器资源快照与压力派工](0031-machine-resource-snapshots-and-pressure-dispatch.md) | Accepted | Implemented | Recorded |
 | [ADR-0032: 受控外部产物反馈与团队标注收件箱](0032-moderated-external-artifact-feedback.md) | Accepted | Implemented | Recorded |
 | [ADR-0033: 有界媒体存储与时间轴标注](0033-bounded-media-storage-and-temporal-annotations.md) | Accepted | Implemented | Recorded |
+| [ADR-0034: 工作区布局与视觉系统演进](0034-workspace-ui-redesign-and-visual-system.md) | Accepted | Implemented | [Browser](../../apps/steward/e2e/council-playbook.spec.ts) |

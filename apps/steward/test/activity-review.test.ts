@@ -6,7 +6,7 @@ import type { Steward } from "../src/steward.ts";
 import type { Ledger } from "../src/ledger.ts";
 import type { workspaceSnapshot } from "../src/workspace.ts";
 import { needsWebPush } from "../src/quiet-policy.ts";
-import { activityRows, canUndo, createUndoWindow, decisionVersion, liveDecision, mergeVisit, readyWorkers } from "../ui/activity-view.js";
+import { requiresReview, activityRows, canUndo, createUndoWindow, decisionVersion, liveDecision, mergeVisit, readyWorkers } from "../ui/activity-view.js";
 import { comparison } from "../ui/diff-review-view.js";
 import { parseDiffLines, splitPatchByFile, summarize } from "../ui/model.js";
 
@@ -98,6 +98,22 @@ it("promotes only consent, intervention and failure, never report text or privat
 
 const plain = { id: "ask:q", threadId: "t", kind: "question", hasDeferredAction: false, readOnlyQuestion: true,
   buttons: [{ action: "ask:q:0" }] };
+it("counts local needs, external waits and ready threads independently of the active tab", () => {
+  const thread = { id: "t", projectId: "p", ownerRoleId: "r", workers: [], state: "running",
+    workflow: { waitingOn: [{ kind: "pr_external" }, { kind: "machine_offline" }] } };
+  const snapshot = { threads: [thread, { ...thread, id: "u", workflow: { waitingOn: [{ kind: "owner_question" }] } }],
+    attention: [plain, { ...plain, id: "ask:other", roleId: "other" }] };
+  expect(activityRows(snapshot, "review", "p", "r")).toMatchObject({
+    external: 1, counts: { needs: 1, running: 2, waiting: 2, review: 0, all: 2 }, rows: [],
+  });
+  const short = { ...plain, hasDeferredAction: true, title: "Route", body: [] };
+  expect(requiresReview(short)).toBe(false);
+  expect(requiresReview({ ...short, id: "roleurgent:sug_plan:1" })).toBe(true);
+  expect(requiresReview({ ...short, body: ["launch_plan"] })).toBe(true);
+  expect(requiresReview({ ...short, body: ["risk".repeat(40)] })).toBe(true);
+  expect(liveDecision(snapshot, plain.id, decisionVersion({ ...plain, note: "New risk" }))).toBeNull();
+});
+
 it("locks slots while refreshing decisions and displaying new approvals immediately", () => {
   const thread = { id: "t", unread: true, state: "running", workers: [] };
   const snapshot = { threads: [thread], machines: [], attention: [plain, { ...plain, threadId: null, id: "ask:2" }] };

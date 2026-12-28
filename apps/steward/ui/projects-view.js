@@ -135,7 +135,7 @@ export function formatThreadDepTooltip(thread) {
   return doneList ? t('depHoverReady', { upstreams: doneList }) : t('depBadgeReady');
 }
 
-export function renderSidebarProjectLens({ projects, selectedSlug, onSelectSlug, onManage }) {
+export function renderSidebarProjectLens({ projects, selectedSlug, onSelectSlug }) {
   const activeList = (projects ?? []).filter((p) => p.status === 'active');
   const selectedProj = resolveActiveProjectLens(projects, selectedSlug);
   const shown = selectedProj && !activeList.some((p) => p.projectId === selectedProj.projectId)
@@ -143,37 +143,13 @@ export function renderSidebarProjectLens({ projects, selectedSlug, onSelectSlug,
     : activeList;
   if (shown.length === 0) return null;
 
-  return h('section', { class: 'sidebar-projects-section', 'aria-label': t('projectsFilterHeading') },
-    h('div', { class: 'sidebar-roles-head' },
-      h('span', { class: 'eyebrow' }, t('projectsFilterHeading')),
-      h('button', {
-        type: 'button',
-        class: 'role-manage-link',
-        dataset: { action: 'projects', focus: 'sidebar-projects-manage' },
-        onclick: onManage ? () => onManage() : null,
-      }, t('projectsManageBtn'))),
-    h('div', { class: 'project-lens-chips', role: 'group', 'aria-label': t('projectsFilterHeading') },
-      h('button', {
-        type: 'button',
-        class: `project-filter-chip${!selectedProj ? ' active' : ''}`,
-        'aria-pressed': String(!selectedProj),
-        dataset: { projectSlug: '', focus: 'project-lens:all' },
-        onclick: onSelectSlug ? () => onSelectSlug(null) : null,
-      }, t('projectsFilterAll')),
-      shown.map((proj) => {
-        const isSelected = selectedProj?.projectId === proj.projectId;
-        const count = proj.threadCounts?.total ?? 0;
-        return h('button', {
-          type: 'button',
-          class: `project-filter-chip${isSelected ? ' active' : ''}`,
-          'aria-pressed': String(isSelected),
-          title: proj.goal ? `${proj.name}: ${proj.goal}` : proj.name,
-          dataset: { projectSlug: proj.slug, focus: `project-lens:${proj.slug}` },
-          onclick: onSelectSlug ? () => onSelectSlug(isSelected ? null : proj.slug) : null,
-        },
-        h('code', null, `#${proj.slug}`),
-        h('span', { class: 'project-chip-count' }, String(count)));
-      })));
+  return h('select', {
+    'aria-label': t('projectsFilterHeading'), dataset: { focus: 'project-lens' },
+    onchange: event => onSelectSlug(event.target.value || null),
+  }, h('option', { value: '' }, t('projectsFilterAll')),
+  shown.map(proj => h('option', {
+    value: proj.slug, selected: selectedProj?.projectId === proj.projectId,
+  }, `#${proj.slug} · ${proj.name} (${proj.threadCounts?.total ?? 0})`)));
 }
 
 export function renderProjectLensBanner({

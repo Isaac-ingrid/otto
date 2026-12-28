@@ -19,34 +19,57 @@ export function reviewAllowed(thread, worker, direct) {
 
 const sideLabel = side => side === 'old' ? t('reviewOld') : t('reviewNew');
 
+export function hasDrift(draft) {
+  return draft.items.some(item => item.status !== 'current');
+}
+
 export function commentPanel(thread, worker, draft, redraw, submit) {
-  if (!draft?.items.length) return null;
-  const disabled = draft.busy || !reviewAllowed(thread, worker, false);
+  const blocked = hasDrift(draft);
+  const disabled = draft.busy || !draft.items.length || !!draft.choosing || !reviewAllowed(thread, worker, false);
+  const labels = { current: t('anchorCurrent'), moved: t('anchorMoved'), stale: t('anchorStale') };
   return h('section', { class: 'review-comments' },
+    h('div', { class: 'review-totals' },
+      h('h2', null, t('anchorNotes'), ' · ', draft.items.length, ' / 8'),
+      Object.entries(labels).map(([status, label]) => h('span', { class: 'anchor-' + status },
+        draft.items.filter(item => item.status === status).length, ' ', label))),
+    h('div', { class: 'review-stack' }, !draft.items.length ? h('p', null, t('reviewHint')) : null,
     draft.items.map((item, i) => {
       const a = item.anchor;
       const input = h('textarea', { rows: 2, maxlength: 2000, disabled: draft.busy,
         'aria-label': t('reviewNote'), placeholder: t('reviewNote'), dataset: { focus: 'review-' + i },
         oninput: e => { a.comment = e.target.value; } });
       input.value = a.comment;
-      return h('div', { class: 'review-comment' },
-        h('strong', null, a.path, ' · ', sideLabel(a.side), ' ', a.line),
-        h('code', null, a.quotedLines.join('\n')), input,
+      return h('div', { class: 'review-comment', dataset: { status: item.status } },
+        h('span', { class: 'anchor-' + item.status }, labels[item.status]),
+        h('strong', null, a.path, ' · ', sideLabel(a.side), ' ', a.line, item.next ? ' → ' + item.next.line : ''),
+        h('code', null, item.next ? item.next.hunkHeader + '\n' : '', (item.next ?? a).quotedLines.join('\n')), input,
         h('div', { class: 'diff-toolbar-actions' },
+          item.next ? h('button', { class: 'button', disabled: draft.busy, onclick: () => {
+            item.anchor = { ...item.next, comment: a.comment };
+            item.next = null;
+            item.status = 'current';
+            draft.choosing = null;
+            if (!draft.items.some(x => x.status === 'stale')) draft.error = '';
+            redraw();
+          } }, t('anchorConfirm', { n: item.next.line })) : null,
           h('button', { class: 'button quiet', disabled: draft.busy, onclick: () => {
             draft.choosing = draft.choosing === item ? null : item; redraw();
           } }, draft.choosing === item ? t('reviewChoosing') : t('reviewReattach')),
           h('button', { class: 'button quiet', disabled: draft.busy, onclick: () => {
-            draft.items.splice(i, 1); draft.choosing = null; draft.error = ''; redraw();
+            draft.items.splice(i, 1);
+            draft.choosing = null;
+            if (!draft.items.some(x => x.status === 'stale')) draft.error = '';
+            redraw();
           } }, t('reviewRemove'))));
-    }),
-    h('p', { class: 'diff-note' }, t('reviewAccess')),
-    draft.error ? h('p', { class: 'diff-error', role: 'alert' }, draft.error) : null,
-    h('div', { class: 'diff-toolbar-actions' },
-      h('button', { class: 'button primary', disabled: disabled || !!draft.choosing,
+    })),
+    h('footer', null,
+      draft.error || blocked ? h('p', { class: 'diff-error', role: 'alert' }, draft.error, blocked ? ' ' + t('anchorBlocked') : '') : null,
+      draft.items.length ? h('button', { class: 'button quiet', disabled, onclick: () => submit('check') }, t('anchorCheck')) : null,
+      h('small', null, t('reviewAccess')),
+      h('button', { class: 'button primary', disabled: disabled || blocked,
         onclick: () => submit('otto') }, draft.busy ? t('reviewChecking') : t('reviewOtto')),
       draft.items.every(d => d.direct) && reviewAllowed(thread, worker, true)
-        ? h('button', { class: 'button', disabled: disabled || !!draft.choosing,
+        ? h('button', { class: 'button', disabled: disabled || blocked,
           onclick: () => submit('direct') }, t('reviewDirect')) : null));
 }
 
@@ -60,7 +83,11 @@ export function patchNodes(patch, truncated, limit, split, expand, review = null
     const a = anchors.get(side + value);
     if (!a) return h('span', { class: 'diff-ln' }, value ?? '');
     const label = t('reviewLine', { side: sideLabel(side), n: value });
-    return h('button', { class: 'diff-ln review-line', title: label, 'aria-label': label,
+    return h('button', { class: 'diff-ln review-line' + (review.items.some(item => {
+      const active = item.next ?? item.anchor;
+      return item.status !== 'stale' && active.path === a.path && active.line === value &&
+        active.side === side && active.patchDigest === a.patchDigest;
+    }) ? ' is-anchored' : ''), title: label, 'aria-label': label,
       onclick: () => review.add(a) }, value);
   };
   function cell(line, left) {
@@ -158,20 +185,34 @@ export function comparisonNode(thread, group, decision) {
         data.legs.map(leg => h('td', null, value(leg) ?? '—')))))));
 }
 
-export function reviewNode(thread, review, attention, diffBody, setMode, close) {
+export function reviewNode(thread, review, attention, diffBody, { setMode, close, back, select, evidence, base }) {
   const groups = thread.fanouts.parallelGroups.filter(g => ['race', 'split'].includes(g.topology));
   const workers = thread.workers.filter(canInspectWorkerDiff);
   const worker = thread.workers.find(w => w.id === review.worker);
   const group = groups.find(g => g.groupId === review.group);
   const mode = split => h('button', { class: 'button quiet', 'aria-pressed': String(review.split === split),
     onclick: () => setMode(split) }, split ? t('reviewSplit') : t('reviewUnified'));
+  const compare = g => h('button', { class: 'button quiet', 'aria-pressed': String(group === g),
+    dataset: { action: 'review-changes', thread: thread.id, group: g.groupId } }, t('studioCompare'), ' · ',
+    t(`fanoutTopo_${g.topology}`), ' · ', g.groupId);
+  const asset = (art, label) => h('button', { class: 'button quiet',
+    dataset: { action: 'open-artifact-dialog', artifact: art.id } }, label || art.summary || art.id);
+  const links = h('div', { class: 'studio-links' },
+    evidence.length ? [h('h2', null, t('studioEvidence')), evidence.map(art => asset(art))] : null,
+    groups.length ? [h('h2', null, t('studioCompare')), groups.map(compare)] : null);
   return h('div', { class: 'review-shell' },
-    h('header', null, h('button', { class: 'button quiet', onclick: close }, t('close')),
-      h('h1', null, t('reviewChanges'), ' · ', thread.title), worker ? [mode(false), mode(true)] : null),
-    h('nav', null, groups.map(g => h('button', { class: 'button quiet', 'aria-pressed': String(group === g),
-      dataset: { action: 'review-changes', thread: thread.id, group: g.groupId } }, t(`fanoutTopo_${g.topology}`), ' · ', g.groupId)),
-    workers.map(w => h('button', { class: 'button quiet', 'aria-pressed': String(worker === w),
-      dataset: { action: 'review-changes', thread: thread.id, worker: w.id } }, w.machine, ' · ', w.branch ?? w.id))),
+    h('header', null,
+      h('button', { class: 'button quiet studio-back', title: thread.title, onclick: back }, '← ', t('studioBack'), ' · ', thread.title),
+      workers.length ? h('select', { 'aria-label': t('studioSource'), onchange: e => select(e.target.value) },
+        !worker ? h('option', { disabled: true, selected: true }, t('studioSource')) : null,
+        workers.map(w => h('option', { value: w.id, selected: w === worker },
+          [w.agent, w.machine, w.branch || w.id, (w === worker && base || w.git?.base)?.slice(0, 8)].filter(Boolean).join(' · ')))) : null,
+      h('nav', null, worker ? h('button', { class: 'button quiet', 'aria-pressed': 'true', onclick: () => select(worker.id) }, t('studioDiff')) :
+        workers.map(w => h('button', { class: 'button quiet',
+          dataset: { action: 'review-changes', thread: thread.id, worker: w.id } }, t('studioDiff'), ' · ', w.branch ?? w.id)),
+        groups.map(compare), evidence.length ? asset(evidence[0], t('studioEvidence')) : null),
+      worker ? h('div', { class: 'studio-layout' }, mode(true), mode(false)) : null,
+      h('button', { class: 'button quiet', onclick: close }, t('studioClose'))),
     group ? comparisonNode(thread, group, attention.find(c => c.id === 'race:' + group.groupId)) :
-      worker ? diffBody(worker, true) : h('p', null, t('activityStale')));
+      worker ? h('div', { class: 'studio-grid' }, diffBody(worker, links)) : h('p', null, t('activityStale')));
 }

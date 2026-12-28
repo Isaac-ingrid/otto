@@ -1,9 +1,8 @@
 // Pure form renderers and draft validators for Resident Roles Control Plane tab (ADR-0010 / ADR-0002).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h } from './dom.js';
-import { t, tOr } from './i18n.js';
+import { t } from './i18n.js';
 import { MANAGED_SKILL_INDEX_BUDGET, estimateRoleSkillIndexChars } from './managed-skills-pane.js';
-import { formatCompactTokens } from './telemetry.js';
 
 export const ROLE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 export const ROLE_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,23}$/;
@@ -580,41 +579,4 @@ export function renderRouteEditorForm({ ed, activeRoles, repos = [], busy, onSub
     h('div', { class: 'cp-form-actions' },
       h('button', { type: 'submit', class: 'cp-primary-btn', disabled: busy ? true : null }, t('cpRolesSaveBtn')),
       h('button', { type: 'button', class: 'cp-mini-btn', disabled: busy ? true : null, onclick: onCancel }, t('cpCancelEdit'))));
-}
-
-export function renderRoleListCard({ role, busy, onOpenRole, onEditRole, onToggleStatus }) {
-  return h('article', { class: `cp-card${role.status === 'archived' ? ' muted' : ''}` },
-    h('div', { class: 'cp-card-head' },
-      h('div', { class: 'cp-badges' },
-        h('strong', null, role.name),
-        h('code', null, `@${role.slug}`),
-        h('span', { class: `cp-badge status-${role.status}` }, tOr(`roleStatus_${role.status}`, role.status)),
-        h('span', { class: 'cp-badge' }, tOr(`rolePreset_${role.allowedToolPreset}`, role.allowedToolPreset)),
-        role.pendingSuggestions > 0 ? h('span', { class: 'cp-badge warn' }, String(role.pendingSuggestions)) : null),
-      h('span', { class: 'cp-meta' },
-        t('cpRolesTokensStewardWorker', {
-          steward: role.dailyTokenCap != null
-            ? `${formatCompactTokens(role.todayTokens ?? 0)} / ${formatCompactTokens(role.dailyTokenCap)}`
-            : formatCompactTokens(role.todayTokens ?? 0),
-          worker: formatCompactTokens(role.todayWorkerTokens ?? 0),
-        }))),
-    h('p', { class: 'cp-note-text' }, role.soulText),
-    h('div', { class: 'cp-card-actions' },
-      h('button', { type: 'button', class: 'cp-action-btn', onclick: () => onOpenRole?.(role.roleId) }, t('cpRolesOpenViewBtn')),
-      role.status !== 'archived'
-        ? h('button', { type: 'button', class: 'cp-action-btn', disabled: busy ? true : null, onclick: () => onEditRole(role) }, t('roleEditBtn'))
-        : null,
-      role.status !== 'archived'
-        ? h('button', {
-          type: 'button',
-          class: 'cp-action-btn',
-          disabled: busy ? true : null,
-          onclick: () => onToggleStatus(role, role.status === 'paused' ? 'active' : 'paused'),
-        }, role.status === 'paused' ? t('roleResumeBtn') : t('rolePauseBtn'))
-        : h('button', {
-          type: 'button',
-          class: 'cp-action-btn',
-          disabled: busy ? true : null,
-          onclick: () => onToggleStatus(role, 'active'),
-        }, t('roleRestoreBtn'))));
 }

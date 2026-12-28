@@ -150,7 +150,7 @@ export function createControlPlane(deps) {
   const watches = createWatchPane({ ...deps, touch });
   const profilesPane = createProfilesPane({ request, uuid, toast, touch, refreshWorkspace });
   const recipesPane = createRecipesPane({ request, uuid, toast, touch, refreshWorkspace });
-  const rolesPane = createRolesPane({ request, uuid, toast, touch, refreshWorkspace, openRole });
+  const rolesPane = createRolesPane({ request, uuid, toast, touch, refreshWorkspace, openRole, getSnapshot: deps.getSnapshot, onPlaybook: deps.onPlaybook });
   const projectsPane = createProjectsPane({
     request,
     uuid,
@@ -1378,14 +1378,15 @@ export function createControlPlane(deps) {
       projectsPane.discardUnsavedChanges();
     },
     signature() {
-      return [cp.tab, cp.rev];
+      return [cp.tab, cp.rev, cp.tab === 'roles' && deps.getSnapshot?.()?.roles?.map(r => [r.roleId, r.playbookRevision, r.playbook])];
     },
     render(summary) {
       const counts = controlPlaneCounts(summary);
       const activateTab = (next, focusBtn = true) => {
         cp.tab = next;
         if (next === 'roles') rolesPane.reload();
-        if (next === 'projects') projectsPane.ensureLoaded();
+        // Manage is now the primary entry. Refresh spend and dependency counts on each visit.
+        if (next === 'projects') projectsPane.reload();
         if (next === 'profiles') profilesPane.ensureLoaded();
         if (next === 'recipes') recipesPane.ensureLoaded();
         if (next === 'telemetry') telemetryPane.ensureLoaded();
@@ -1398,7 +1399,10 @@ export function createControlPlane(deps) {
         touch();
         if (focusBtn) {
           const btn = document.getElementById(`cp-tab-${next}`);
-          if (btn) btn.focus({ preventScroll: true });
+          if (btn) {
+            btn.focus({ preventScroll: true });
+            btn.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+          }
           else if (typeof requestAnimationFrame === 'function') {
             requestAnimationFrame(() => document.getElementById(`cp-tab-${next}`)?.focus({ preventScroll: true }));
           }
@@ -1440,8 +1444,10 @@ export function createControlPlane(deps) {
             class: 'cp-tabs',
             role: 'tablist',
             'aria-label': t('controlPlaneShort'),
+            'aria-orientation': deps.compactNav?.matches ? 'horizontal' : 'vertical',
             onkeydown: (e) => {
-              const next = nextRovingItem(CONTROL_PLANE_TABS, cp.tab, e.key);
+              const key = e.key === 'ArrowDown' ? 'ArrowRight' : e.key === 'ArrowUp' ? 'ArrowLeft' : e.key;
+              const next = nextRovingItem(CONTROL_PLANE_TABS, cp.tab, key);
               if (!next) return;
               e.preventDefault();
               activateTab(next, true);
@@ -1472,7 +1478,11 @@ export function createControlPlane(deps) {
               if (cp.tab === 'worktrees') worktreePane.reload();
               if (cp.tab === 'ops') opsPane.reload();
             },
-          }, t('cpRefresh'))),
+          }, t('cpRefresh')),
+          h('div', { class: 'cp-related', role: 'group', 'aria-label': t('cpRelated') },
+            h('strong', null, t('cpRelated')),
+            h('button', { type: 'button', dataset: { focus: 'cp-backup' }, onclick: () => deps.openRelated('account') }, t('backupTitle'), ' ↗'),
+            h('button', { type: 'button', dataset: { focus: 'cp-fleet' }, onclick: () => deps.openRelated('machines') }, t('cpFleet'), ' ↗'))),
         h('div', {
           id: `cp-panel-${cp.tab}`,
           class: 'cp-tabpanel',

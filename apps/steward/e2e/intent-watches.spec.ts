@@ -23,7 +23,7 @@ test("ADR-0027 confirms, pauses and revokes a watch and only prefills an editabl
     await page.locator("#password-signin").click();
     await expect(page.locator("#connection")).toHaveAttribute("data-state", "live");
     await page.locator('[data-action="control-plane"]:visible').first().click();
-    await page.getByRole("tab", { name: /Automations/ }).click();
+    await page.getByRole("tab", { name: /Schedules/ }).click();
     const pane = page.locator("#intent-watches");
     const button = (name: string) => pane.getByRole("button", { name, exact: true });
     await button("Create a watch").click();

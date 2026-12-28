@@ -171,6 +171,51 @@ export function summarize(snapshot) {
   };
 }
 
+// Only snapshot facts participate. Token deltas, clocks and read receipts are not changes of work.
+export function resumeFacts(thread) {
+  const { doneMeans, nextAction, waitingOn = [] } = thread.workflow ?? {};
+  const latest = (thread.workers ?? []).reduce((last, worker) =>
+    !last || (worker.lastEventAt ?? worker.createdAt) > (last.lastEventAt ?? last.createdAt) ? worker : last, null);
+  const facts = {
+    goal: thread.goal?.trim(), summary: thread.summary?.trim(),
+    done: doneMeans?.trim(), next: nextAction?.trim(),
+    waits: waitingOn.map(({ kind, sourceRef }) => ({ kind, sourceRef })),
+    artifacts: (thread.artifacts ?? []).map(a => a.id),
+    worker: latest && {
+      id: latest.id, agent: latest.agent, state: latest.state, gateStatus: latest.gateStatus,
+      outcome: latest.outcome, reportStatus: latest.reportStatus, changed: latest.git?.filesChanged,
+    },
+  };
+  if (!facts.goal && !facts.summary && !facts.worker && !facts.done && !facts.next &&
+      !facts.waits.length && !facts.artifacts.length) return null;
+  return facts;
+}
+
+export function reportedDone(worker) {
+  return worker.state === 'idle' && (worker.outcome === 'reported:done' ||
+    (!worker.outcome && worker.reportStatus === 'done'));
+}
+
+// Keep a session-local comparison per visited Thread. A new visit consumes the change,
+// while redraws of the same visit keep its card in place after the read acknowledgement.
+export function createResumeTracker() {
+  const seen = new Map();
+  let current = null;
+  let show = false;
+  return (thread, facts, today, lastActivityDay) => {
+    if (!thread) { current = null; return false; }
+    const previous = seen.get(thread.id);
+    const version = JSON.stringify([thread.state, thread.frozen, thread.depStatus, facts]);
+    if (current !== thread.id) {
+      current = thread.id;
+      show = Boolean(thread.unread || (!previous && lastActivityDay && lastActivityDay !== today));
+    }
+    if (previous && (previous.day !== today || previous.version !== version)) show = true;
+    seen.set(thread.id, { day: today, version });
+    return show && !!facts;
+  };
+}
+
 export const attentionFor = (snapshot, threadId) => snapshot.attention.filter((item) => item.threadId === threadId);
 
 /** One line for the sidebar: the latest thing said in the thread, else its summary or goal. */

@@ -3,30 +3,32 @@
 :root {
   color-scheme: dark;
   accent-color: var(--green);
-  --page: #070a08;
-  --sidebar: #090c0a;
-  --surface: #0b0f0c;
-  --surface-elevated: #0e1410;
-  --inset: #0f1410;
-  --hover: #141d12;
-  --ink: #dbe4d7;
-  --ink-strong: #f1f7ee;
-  --muted: #959f98;
-  --muted-dim: #89978d;
-  --line: #1e261d;
-  --line-strong: #2b362a;
-  --grid: #0f150f;
-  --green: #8dff62;
-  --green-dark: #5ecb4a;
-  --green-deep: #7fd268;
-  --green-soft: #0f1a0d;
-  --green-wash: #12200f;
-  --amber: #f5b455;
-  --amber-soft: #19130a;
-  --red: #ff8871;
-  --red-soft: #1a0f0d;
-  --blue: #438ca9;
-  --coral: #df806d;
+  --page: #0B0E0D;
+  --sidebar: #0E1210;
+  --surface: #111513;
+  --surface-elevated: #171C19;
+  --inset: var(--surface-elevated);
+  --hover: #1C2420;
+  --ink: #E5ECE7;
+  --ink-strong: #F2F7F4;
+  --muted: #A1ADA5;
+  --muted-dim: #86958B;
+  --line: #232B26;
+  --line-strong: #344139;
+  --grid: var(--surface);
+  --green: #5CE08A;
+  --green-hover: #76E9A0;
+  --on-accent: #08140D;
+  --green-dark: #47C475;
+  --green-deep: var(--green);
+  --green-soft: rgba(92, 224, 138, 0.08);
+  --green-wash: rgba(92, 224, 138, 0.11);
+  --amber: #F2B44F;
+  --amber-soft: rgba(242, 180, 79, 0.11);
+  --red: #F07167;
+  --red-soft: rgba(240, 113, 103, 0.12);
+  --blue: #82B6E8;
+  --coral: var(--red);
   --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
   --radius: 4px;
@@ -48,7 +50,7 @@ body {
   min-height: 100dvh;
   background-color: var(--page);
   background-image:
-    radial-gradient(ellipse 80% 420px at 50% -80px, rgba(94, 203, 74, 0.10), transparent 70%),
+    radial-gradient(ellipse 80% 420px at 50% -80px, rgba(92, 224, 138, 0.10), transparent 70%),
     linear-gradient(to right, var(--grid) 1px, transparent 1px),
     linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
   background-size: 100% 100%, 72px 72px, 72px 72px;
@@ -84,7 +86,7 @@ a:focus-visible,
 }
 
 ::selection {
-  background: rgba(141, 255, 98, 0.22);
+  background: rgba(92, 224, 138, 0.22);
   color: var(--ink-strong);
 }
 
@@ -129,7 +131,7 @@ p, li {
   top: 0;
   z-index: 40;
   height: 60px;
-  background: rgba(7, 10, 8, 0.84);
+  background: rgba(11, 14, 13, 0.84);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
@@ -236,15 +238,15 @@ p, li {
 .btn-primary {
   background: var(--green);
   border-color: var(--green);
-  color: #06110a;
+  color: var(--on-accent);
   font-weight: 600;
-  box-shadow: 0 0 22px rgba(141, 255, 98, 0.16);
+  box-shadow: 0 0 22px rgba(92, 224, 138, 0.16);
 }
 
 .btn-primary:hover {
-  background: #9eff78;
-  border-color: #9eff78;
-  color: #040d07;
+  background: var(--green-hover);
+  border-color: var(--green-hover);
+  color: var(--on-accent);
 }
 
 .btn-sm {
@@ -302,7 +304,7 @@ p, li {
   gap: 8px;
   padding: 5px 11px;
   border-radius: 999px;
-  border: 1px solid #283b24;
+  border: 1px solid var(--line-strong);
   background: var(--green-wash);
   color: var(--green);
   font: 11px/1.2 var(--mono);
@@ -315,17 +317,17 @@ p, li {
   height: 7px;
   border-radius: 50%;
   background: var(--green);
-  box-shadow: 0 0 8px rgba(141, 255, 98, 0.7);
+  box-shadow: 0 0 8px rgba(92, 224, 138, 0.7);
   flex-shrink: 0;
 }
 
 .status-dot.amber {
   background: var(--amber);
-  box-shadow: 0 0 8px rgba(245, 180, 85, 0.55);
+  box-shadow: 0 0 8px rgba(242, 180, 79, 0.55);
 }
 
 .status-dot.gray {
-  background: #536057;
+  background: var(--muted-dim);
   box-shadow: none;
 }
 
@@ -484,14 +486,14 @@ p, li {
 
 .scenario-tab:hover {
   color: var(--ink-strong);
-  border-color: #394a37;
+  border-color: var(--line-strong);
 }
 
 .scenario-tab[aria-selected="true"] {
   color: var(--ink-strong);
   border-color: var(--green-dark);
   background: var(--green-wash);
-  box-shadow: inset 0 0 0 1px rgba(141, 255, 98, 0.15);
+  box-shadow: inset 0 0 0 1px rgba(92, 224, 138, 0.15);
 }
 
 .scenario-tab .tab-num {
@@ -510,7 +512,7 @@ p, li {
   justify-content: space-between;
   gap: 12px;
   padding: 10px 16px;
-  background: #090d0a;
+  background: var(--sidebar);
   border-bottom: 1px solid var(--line);
   font: 11px/1.2 var(--mono);
   color: var(--muted);
@@ -599,7 +601,7 @@ p, li {
 
 .mock-thread.active {
   background: var(--green-soft);
-  border-color: #243820;
+  border-color: var(--line-strong);
   color: var(--ink-strong);
 }
 
@@ -708,7 +710,7 @@ p, li {
 }
 
 .mock-card.ok {
-  border-color: #253b21;
+  border-color: var(--line-strong);
   background: var(--green-soft);
 }
 
@@ -732,7 +734,7 @@ p, li {
 .mock-card-body {
   font-size: 12.5px;
   line-height: 1.6;
-  color: #d6dfd2;
+  color: var(--ink);
 }
 
 .mock-card-actions {
@@ -760,11 +762,11 @@ p, li {
 .mock-card.ok .mock-pill-btn.primary {
   background: var(--green);
   border-color: var(--green);
-  color: #061209;
+  color: var(--on-accent);
 }
 
 .mock-context {
-  background: #090d0a;
+  background: var(--sidebar);
   border-left: 1px solid var(--line);
   padding: 14px;
   display: flex;
@@ -812,7 +814,7 @@ p, li {
   margin-top: 14px;
   padding: 12px 16px;
   border-left: 2px solid var(--green-dark);
-  background: rgba(15, 26, 13, 0.5);
+  background: var(--green-soft);
   font-size: 14px;
   color: var(--ink);
 }
@@ -891,7 +893,7 @@ p, li {
 .code-block {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
-  background: #060907;
+  background: var(--page);
   overflow: hidden;
 }
 

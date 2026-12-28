@@ -125,6 +125,77 @@ it("freezes a separate masked raster, moderates pins and separates untrusted rep
   expect((await view()).items).toEqual([]);
 });
 
+// Exercise the portal and inbox independently of the combined moderation journey above.
+function portal(url: string, ip: string) {
+  const headers = { "CF-Connecting-IP": ip, accept: "application/json" };
+  return {
+    submit: (fields = {}) => SELF.fetch(url + "/feedback", {
+      method: "POST", headers: { ...headers, origin, "content-type": "application/json" },
+      body: JSON.stringify({ note: "private original", nickname: "visitor", ...fields }),
+    }),
+    read: () => SELF.fetch(url, { headers }),
+  };
+}
+
+const frozenMark = (kind: string, region: number[]) => ({
+  relKey, assetSha256: digest(Buffer.from(copy, "base64")),
+  shape: { kind, region, fromRight: true, fromBottom: false },
+});
+
+it.each([
+  ["pin", [0.25, 0.75, 0, 0]],
+  ["rect", [0.25, 0.25, 0.5, 0.5]],
+  ["arrow", [0.25, 0.75, 0.5, 0]],
+] as const)("publishes the frozen %s with only the edited summary", async (kind, region) => {
+  const { link, manage } = await setup();
+  const guest = portal(link.url, "198.51.100.71");
+  const mark = frozenMark(kind, [...region]);
+  expect((await guest.submit({ mark })).status).toBe(201);
+  const { itemId } = (await manage("list"))[0]!.items[0]!;
+  await manage("edit", { itemId, visibility: "published", publicSummary: "Check layout" });
+  expect(await (await guest.read()).json()).toMatchObject({
+    items: [{ note: "Check layout", mark, resolved: false }],
+  });
+  const view = await (await guest.read()).text();
+  expect(view).not.toMatch(/private original|visitor|itemId|markJson/);
+});
+
+it.each([
+  ["multiple marks", { marks: [frozenMark("pin", [0, 0, 0, 0]), frozenMark("pin", [1, 1, 0, 0])] }],
+  ["zero-width rectangle", { mark: frozenMark("rect", [0, 0, 0, 1]) }],
+  ["zero-length arrow", { mark: frozenMark("arrow", [0, 0, 0, 0]) }],
+] as const)("keeps %s out of the inbox", async (_, fields) => {
+  const { link, manage } = await setup();
+  expect((await portal(link.url, "198.51.100.72").submit(fields)).status).toBe(400);
+  expect((await manage("list"))[0]!.items).toEqual([]);
+});
+
+it.each(["accepted", "rejected"])("keeps %s feedback private without starting a repair", async reviewStatus => {
+  const { link, manage } = await setup();
+  const guest = portal(link.url, "198.51.100.73");
+  expect((await guest.submit()).status).toBe(201);
+  const { itemId } = (await manage("list"))[0]!.items[0]!;
+  const updated = (await manage("edit", { itemId, reviewStatus }))[0]!.items;
+  expect(updated).toMatchObject([{ reviewStatus, visibility: "private", repairStatus: "unassigned" }]);
+  expect(await (await guest.read()).json()).toMatchObject({ items: [] });
+  await ledger(l => { expect(l.runs.rows()).toHaveLength(0); });
+});
+
+it.each(["expired", "revoked"])("serves only the unavailable page for an %s portal", async state => {
+  const { link, manage } = await setup();
+  if (state === "revoked") await manage("revoke", { linkId: link.linkId });
+  else await ledger(l => { l.evidenceSql`UPDATE sh_artifact_feedback_link SET createdAt=1,expiresAt=2`; });
+  const response = await SELF.fetch(link.url, { headers: { accept: "text/html", "CF-Connecting-IP": "198.51.100.74" } });
+  expect(response.status).toBe(404);
+  expect(response.headers.get("content-type")).toContain("text/html");
+  expect(response.headers.get("cache-control")).toContain("no-store");
+  expect(await response.text()).not.toContain(relKey);
+  const guest = portal(link.url, "198.51.100.74");
+  expect((await guest.read()).status).toBe(404);
+  expect((await guest.submit()).status).toBe(404);
+  expect((await SELF.fetch(link.url + "/assets/" + relKey)).status).toBe(404);
+});
+
 it("requires an independent password, expiry, revocation and per-IP budget even with Owner cookies", async () => {
   const { link, manage, cookie } = await setup("secret123");
   const headers = { cookie, "x-feedback-password": "secret123", "CF-Connecting-IP": "198.51.100.62" };
@@ -237,7 +308,7 @@ it.each(["screen","video","team"])("retries only the original unconfirmed %s dra
   }
   if(kind==="video") await ledger(l=>{
     l.evidenceSql`INSERT INTO sh_artifact_media VALUES(${mediaId},${artifactId},'t_evidence','w_evidence',
-      ${sha256},'video/webm',100,1000,${Date.now()},${Date.now()+60000},'bound','[]')`;
+      ${sha256},'video/webm',100,1000,${Date.now()},${Date.now()+60000},'bound','[]',0)`;
   });
   const post=(note:string)=>browser.postJson(path,kind==="screen"?
     {requestId,artifactId,relKey,assetSha256:digest(Buffer.from(png,"base64")),width:1,height:1,comment:note,marks:[shape]}:
@@ -289,7 +360,7 @@ it.each([false,true])("recovers a video draft against its original annotation ba
   const mediaId=crypto.randomUUID(), sha256="a".repeat(64);
   await ledger(l=>{
     l.evidenceSql`INSERT INTO sh_artifact_media VALUES(${mediaId},${artifactId},'t_evidence','w_evidence',
-      ${sha256},'video/webm',100,1000,${Date.now()},${Date.now()+60000},'bound','[]')`;
+      ${sha256},'video/webm',100,1000,${Date.now()},${Date.now()+60000},'bound','[]',0)`;
   });
   const post=(requestId:string,note:string)=>browser.postJson("/app/api/artifacts/evidence-review",{
     requestId,mediaId,sha256,marks:[{timestampMs:50,note,

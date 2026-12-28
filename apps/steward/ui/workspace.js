@@ -1,5 +1,5 @@
 import { backupPanel } from './model-resilience-view.js';
-import { resourcePanel } from './machine-resources-view.js';
+import { createFleet } from './machine-resources-view.js';
 // The Otto web workspace: one continuous conversation, the threads behind it, and the decisions
 // waiting for the owner. This file is the view and the wiring; what to show is decided by the
 // pure helpers in model.js, format.js and thread-frames.js. Data comes from /app/api/workspace;
@@ -68,12 +68,14 @@ import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { createArtifactFrameController, isHtmlArtifactKind } from './artifact-frame.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
-import { activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton } from './activity-view.js';
-import { reviewLines, checkReviewAnchor } from './model.js';
-import { reviewAllowed, commentPanel, patchNodes, reviewNode } from './diff-review-view.js';
+import { isBlocking, activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton } from './activity-view.js';
+import { createResumeTracker, resumeFacts, reportedDone } from './model.js';
+import { createDecisionDialog } from './decision-dialog.js';
+import { createReviewStudio } from './review-studio.js';
+import { agentName, createThreadResumeView } from './thread-resume-view.js';
 
 const $ = (selector) => document.querySelector(selector);
 const cap = (word) => word.charAt(0).toUpperCase() + word.slice(1);
@@ -145,6 +147,7 @@ const state = {
   autoShareLoadError: false,
   autoShareShowAll: false,
   artifactShares: [],
+  sharesLoaded: false,
   activeAutoShareCount: 0,
   maxAutoShares: 20,
   artifactShareBusy: false,
@@ -292,25 +295,39 @@ const undoWindow = createUndoWindow(window, document,
   () => navigator.onLine && state.connection === 'live' && !state.fatal,
   visible => { $('.decision-undo').hidden = !visible; });
 
+function activityCard(item) {
+  return item.takeover ? takeoverControls(threadById(item.threadId), true) :
+    cardNode(item, item.id, true, item.skillOffer, item, item.depReady, item.htmlDecision);
+}
+
+const decisionDialog = $('#decision-dialog');
+const { reviewDecision, syncDecision, currentDecision } = createDecisionDialog({
+  decisionDialog, state, request, go, toast, undoWindow, decideRoleSuggestion, preservingFocus, activityCard,
+});
+
 function drawActivity() {
   if (!state.activity || state.review || !state.snapshot) return;
+  syncDecision();
   const root = $('#activity-view');
   preservingFocus(root, () => renderActivity(root, {
     snapshot: state.snapshot, filter: state.activity, project: activeProjectLens(), visit: state.visit,
-    roleId:state.activityRole,focusRole:activityRole=>go({activity:state.activity,activityRole}),
+    roleId: state.activityRole,
+    focusRole: activityRole => go({ activity: state.activity, activityRole }),
+    focusProject: project => go({ activity: state.activity, project }),
+    viewAll: () => go({ activity: 'needs', project: null, activityRole: null }),
+    heading: cardHeading, review: reviewDecision,
     navigate: activity => go({ activity }),
     refresh: () => {
       state.visit = {};
       $('.activity-list').replaceChildren();
       drawActivity();
     },
-    cardNode: item => item.takeover ? takeoverControls(threadById(item.threadId), true) :
-      cardNode(item, item.id, true, item.skillOffer, item, item.depReady, item.htmlDecision),
+    cardNode: activityCard,
     edit: editWorkflow,
   }));
 }
 
-function editWorkflow(thread) {
+function editWorkflow(thread, showConstraints = false) {
   const dialog = $('#workflow-dialog');
   const field = value => h('textarea', { maxlength: 1000, rows: 3 }, value ?? '');
   const done = field(thread.workflow.doneMeans);
@@ -333,7 +350,7 @@ function editWorkflow(thread) {
     } catch { error.textContent = t('actionFailed'); }
     finally { save.disabled = false; }
   });
-  const facts = h('details', null, h('summary', null, t('contextFacts')));
+  const facts = h('details', { open: showConstraints }, h('summary', null, t('contextFacts')));
   form.append(facts);
   const path = `/app/api/threads/${thread.id}/constraints`;
   request(path).then(({ status, data }) => {
@@ -379,11 +396,14 @@ function editWorkflow(thread) {
 
 function decideCard(button, extra) {
   const { card: id, action } = button.dataset;
-  const item = liveDecision(state.snapshot, id);
+  const review = decisionDialog.contains(button) ? currentDecision() : null;
+  const item = liveDecision(state.snapshot, id, review?.version);
+  if (review?.stale) return;
   if (!item || state.busyCards.has(id)) return toast(t('activityStale'));
   const version = decisionVersion(item);
   const commit = () => {
     if (!liveDecision(state.snapshot, id, version)) return toast(t('activityStale'));
+    if (review && currentDecision() === review) decisionDialog.close();
     return act(id, action, extra);
   };
   if (canUndo(item, action) && !extra.note && !extra.repoId) return undoWindow.stage(commit);
@@ -501,22 +521,26 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
 function renderTop() {
   const snapshot = state.snapshot;
   const summary = summarize(snapshot);
-  const healthyOnline = (snapshot.machines ?? []).filter((m) => !m.revoked && m.online && !m.draining).length;
-  $('#machine-summary').textContent = `${summary.machinesOnline} / ${summary.machinesTotal}`;
-  $('#machine-dot').className = `status-dot ${summary.machinesTotal === 0 ? 'gray' : healthyOnline > 0 ? 'green' : 'amber'}`;
+  const machines = snapshot.machines.filter(m => !m.revoked);
+  const high = machines.filter(m => m.online && ['high', 'critical'].includes(m.pressure)).length;
+  const offline = summary.machinesTotal - summary.machinesOnline;
+  const health = [`${summary.machinesOnline}/${summary.machinesTotal}`,
+    high && t('fleetHigh', { count: high }), offline && t('fleetOffline', { count: offline })].filter(Boolean).join(' · ');
+  $('#machine-summary').textContent = health;
+  $('#machine-summary').title = health;
+  $('#machine-summary').classList.toggle('pressure', high > 0);
+  $('#machine-dot').className = 'status-dot ' + (high || machines.some(m => m.draining) ? 'amber' : offline || !machines.length ? 'gray' : 'green');
   $('#running-count').textContent = String(summary.running);
-  $('#running-dot').className = `status-dot ${summary.running ? 'green pulse' : 'gray'}`;
-  $('#waiting-count').textContent = t(summary.needs === 1 ? 'decisionCountOne' : 'decisionCount', { count: summary.needs });
+  $('#running-dot').className = `status-dot ${summary.running ? 'green' : 'gray'}`;
+  $('#waiting-count').textContent = String(summary.needs);
   $('.waiting-status').classList.toggle('all-clear', summary.needs === 0);
   const cpCounts = controlPlaneCounts(snapshot.controlPlaneSummary);
-  $('#control-count').textContent = String(cpCounts.activeAuto);
-  $('#control-dot').className = `status-dot ${cpCounts.attentionCount > 0 ? 'amber' : cpCounts.activeAuto > 0 ? 'green' : 'gray'}`;
-  $('.control-status').title = t('controlPlaneTooltip', { used: cpCounts.residentUsed, cap: cpCounts.residentCap, auto: cpCounts.activeAuto });
-  const sidebarCp = $('#sidebar-control-count');
-  if (sidebarCp) sidebarCp.textContent = cpCounts.activeAuto > 0 ? ` · ${cpCounts.activeAuto}` : '';
+  $('#control-count').hidden = !cpCounts.attentionCount;
+  $('#control-count').textContent = String(cpCounts.attentionCount);
+  $('#threads-panel [data-action="control-plane"]').title = t('controlPlaneTooltip', { used: cpCounts.residentUsed, cap: cpCounts.residentCap, auto: cpCounts.activeAuto });
   renderMobileCount(document, summary, t);
   const spend = $('#spend');
-  spend.hidden = false;
+  spend.hidden = !snapshot.budget.over;
   spend.classList.toggle('over', snapshot.budget.over);
   spend.title = snapshot.budget.over ? t('overBudget') : t('spendTitle', { limit: formatUsd(snapshot.budget.limitUsd) });
   $('#spend-value').textContent = formatUsd(snapshot.budget.costUsd);
@@ -527,6 +551,13 @@ function renderConnection() {
   if (state.connection !== 'live') { undoWindow.cancel(); cancelReviewCheck(); }
   $('#connection').dataset.state = state.connection;
   $('#connection-label').textContent = t(state.connection === 'live' ? 'live' : state.connection);
+}
+
+function updateWorkspaceLabel() {
+  const currentThread = state.selected && threadById(state.selected);
+  $('.workspace-label').textContent = state.review ? t('reviewChanges') : activeProjectLens()?.name || currentThread?.projectName ||
+    (state.activity ? t('activityTitle') : state.selectedRole ? roleById(state.selectedRole)?.name :
+      currentThread ? t('threads') : t('allMessages'));
 }
 
 function renderSidebar() {
@@ -542,7 +573,6 @@ function renderSidebar() {
         projects: snapshot.projects ?? [],
         selectedSlug: state.projectSlug,
         onSelectSlug: (slug) => setProjectFilter(slug),
-        onManage: () => openControlPlaneTab('projects'),
       });
       projectsEl.hidden = !lensNode;
       projectsEl.replaceChildren(...(lensNode ? [lensNode] : []));
@@ -552,13 +582,16 @@ function renderSidebar() {
   if (rolesEl) {
     const roleRows = (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status, r.pendingSuggestions, r.hasOpenAttention, Boolean(r.runningAuto)]);
     redraw('roles', [getLocale(), state.selectedRole, roleRows, snapshot.busyScopes, snapshot.attention.map((a) => [a.id, a.roleId])], () => preservingFocus(rolesEl, () => {
-      rolesEl.replaceChildren(renderSidebarRoles({
+      const previous = rolesEl.querySelector('details');
+      const roleList = renderSidebarRoles({
         roles: snapshot.roles ?? [],
         selectedRoleId: state.selectedRole,
         busyScopes: snapshot.busyScopes,
         attention: snapshot.attention,
-        onManage: () => openControlPlaneTab('roles'),
-      }));
+        open: previous?.open || (state.selectedRole && previous?.dataset.role !== state.selectedRole),
+      });
+      rolesEl.hidden = !roleList;
+      rolesEl.replaceChildren(...(roleList ? [roleList] : []));
     }));
   }
   const rows = snapshot.threads.map((thread) => [
@@ -609,26 +642,17 @@ function renderSidebar() {
       }))), ...(archivedToggle ? [archivedToggle] : []));
   }));
   const homeHref = urlFor(null, null, null);
-  $('.all-conversation').setAttribute('href', homeHref);
+  const homeLink = $('#threads-panel [data-nav="all"]');
+  updateWorkspaceLabel();
+  homeLink.setAttribute('href', homeHref);
   $('.brand')?.setAttribute('href', homeHref);
   const isHomeActive = !state.selected && !state.selectedRole && !state.activity;
-  const activityLink = $('.activity-link');
+  const activityLink = $('#threads-panel [data-nav="activity"]');
   activityLink.href = activityHref(state.activity, state.projectSlug, state.activityRole);
   activityLink.classList.toggle('active', !!state.activity);
   activityLink.setAttribute('aria-current', state.activity ? 'page' : 'false');
-  $('.all-conversation').classList.toggle('active', isHomeActive);
-  if (!isHomeActive) $('.all-conversation').removeAttribute('aria-current');
-  else $('.all-conversation').setAttribute('aria-current', 'page');
-
-  const summary = summarize(snapshot);
-  $('#online-count').textContent = summary.machinesTotal ? t('machineCount', { count: summary.machinesOnline }) : '';
-  const machines = snapshot.machines.filter((machine) => !machine.revoked);
-  redraw('machines', [getLocale(), machines], () => $('#machine-list').replaceChildren(...(machines.length ? machines.map((machine) => h('button', {
-    type: 'button', class: `machine-row${machine.online ? (machine.draining ? ' draining' : '') : ' offline'}`, dataset: { action: 'machines' },
-    title: `${machine.name} · ${!machine.online ? t('offline') : machine.draining ? `${t('draining')} · ${t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })}` : t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })}`,
-  }, icon('laptop'), h('span', null, machine.name),
-  h('span', { class: 'slots' }, !machine.online ? t('offline') : machine.draining ? t('draining') : `${machine.slots?.running ?? 0} / ${machine.slots?.max ?? 0}`),
-  h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }))) : [h('p', { class: 'muted-copy' }, t('noMachines'))])));
+  homeLink.classList.toggle('active', isHomeActive);
+  homeLink.setAttribute('aria-current', isHomeActive ? 'page' : 'false');
 }
 
 // ---- the conversation -----------------------------------------------------------------------------
@@ -940,19 +964,24 @@ async function submitCouncil(payload) {
     await refresh();
   } catch { toast(t('cpActionFailed')); }
 }
+function appendPlaybookHint(roleId, text) {
+  if (state.selectedRole !== roleId) return;
+  const input = $('#message-input');
+  input.value += '\n' + t('pbOnceHint') + ' · ' + text;
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  input.focus();
+}
+
 async function submitPlaybook(payload) {
   try {
-    const {status,data} = await request('/app/api/playbook',payload);
-    if (status===409) window.alert([t('pbConflict'),data.category,data.appliesWhen,'− '+(data.current || '—'),'+ '+data.proposed].join('\n'));
-    else if (status!==200) toast(data?.error==='policy_change_forbidden' ? t('pbForbidden') : t('cpActionFailed'));
-    else if (data.once && state.selectedRole===payload.roleId) {
-      const input = $('#message-input');
-      input.value += '\n'+t('pbOnceHint')+' · '+data.once;
-      input.dispatchEvent(new Event('input',{bubbles:true}));
-      input.focus();
-    } else if (data.adopted) toast(t('pbActive')+' · v'+data.revision);
-    await Promise.all([refresh(),loadRolesDetail()]);
+    const { status, data } = await request('/app/api/playbook', payload);
+    if (status === 409) window.alert([t('pbConflict'), data.category, data.appliesWhen, '− ' + (data.current || '—'), '+ ' + data.proposed].join('\n'));
+    else if (status !== 200) toast(data?.error === 'policy_change_forbidden' ? t('pbForbidden') : t('cpActionFailed'));
+    else if (data.once) return data.once;
+    else if (data.adopted) toast(t('pbActive') + ' · v' + data.revision);
+    await Promise.all([refresh(), loadRolesDetail()]);
   } catch { toast(t('cpActionFailed')); }
+  return null;
 }
 
 async function draftPlanFromCommitteeAction(committeeId,phaseRevision) {
@@ -1056,6 +1085,11 @@ async function confirmRoleArchive() {
   if (state.dialog?.type === 'role-archive') bumpDialog();
 }
 
+const trackResume = createResumeTracker();
+const { renderContextStrip, resumeNode, workerStatus } = createThreadResumeView({
+  state, stateLabel, cap, openDetails,
+});
+
 function renderFeed(stick) {
   const snapshot = state.snapshot;
   const feed = $('#feed');
@@ -1140,12 +1174,15 @@ function renderFeed(stick) {
     });
   }
 
+  const facts = thread && resumeFacts(thread);
+  const changed = trackResume(thread, facts, dayKey(serverNow()), thread?.lastActivityAt && dayKey(thread.lastActivityAt));
+  const showResume = !!facts && !slice && (detailsMedia.matches || changed);
   const feedFrameSigs = [...state.openCardFrames].map((cid) => {
     const msg = snapshot.messages.find((m) => m.id === cid) ?? snapshot.attention.find((a) => a.id === cid);
     const aid = msg?.htmlDecision?.artifactId ?? '';
     return [cid, aid, state.artifactFrameRevs.get(aid) ?? 0];
   });
-  redraw('feed', [getLocale(), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], feedFrameSigs, [...state.openCardFrames], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
+  redraw('feed', [getLocale(), facts, showResume, thread?.takeover?.status, thread?.frozen, thread?.fanouts, snapshot.attention.map(a => [a.id, a.threadId, a.roleId, isBlocking(a)]), state.selected, state.selectedRole, state.projectSlug, projBannerSig, activeRole?.status, activeRole?.name, activeRole?.slug, activeRole?.pendingSuggestions, state.rolesDetailRev, state.roleBusyAction, state.roleSugBusy, [...state.depReadySelections.entries()], feedFrameSigs, [...state.openCardFrames], state.homeMode, slice, snapshot.messages, snapshot.threadFolds, state.pagesRev, page.messages.length, page.hasOlder, page.loading, snapshot.busy, snapshot.busyScopes, scopeBusy, sideAsking, stopping, [...state.pending.values()], [...state.busyCards], titles, threadCtxSig, dayKey(serverNow()), live?.text], () => {
     const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40;
     const oldTop = feed.scrollTop;
 
@@ -1154,31 +1191,11 @@ function renderFeed(stick) {
       : thread
         ? thread.title
         : (state.homeMode === 'focused' ? t('homeConversation') : t('allMessages'));
-    $('#conversation-subtitle').textContent = activeRole
-      ? t('roleDirectHint')
-      : thread
-        ? [thread.repos.join(', '), [...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ')
-        : (state.homeMode === 'focused' ? t('homeFocusedHint') : t('homeFullHint'));
-    $('#conversation-subtitle').hidden = !$('#conversation-subtitle').textContent;
-    for (const badge of document.querySelectorAll('.heading-line .state-badge, .heading-line .project-slug-pill, .heading-line .dep-status-pill')) badge.remove();
-    if (thread) {
-      if (thread.projectSlug) {
-        $('.heading-line').append(renderProjectSlugBadge(thread.projectSlug, thread.projectName));
-      }
-      if (thread.depStatus === 'blocked' || thread.depStatus === 'ready') {
-        const depLabelKey = thread.depStatus === 'blocked' ? 'depBadgeBlocked' : 'depBadgeReady';
-        $('.heading-line').append(h('span', {
-          class: `dep-status-pill is-${thread.depStatus}`,
-          title: formatThreadDepTooltip(thread),
-        }, t(depLabelKey)));
-      }
-      if ((thread.kind ?? 'matter') === 'topic' && thread.workers.length === 0) {
-        $('.heading-line').append(h('span', { class: 'state-badge topic' }, t('topicBadge')));
-      }
-      $('.heading-line').append(stateBadge(thread.state));
-      if (thread.archived) $('.heading-line').append(stateBadge('archived'));
-      const ctxBadge = threadContextBadge(thread);
-      if (ctxBadge) $('.heading-line').append(ctxBadge);
+    const title = $('#conversation-title');
+    title.title = title.textContent;
+    for (const badge of document.querySelectorAll('.heading-line .state-badge')) badge.remove();
+    if (thread && thread.kind === 'topic' && !thread.workers.length) {
+      $('.heading-line').append(h('span', { class: 'state-badge topic' }, t('topicBadge')));
     }
     const projBanner = $('#project-banner');
     if (projBanner) {
@@ -1280,7 +1297,11 @@ function renderFeed(stick) {
 
     const baseMessages = messagesFor(withPending(snapshot.messages, state.pending), state.selected, state.homeMode, state.selectedRole);
     const messages = slice ? slice.messages : mergeMessages(messagesFor(page.messages, state.selected, state.homeMode, state.selectedRole), baseMessages);
+    renderContextStrip(thread, activeRole, activeProject, baseMessages.find(m => m.pending === 'failed'));
     const body = [];
+    const resume = $('#thread-resume');
+    resume.hidden = !showResume;
+    preservingFocus(resume, () => resume.replaceChildren(...(showResume ? [resumeNode(facts, thread.id, true)] : [])));
     if (slice) {
       body.push(h('div', { class: 'history-slice-banner', role: 'status' },
         h('span', { class: 'history-slice-copy' }, icon('clock'), t('historySliceNotice', { count: slice.messages.length })),
@@ -1324,8 +1345,6 @@ function renderFeed(stick) {
 
 // ---- the main pane: the conversation, or one worker's recorded session --------------------------------------
 
-const agentName = (agent) => ({ pi: 'pi', 'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', agentica: 'Agentica' }[agent] ?? agent);
-
 function urlFor(threadId, workerId, roleId = null, projectSlug = state.projectSlug) {
   return buildWorkspaceHref({ threadId, workerId, roleId, projectSlug });
 }
@@ -1343,32 +1362,39 @@ function unmountViewer() {
   state.viewer = null;
 }
 
-/** Conversation | Agent sessions: the two ways to look at one thread. */
+function canReview(thread) {
+  return thread.workers.some(canInspectWorkerDiff) ||
+    thread.fanouts?.parallelGroups?.some(group => ['race', 'split'].includes(group.topology));
+}
+
 function viewTabs(thread, active) {
-  return [
-    h('button', { type: 'button', class: 'view-tab', dataset: { view: 'conversation', focus: 'view:conversation' }, 'aria-pressed': String(active === 'conversation') }, icon('chat'), t('tabConversation')),
-    h('button', { type: 'button', class: 'view-tab', dataset: { view: 'sessions', focus: 'view:sessions' }, 'aria-pressed': String(active === 'sessions'), disabled: thread.workers.length ? null : true },
-      icon('layers'), t('tabSessions'), thread.workers.length ? h('span', { class: 'view-count' }, String(thread.workers.length)) : null),
-  ];
+  const tab = (view, label, count) => h('button', {
+    type: 'button', class: 'view-tab', dataset: { view, focus: 'view:' + view },
+    'aria-pressed': String(active === view),
+  }, label, count ? h('span', { class: 'view-count' }, String(count)) : null);
+  const tabs = [tab('conversation', t('chat'))];
+  if (canReview(thread)) tabs.push(h('button', {
+    type: 'button', class: 'view-tab', dataset: { action: 'review-changes', focus: 'view:review' },
+  }, t('threadReview')));
+  if (thread.workers.length) tabs.push(tab('sessions', t('threadSessions'), thread.workers.length));
+  return tabs;
 }
 
 function renderTabs() {
   const thread = state.selected && !state.session ? threadById(state.selected) : null;
   const tabs = $('#view-tabs');
-  redraw('tabs', [getLocale(), thread?.id ?? null, thread?.workers.length ?? 0], () => {
-    tabs.hidden = !thread || thread.workers.length === 0;
+  redraw('tabs', [getLocale(), thread?.id, thread?.workers.length, thread && canReview(thread)], () => {
+    tabs.hidden = !thread;
     tabs.replaceChildren(...(thread ? viewTabs(thread, 'conversation') : []));
   });
 }
 
-const stateBadgeInline = (worker) => h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${isActiveWorker(worker) ? 'green' : 'gray'}` }), tOr(`worker${cap(worker.state)}`, worker.state));
 
 function renderSessionHeader(thread, worker) {
   const machine = worker.machine ?? '';
-  redraw('session-header', [getLocale(), thread.id, thread.title, worker.id, worker.state, worker.branch, worker.createdAt, thread.workers.map((entry) => [entry.id, entry.state]), minuteBucket()], () => {
+  redraw('session-header', [getLocale(), canReview(thread), thread.id, thread.title, worker.id, worker.state, worker.branch, worker.createdAt, thread.workers.map((entry) => [entry.id, entry.state]), minuteBucket()], () => {
     $('#session-title').textContent = t('sessionTitle', { agent: agentName(worker.agent), machine });
-    const subtitle = $('#session-subtitle');
-    subtitle.replaceChildren(thread.title, ' · ', stateBadgeInline(worker));
+    $('#session-title').title = thread.title;
     $('#session-tabs').replaceChildren(...viewTabs(thread, 'sessions'));
     const toolbar = $('#session-toolbar');
     const sessions = [...thread.workers].sort((a, b) => b.createdAt - a.createdAt);
@@ -1379,7 +1405,7 @@ function renderSessionHeader(thread, worker) {
     }
     const select = h('select', { id: 'session-picker', 'aria-label': t('sessionPicker') },
       sessions.map((entry) => h('option', { value: entry.id, selected: entry.id === worker.id ? true : null },
-        [agentName(entry.agent), entry.machine, entry.branch, tOr(`worker${cap(entry.state)}`, entry.state), ago(entry.createdAt)].filter(Boolean).join(' · '))));
+        [agentName(entry.agent), entry.machine, entry.branch, workerStatus(entry), ago(entry.createdAt)].filter(Boolean).join(' · '))));
     select.addEventListener('change', () => go({ thread: thread.id, worker: select.value }));
     toolbar.replaceChildren(h('label', { class: 'session-picker', for: 'session-picker' }, h('span', null, t('sessionPicker')), select));
   });
@@ -1393,8 +1419,11 @@ function renderPane() {
   const wide = !!(state.activity || state.review);
   $('#workspace').classList.toggle('wide', wide);
   $('#activity-view').hidden = !state.activity || !!state.review;
+  if ((!state.activity || state.review) && decisionDialog.open) decisionDialog.close();
   $('#review-view').hidden = !state.review;
-  $('#thread-review').hidden = !thread?.workers.some(canInspectWorkerDiff);
+  $('#workspace').classList.toggle('reviewing', !!state.review);
+  updateWorkspaceLabel();
+  syncDetailButton();
   $('.conversation').hidden = wide || Boolean(worker);
   $('#session-view').hidden = wide || !worker;
   if (wide) {
@@ -1447,10 +1476,15 @@ function renderSetup() {
   const eligible = machines.map(m => [m.id, m.name, m.online, m.revoked, m.draining, m.agents, m.readonlyAgents,
     m.repoPolicies, m.accountGroups.map(g => [g.agent, g.slots.map(s => s.slot)])]);
   redraw('local-panel', [getLocale(), state.selected, state.selectedRole, eligible, hasModel, state.snapshot.threads.length === 0], () => {
-    panel.hidden = !!state.selectedRole;
-    panel.replaceChildren(localPanel({
+    const firstCheck = hasModel === false && !state.selected && !state.selectedRole && !state.snapshot.threads.length;
+    const tools = $('#local-tools');
+    panel.hidden = !firstCheck;
+    panel.replaceChildren();
+    tools.replaceChildren();
+    if (state.selectedRole) return;
+    (firstCheck ? panel : tools).replaceChildren(localPanel({
       machines, threadId: state.selected, request, settings: openDialog,
-      expanded: hasModel === false && !state.selected && !state.snapshot.threads.length,
+      expanded: firstCheck,
       opened: async thread => { await refresh(); go({ thread }); },
     }));
   });
@@ -1622,211 +1656,12 @@ function attentionNode(item) {
     inFeed ? h('button', { type: 'button', class: 'context-link', dataset: { jump: item.id } }, t('showInChat')) : null);
 }
 
-function bumpDiff() {
-  state.diffRev += 1;
-  if (state.snapshot) renderContext();
-  if (state.review) renderPane();
-}
-
-function ensureDiffEntry(workerId) {
-  let entry = state.workerDiffs.get(workerId);
-  if (!entry) {
-    entry = { draft: { items: [], busy: false }, open: false, status: 'idle', data: null, byFile: new Map(), selectedFile: null, filePatches: new Map(), error: null };
-    state.workerDiffs.set(workerId, entry);
-  }
-  return entry;
-}
-
-async function loadWorkerFileDiff(workerId, filePath) {
-  const entry = ensureDiffEntry(workerId);
-  const filePatches = entry.filePatches;
-  const existing = filePatches.get(filePath);
-  if (existing?.status === 'loading' || existing?.status === 'ready') return;
-  filePatches.set(filePath, { status: 'loading', patch: '', truncated: false, error: null });
-  bumpDiff();
-  try {
-    const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/diff`, { filePath });
-    if (status === 200 && data) {
-      filePatches.set(filePath, { status: 'ready', data, patch: data.patch ?? '', truncated: Boolean(data.patchTruncated), error: null });
-    } else {
-      filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: data?.error ?? 'diff_failed' });
-    }
-  } catch {
-    filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: 'diff_failed' });
-  }
-  bumpDiff();
-}
-
-async function loadWorkerDiff(workerId, force = false) {
-  const worker = findWorker(workerId);
-  if (!worker || worker.worktreeStatus === 'cleaned') return;
-  const entry = ensureDiffEntry(workerId);
-  if (entry.status === 'loading' || (!force && entry.status === 'ready')) return;
-  entry.status = 'loading';
-  entry.error = null;
-  if (force) {
-    entry.filePatches = new Map();
-    entry.selectedFile = null;
-  }
-  bumpDiff();
-  try {
-    const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/diff`, {});
-    if (status === 200 && data && Array.isArray(data.files)) {
-      entry.status = 'ready';
-      entry.data = data;
-      entry.byFile = splitPatchByFile(data.patch);
-      if (entry.selectedFile && !data.files.some((f) => f.path === entry.selectedFile)) entry.selectedFile = null;
-      if (!entry.selectedFile && data.patchTruncated && data.files.length > 0 && !data.files[0].binary) {
-        entry.selectedFile = data.files[0].path;
-        void loadWorkerFileDiff(workerId, entry.selectedFile);
-      }
-    } else {
-      entry.status = 'error';
-      entry.error = data?.error ?? 'diff_failed';
-    }
-  } catch {
-    entry.status = 'error';
-    entry.error = 'diff_failed';
-  }
-  bumpDiff();
-}
-
-function toggleWorkerDiff(workerId) {
-  const entry = ensureDiffEntry(workerId);
-  entry.open = !entry.open;
-  if (entry.open && entry.status === 'idle') void loadWorkerDiff(workerId);
-  bumpDiff();
-}
-
-function selectWorkerDiffFile(workerId, filePath) {
-  const entry = ensureDiffEntry(workerId);
-  entry.selectedFile = filePath || null;
-  if (state.review) state.review.limit = 1200;
-  if (entry.selectedFile && entry.data) {
-    const meta = entry.data.files.find((f) => f.path === entry.selectedFile);
-    if (!meta?.binary && (entry.data.patchTruncated || !entry.byFile.has(entry.selectedFile) ||
-        (state.review && entry.data.files.length > 1))) {
-      void loadWorkerFileDiff(workerId, entry.selectedFile);
-    }
-  }
-  bumpDiff();
-}
-
-function openReview(threadId, workerId, groupId) {
-  const thread = threadById(threadId);
-  if (!thread) return;
-  const group = !workerId && thread.fanouts.parallelGroups.find(g =>
-    groupId ? g.groupId === groupId : ['race', 'split'].includes(g.topology));
-  const worker = !group && (workerId ? thread.workers.find(w => w.id === workerId) :
-    [...thread.workers].reverse().find(canInspectWorkerDiff));
-  if (!worker && !group) return toast(t('activityStale'));
-  releaseDetailsOverlay({ restoreFocus: false });
-  state.review = { thread: thread.id, worker: worker?.id, group: group?.groupId,
-    split: state.review?.split ?? !matchMedia('(max-width: 650px)').matches, limit: 1200 };
-  if (worker) void loadWorkerDiff(worker.id, true);
-  renderPane();
-}
-
-let reviewEpoch = 0;
-function cancelReviewCheck() { reviewEpoch++; }
-window.addEventListener('offline', cancelReviewCheck);
-window.addEventListener('pagehide', cancelReviewCheck);
-document.addEventListener('visibilitychange', () => { if (document.hidden) cancelReviewCheck(); });
-
-function addComment(draft, anchor, data) {
-  if (draft.busy) return;
-  const others = draft.items.filter(item => item !== draft.choosing);
-  if (others.length >= 8 || new Set([anchor.path, ...others.map(i => i.anchor.path)]).size > 4)
-    return toast(t('reviewLimit'));
-  const item = { anchor: { ...anchor, comment: draft.choosing?.anchor.comment ?? '' },
-    revision: data.revision, branch: data.branch, direct: data.reviewGuardV1 === true };
-  if (draft.choosing) draft.items.splice(draft.items.indexOf(draft.choosing), 1, item);
-  else draft.items.push(item);
-  draft.choosing = null;
-  draft.error = '';
-  bumpDiff();
-  $('#review-view').querySelectorAll('.review-comment textarea')[draft.items.indexOf(item)]?.focus();
-}
-
-async function submitComments(draft, route) {
-  const review = state.review, epoch = reviewEpoch;
-  if (!review || draft.busy || !draft.items.length || draft.choosing) return;
-  const direct = route === 'direct';
-  const available = () => state.review === review && epoch === reviewEpoch && !document.hidden &&
-    navigator.onLine && state.connection === 'live' && !state.fatal &&
-    reviewAllowed(threadById(review.thread), findWorker(review.worker), direct);
-  if (!available()) return toast(t('reviewOffline'));
-  if (draft.items.some(d => !d.anchor.comment.trim())) return toast(t('reviewMissing'));
-  draft.busy = true;
-  draft.error = '';
-  bumpDiff();
-  const workerId = encodeURIComponent(review.worker);
-  let submitting = false;
-  try {
-    const live = new Map();
-    await Promise.all([...new Set(draft.items.map(d => d.anchor.path))].map(async path => {
-      const { status, data } = await request(`/app/api/workers/${workerId}/diff`, { filePath: path, contextLines: 3 });
-      if (status === 200 && data) live.set(path, { data, lines: reviewLines(data, path, review.worker) });
-    }));
-    if (!available()) { draft.error = t('reviewOffline'); return; }
-    const anchors = [], moved = [];
-    for (const item of draft.items) {
-      const current = live.get(item.anchor.path);
-      const result = checkReviewAnchor(item.anchor, current?.lines ?? []);
-      if (!current || result.status === 'stale' || item.revision !== current.data.revision ||
-          item.branch !== current.data.branch || item.branch !== findWorker(review.worker).branch ||
-          (direct && (!item.direct || current.data.reviewGuardV1 !== true))) {
-        draft.error = t('reviewStale'); return;
-      }
-      if (result.status === 'moved') {
-        moved.push(item.anchor.path + ' · ' + item.anchor.line + ' → ' + result.anchor.line +
-          '\n' + result.anchor.hunkHeader + '\n' + result.anchor.quotedLines.join('\n'));
-      }
-      anchors.push(result.anchor);
-    }
-    if (moved.length && !window.confirm(t('reviewMoved') + '\n\n' + moved.join('\n\n'))) return;
-    if (!available()) { draft.error = t('reviewOffline'); return; }
-    const { revision, branch } = draft.items[0];
-    const body = { route, threadId: review.thread, revision, branch, anchors };
-    const signature = JSON.stringify(body);
-    if (signature !== draft.signature) {
-      draft.signature = signature;
-      draft.requestId = uuid();
-    }
-    submitting = true;
-    const { status, data } = await request(`/app/api/workers/${workerId}/review`, { ...body, requestId: draft.requestId });
-    if (status !== 200 || !data?.ok) {
-      const code = data?.error;
-      draft.error = code === 'stale_diff' ? t('reviewStale') :
-        !code || code === 'review_unconfirmed' ? t('reviewUnknown') : t('reviewConflict', { code });
-      if (status === 409 && code !== 'review_unconfirmed') draft.signature = null;
-      return;
-    }
-    draft.items = [];
-    draft.signature = null;
-    toast(t('reviewSent'));
-    void refresh();
-  } catch {
-    draft.error = submitting ? t('reviewUnknown') : t('reviewOffline');
-  } finally {
-    draft.busy = false;
-    bumpDiff();
-  }
-}
-
-function renderReview(thread) {
-  const review = state.review;
-  redraw('review', [getLocale(), review, thread.workers, thread.fanouts, thread.frozen, thread.dependsOn,
-    state.snapshot.attention, state.diffRev], () => {
-    const body = worker => {
-      const draft = ensureDiffEntry(worker.id).draft;
-      return [diffBodyNode(worker, true), commentPanel(thread, worker, draft, bumpDiff, route => submitComments(draft, route))];
-    };
-    $('#review-view').replaceChildren(reviewNode(thread, review, state.snapshot.attention, body,
-      split => { review.split = split; renderPane(); },
-      () => { state.review = null; drawn.delete('review'); renderPane(); }));
-  });
-}
+const {
+  openReview, cancelReviewCheck, renderReview, diffBodyNode, toggleWorkerDiff, loadWorkerDiff, selectWorkerDiffFile,
+} = createReviewStudio({
+  state, threadById, findWorker, request, refresh, uuid, toast, go, renderContext, renderPane,
+  releaseDetailsOverlay, redraw, drawn, preservingFocus,
+});
 
 function workerStopToastText(outcome, threadId) {
   let msg;
@@ -2122,11 +1957,20 @@ async function copyThreadArtifact(artifactId) {
   }
 }
 
+function activeShares(thread) {
+  if (!state.sharesLoaded) return t('resumeUnknown');
+  const ids = new Set((thread.artifacts ?? []).map(a => a.id));
+  return state.artifactShares.filter(share => ids.has(share.artifactId) && share.active &&
+    !share.revokedAt && share.expiresAt > serverNow()).length;
+}
+
 function threadArtifactsSection(thread) {
   const list = thread.artifacts ?? [];
   if (!list.length) return null;
   return h('section', { class: 'context-section' },
-    h('h3', { class: 'section-title' }, t('threadArtifactsHeading'), h('span', null, String(list.length))),
+    h('h3', { class: 'section-title' }, t('inspectorArtifacts')),
+    h('p', { class: 'artifact-counts' }, t('resumeArtifacts', { count: list.length }),
+      ' · ', t('inspectorShares', { count: activeShares(thread) })),
     list.map((art) => {
       const entry = state.artifacts.get(art.id);
       const isOpen = Boolean(entry?.open);
@@ -2224,71 +2068,6 @@ async function archiveThread(threadId, archived, cleanupPolicy = 'auto') {
   }
 }
 
-function diffPatchNode(patch, truncated, maxLines, wide, comments = null) {
-  const review = wide && state.review;
-  return patchNodes(patch, truncated, maxLines, review?.split,
-    review ? () => { review.limit += 1200; renderPane(); } : null, comments);
-}
-
-function diffBodyNode(worker, inDialog = false) {
-  if (worker.worktreeStatus === 'cleaned') {
-    const files = worker.git?.changedFiles ?? [];
-    return h('div', { class: 'worker-diff-drawer' },
-      h('p', { class: 'diff-note' }, t('diffWorktreeCleanedHint')),
-      files.length ? h('div', { class: 'diff-file-list' }, files.map((path) => h('div', { class: 'diff-file-btn' }, h('span', { class: 'diff-file-path', title: path }, path)))) : null);
-  }
-  const entry = ensureDiffEntry(worker.id);
-  if (entry.status === 'loading' || entry.status === 'idle') return h('div', { class: 'worker-diff-drawer' }, h('p', { class: 'diff-note', role: 'status' }, t('diffLoading')));
-  if (entry.status === 'error' || !entry.data) {
-    return h('div', { class: 'worker-diff-drawer' },
-      h('p', { class: 'diff-error', role: 'alert' }, t(diffErrorKey(entry.error))),
-      h('div', { class: 'diff-toolbar-actions' }, h('button', { type: 'button', class: 'button quiet', dataset: { action: 'refresh-diff', worker: worker.id, focus: `refresh-diff:${worker.id}` } }, t('refreshDiff'))));
-  }
-  const data = entry.data;
-  const maxLines = inDialog ? state.review.limit : 1000;
-  const comments = source => inDialog ? {
-    workerId: worker.id, path: entry.selectedFile ?? (data.files.length === 1 ? data.files[0].path : null),
-    data: source, add: a => addComment(entry.draft, a, source),
-  } : null;
-  let patchView = null;
-  if (!data.files.length && !data.patch) patchView = h('p', { class: 'diff-note' }, t('diffEmpty', { base: data.base }));
-  else if (!entry.selectedFile) {
-    patchView = data.patchTruncated && !data.patch ? h('p', { class: 'diff-note' }, t('diffSelectFileHint')) : diffPatchNode(data.patch, data.patchTruncated, maxLines, inDialog, comments(data));
-  } else {
-    const meta = data.files.find((f) => f.path === entry.selectedFile);
-    const cached = !data.patchTruncated && (!inDialog || data.files.length === 1) ? entry.byFile.get(entry.selectedFile) : null;
-    const single = entry.filePatches.get(entry.selectedFile);
-    if (meta?.binary) patchView = h('p', { class: 'diff-note' }, t('diffBinaryFile'));
-    else if (cached) patchView = diffPatchNode(cached, false, maxLines, inDialog, comments(data));
-    else if (!single || single.status === 'loading') patchView = h('p', { class: 'diff-note', role: 'status' }, t('diffFileLoading'));
-    else if (single.status === 'error') patchView = h('p', { class: 'diff-error', role: 'alert' }, t(diffErrorKey(single.error)));
-    else patchView = single.patch ? diffPatchNode(single.patch, single.truncated, maxLines, inDialog, comments(single.data)) : h('p', { class: 'diff-note' }, t('diffNoFilePatch'));
-  }
-  return h('div', { class: 'worker-diff-drawer' },
-    h('div', { class: 'diff-toolbar' },
-      h('span', null, t('diffBaseBranch', { base: data.base, branch: data.branch })),
-      h('div', { class: 'diff-toolbar-actions' },
-        h('button', { type: 'button', class: 'button quiet', dataset: { action: 'refresh-diff', worker: worker.id, focus: `refresh-diff:${worker.id}` } }, t('refreshDiff')),
-        !inDialog ? h('button', { type: 'button', class: 'button quiet', dataset: { action: 'open-diff-dialog', worker: worker.id, focus: `expand-diff:${worker.id}` } }, t('expandDiff')) : null)),
-    data.commits.length ? h('ul', { class: 'diff-commits' }, data.commits.slice(0, 5).map((c) => h('li', null, h('code', null, c.sha), c.subject))) : null,
-    data.files.length ? h('div', { class: 'diff-file-list', role: 'listbox' },
-      !data.patchTruncated && data.files.length > 1 ? h('button', {
-        type: 'button', class: 'diff-file-btn', role: 'option', 'aria-selected': String(!entry.selectedFile),
-        dataset: { action: 'select-diff-file', worker: worker.id, path: '', focus: `diff-file:${worker.id}:all` },
-      }, h('span', { class: 'diff-file-path' }, t('diffAllFiles', { count: data.files.length }))) : null,
-      data.files.map((file) => h('button', {
-        type: 'button', class: 'diff-file-btn', role: 'option', 'aria-selected': String(entry.selectedFile === file.path),
-        dataset: { action: 'select-diff-file', worker: worker.id, path: file.path, focus: `diff-file:${worker.id}:${file.path}` },
-      },
-      h('span', { class: `diff-file-status status-${file.status}` }, file.status),
-      file.status === 'U' ? h('span', null, t('reviewUntracked')) : null,
-      file.binary ? h('span', null, t('diffBinaryFile')) : null,
-      h('span', { class: 'diff-file-path', title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path }, file.oldPath ? `${file.oldPath} → ${file.path}` : file.path),
-      file.binary ? null : h('span', null, h('span', { class: 'git-stat-add' }, `+${file.insertions}`), ' ', h('span', { class: 'git-stat-del' }, `−${file.deletions}`))))) : null,
-    data.filesTruncated ? h('p', { class: 'diff-note' }, t('diffFilesTruncated')) : null,
-    patchView);
-}
-
 function archiveConfirmSection() {
   const { threadId, unmergedWorkers = [] } = state.dialog;
   const busy = state.archivingThreads.has(threadId);
@@ -2362,7 +2141,7 @@ function workerNode(thread, worker) {
     }
     facts.push(parts.join(' · '));
   }
-  const outcome = worker.outcome ? tOr(`outcome_${worker.outcome}`, worker.outcome) : '';
+  const outcome = worker.outcome && !reportedDone(worker) ? tOr(`outcome_${worker.outcome}`, worker.outcome) : '';
   const pr = worker.pr;
   const worktreeKey = WORKTREE_STATUS_KEYS[worker.worktreeStatus];
   const canDiff = canInspectWorkerDiff(worker);
@@ -2373,8 +2152,10 @@ function workerNode(thread, worker) {
   return h('div', { class: 'worker-card', dataset: { workerCard: worker.id } },
     h('div', { class: 'worker-title' },
       h('span', null, h('span', { class: 'agent-icon' }, worker.agent === 'pi' ? 'π' : worker.agent.startsWith('claude') ? '✳' : worker.agent === 'codex' ? '⌘' : worker.agent.slice(0, 1).toUpperCase()), formatWorkerAgentSlotLabel(agentName(worker.agent), worker.account)),
-      h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${active ? 'green' : 'gray'}` }), tOr(`worker${cap(worker.state)}`, worker.state))),
-    h('div', { class: 'worker-meta' }, [worker.machine, worker.unreachable ? t('unreachable') : null].filter(Boolean).join(' · ')),
+      h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${active ? 'green' : 'gray'}` }), workerStatus(worker))),
+    h('dl', { class: 'worker-meta' },
+      h('dt', null, t('workerHost')), h('dd', null, worker.machine || t('resumeUnknown'), worker.unreachable && ` · ${t('unreachable')}`),
+      h('dt', null, t('branch')), h('dd', null, worker.branch || t('resumeUnknown'))),
     worker.lastEventGap
       ? h('p', { class: 'dialog-error worker-gap-notice', role: 'status' }, t('workerEventGapNotice', { from: worker.lastEventGap.from, to: worker.lastEventGap.to }))
       : null,
@@ -2385,7 +2166,6 @@ function workerNode(thread, worker) {
     (worker.account || worker.branch || worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
       worker.account ? h('code', { class: 'worker-account-badge' }, `@${worker.account}`) : null,
       worker.profileId ? h('code', null, worker.profileId) : null,
-      worker.branch ? h('code', null, worker.branch) : null,
       GATE_STATUS_KEYS[worker.gateStatus] ? h('span', { class: `worktree-badge ${worker.gateStatus === 'passed' ? 'active' : 'cleanup_blocked'}` }, t(GATE_STATUS_KEYS[worker.gateStatus])) : null,
       worker.repairRound > 0 ? h('span', { class: 'worktree-badge' }, t('workerRepairRoundBadge', { round: worker.repairRound })) : null,
       worktreeKey ? h('span', { class: `worktree-badge ${worker.worktreeStatus}` }, t(worktreeKey)) : null) : null,
@@ -2417,7 +2197,7 @@ function workerNode(thread, worker) {
         dataset: { action: 'reconcile-worker', worker: worker.id, focus: `reconcile-worker:${worker.id}` },
       }, icon('repeat'), t('workerReconcileBtn')) : null,
       hasSession ? h('a', { href: urlFor(thread.id, worker.id), dataset: { nav: thread.id, worker: worker.id, focus: `session:${worker.id}` } }, t('rawHistory'), icon('chevron-right')) : null,
-      canDiff ? h('button', { type: 'button', 'aria-expanded': String(diffOpen), dataset: { action: 'toggle-diff', worker: worker.id, focus: `diff:${worker.id}` } }, icon('diff'), t(diffOpen ? 'hideChanges' : 'viewChanges')) : null,
+      canDiff ? h('button', { type: 'button', 'aria-expanded': String(diffOpen), dataset: { action: 'toggle-diff', worker: worker.id, focus: `diff:${worker.id}` } }, icon('diff'), t(diffOpen ? 'hideChanges' : 'workerReviewDiff')) : null,
       hasCheckpoint ? h('button', { type: 'button', dataset: { action: 'open-checkpoint', worker: worker.id, thread: thread.id, focus: `checkpoint:${worker.id}` } }, icon('sparkle'), t('checkpointOpen')) : null) : null,
     diffOpen ? diffBodyNode(worker, false) : null);
 }
@@ -2438,11 +2218,12 @@ function renderContext() {
       return [cid, aid, state.artifactFrameRevs.get(aid) ?? 0];
     }),
   ];
-  const signature = [getLocale(), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
+  const signature = [getLocale(), thread && activeShares(thread), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
-    const top = panel.scrollTop;
+    const top = panel.dataset.thread === (thread?.id ?? '') ? panel.scrollTop : 0;
+    panel.dataset.thread = thread?.id ?? '';
     const close = h('button', { type: 'button', class: 'icon-button close-context', dataset: { action: 'close-details', focus: 'close-details' }, 'aria-label': t('closeDetails') }, icon('close'));
     const sections = [];
     if (activeRole) {
@@ -2452,7 +2233,10 @@ function renderContext() {
         threads: snapshot.threads,
         repos: state.rolesDetail?.repos ?? availableReposForPicker(snapshot.machines),
         closeButton: close,
-        onPlaybook:submitPlaybook,
+        onPlaybook: async payload => {
+          const hint = await submitPlaybook(payload);
+          if (hint) appendPlaybookHint(payload.roleId, hint);
+        },
         onOpenMemory: (roleId) => openControlPlaneTab('memory', { layer: 'role', roleId }),
       }));
     } else if (!thread) {
@@ -2484,8 +2268,6 @@ function renderContext() {
     } else {
       const waiting = attentionFor(snapshot, thread.id);
       const workers = [...thread.workers].reverse();
-      const previousSummary = panel.querySelector('details[data-summary-thread]');
-      const summaryOpen = previousSummary?.dataset.summaryThread === thread.id && previousSummary.open;
       const archiving = state.archivingThreads.has(thread.id);
       const activeWorkers = thread.workers.filter(isActiveWorker);
       const orch = thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 };
@@ -2494,10 +2276,12 @@ function renderContext() {
       const stoppingThreadAgents = state.stoppingThreadPlans.has(`workers:${thread.id}`);
       const cancellingOrch = state.stoppingThreadPlans.has(`orch:${thread.id}`);
       sections.push(
-        h('header', { class: 'context-header' }, h('h2', null, t('threadDetails')), close),
-        ...(!thread.archived && !thread.frozen ? [renderCouncilForm(thread,submitCouncil)] : []),
-        h('section', { class: 'context-section' },
-          h('h2', { class: 'thread-detail-title' }, thread.title),
+        h('section', { class: 'inspector-section' },
+          h('header', { class: 'context-header' }, h('h2', null, t('inspectorContract')), close),
+          resumeNode(resumeFacts(thread), thread.id),
+          h('div', { class: 'workflow-actions' },
+            h('button', { class: 'button quiet', onclick: () => editWorkflow(thread, true) }, t('contextFacts')),
+            h('button', { class: 'button quiet', onclick: () => editWorkflow(thread) }, t('activityEdit'))),
           h('div', { class: 'thread-badge-row' },
             thread.projectSlug ? renderProjectSlugBadge(thread.projectSlug, thread.projectName) : null,
             thread.depStatus === 'blocked' || thread.depStatus === 'ready'
@@ -2508,8 +2292,14 @@ function renderContext() {
               : null,
             stateBadge(thread.state),
             thread.archived ? stateBadge('archived') : null),
-          thread.goal && thread.goal !== thread.summary ? h('p', { class: 'detail-goal' }, `${t('goal')}: ${thread.goal}`) : null,
-          thread.repos.length ? h('div', { class: 'repo-label' }, icon('folder'), thread.repos.join(', ')) : null,
+          thread.repos.length ? h('div', { class: 'repo-label' }, icon('folder'), thread.repos.join(', ')) : null),
+        h('section', { class: 'inspector-section' },
+          h('h2', { class: 'section-title' }, t('inspectorWorkers'), threadContextBadge(thread)),
+          workers.length ? workers.map(worker => workerNode(thread, worker)) : h('p', { class: 'muted-copy' }, t('noWorkers'))),
+        h('section', { class: 'inspector-section' },
+          h('h2', { class: 'section-title' }, t('inspectorEvidence')),
+          threadArtifactsSection(thread),
+          takeoverControls(thread),
           h('div', { class: 'thread-archive-actions' },
             !thread.archived && activeWorkers.length > 0 ? h('button', {
               type: 'button',
@@ -2538,35 +2328,28 @@ function renderContext() {
               disabled: thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
               title: !thread.archived && hasActive ? t('archiveActiveHint') : null,
               dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
-            }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))))),
-        takeoverControls(thread),
-        waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
-        renderThreadDependenciesSection({
-          thread,
-          allThreads: snapshot.threads,
-          draft: state.threadDepDrafts.get(thread.id) ?? null,
-          nowMs: serverNow(),
-          watchingEdges: state.watchingDepEdges,
-          threadHrefFor: (tid) => urlFor(tid, null),
-          onSelectProject: (slug) => setProjectFilter(slug),
-          onDraftChange: (tid, patch) => updateThreadDepDraft(tid, patch),
-          onAddDep: (tid) => void addThreadDependencyFromPanel(tid),
-          onOpenControlPlane: (th) => openControlPlaneTab('projects', { projectId: th.projectId ?? null, threadId: th.id }),
-          onOpenWatch: (watchId) => openControlPlaneTab('schedules', watchId ? { watchId } : null),
-          onStartMergeWatch: ({ edgeId, prUrl }) => void startEdgeMergeWatchFromPanel(thread.id, edgeId, prUrl),
-        }),
-        threadPlansSection(thread),
-        threadArtifactsSection(thread),
-        threadAutoHandoffSection(thread),
-        h('section', { class: 'context-section' },
-          h('h3', { class: 'section-title' }, t(workers.length ? 'agent' : 'execution'), h('span', null, workers.length ? '' : t('noWorkers'))),
-          workers.map((worker) => workerNode(thread, worker))),
-        thread.summary ? h('details', { class: 'context-section thread-summary', dataset: { summaryThread: thread.id }, open: summaryOpen },
-          h('summary', { dataset: { focus: `summary:${thread.id}` } }, t('threadSummary')),
-          h('p', { class: 'detail-summary' }, thread.summary)) : null,
-        h('section', { class: 'context-section' },
-          h('h3', { class: 'section-title' }, t('timeline')),
-          thread.timeline.length ? [...thread.timeline].reverse().map((entry) => activityItem({ ...entry, threadId: null })) : h('p', { class: 'muted-copy' }, t('noTimeline'))));
+            }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread')))),
+          !thread.archived && !thread.frozen ? renderCouncilForm(thread, submitCouncil) : null,
+          waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
+          renderThreadDependenciesSection({
+            thread,
+            allThreads: snapshot.threads,
+            draft: state.threadDepDrafts.get(thread.id) ?? null,
+            nowMs: serverNow(),
+            watchingEdges: state.watchingDepEdges,
+            threadHrefFor: (tid) => urlFor(tid, null),
+            onSelectProject: (slug) => setProjectFilter(slug),
+            onDraftChange: (tid, patch) => updateThreadDepDraft(tid, patch),
+            onAddDep: (tid) => void addThreadDependencyFromPanel(tid),
+            onOpenControlPlane: (th) => openControlPlaneTab('projects', { projectId: th.projectId ?? null, threadId: th.id }),
+            onOpenWatch: (watchId) => openControlPlaneTab('schedules', watchId ? { watchId } : null),
+            onStartMergeWatch: ({ edgeId, prUrl }) => void startEdgeMergeWatchFromPanel(thread.id, edgeId, prUrl),
+          }),
+          threadPlansSection(thread),
+          threadAutoHandoffSection(thread),
+          h('section', { class: 'context-section' },
+            h('h3', { class: 'section-title' }, t('timeline')),
+            thread.timeline.length ? [...thread.timeline].reverse().map((entry) => activityItem({ ...entry, threadId: null })) : h('p', { class: 'muted-copy' }, t('noTimeline')))));
     }
     preservingFocus(panel, () => panel.replaceChildren(...sections.filter(Boolean)));
     panel.scrollTop = top;
@@ -2733,17 +2516,21 @@ async function browseDirectory(path) {
   }
 }
 
+const fleet = createFleet(request, bumpDialog);
+window.addEventListener('offline', fleet.cancel);
+window.addEventListener('pagehide', fleet.cancel);
+document.addEventListener('visibilitychange', () => { if (document.hidden) fleet.cancel(); });
+
 function machineCard(machine) {
   const work = workOn(state.snapshot, machine);
   const status = machine.revoked ? t('revoked') : !machine.online ? t('offline') : machine.draining ? t('draining') : t('online');
-  const detail = machine.revoked ? '' : machine.online ? t('slots', { used: machine.slots?.running ?? 0, total: machine.slots?.max ?? 0 })
+  const detail = machine.revoked || machine.online ? ''
     : machine.lastSeen ? t('lastSeen', { time: ago(machine.lastSeen) }) : t('neverConnected');
   const confirming = state.dialog?.confirm === machine.id;
   const diag = machine.lastDiagnostic ?? null;
   return h('section', { class: `machine-card${machine.revoked ? ' revoked' : ''}` },
     h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }), status)),
     detail ? h('p', null, detail) : null,
-    machine.online && !machine.revoked ? resourcePanel(machine, request) : null,
     machine.online && machine.draining && !machine.revoked
       ? [
           h('p', { class: 'machine-drain-note' }, machine.drainingSince ? t('drainingSince', { time: ago(machine.drainingSince) }) : t('draining')),
@@ -2897,6 +2684,8 @@ function sharingSettingsSection() {
     'section',
     { class: 'settings-section' },
     renderAutoShareSettingsPanel({
+      request,
+      inboxes: state.dialog.shareInboxes ??= new Map(),
       policy: state.autoSharePolicy,
       draft: state.autoShareDraft,
       shares: state.artifactShares,
@@ -2957,7 +2746,7 @@ function providerGrid() {
     h('span', { class: 'provider-mark' }, icon('plus')), h('span', { class: 'provider-name' }, t('modelCustomOption')), icon('chevron-right')));
 }
 
-function modelSection() {
+function modelSection(owner) {
   const model = state.settings.model;
   return h('section', { class: 'model-settings settings-section' },
     h('div', { class: 'section-heading' }, icon('sparkle'),
@@ -2967,7 +2756,10 @@ function modelSection() {
     working() && (state.settings.modelDrafts ?? []).some(draft => draft.status === 'verified')
       ? h('p', { class: 'dialog-hint', role: 'status' }, t('modelDraftReplyBusy')) : null,
     providerGrid(),
-    backupPanel(state.settings, request),
+    backupPanel(state.settings, request, owner.backupDraft ??= {}, backup => {
+      if (backup !== undefined) state.settings.backup = backup;
+      bumpDialog();
+    }),
     (state.settings.modelDrafts ?? []).filter(draft => draft.status !== 'activated').map(draft => h('div', { class: 'connection-test' },
       h('p', { role: 'status' }, `${draft.provider} / ${draft.modelId} · ${t(`modelDraft_${draft.status}`)}${draft.testError ? ` · ${t(modelRejectionKey(draft.testError))}` : ''}`),
       h('button', { type: 'button', class: 'button quiet', disabled: state.changingModel, dataset: { action: 'model-draft', id: draft.id, revision: String(draft.revision), operation: 'verify' } }, t('modelDraftRetry')),
@@ -3207,13 +2999,21 @@ function accountSection() {
   ];
   const activeTab = tabs.some((entry) => entry.id === state.settingsTab) ? state.settingsTab : 'models';
   const tabPanels = activeTab === 'models'
-    ? [modelSection(), agentModelSection()]
+    ? [modelSection(state.dialog), agentModelSection()]
     : activeTab === 'security'
       ? [securitySection()]
       : activeTab === 'sharing'
         ? [sharingSettingsSection(), pushSection(), quietPolicySection()]
         : [continuationSection(), autoHandoffSection()];
   return [
+    h('div', { class: 'account-preferences' },
+      h('div', { class: 'language-switch', role: 'group', 'aria-label': t('language') },
+        ['en', 'zh'].map(locale => h('button', {
+          type: 'button', dataset: { locale }, lang: locale === 'en' ? 'en' : 'zh-CN',
+          'aria-label': locale === 'en' ? 'English' : '简体中文', 'aria-pressed': String(getLocale() === locale),
+        }, locale === 'en' ? 'EN' : '中文'))),
+      h('button', { type: 'button', class: 'status-button spend', dataset: { action: 'telemetry' } },
+        t('today'), formatUsd(state.snapshot.budget.costUsd))),
     h(
       'div',
       { class: 'settings-tabs', role: 'tablist', 'aria-label': t('accountTitle') },
@@ -3469,7 +3269,7 @@ function renderOnboarding() {
               h('li', { class: security ? 'is-current' : '', 'aria-current': security ? 'step' : null }, h('span', null, '2'), t('setupStepSecurity'))),
             h('h1', { id: 'setup-title', tabindex: '-1' }, t(security ? 'setupSecurityTitle' : 'setupWelcome')),
             h('p', { class: 'onboarding-intro' }, t(security ? 'setupSecurityBody' : 'setupWelcomeBody')),
-            security ? securitySection() : modelSection(),
+            security ? securitySection() : modelSection(state.onboarding),
             h('footer', { class: 'onboarding-footer' },
               security ? h('button', { class: 'button quiet', disabled: state.onboarding.passkeyAdd === 'creating', dataset: { action: 'setup-back' } }, t('setupBack')) : h('p', { class: 'dialog-hint' }, t('setupKeyRequired')),
               security ? h('button', { class: `button${state.settings.passkeys.length ? ' primary' : ' quiet'}`, disabled: state.onboarding.passkeyAdd === 'creating', dataset: { action: 'setup-finish' } }, t(state.settings.passkeys.length ? 'setupFinish' : 'setupSkip'))
@@ -3616,9 +3416,11 @@ function dialogContent() {
   if (state.dialog.type === 'machines') {
     const summary = summarize(snapshot);
     return {
-      title: t('machines'),
+      title: t('resourceFleet'),
       body: [
         h('p', { class: 'dialog-copy' }, t('machineSummary', { online: summary.machinesOnline, total: summary.machinesTotal, running: summary.running })),
+        fleet.panels(snapshot.machines),
+        h('h3', { class: 'fleet-manage' }, t('resourceManage')),
         snapshot.machines.map(machineCard),
         pairingSection(),
       ],
@@ -3726,7 +3528,46 @@ const prDiagnosisModal = createPrDiagnosisModal({
   fillContinuation: fillThreadComposer,
 });
 
+const compactNav = matchMedia('(max-width: 840px)');
+compactNav.addEventListener('change', () => {
+  if (state.dialog?.type === 'control-plane') bumpDialog();
+});
+
 const controlPlane = createControlPlane({
+  compactNav,
+  openRelated(type) {
+    if (controlPlane.isSubmodalOpen() || !canSwitchDialog()) return;
+    if (type === 'account') state.settingsTab = 'models';
+    openDialog(type);
+    if (type === 'account') {
+      state.dialog.focusBackup = true;
+      focusBackup();
+    } else $('#dialog [data-action="close-dialog"]').focus();
+  },
+  onPlaybook: async payload => {
+    if (payload.action !== 'once') return submitPlaybook(payload);
+    const dialog = state.dialog;
+    if (!roleById(payload.roleId) || isDialogBusy() || controlPlane.isSubmodalOpen()) return;
+    if (hasUnsavedDialogDraft() && !window.confirm(t('unsavedChangesConfirm'))) return;
+    dialog.saving = true;
+    syncDialogDismissPolicy();
+    const body = $('#dialog-body');
+    body.inert = true;
+    let hint;
+    try {
+      hint = await submitPlaybook(payload);
+    } finally {
+      body.inert = false;
+      dialog.saving = false;
+      syncDialogDismissPolicy();
+    }
+    if (state.dialog !== dialog) return;
+    if (!hint || !roleById(payload.roleId)) return;
+    discardDialogDrafts();
+    if (!closeDialog()) return;
+    go({ role: payload.roleId });
+    appendPlaybookHint(payload.roleId, hint);
+  },
   request: (path, body, method, signal) => request(path, body, method, signal),
   uuid,
   toast,
@@ -3933,15 +3774,23 @@ async function activateSearchHit(hit) {
 }
 
 /** Rebuilds the open dialog only when what it shows changed, so a typed key or a selected command survives a refresh. */
+function focusBackup() {
+  const section = $('#dialog .backup-settings');
+  if (!section || !state.dialog?.focusBackup) return;
+  state.dialog.focusBackup = false;
+  section.focus({ preventScroll: true });
+  section.scrollIntoView({ block: 'center' });
+}
+
 function renderDialog() {
   if (!state.dialog) return;
+  if (state.dialog.type !== 'machines') fleet.close();
   const { type, rev = 0, pairing = null, confirm = null } = state.dialog;
   const snapshot = state.snapshot;
   const signature = [type, rev, getLocale(), pairing, confirm,
     type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, accountSlots.dialogSignature(), snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
     type === 'directory' ? snapshot.machines : null,
     type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
-    type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
     type === 'artifact-preview' ? [state.dialog.artifactId, state.artifactFrameRevs.get(state.dialog.artifactId) ?? 0] : null,
     type === 'control-plane' ? [controlPlane.signature(), snapshot?.intentWatches, snapshot?.ownerFindings, snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.draining, m.slots, m.repoPolicies]), minuteBucket()] : null,
     type === 'checkpoint' ? [checkpointModal.signature()] : null,
@@ -3957,20 +3806,29 @@ function renderDialog() {
     const bodyNode = $('#dialog-body');
     const sameType = state.dialog.renderedType === type;
     const bodyTop = sameType ? bodyNode.scrollTop : 0;
-    const paneTop = sameType ? (bodyNode.querySelector('.cp-pane')?.scrollTop ?? 0) : 0;
+    const pane = bodyNode.querySelector('.cp-tabpanel, .cp-pane');
+    const paneTop = pane?.scrollTop ?? 0;
+    const tabsLeft = bodyNode.querySelector('.cp-tabs')?.scrollLeft ?? 0;
+    const railTop = bodyNode.querySelector('.cp-tabs-bar')?.scrollTop ?? 0;
     const { title, body } = dialogContent();
+    $('#dialog').classList.toggle('fleet-dialog', type === 'machines');
     $('#dialog').classList.toggle('settings-dialog', type === 'account');
     $('#dialog').classList.toggle('directory-dialog', type === 'directory');
-    $('#dialog').classList.toggle('diff-dialog', type === 'diff' || type === 'artifact-preview');
+    $('#dialog').classList.toggle('diff-dialog', type === 'artifact-preview');
     $('#dialog').classList.toggle('search-dialog', type === 'search');
+    $('#dialog').classList.toggle('control-plane-dialog', type === 'control-plane');
     $('#dialog').classList.toggle('control-dialog', type === 'control-plane' || type === 'checkpoint' || type === 'pr-diagnosis');
     $('#dialog-title').replaceChildren(...(type === 'provider' ? [providerIcon(state.modelDraft.provider), document.createTextNode(title)] : [document.createTextNode(title)]));
     preservingFocus(bodyNode, () => bodyNode.replaceChildren(...[body].flat(Infinity).filter(Boolean)));
     state.dialog.renderedType = type;
     if (sameType) {
       bodyNode.scrollTop = bodyTop;
-      const nextPane = bodyNode.querySelector('.cp-pane');
-      if (nextPane) nextPane.scrollTop = paneTop;
+      const nextPane = bodyNode.querySelector('.cp-tabpanel, .cp-pane');
+      if (nextPane && nextPane.id === pane?.id) nextPane.scrollTop = paneTop;
+      if (type === 'control-plane') {
+        bodyNode.querySelector('.cp-tabs').scrollLeft = tabsLeft;
+        bodyNode.querySelector('.cp-tabs-bar').scrollTop = railTop;
+      }
     }
   });
   syncDialogDismissPolicy();
@@ -3978,8 +3836,10 @@ function renderDialog() {
     $('#dialog').showModal();
     syncToastTopLayer();
     if (type === 'search') searchPalette.focusInput();
-    else if (type === 'control-plane') $('#dialog [role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
+    else if (type === 'control-plane') $('#dialog .cp-tab.active')?.focus();
   }
+  if (type === 'control-plane' && document.activeElement?.matches('.cp-tab')) $('#dialog .cp-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  if (type === 'account') focusBackup();
 }
 
 /** A local change to the dialog's own state (a pairing command arrived, a confirmation opened). */
@@ -4018,6 +3878,7 @@ function isDialogBusy() {
   if (!state.dialog) return false;
   return Boolean(
     state.dialog.saving
+    || state.dialog.backupDraft?.saving
     || state.dialog.testing
     || state.dialog.importing
     || securityState()?.passkeyAdd === 'creating'
@@ -4041,7 +3902,7 @@ function hasUnsavedDialogDraft() {
     case 'provider':
       return hasModelDraftChanges(state.dialog.initialDraft, state.modelDraft);
     case 'account':
-      return Boolean(state.passkeyLabelDraft.trim()) || Boolean(state.revealedApiToken);
+      return Boolean(state.dialog.backupDraft?.dirty) || Boolean(state.passkeyLabelDraft.trim()) || Boolean(state.revealedApiToken);
     case 'directory': {
       if (!state.dialog.manual) return false;
       const form = state.directoryForms.get(state.dialog.deviceId);
@@ -4061,7 +3922,11 @@ function hasUnsavedDialogDraft() {
 
 function discardDialogDrafts() {
   if (!state.dialog) return;
-  if (state.dialog.type === 'account') state.passkeyLabelDraft = '';
+  if (state.dialog.type === 'account') {
+    state.passkeyLabelDraft = '';
+    state.revealedApiToken = null;
+    state.dialog.backupDraft = null;
+  }
   if (state.dialog.type === 'machines') {
     accountSlots.discardDrafts();
     for (const [deviceId, form] of state.directoryForms) {
@@ -4136,6 +4001,7 @@ function closeDialog(options = {}) {
     target?.focus();
     return true;
   }
+  fleet.close();
   state.dialog = null;
   drawn.delete('dialog');
   if ($('#dialog').open) $('#dialog').close();
@@ -4520,7 +4386,8 @@ function showThreadState(frame) {
   const next = applyThreadState(thread, frame);
   patchThread(thread.id, () => next.thread);
   if (!state.snapshot) return;
-  renderFeed(false); // the state chip in the heading
+  renderTabs();
+  renderFeed(false);
   renderContext();
   renderSidebar();
   // A worker this page has never seen arrives only with a snapshot (agent, branch, machine…).
@@ -5081,11 +4948,15 @@ async function refreshActiveSettingsTabSilent() {
     }
     if (sharesRes.status === 200 && Array.isArray(sharesRes.data?.shares)) {
       state.artifactShares = sharesRes.data.shares;
+      state.sharesLoaded = true;
       state.activeAutoShareCount = Number(sharesRes.data.activeAutoCount ?? 0);
       state.maxAutoShares = Number(sharesRes.data.maxAutoActive ?? 20);
       changed = true;
     }
-    if (changed) renderDialog();
+    if (changed) {
+      renderDialog();
+      renderContext();
+    }
   }
 }
 
@@ -5121,10 +4992,12 @@ async function loadSettings(initial = false, { skipPush = false } = {}) {
     }
     if (sharesRes.status === 200 && Array.isArray(sharesRes.data?.shares)) {
       state.artifactShares = sharesRes.data.shares;
+      state.sharesLoaded = true;
       state.activeAutoShareCount = Number(sharesRes.data.activeAutoCount ?? 0);
       state.maxAutoShares = Number(sharesRes.data.maxAutoActive ?? 20);
     }
     state.settings = { ...data, sessions };
+    if (state.snapshot && state.selected) renderContext();
     renderComposerModels();
     state.settingsError = false;
     if (initial || !state.setupChecked) {
@@ -5758,6 +5631,8 @@ async function loadSharesForModal(artifactId, { silent = false } = {}) {
     if (seq !== state.shareModalFetchSeq || state.artifactShareModal?.artifact?.id !== artifactId) return;
     if (status === 200 && Array.isArray(data?.shares)) {
       state.artifactShareModal.shares = data.shares;
+      state.artifactShares = state.artifactShares.filter(share => share.artifactId !== artifactId).concat(data.shares);
+      renderContext();
       state.artifactShareModal.artifact = { ...state.artifactShareModal.artifact,
         images: data.images ?? [], embeddedImages: data.embeddedImages };
       state.artifactShareModal.loadError = false;
@@ -5945,6 +5820,7 @@ function go({ thread = null, worker = null, role = null, project = undefined, ac
   state.activityRole=activityRole;
   state.activity = activity;
   if (changed || projectChanged) {
+    if (decisionDialog.open) decisionDialog.close();
     state.visit = {};
     undoWindow.cancel();
     $('#activity-view .activity-list').replaceChildren();
@@ -5991,7 +5867,7 @@ function setMobile(view) {
 }
 
 function sidebarOpen() {
-  return matchMedia('(max-width: 650px)').matches ? $('#workspace').dataset.mobile === 'threads' : !$('#workspace').classList.contains('sidebar-hidden');
+  return matchMedia('(max-width: 650px)').matches ? $('#workspace').dataset.mobile === 'threads' : !state.review && !$('#workspace').classList.contains('sidebar-hidden');
 }
 
 function toggleSidebar() {
@@ -6098,7 +5974,7 @@ $('#message-input').addEventListener('input', () => {
 });
 $('#feed').addEventListener('scroll', () => {
   const feed = $('#feed');
-  if (feed.scrollTop < 36 && !state.historySlice) {
+  if (feed.clientHeight && feed.scrollTop < 36 && !state.historySlice) {
     const page = state.threadPages.get(pageKeyFor(state.selected, state.homeMode, state.selectedRole));
     if (page?.initialized && page.hasOlder && !page.loading) void loadOlderMessages();
   }
@@ -6118,6 +5994,23 @@ $('#message-input').addEventListener('keydown', (event) => {
     $('#composer-form').requestSubmit();
   }
 });
+function setThreadSearch(open) {
+  const input = $('#thread-search');
+  const toggle = $('[data-action="thread-search"]');
+  input.closest('label').hidden = !open;
+  toggle.setAttribute('aria-expanded', String(open));
+  if (!open && state.filter) {
+    state.filter = input.value = '';
+    renderSidebar();
+  }
+  (open ? input : toggle).focus();
+}
+
+$('#thread-search').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.isComposing) return;
+  event.preventDefault();
+  setThreadSearch(false);
+});
 $('#thread-search').addEventListener('input', (event) => {
   state.filter = event.target.value;
   if (state.snapshot) renderSidebar();
@@ -6129,6 +6022,7 @@ window.addEventListener('resize', () => {
   resizeInput();
 });
 detailsMedia.addEventListener('change', () => {
+  if (state.snapshot) renderFeed(false);
   releaseDetailsOverlay();
   syncDetailButton();
 });
@@ -6146,6 +6040,7 @@ $('#dialog').addEventListener('close', () => {
     searchPalette.abort();
     accountSlots.onDialogClose();
     discardDialogDrafts();
+    fleet.close();
     state.dialog = null;
     state.modelDraft = null;
     state.revealedApiToken = null;
@@ -6179,7 +6074,7 @@ $('#dialog').addEventListener('pointercancel', () => {
   backdropPointerDownOutside = false;
 });
 document.addEventListener('keydown', (event) => {
-  if ($('#owner-handoff')?.open) return;
+  if ($('#owner-handoff')?.open || decisionDialog.open) return;
   if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
     if (!state.onboarding && !state.fatal && !isDialogBusy()) {
       event.preventDefault();
@@ -6192,7 +6087,7 @@ document.addEventListener('keydown', (event) => {
     }
     return;
   }
-  if (event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && !$('#dialog').open && !state.onboarding && !state.fatal) {
+  if (!state.review && event.key === '/' && !event.metaKey && !event.ctrlKey && !event.altKey && !$('#dialog').open && !state.onboarding && !state.fatal) {
     const active = document.activeElement;
     const inField = active && (active.matches?.('input, textarea, select, [contenteditable="true"]') || active.isContentEditable);
     if (!inField) {
@@ -6200,7 +6095,7 @@ document.addEventListener('keydown', (event) => {
       releaseDetailsOverlay({ restoreFocus: false });
       if (!matchMedia('(max-width: 650px)').matches && !sidebarOpen()) toggleSidebar();
       setMobile('threads');
-      $('#thread-search').focus();
+      setThreadSearch(true);
       return;
     }
   }
@@ -6290,7 +6185,7 @@ document.addEventListener('click', (event) => {
       ...(cardNote ? { note: cardNote } : {}),
     });
   }
-  if (dataset.view) {
+  if (dataset.view === 'conversation' || dataset.view === 'sessions') {
     const thread = state.selected ? threadById(state.selected) : null;
     if (!thread) return;
     if (dataset.view === 'conversation') return go({ thread: thread.id });
@@ -6322,7 +6217,9 @@ document.addEventListener('click', (event) => {
   if (dataset.jump) return jumpTo(dataset.jump);
   switch (dataset.action) {
     case 'stop-turn': return void stopTurn();
-    case 'provider': return openProvider(dataset.provider);
+    case 'provider':
+      if (state.dialog && !canSwitchDialog()) return;
+      return openProvider(dataset.provider);
     case 'provider-variant': return selectProviderVariant(dataset.provider);
     case 'test-model': return void testModel();
     case 'model-draft': return void modelDraftAction(dataset);
@@ -6363,19 +6260,17 @@ document.addEventListener('click', (event) => {
       return;
     }
     case 'load-older': return void loadOlderMessages();
-    case 'control-plane': return openDialog('control-plane');
-    case 'roles': return openControlPlaneTab('roles');
-    case 'projects': return openControlPlaneTab('projects');
+    case 'control-plane':
+    case 'machines':
+    case 'account':
+      if (state.dialog && !canSwitchDialog()) return;
+      return openDialog(dataset.action);
+    case 'roles':
+    case 'projects':
     case 'profiles':
-      state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
-      drawn.delete('dialog');
-      controlPlane.open('profiles');
-      return renderDialog();
     case 'telemetry':
-      state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
-      drawn.delete('dialog');
-      controlPlane.open('telemetry');
-      return renderDialog();
+      if (state.dialog && !canSwitchDialog()) return;
+      return openControlPlaneTab(dataset.action);
     case 'repo-skills':
       if (!canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
@@ -6400,13 +6295,13 @@ document.addEventListener('click', (event) => {
       drawn.delete('dialog');
       controlPlane.open('worktrees', { deviceId: dataset.machine });
       return renderDialog();
-    case 'machines': return openDialog('machines');
-    case 'account': return openDialog('account');
     case 'scope': return openDialog('scope');
     case 'close-dialog': return closeDialog({ confirmDirty: true });
     case 'sidebar': return toggleSidebar();
     case 'details': return detailsOpen() ? closeDetails() : openDetails();
-    case 'attention': return go({ activity: 'needs' });
+    case 'thread-search': return setThreadSearch($('#thread-search').closest('label').hidden);
+    case 'running':
+    case 'attention': return go({ activity: dataset.action === 'running' ? 'running' : 'needs', project: null, activityRole: null });
     case 'review-changes': return openReview(dataset.thread || state.selected, dataset.worker, dataset.group);
     case 'undo-decision': return undoWindow.cancel();
     case 'close-details': return closeDetails();
