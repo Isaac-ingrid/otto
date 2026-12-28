@@ -104,6 +104,7 @@ export interface ThreadRow {
   kind?: ThreadKind;
   pinnedRepoId?: string | null;
   piSessionId?: string | null;
+  constraintRevision?: number;
   sessionGeneration?: number;
   sessionRotatedAt?: number | null;
   sessionCompactions?: number;
@@ -979,6 +980,7 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   kind: r.kind === "topic" ? "topic" : "matter",
   pinnedRepoId: (r.pinnedRepoId as string | null) ?? null,
   piSessionId: (r.piSessionId as string | null) ?? null,
+  constraintRevision: Number(r.constraintRevision ?? 0),
   sessionGeneration: typeof r.sessionGeneration === "number" ? r.sessionGeneration : 1,
   sessionRotatedAt: typeof r.sessionRotatedAt === "number" ? r.sessionRotatedAt : null,
   sessionCompactions: typeof r.sessionCompactions === "number" ? r.sessionCompactions : 0,

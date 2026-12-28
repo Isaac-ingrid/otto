@@ -9,6 +9,7 @@ import { launchPlanErrorMessage } from './fanout-view.js';
 import { formatCompactTokens } from './telemetry.js';
 
 export const ROLE_VIEW_I18N_KEYS = [
+  'pbTitle', 'pbAdopt', 'pbOnce', 'pbEdit', 'pbActive', 'pbLoaded', 'pbVerified', 'pbUndo', 'pbConflict', 'pbRule', 'pbPolicy', 'pbSkills', 'pbVerify', 'pbForbidden', 'pbOnceHint', 'pbWorkflow', 'pbPrinciple', 'pbDeliverable', 'pbBase',
   'sugChangesTitle',
   'sugChangeSkillUpdated',
   'sugChangeSkillAdded',
@@ -411,7 +412,49 @@ export function renderRoleSuggestionsStrip({
       })));
 }
 
+function playbookPanel(role, detail, act) {
+  const rules = role.playbook || [];
+  const active = rules.filter(e=>e.status==='active');
+  const version = role.playbookRevision || 0;
+  const change = (action, e, extra={}) => act({action, roleId:role.roleId,entryId:e.entryId,
+    base:action==='adopt' || action==='once' ? e.revision : version,...extra});
+  const btn = (label,onclick) => h('button',{type:'button',class:'cp-mini-btn',onclick},t(label));
+  const categories = {workflow:'pbWorkflow',deliverable:'pbDeliverable',principle:'pbPrinciple'};
+  const category = h('select',{'aria-label':t('pbRule')},Object.entries(categories).map(([value,label])=>h('option',{value},t(label))));
+  return h('section',{class:'context-section playbook'},
+    h('h3',{class:'section-title'},t('pbTitle'),' · v',version),
+    rules.map(e=>{
+      const before = active.find(item=>item.category===e.category && item.appliesWhen===e.appliesWhen);
+      return h('article',{dataset:{entry:e.entryId}},
+        h('strong',null,t(categories[e.category]),' · ',e.appliesWhen || '—'),
+        e.status==='active' ? [h('p',null,e.body),h('small',null,t('pbActive'),' · ',e.entryId,'@',e.revision),
+          btn('pbUndo',()=>change('undo',e))] : [
+          h('div',null,t('pbBase'),' v',e.revision),
+          e.revision!==version ? h('strong',null,t('pbConflict')) : null,
+          before ? h('del',null,before.body) : null,h('ins',null,e.body),
+          btn('pbAdopt',()=>change('adopt',e)),btn('pbOnce',()=>change('once',e)),btn('pbEdit',()=>{
+            const body = window.prompt(t('pbEdit'),e.body);
+            if (body) change('edit',e,{body});
+          })]);
+    }),
+    category,btn('pbRule',()=>{
+      const body = window.prompt(t('pbRule'));
+      if (body) act({action:'propose',roleId:role.roleId,rule:{category:category.value,body}});
+    }),
+    (role.executions || []).map(x=>h('details',null,
+      h('summary',null,t('pbLoaded'),' · v',x.playbookRevision,' · ',x.executionId),
+      x.entries.map(ref=>h('p',null,ref,' ',x.verified[ref] ? t('pbVerified')+' · '+x.verified[ref].reviewId :
+        x.executionId.startsWith('w_') ? btn('pbVerify',()=>{
+          const reviewId = window.prompt(t('pbVerify'));
+          if (reviewId) act({action:'verify',roleId:role.roleId,executionId:x.executionId,entryRef:ref,reviewId});
+        }) : null)))),
+    h('h3',{class:'section-title'},t('pbSkills')),
+    h('code',null,(detail?.roles?.find(r=>r.roleId===role.roleId)?.skillBindings||[]).map(s=>s.slug+'@'+s.sha256).join(' · ') || '—'),
+    h('h3',{class:'section-title'},t('pbPolicy')),h('code',null,role.allowedToolPreset));
+}
+
 export function renderRoleContextPanel({
+  onPlaybook,
   role,
   detail,
   threads,
@@ -448,6 +491,7 @@ export function renderRoleContextPanel({
     h('section', { class: 'context-section' },
       h('h3', { class: 'section-title' }, t('roleCharterTitle')),
       h('p', { class: 'role-charter-copy' }, role.soulText)),
+    playbookPanel(role,detail,onPlaybook),
     h('section', { class: 'context-section' },
       h('h3', { class: 'section-title' }, t('roleScopeTitle')),
       h('div', { class: 'thread-badge-row' },

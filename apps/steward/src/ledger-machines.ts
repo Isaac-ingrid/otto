@@ -96,11 +96,16 @@ export function createMachineRepoStores(deps: MachineRepoStoresDeps) {
     `;
   }
 
+  // Version/capability claims are ephemeral. After eviction report unknown
+  // until the next authenticated hello, never infer a version from logs.
+  const announcements = new Map<string, Pick<HelloMessage, "connector" | "capabilities">>();
   const machines = {
+    announcement(deviceId: string) { return announcements.get(deviceId); },
     /** Upserts machine facts + the full repo snapshot from a hello, and marks it online. */
     upsertFromHello(hello: HelloMessage): void {
       const ts = now();
       machineStatus.setOnline(hello.deviceId, true, hello.machine.name);
+      announcements.set(hello.deviceId, { connector: hello.connector, capabilities: hello.capabilities });
       const agentCapabilities = JSON.stringify(
         Object.fromEntries(
           hello.agents.map((a) => [

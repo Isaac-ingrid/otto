@@ -68,7 +68,7 @@ function matchEventTypeWithSummary(
 }
 
 function isNonGitEvent(source: InboundWebhookSource, repoFullName: string): boolean {
-  if (source === "linear") return true;
+  if (source === "slack" || source === "linear") return true;
   if (source.startsWith("generic:")) {
     return !repoFullName.trim() || normalizeRemoteSlug(repoFullName) === null;
   }
@@ -190,6 +190,8 @@ export function matchInboundRoute(
  * or out-of-scope repository; `by_external_ref` aggregates follow-ups into one Role-owned Thread.
  */
 export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRoute): RouteWebhookOutcome {
+  // Native Slack requires a signed installation and its own transactional admission.
+  if (input.source === "slack") return { matched: false };
   const route = matchInboundRoute(ledger, input);
   if (!route) return { matched: false };
 
@@ -370,6 +372,45 @@ export function routeInboundWebhookEvent(ledger: Ledger, input: InboundEventToRo
   };
 }
 
+// ADR-0042. This address cannot be submitted as a Thread wake. Even an
+// existing Role receives an isolated, tool-free invocation, never a session seed.
+export type ConsultationRoute = {
+  roleId: string;
+  threadId: string;
+  repoId: string;
+  deviceId: string;
+  channel: "consult" | "review";
+  writableThread: null;
+};
+export function resolveConsultationTarget(
+  ledger: Ledger,
+  threadId: string,
+  workerId: string,
+  roleId: string,
+  channel: ConsultationRoute["channel"],
+): ConsultationRoute | null {
+  const t = ledger.threads.get(threadId),
+    w = ledger.workers.get(workerId),
+    role = ledger.roles.get(roleId);
+  if (
+    !t ||
+    t.archived ||
+    t.archiving ||
+    ledger.isThreadTakenOver(threadId) ||
+    !role ||
+    role.status !== "active" ||
+    t.ownerRoleId === roleId ||
+    !w?.repoId ||
+    w.threadId !== threadId ||
+    w.mode !== "write" ||
+    !ledger.threads.repoIds(threadId).includes(w.repoId) ||
+    !roleCoversRepo(role, w.repoId) ||
+    !ledger.repos.get(w.repoId, w.deviceId)
+  )
+    return null;
+  return { channel, threadId, roleId, repoId: w.repoId, deviceId: w.deviceId, writableThread: null };
+}
+
 /**
  * Resolves the execution target for one due wake row (§5.4 matrix):
  * - Auto triggers (`routine:`, `webhook:`, `route:`) require `active` target Role; skip on
@@ -381,6 +422,12 @@ export async function resolveWakeExecutionTarget(
   wake: WakeRow,
   ensureRoleSession: (roleId: string) => Promise<{ sessionId: string; needsSeed: boolean }>,
 ): Promise<WakeExecutionTarget> {
+  if (wake.relaySource?.startsWith("route:slack_") || wake.operationId.startsWith("webhook:slack:")) {
+    return { kind: "skip", reason: "slack_requires_isolated_triage" };
+  }
+  if (wake.operationId.startsWith("inspection:") || wake.relaySource?.startsWith("inspection:")) {
+    return { kind: "skip", reason: "inspection_has_no_model_session" };
+  }
   const routineMatch = /^routine:(r_[^:]+):\d+$/.exec(wake.operationId);
   const routineId = routineMatch?.[1];
   const isAutoTrigger =

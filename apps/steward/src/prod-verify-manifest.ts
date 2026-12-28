@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`082`) shared between
+// Zero-dependency production verification manifest (`050`–`089`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -9,6 +9,7 @@ export interface ProdColumnExpectation {
 
 export interface ProdSchemaExpectations {
   migrationRange: string;
+  latestMigration: string;
   tables: readonly string[];
   columns: readonly ProdColumnExpectation[];
   indexes: readonly string[];
@@ -22,8 +23,13 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–082",
+  migrationRange: "050–089",
+  latestMigration: "089_external_delegation_and_slack",
   tables: [
+    "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox",
+    "sh_consult_root", "sh_consult_request",
+    "sh_watch_observation", "sh_intent_watch",
+    "sh_council_preset", "sh_council_round_member", "sh_role_playbook_entry", "sh_role_playbook_execution",
     // 050–065
     "event_gap",
     "sh_agent_cooldown",
@@ -60,14 +66,42 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_auto_share_policy",
     // 082 (ADR-0034)
     "sh_squad_recipe",
+    "sh_thread_constraint", "sh_continuation_brief", "sh_context_policy", "sh_context_state",
+    "sh_owner_takeover", "sh_takeover_phase", "sh_takeover_review", "sh_takeover_reminder",
   ],
   columns: [
+    ...["botId","label","credentialVerifier","scopeJson","quotaPolicyJson","enabled","revision","createdAt","revokedAt"].map(column => ({ table: "sh_external_bot", column })),
+    ...["botId","requestId","requestDigest","threadId","subjectRevision","botRevision","resultSubmissionAllowed","status","resultDigest","resultReceivedAt","scopedResultRef","createdAt","expiresAt","requestJson","responseJson"].map(column => ({ table: "sh_external_request", column })),
+    ...["installationId","teamId","appId","botUserId","sealedBotToken","sealedSigningSecret","channelId","routeId","repoId","roleId","workspaceOrigin","enabled","revision","createdAt","revokedAt"].map(column => ({ table: "sh_slack_installation", column })),
+    ...["bindingId","threadId","installationId","channelId","rootTs","routeId","createdAt","disabledAt"].map(column => ({ table: "sh_slack_reply_binding", column })),
+    ...["deliveryKey","bindingId","replyKind","payloadJson","status","claimToken","leaseUntil","providerTs","nextAttemptAt","attempts","lastError","createdAt","updatedAt"].map(column => ({ table: "sh_slack_reply_outbox", column })),
+    ...["rootRequestId","threadId","originRef","policySnapshotJson","usedRequests","activeRequests","usedReviewRounds","reservedCost","settledCost","expiresAt","stoppedAt"].map(column => ({ table: "sh_consult_root", column })),
+    ...["requestId","rootRequestId","parentRequestId","kind","sourceKind","sourceId","targetKind","targetId","subjectRevision","scopeSnapshotJson","evidenceRefsJson","depth","status","reservedCost","settledCost","executionIdempotencyKey","costSettlementState","costReceiptRef","resultKind","resultArtifactId","createdAt","settledAt"].map(column => ({ table: "sh_consult_request", column })),
+    ...["watchId","subjectKey","revision","observationState","fingerprint","observedSince","observedAt","lastSuccessfulAt","lastThresholdKey","lastNotifiedFingerprint"].map(column => ({ table: "sh_watch_observation", column })),
+    ...["watchId","boundaryJson","status","createdAt","owner","confirmedAt","nextAt","operationId","conclusion","reportJson"].map(column => ({ table: "sh_intent_watch", column })),
+    ...["subjectKey","issueKey","subjectRevision","startedAt"].map(column => ({ table: "sh_role_suggestion", column })),
+    ...["phase","phaseRevision","presetSnapshotJson","evidenceManifestJson","synthesisArtifactId"].map(column => ({ table: "sh_committee_run", column })),
+    ...["presetId","revision","label","specJson","enabled","updatedAt"].map(column => ({ table: "sh_council_preset", column })),
+    ...["committeeId","round","seatId","workerId","status","observedBaselineJson","resultArtifactId","settledAt"].map(column => ({ table: "sh_council_round_member", column })),
+    { table: "sh_resident_role", column: "playbookRevision" },
+    ...["entryId","roleId","category","appliesWhen","body","revision","status","sourceRef","evidenceRefsJson","approvedBy","approvedAt","supersedesId"].map(column => ({ table: "sh_role_playbook_entry", column })),
+    ...["roleId","executionId","playbookRevision","entriesJson","loadedAt","verificationJson"].map(column => ({ table: "sh_role_playbook_execution", column })),
     // 058–065
     { table: "sh_web_session", column: "authMethod" },
     { table: "sh_machine", column: "lastDiagnosticJson" },
     { table: "sh_gate_review", column: "verifierBaseSeq" },
     { table: "device", column: "lastOutboxCseq" },
     { table: "sh_parallel_group", column: "premergeStartedAt" },
+    { table: "sh_thread", column: "constraintRevision" },
+    ...["constraintId","threadId","kind","revision","status","body","sourceRef","approvedBy","approvedAt","supersedesId","removedAt"]
+      .map(column => ({ table: "sh_thread_constraint", column })),
+    ...["scopeKind","scopeId","sessionGeneration","sourceCursor","constraintRevision","dependencyManifestJson",
+      "dependencyDigest","sourceRevision","policyRevision","briefJson","createdAt","expiresAt"]
+      .map(column => ({ table: "sh_continuation_brief", column })),
+    // 084: ADR-0038 workflow display fields
+    { table: "sh_thread", column: "doneMeans" },
+    { table: "sh_thread", column: "nextAction" },
+    { table: "sh_thread", column: "workflowRevision" },
     // 066–074: sh_thread
     { table: "sh_thread", column: "kind" },
     { table: "sh_thread", column: "pinnedRepoId" },
@@ -136,6 +170,10 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_worker", column: "recipeSpecJson" },
   ],
   indexes: [
+    "idx_slack_team", "idx_slack_thread", "idx_slack_due", "idx_external_quota",
+    "idx_role_suggestion_owner_dedup", "idx_intent_watch_due", "idx_consult_request_root",
+    "idx_role_playbook_active", "idx_council_worker",
+    "idx_thread_constraint_active",
     // 059–065
     "idx_sh_report_thread_received",
     "idx_sh_gate_review_verifier",
@@ -168,10 +206,14 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_artifact_share_active_origin",
     // 082: ADR-0034 declarative squad recipe index
     "idx_sh_squad_recipe_enabled",
+    "sh_takeover_active_thread", "sh_takeover_active_branch",
   ],
 };
 
 export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
+  { method: "POST", path: "/api/external/submit_request", expectedStatus: 401, gateDescription: "external Bot only" },
+  { method: "POST", path: "/owner/in/slack/probe", expectedStatus: 401, gateDescription: "Slack signature required" },
+  { method: "GET", path: "/app/api/settings/external", expectedStatus: 401, gateDescription: "workspace session required" },
   { method: "GET", path: "/api/inbound-sources", expectedStatus: 401, gateDescription: "registered & auth-gated" },
   { method: "GET", path: "/api/outbound-webhooks", expectedStatus: 401, gateDescription: "registered & auth-gated" },
   { method: "GET", path: "/api/profiles", expectedStatus: 401, gateDescription: "registered & auth-gated" },

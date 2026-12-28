@@ -39,7 +39,7 @@ const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(3
  * Returns { update(), relabel(), destroy() }: `update` after the host learns the worker's state
  * changed, `relabel` after a language change.
  */
-export function mountSessionViewer(root, { workerId, agentLabel, isActive, isReachable = () => false }) {
+export function mountSessionViewer(root, { workerId, agentLabel, isActive, isFrozen = () => false, isReachable = () => false }) {
   const view = {
     ws: null,
     wantOpen: true,
@@ -531,7 +531,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
   let composeBusy = false;
 
   function refreshCompose() {
-    const offline = view.status === 'offline';
+    const offline = view.status === 'offline' || isFrozen();
     composeInput.disabled = composeBusy || offline;
     sendButton.disabled = composeBusy || offline;
     interruptButton.disabled = composeBusy || offline || !isActive();
@@ -545,6 +545,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
   }
 
   function sendWorkerCmd(kind, args) {
+    if (isFrozen()) return;
     if (!view.ws || view.ws.readyState !== WebSocket.OPEN) {
       composeStatus.textContent = t('svComposeOffline');
       return;
@@ -630,6 +631,7 @@ export function mountSessionViewer(root, { workerId, agentLabel, isActive, isRea
   return {
     /** The host learned the worker's state: keep following while it works, read once more when it stops. */
     update() {
+      refreshCompose();
       if (view.destroyed) return;
       renderStatus();
       if (view.status === 'live' && !isActive()) {

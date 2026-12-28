@@ -5,6 +5,7 @@ import { h, icon } from './dom.js';
 import { t, tOr } from './i18n.js';
 
 export const FANOUT_VIEW_I18N_KEYS = [
+  'cTitle', 'cStart', 'cTopic', 'cRepo', 'cBase', 'cSnap', 'cLens', 'cProfile', 'cStrict', 'cTwo', 'cChallenge', 'cFinish', 'cReturned', 'cAbsent', 'cFailed', 'cIncomparable', 'cPending', 'cRejected', 'cVerified', 'cDegraded', 'cCancel', 'cWarning', 'cAssume', 'cEvidence', 'cAgainst', 'cEligible', 'cPreset', 'cUnknown', 'cModel', 'cLineage', 'cRound', 'cFallback', 'cHigh', 'cMedium', 'cLow', 'cConfidence', 'cScope', 'cRunning1', 'cRunning2', 'cWaiting', 'cFinalizing', 'cDone', 'cRisk', 'cSave',
   'fanoutCommandRegionLabel',
   'fanoutTypeCommittee',
   'fanoutTypePlan',
@@ -254,7 +255,76 @@ function renderMemberRow(m, keyPrefix, memberOpenState) {
       : h('p', { class: 'cp-meta fanout-member-empty' }, t('fanoutMemberNoOutput')));
 }
 
+export function councilStatus(value) {
+  const keys = { returned:'cReturned', absent:'cAbsent', failed:'cFailed', incomparable:'cIncomparable',
+    pending:'cPending', cancelled:'cCancel', rejected:'cRejected', degraded:'cDegraded', verified:'cVerified',
+    running_round_1:'cRunning1', running_round_2:'cRunning2', awaiting_synthesis:'cWaiting', finalizing:'cFinalizing',
+    completed:'cDone', high:'cHigh',medium:'cMedium',low:'cLow',unknown:'cUnknown' };
+  return t(keys[value] || 'cUnknown');
+}
+
+export function renderCouncilForm(thread, submit) {
+  const field = (key, value = '') => h('input', { placeholder:t(key), 'aria-label':t(key), value });
+  const topic = field('cTopic');
+  const repo = field('cRepo', thread.repoIds?.[0] || '');
+  const base = field('cBase');
+  const digest = field('cSnap');
+  const presetId = field('cPreset');
+  const strict = h('input', { type:'checkbox', checked:true });
+  const two = h('input', { type:'checkbox' });
+  const seats = Array.from({ length:4 }, () => ({ lens:field('cLens'), profile:field('cProfile') }));
+  const preset = () => ({ label:topic.value || presetId.value, strict:strict.checked, rounds:two.checked ? 2 : 1,
+    members:seats.filter(s => s.lens.value.trim()).map((s,i) => ({ memberId:'seat-'+(i+1), lens:s.lens.value,
+      ...(s.profile.value ? {profile:s.profile.value.trim()} : {}) })) });
+  return h('details',{class:'context-section council-form'},h('summary',null,t('cStart')),
+    h('form',{onsubmit:e => {
+      e.preventDefault();
+      const snapshotDigest = digest.value.trim();
+      submit({action:'start', threadId:thread.id, topic:topic.value, presetId:presetId.value.trim(), preset:preset(),
+        repositories:[{repoId:repo.value.trim(),baseSha:base.value.trim(),dirtyPolicy:snapshotDigest?'frozen_snapshot':'reject',
+          ...(snapshotDigest ? {snapshotDigest} : {})}]});
+    }},topic,repo,base,digest,presetId,
+    seats.map((s,i)=>h('fieldset',null,h('legend',null,String(i+1)),s.lens,s.profile)),
+    h('label',null,strict,t('cStrict')),h('label',null,two,t('cTwo')),
+    h('button',{type:'button',class:'cp-mini-btn',onclick:()=>submit({action:'savePreset',roleId:thread.ownerRoleId,
+      preset:{...preset(),presetId:presetId.value.trim()}})},t('cSave')),
+    h('button',{type:'submit',class:'cp-primary-btn'},t('cStart'))));
+}
+
+function renderCouncilMatrix(cmt, submit) {
+  const { rows, phase, phaseRevision, verdict, eligible, manifest } = cmt.council;
+  const target = { committeeId:cmt.committeeId, phaseRevision };
+  const line = (key, value) => h('div',null,h('strong',null,t(key)), ' · ', value || '—');
+  const waiting = phase === 'awaiting_synthesis';
+  const warnings = rows.flatMap(s => (s.diagnosis?.findings || []).filter(f => ['high','blocker'].includes(f.severity))
+    .map(f => h('p',{class:'council-warning'},h('strong',null,s.seatId,' · ',f.severity,' · ',f.title),' ',f.detail,' ',
+      [...(f.evidenceRefs || []),...s.diagnosis.evidenceRefs].join(' · '))));
+  return h('section',{class:'council-matrix'},
+    h('h3',null,t('cTitle'),' · ',councilStatus(phase),' · ',councilStatus(verdict)),
+    line('cEligible',eligible.join(' · ')),
+    h('details',null,h('summary',null,t('cScope')),h('code',null,JSON.stringify(manifest))),
+    warnings.length ? [h('strong',null,t('cRisk')),warnings] : null,
+    h('div',{class:'council-seats'},rows.map(s => {
+      const d = s.diagnosis;
+      return h('article',null,h('strong',null,t('cRound'),' ',s.round,' · ',s.seatId,' · ',councilStatus(s.status)),
+        h('div',null,s.lensSummary),h('div',{class:'cp-meta'},[s.profileId,s.agent,s.identity.account,s.machineName,s.modelFamily==='unknown'?t('cUnknown'):s.modelFamily].filter(Boolean).join(' · ')),
+        line('cModel',[s.identity.requestedModel || t('cUnknown'),s.identity.observedModel || t('cUnknown')].join(' → ')),
+        line('cLineage',s.identity.writeLineage.join(' · ')),s.identity.fallback ? t('cFallback') : null,
+        s.incomplete ? h('strong',null,t('cWarning')) : null,
+        d ? [h('p',null,d.stance,' · ',d.proposal),line('cConfidence',councilStatus(d.confidence)),
+          line('cAssume',d.assumptions.join(' · ')),line('cAgainst',d.disconfirmingEvidence.join(' · ')),
+          line('cEvidence',d.evidenceRefs.join(' · '))] : null,
+        h('details',null,h('summary',null,t('cScope')),h('code',null,s.observedBaselineJson || '—')),
+        waiting && cmt.council.rounds===2 ? h('button',{type:'button',class:'cp-mini-btn',onclick:()=>{
+          const question = window.prompt(t('cChallenge'));
+          if (question) submit({...target,action:'challenge',seatId:s.seatId,question});
+        }},t('cChallenge')) : null);
+    })),
+    waiting ? h('button',{type:'button',class:'cp-primary-btn',onclick:()=>submit({...target,action:'finalize'})},t('cFinish')) : null);
+}
+
 export function renderThreadFanoutCard({
+  onCouncil,
   thread,
   busyKeys,
   draftRequested,
@@ -312,15 +382,16 @@ export function renderThreadFanoutCard({
               dataset: { focus: `fanout-view-plan:${cmt.committeeId}` },
               onclick: () => onViewSuggestion?.(cmt.pendingPlanRoleId, cmt.pendingPlanSuggestionId),
             }, t('fanoutViewPlanBtn'))
-            : cmt.canDraftPlan
+            : cmt.canDraftPlan && (!cmt.council || cmt.council.phase === 'completed')
               ? h('button', {
                 type: 'button',
                 class: 'cp-primary-btn',
                 disabled: draftBusy || cancelBusy ? true : null,
                 dataset: { focus: `fanout-draft-plan:${cmt.committeeId}` },
-                onclick: () => onDraftPlan?.(cmt.committeeId),
+                onclick: () => onDraftPlan?.(cmt.committeeId,cmt.council?.phaseRevision),
               }, draftBusy ? t('fanoutDraftPlanPendingBtn') : t('fanoutDraftPlanBtn'))
               : null)),
+      cmt.council ? renderCouncilMatrix(cmt,onCouncil) : null,
       h('div', { class: 'fanout-members-list' }, members.map((m) => renderMemberRow(m, cmt.committeeId, memberOpenState))),
       renderFindingsBoard(cmt.findings, cmt.committeeId, findingsOpenState)),
     );
@@ -343,6 +414,8 @@ export function renderThreadFanoutCard({
           h('strong', null, grp.repoRef),
           h('span', { class: 'cp-meta' }, t('fanoutMembersCount', { count: String(members.length) }))),
         h('div', { class: 'fanout-card-actions' },
+          ['race', 'split'].includes(grp.topology) ? h('button', { class: 'cp-action-btn',
+            dataset: { action: 'review-changes', thread: thread.id, group: grp.groupId } }, t('reviewChanges')) : null,
           active
             ? h('button', {
               type: 'button',

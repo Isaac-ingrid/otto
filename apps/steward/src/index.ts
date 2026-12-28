@@ -3,7 +3,7 @@ import { parseToken } from "@isaac2ingrid/protocol";
 import { extractBearerToken, isWellFormedApiToken } from "./api-tokens.ts";
 import { isKnownApiV1Path, matchApiV1Route } from "./api-v1-routes.ts";
 import { buildShareNotFoundResponse, parsePublicSharePath } from "./artifact-share-render.ts";
-import { GENERIC_WEBHOOK_MAX_BYTES, parseInboundWebhookPath, readBoundedBytes } from "./inbound-adapters.ts";
+import { GENERIC_WEBHOOK_MAX_BYTES, externalRoute, parseInboundWebhookPath, readBoundedBytes } from "./inbound-adapters.ts";
 import { bearer, resolveServerKeys } from "./auth.ts";
 import { AVATAR_PATH, LOGO_PATH } from "./brand.ts";
 import { ownerAuthorized } from "./deployment-auth.ts";
@@ -222,10 +222,11 @@ export default {
     }
 
     const inboundSource = request.method === "POST" ? parseInboundWebhookPath(url.pathname) : null;
-    if (inboundSource) {
+    const external = request.method === "POST" && externalRoute(url.pathname);
+    if (inboundSource || external) {
       const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
       if (!(await edgeWebhookBudget(env, ip))) return rateLimited();
-      const maxLen = inboundSource.startsWith("generic:") ? GENERIC_WEBHOOK_MAX_BYTES : 256 * 1024;
+      const maxLen = external || inboundSource?.startsWith("generic:") ? GENERIC_WEBHOOK_MAX_BYTES : 256 * 1024;
       const lenHeader = request.headers.get("content-length");
       const declaredLen = lenHeader !== null ? Number(lenHeader) : NaN;
       if (Number.isFinite(declaredLen) && declaredLen > maxLen) return json({ error: "too_large" }, 413);

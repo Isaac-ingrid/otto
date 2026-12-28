@@ -200,12 +200,17 @@ test.describe("ADR-0031 sandboxed HTML artifacts and decision page confirmation"
     // A. Open html_report in Thread context panel and confirm sandboxed iframe + signed PNG screenshot load.
     const reportOpenBtn = page.locator('button[data-action="toggle-artifact"][data-artifact="art_e2e_report"]');
     await expect(reportOpenBtn).toBeVisible();
+    const minted = page.waitForResponse(server.baseUrl + "/app/api/artifacts/art_e2e_report/frame-url");
     await reportOpenBtn.click();
+    const { url: signedUrl } = await (await minted).json();
+    expect(signedUrl).toMatch(/\/artifact-frame\/art_e2e_report\?exp=\d+&sig=[0-9a-f]{64}$/);
 
     const reportIframe = page.locator('iframe[data-artifact-frame="art_e2e_report"]');
     await expect(reportIframe).toBeVisible();
     await expect(reportIframe).toHaveAttribute("sandbox", "allow-scripts");
-    await expect(reportIframe).toHaveAttribute("src", /\/artifact-frame\/art_e2e_report\?exp=\d+&sig=[0-9a-f]{64}$/);
+    const language = await page.locator("html").getAttribute("lang");
+    expect(["en", "zh-CN"]).toContain(language);
+    await expect(reportIframe).toHaveAttribute("src", signedUrl + "&lang=" + (language === "zh-CN" ? "zh" : "en"));
     const reportFrame = page.frameLocator('iframe[data-artifact-frame="art_e2e_report"]');
     await expect(reportFrame.locator("#shot")).toBeVisible();
     const imgLoaded = await reportFrame.locator("#shot").evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth === 1);

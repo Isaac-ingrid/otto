@@ -1,3 +1,4 @@
+import { settledWriter } from "@isaac2ingrid/protocol";
 // The workspace's read model (ADR-0004, spec §7.3): one JSON snapshot of everything the
 // browser draws — the continuous conversation, Threads, machines, and the decisions waiting
 // for the owner. Pure assembly over the ledger's views; nothing here writes, and nothing the
@@ -295,6 +296,37 @@ function messageText(card: unknown, view: CardView): string {
   return typeof text === "string" ? workspaceText(text) : [view.title, ...view.body].filter(Boolean).join("\n\n");
 }
 
+export interface ThreadWaitingItem {
+  kind: "owner_question" | "owner_approval" | "dependency" | "pr_external" | "quota_cooldown" |
+    "machine_offline" | "owner_takeover" | "quality_gate" | "race_pick";
+  sourceRef: string;
+  observedAt: number;
+}
+
+export interface ThreadWorkflowView {
+  doneMeans: string | null;
+  waitingOn: ThreadWaitingItem[];
+  nextAction: string | null;
+  workflowRevision: number;
+}
+
+// Use the same action qid as handleAskCardAction, including threadless routing cards.
+// Only plain options with no worker relay or routing candidates are eligible for undo.
+function decisionMeta(ledger: Ledger, ref: Pick<CardRow, "id" | "questionId">, view: CardView) {
+  const qid = askId(view) ?? ref.questionId;
+  const q = qid ? ledger.questions.get(qid) : null;
+  const hasDeferredAction = q?.deferredActionJson != null;
+  const options = q && !hasDeferredAction && !q.workerId && q.kind === "steward" && ref.id.startsWith("ask:")
+    ? ledger.questions.payload(q.qid) : null;
+  const readOnlyQuestion = !!options && !options.candidates.length && options.options.length > 0 &&
+    view.buttons.every(b => !b.action || options.options.some((_, i) => b.action === `ask:${qid}:${i}`));
+  return { hasDeferredAction, readOnlyQuestion };
+}
+
+function askId(view: CardView) {
+  return view.buttons.map(b => /^ask(?:new)?:([^:]+)/.exec(b.action ?? "")?.[1]).find(Boolean);
+}
+
 interface CardRow {
   id: string;
   threadId: string | null;
@@ -346,7 +378,8 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
   if (id.startsWith("race:")) {
     const groupId = id.slice("race:".length);
     const group = ledger.parallelGroups.get(groupId);
-    return group !== null && group.winnerWorkerId === null && ledger.questions.get(id)?.status === "open";
+    return group?.topology === "race" && group.status === "completed" &&
+      group.winnerWorkerId === null && ledger.questions.get(id)?.status === "open";
   }
   if (id.startsWith("depready:")) {
     const m = /^depready:([^:]+):(dep_[^:]+)$/.exec(id);
@@ -380,8 +413,7 @@ export function cardOpen(ledger: Ledger, row: Pick<CardRow, "id" | "questionId">
     // Undecided, or approved and failed (the owner may retry); declined or in flight is settled.
     return !branch.url && !branch.pending && (consent === null || consent.failure !== null);
   }
-  const asked = view.buttons.map((button) => /^ask(?:new)?:([^:]+)/.exec(button.action ?? "")?.[1]).find((qid) => qid !== undefined);
-  const qid = asked ?? row.questionId;
+  const qid = askId(view) ?? row.questionId;
   return qid !== null && qid !== undefined && ledger.questions.get(qid)?.status === "open";
 }
 
@@ -450,6 +482,8 @@ export interface WorkspaceMessage {
   sideAsk?: boolean;
   text?: string;
   card?: CardView & { kind: CardKind };
+  hasDeferredAction?: boolean;
+  readOnlyQuestion?: boolean;
   /** A card whose decision is still pending. */
   open?: boolean;
   /** Prefilled draft metadata for `skilloffer:<id>` cards so Web UI preview needs 0 extra LLM calls. */
@@ -644,6 +678,7 @@ function formatWorkspaceMessages(
             ...base,
             card: { ...card, kind },
             open: isOpen,
+            ...decisionMeta(ledger, ref, card),
             ...(skillOffer ? { skillOffer } : {}),
             ...(depReady ? { depReady } : {}),
             ...(htmlDecision ? { htmlDecision } : {}),
@@ -820,6 +855,7 @@ export function workspaceSnapshot(input: {
   includeArchived?: boolean;
   isDeviceOnline?: (deviceId: string) => boolean;
   getMachineDrainState?: (deviceId: string) => { draining: boolean; drainingSince: number | null };
+  canTakeOver?: (deviceId:string) => boolean;
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   accountLogins?: (deviceId: string) => AccountLoginChallengeView[];
 }) {
@@ -955,7 +991,7 @@ export function workspaceSnapshot(input: {
       const card = cardView(parsePayload(row).card);
       return { row, card };
     })
-    .filter(({ row, card }) => cardOpen(ledger, row, card))
+    .filter(({ row, card }) => !parsePayload(row).private && cardOpen(ledger, row, card))
     .map(({ row, card }) => {
       const skillOffer = skillOfferMetaFor(row.id);
       const depReady = depReadyMetaFor(row.id, true);
@@ -966,6 +1002,7 @@ export function workspaceSnapshot(input: {
       return {
         id: row.id,
         kind: cardKind(row, card),
+        ...decisionMeta(ledger, row, card),
         threadId: row.threadId,
         questionId: row.questionId,
         ...(roleId ? { roleId } : {}),
@@ -978,6 +1015,36 @@ export function workspaceSnapshot(input: {
         ...card,
       };
     });
+
+  const facets = new Map((view.workflowFacets ?? []).map(f => [f.threadId, f]));
+  const waits = new Map<string, ThreadWaitingItem[]>();
+  function wait(threadId: string, kind: ThreadWaitingItem["kind"], sourceRef: string, observedAt: number) {
+    const entries = waits.get(threadId) ?? [];
+    if (!entries.some(e => e.kind === kind && e.sourceRef === sourceRef)) entries.push({ kind, sourceRef, observedAt });
+    waits.set(threadId, entries);
+  }
+  const represented = new Set<string>();
+  for (const item of attention) {
+    if (!item.threadId || item.kind === "memory" || item.id.startsWith("skilloffer:")) continue;
+    const qid = askId(item) ?? item.questionId;
+    if (qid) represented.add(qid);
+    if (item.id.startsWith("race:")) wait(item.threadId, "race_pick", item.id, item.at);
+    else if (item.id.startsWith("gate:")) continue; // derived from the actual gate below
+    else if (item.kind === "question" && !item.hasDeferredAction && !/^(prwatchapproval|depstale):/.test(item.id)) {
+      wait(item.threadId, "owner_question", qid ?? item.id, item.at);
+    } else wait(item.threadId, "owner_approval", item.id, item.at);
+  }
+  for (const q of view.openQuestions ?? []) {
+    if (represented.has(q.qid) || q.qid.startsWith("gate:")) continue;
+    if (q.qid.startsWith("q_pwa_") && q.askedAt + 600000 <= now) continue;
+    if (q.qid.startsWith("prop_") && (ledger.proposals.get(q.qid)?.expiresAt ?? 0) <= now) continue;
+    if (q.qid.startsWith("race:")) {
+      const group = ledger.parallelGroups.get(q.qid.slice(5));
+      if (group?.topology === "race" && group.status === "completed" && !group.winnerWorkerId) {
+        wait(q.threadId, "race_pick", q.qid, q.askedAt);
+      }
+    } else wait(q.threadId, /^(q_pwa_|prop_)/.test(q.qid) ? "owner_approval" : "owner_question", q.qid, q.askedAt);
+  }
 
   const rolePendingSuggestions = ledger.roleSuggestions.pendingCountsByRole();
   const depReadySuggestions = collectWorkspaceDepReadySuggestions(
@@ -1008,6 +1075,8 @@ export function workspaceSnapshot(input: {
     busyScopes: view.busyScopes,
     runningAutoRoleIds: view.runningAutoRoleIds ?? [],
     archivedCount: view.archivedCount,
+    intentWatches: ledger.intentWatches.list(),
+    ownerFindings: ledger.roleSuggestions.ownerPending(),
     controlPlaneSummary: buildControlPlaneSummary(ledger, view.activePrWatches),
     projects: projectSummaries,
     roles: roleRows.map((r) => {
@@ -1018,6 +1087,11 @@ export function workspaceSnapshot(input: {
         name: r.name,
         status: r.status,
         soulText: r.soulText,
+        playbookRevision:r.playbookRevision,
+        playbook:ledger.playbook.list(r.roleId).filter(e => e.status==="active" || e.status==="proposed"),
+        executions:ledger.playbook.executions(r.roleId).map(({executionId,playbookRevision,entriesJson,verificationJson}) =>
+          ({executionId,playbookRevision,entries:JSON.parse(entriesJson).map((e:{entryId:string;revision:number})=>e.entryId+"@"+e.revision),
+            verified:JSON.parse(verificationJson ?? "{}")})),
         scopeMode: r.scopeMode,
         scopedRepoIds: r.scopedRepoIds,
         allowedToolPreset: r.allowedToolPreset,
@@ -1040,6 +1114,9 @@ export function workspaceSnapshot(input: {
       };
     }),
     threads: view.threads.map((thread) => {
+      const takeover = ledger.takeovers.summary(thread.threadId);
+      const occupation = ledger.takeovers.current(thread.threadId);
+      const frozen = Boolean(occupation);
       const ownerRole = thread.ownerRoleId ? roleById.get(thread.ownerRoleId) ?? null : null;
       const proj = thread.projectId ? (projectById.get(thread.projectId) ?? null) : null;
       const dependsOn = upstreamByThread.get(thread.threadId) ?? [];
@@ -1047,8 +1124,37 @@ export function workspaceSnapshot(input: {
       const depStatus: ThreadDepStatus =
         dependsOn.length === 0 ? "none" : blocking.length > 0 ? "blocked" : "ready";
       const dependents = downstreamByThread.get(thread.threadId) ?? [];
+      const tid = thread.threadId;
+      const facet = facets.get(tid);
+      for (const edge of blocking) wait(tid, "dependency", edge.edgeId, edge.createdAt);
+      for (const watch of thread.plans.prWatches) wait(tid, "pr_external", watch.id, watch.observedAt);
+      if (occupation) wait(tid, "owner_takeover", occupation.takeoverId, occupation.updatedAt);
+      for (const w of thread.workers) {
+        if (w.lastOutcome?.startsWith("superseded:")) continue;
+        const observed = w.lastEventAt ?? w.createdAt;
+        const gate = w.gateStatus && !["none", "passed"].includes(w.gateStatus);
+        if (gate) wait(tid, "quality_gate", w.workerId, observed);
+        const limited = w.state === "idle" && w.lastOutcome === "error:rate_limited";
+        if (limited) {
+          const scope = ledger.cooldowns.scopeFor({ agent: w.agent, model: w.requestedModel,
+            observedModelId: w.lastObservedModel?.id ?? w.launchObservedModel?.id, account: w.account });
+          if (cooldownsByDevice.get(w.deviceId)?.has(scope.scopeKey)) wait(tid, "quota_cooldown", w.workerId, observed);
+        }
+        const machine = ledgerMachines.get(w.deviceId);
+        if ((gate || limited || ["queued", "starting", "running", "recovering"].includes(w.state)) &&
+            (w.unreachable || !machine?.online || input.isDeviceOnline?.(w.deviceId) === false)) {
+          wait(tid, "machine_offline", w.deviceId, machine?.lastSeen ?? observed);
+        }
+      }
+      const workflow: ThreadWorkflowView = {
+        doneMeans: facet?.doneMeans ?? null, nextAction: facet?.nextAction ?? null,
+        workflowRevision: facet?.workflowRevision ?? 0,
+        waitingOn: (waits.get(tid) ?? []).sort((a, b) => a.observedAt - b.observedAt ||
+          a.kind.localeCompare(b.kind) || a.sourceRef.localeCompare(b.sourceRef)),
+      };
       return {
       id: thread.threadId,
+      takeover, frozen, workflow,
       title: thread.title,
       goal: thread.goal,
       summary: thread.summary,
@@ -1084,6 +1190,7 @@ export function workspaceSnapshot(input: {
       createdAt: thread.createdAt,
       lastActivityAt: thread.lastActivityAt,
       machine: thread.lastMachine ? (machineName.get(thread.lastMachine) ?? thread.lastMachine) : null,
+      repoIds:thread.repoIds,
       repos: thread.repoIds.map((repoId) => repoName.get(repoId) ?? repoId),
       workers: thread.workers.map((worker) => {
         const git = worker.report?.git ?? null;
@@ -1146,12 +1253,18 @@ export function workspaceSnapshot(input: {
         });
         return {
           id: worker.workerId,
+          groupId: worker.groupId ?? null,
+          reportStatus: worker.report?.status ?? null,
           deviceId: worker.deviceId,
           agent: worker.agent,
           account: worker.account ?? null,
           lineageEngines: worker.lineageEngines,
           cooldownHold,
-          handoff,
+          handoff: frozen ? null : handoff,
+          canTakeOver: !frozen && !thread.archived && !thread.archiving && !worker.groupId && !!worker.branch &&
+            worker.repoId && repoPoliciesByMachine.get(worker.deviceId)?.some(r => r.repoId === worker.repoId && r.writeIsolation === "worktree") &&
+            ["active","cleanup_blocked"].includes(worker.worktreeStatus ?? "") && settledWriter(worker) && workerMachineOnline && !workerMachineDraining &&
+            input.canTakeOver?.(worker.deviceId) === true,
           machineDraining: workerMachineDraining,
           drainingSince: workerMachineDraining ? (workerDrainInfo?.drainingSince ?? null) : null,
           holdReason: workerMachineDraining && worker.state === "queued" ? "machine_draining" : null,
@@ -1185,6 +1298,7 @@ export function workspaceSnapshot(input: {
             ? {
                 branch: git.branch,
                 base: git.base,
+                pointersTruncated: git.pointersTruncated ?? false,
                 ahead: git.ahead,
                 pushed: git.pushed,
                 dirty: git.dirty,
@@ -1201,7 +1315,11 @@ export function workspaceSnapshot(input: {
       fanouts: (() => {
         const workerMap = new Map(thread.workers.map((w) => [w.workerId, w]));
         const recentCommittees = ledger.committees.listByThread(thread.threadId).slice(-5).reverse();
-        const recentGroups = ledger.parallelGroups.listByThread(thread.threadId).slice(-5).reverse();
+        const groups = ledger.parallelGroups.listByThread(thread.threadId);
+        // Never lose an older active group or outstanding race selection to the history cap.
+        const recentGroups = groups.filter((g, index) => index >= groups.length - 5 ||
+          ["running", "premerging", "awaiting_architect"].includes(g.status) ||
+          workflow.waitingOn.some(w => w.sourceRef === `race:${g.groupId}`)).reverse();
         const visibleCommitteeIds = new Set(recentCommittees.map((c) => c.committeeId));
         const visibleGroupIds = new Set(recentGroups.map((g) => g.groupId));
         const diagList =
@@ -1261,7 +1379,10 @@ export function workspaceSnapshot(input: {
               provenance: cmt.provenance,
               createdAt: cmt.createdAt,
               completedAt: cmt.completedAt,
-              canDraftPlan: Boolean(cmt.status === "completed" && activeOwnerRole && !pendingPlan),
+              ...(cmt.phase ? {council:{...ledger.committees.council.matrix(cmt),phase:cmt.phase,
+                phaseRevision:cmt.phaseRevision,rounds:cmt.preset?.rounds,manifest:cmt.manifest}} : {}),
+              canDraftPlan: Boolean(cmt.status === "completed" && (!cmt.phase || cmt.phase === "completed")
+                && !ledger.isThreadTakenOver(cmt.threadId) && activeOwnerRole && !pendingPlan),
               pendingPlanSuggestionId: pendingPlan?.suggestionId ?? null,
               pendingPlanRoleId: activeOwnerRole?.roleId ?? null,
               members: cmt.memberWorkerIds.map((wid, idx) => {
@@ -1308,6 +1429,10 @@ export function workspaceSnapshot(input: {
               repoRef: grp.repoRef,
               status: grp.status,
               winnerWorkerId: grp.winnerWorkerId,
+              integration: grp.premergeResult ? {
+                passed: grp.premergeResult.passed, summary: grp.premergeResult.summary,
+                conflictFiles: grp.premergeResult.conflictFiles ?? [],
+              } : null,
               createdAt: grp.createdAt,
               completedAt: grp.completedAt,
               members: memberIds.map(({ wid, roleLabel }) => {
@@ -1324,6 +1449,9 @@ export function workspaceSnapshot(input: {
                   profileId: w?.profileId ?? null,
                   state: w?.state ?? "idle",
                   gateStatus: w?.gateStatus ?? "none",
+                  tests: w?.report?.tests ?? null,
+                  gateResult: w?.report?.gateReceipt?.passed ?? null,
+                  risks: w?.report?.leftovers?.slice(0, 5) ?? [],
                   branch: w?.branch ?? null,
                   summary: w?.report?.summary ?? null,
                   answer: w?.report?.answer ? w.report.answer.slice(0, 1200) : null,
@@ -1399,10 +1527,12 @@ export function workspaceSnapshot(input: {
         revoked: device.revoked,
         lastSeen: machine?.lastSeen ?? null,
         agents: machine?.agents ?? [],
+        readonlyAgents: machine?.agents.filter(a => machine.agentCapabilities?.[a]?.readonly === true) ?? [],
         accountGroups,
         accountLogins,
         slots: machine ? { running: machine.running, max: machine.maxWorkers } : null,
         repos: repoNamesByMachine.get(device.deviceId) ?? [],
+        approvedProbes: device.revoked ? [] : ledger.machines.get(device.deviceId)?.approvedProbes ?? [],
         repoPolicies: repoPoliciesByMachine.get(device.deviceId) ?? [],
         lastDiagnostic: machine?.lastDiagnostic ?? null,
       };
@@ -1424,6 +1554,7 @@ export function workspaceSnapshot(input: {
       text: entry.text,
       ...(projectAttrFor(entry.threadId) ?? {}),
     })),
+    continuationPolicy: ledger.continuation.policy(),
     autoHandoffPolicy,
     budget: {
       costUsd: budget.costUsd,

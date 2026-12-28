@@ -1,4 +1,4 @@
-// Focused regression suite for Operational Gates, 050–082 Prod Verification Manifest,
+// Focused regression suite for Operational Gates, 050–089 Prod Verification Manifest,
 // 070–082 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -21,9 +21,12 @@ interface InternalSteward {
 const ORIGIN = "https://example.com";
 
 const UI_API_CALLER_MODULES = [
-  "workspace.js",
+  "workspace.js", "activity-view.js", "diff-review-view.js", "owner-takeover.js",
+  "owner-handoff.js", "external-view.js",
+  "onboarding.js",
   "subtopics.js",
   "control-plane.js",
+  "intent-watches.js",
   "dep-observer-view.js",
   "managed-skills-pane.js",
   "fanout-view.js",
@@ -47,20 +50,58 @@ const UI_API_CALLER_MODULES = [
   "session.js",
 ];
 
-describe("Ops gates, 050–082 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–089 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
   });
 
-  it("verify-prod manifest (050–082) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("rolls back all five 089 tables with its migration record on a late DDL failure", async () => {
+    const stub = env.Steward.get(env.Steward.idFromName("test-atomic-089-" + crypto.randomUUID()));
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
+      const tx = <T>(fn: () => T) => (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+      const last = MIGRATIONS.at(-1)!;
+      const fault = { id: last.id, up(db: SqlExecutor) { last.up(db); throw new Error("after_ddl"); } };
+      expect(() => runMigrations(sql, [fault], tx)).toThrow("after_ddl");
+      expect(sql`SELECT id FROM _migrations WHERE id=${last.id}`).toHaveLength(0);
+      expect(sql`SELECT name FROM sqlite_master WHERE type='table' AND (name GLOB 'sh_external_*' OR name GLOB 'sh_slack_*')`).toHaveLength(0);
+      runMigrations(sql, [last], tx);
+      runMigrations(sql, [last], tx);
+      expect(sql`SELECT id FROM _migrations WHERE id=${last.id}`).toHaveLength(1);
+      expect(sql`SELECT name FROM sqlite_master WHERE type='table' AND (name GLOB 'sh_external_*' OR name GLOB 'sh_slack_*')`).toHaveLength(5);
+    });
+  });
+
+  it("verify-prod manifest (050–089) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
       const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
       const tx = <T>(fn: () => T): T =>
         (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
+      expect(PROD_SCHEMA_EXPECTATIONS.migrationRange).toBe("050–089");
+      expect(MIGRATIONS.at(-1)?.id).toBe("089_external_delegation_and_slack");
+      expect(PROD_SCHEMA_EXPECTATIONS.latestMigration).toBe(MIGRATIONS.at(-1)?.id);
+      expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_role_suggestion_owner_dedup");
+      expect(PROD_SCHEMA_EXPECTATIONS.tables).toEqual(expect.arrayContaining(["sh_watch_observation","sh_intent_watch"]));
+      expect(isKnownWorkspaceApiRoute("POST","/app/api/intent-watches")).toBe(true);
+      expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_consult_request_root");
+      expect(PROD_SCHEMA_EXPECTATIONS.tables).toEqual(expect.arrayContaining(["sh_consult_root","sh_consult_request"]));
+      expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_thread_constraint_active");
+      expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_role_playbook_active");
+      for (const path of ["/app/api/playbook","/app/api/council"]) expect(isKnownWorkspaceApiRoute("POST",path)).toBe(true);
+      expect(MIGRATIONS.some(m => m.id === "084_thread_workflow_facets")).toBe(true);
+      expect(isKnownWorkspaceApiRoute("PATCH", "/app/api/threads/t_probe/workflow")).toBe(true);
       runMigrations(sql, MIGRATIONS, tx);
+
+      for (const table of ["sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox", "sh_consult_root", "sh_consult_request"]) {
+        const actual = sql<{ name: string }>`SELECT name FROM pragma_table_info(${table}) ORDER BY cid`;
+        expect(PROD_SCHEMA_EXPECTATIONS.columns.filter(c => c.table === table).map(c => c.column))
+          .toEqual(actual.map(c => c.name));
+      }
+      expect(sql<{name:string}>`SELECT name FROM pragma_index_info('idx_consult_request_root') ORDER BY seqno`)
+        .toEqual([{name:"rootRequestId"}, {name:"status"}]);
 
       const tables = new Set(
         sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`.map((r) => r.name),
@@ -289,6 +330,9 @@ describe("Ops gates, 050–082 verify-prod manifest, 070–082 retention, and /a
   });
 
   it("keeps workspace-api-routes.ts in bidirectional lockstep with handleWorkspaceApi and shipped UI callers", async () => {
+    expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method: "POST", path: "/app/api/handoff" });
+    for (const method of ["GET","POST"]) expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method, path: "/app/api/settings/external" });
+    expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method: "POST", path: "/app/api/workers/w_probe/review" });
     // 1. Forward contract: every probe in WORKSPACE_API_ROUTE_PROBES is recognized, 401s unauthenticated,
     //    and never hits method_not_allowed (405) or unknown-static-route 404 when authenticated.
     for (const probe of WORKSPACE_API_ROUTE_PROBES) {
@@ -421,6 +465,7 @@ describe("Ops gates, 050–082 verify-prod manifest, 070–082 retention, and /a
         const quotedScript = verifyProd.buildRemoteSchemaCheckScript("/tmp/otto db's.sqlite");
         expect(quotedScript).toContain("'/tmp/otto db'\\''s.sqlite'");
         expect(quotedScript.match(/sqlite3 -readonly -bail/g)?.length).toBe(1);
+        expect(quotedScript).toContain(PROD_SCHEMA_EXPECTATIONS.latestMigration);
         for (const table of PROD_SCHEMA_EXPECTATIONS.tables) {
           expect(quotedScript, `verify-prod SQL missing table ${table}`).toContain(`'${table}'`);
         }

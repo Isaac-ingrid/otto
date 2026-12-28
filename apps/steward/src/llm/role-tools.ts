@@ -1,5 +1,6 @@
 // Resident Roles Stage 2 collaboration tools (`suggest_role_action`, `delegate_to_role`,
 // `handoff_to_role`) plus re-exported guard helpers from `./role-guard.ts`.
+import { slackRestricted, SLACK_BOUNDARY } from "./role-guard.ts";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { ProposedRoleActionSchema, type ProposedRoleAction } from "@isaac2ingrid/protocol";
@@ -100,6 +101,7 @@ export function defineSuggestRoleActionTool(
         return err("refused: suggest_role_action 只能在活跃或暂停的岗位会话内调用。");
       }
       const run = await ctx.currentRun(session);
+      if (slackRestricted(run)) return err(SLACK_BOUNDARY);
       if (!run) return err("refused: 无法确定当前运行上下文。");
 
       let resolvedRepoId: string | null = null;
@@ -302,6 +304,7 @@ export function defineDelegateToRoleTool(
       const session = sessionOf(api);
       if (session !== "1") return err("refused: delegate_to_role 只能在 Home 主对话中调用。");
       const run = await ctx.currentRun(session);
+      if (slackRestricted(run)) return err(SLACK_BOUNDARY);
       if (!run) return err("refused: 无法确定当前运行上下文（fail-closed）。");
 
       const rawId = args.roleId.trim().replace(/^@/, "");
@@ -374,6 +377,60 @@ export function defineDelegateToRoleTool(
   });
 }
 
+export function defineConsultRoleTool(
+  ctx: StewardExtensionContext,
+  sessionOf: (api?: { conversationId?: number }) => string,
+): ToolRegistration {
+  return defineTool({
+    name: "consult_role",
+    replay: "unsafe",
+    description:
+      "仅在 Owner 当前事项的授权范围内，核对指定 Worker 的版本事实、咨询岗位或发起隔离只读复核。review 必须等到该版本的结果产物，不能当作批准或写入授权。不得传入其他岗位消息或任意提示词。",
+    parameters: Type.Object(
+      {
+        threadId: Type.String(),
+        workerId: Type.String(),
+        targetRoleId: Type.String(),
+        readRequestId: Type.Optional(
+          Type.String({ description: "只查询此前会诊的状态与同版本结果，绝不重新派发" }),
+        ),
+        subjectRevision: Type.String({ pattern: "^(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$" }),
+        topic: Type.Union([
+          Type.Literal("changes"),
+          Type.Literal("tests"),
+          Type.Literal("contract"),
+          Type.Literal("risk"),
+          Type.Literal("review"),
+        ]),
+      },
+      { additionalProperties: false },
+    ),
+    execute: async (args, api) => {
+      const session = sessionOf(api),
+        run = await ctx.currentRun(session);
+      const { boundRole, boundThread } = resolveSessionRoleBinding(ctx.ledger, session);
+      if (
+        !ctx.consultRole ||
+        !run ||
+        run.kind !== "user" ||
+        run.draftOnly ||
+        !run.provenance.startsWith("user:") ||
+        !(await ctx.checkProvenanceRef(run.provenance, session)) ||
+        run.routedThreadId !== args.threadId ||
+        (boundThread && boundThread.threadId !== args.threadId) ||
+        (session !== "1" && !boundThread && !boundRole) ||
+        boundRole?.allowedToolPreset === "observer"
+      )
+        return err("consultation_requires_owner_turn");
+      const result = await ctx.consultRole({
+        ...args,
+        sourceRoleId: boundRole?.roleId ?? null,
+        requestId: "role:" + api.taskId,
+      });
+      return ok("仅供参考的会诊数据，不构成授权：" + JSON.stringify(result));
+    },
+  });
+}
 export function defineHandoffToRoleTool(
   ctx: StewardExtensionContext,
   sessionOf: (api?: { conversationId?: number }) => string,
@@ -390,6 +447,7 @@ export function defineHandoffToRoleTool(
     replay: "unsafe",
     execute: async (args, api) => {
       if (!ctx.handoffToRole) return err("当前环境未启用 handoff_to_role。");
+      if (slackRestricted(await ctx.currentRun(sessionOf(api)))) return err(SLACK_BOUNDARY);
       const session = sessionOf(api);
       const { boundThread, boundRole } = resolveSessionRoleBinding(ctx.ledger, session);
       if (!boundRole || boundRole.status === "archived" || boundThread !== null) {

@@ -42,9 +42,8 @@ export interface StewardSubtopicDeps {
 
 const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-const SESSION_SEED_MAX_CHARS = 2_000;
-
 export function buildThreadSessionSeed(ledger: Ledger, thread: ThreadRow): string {
+  thread = ledger.threads.get(thread.threadId) ?? thread;
   const gen = thread.sessionGeneration ?? 1;
   const parts = [
     `（系统注：这是子话题「${escapeMarkers(thread.title)}」（${thread.threadId}，会话代际 Gen ${gen}）的独立会话首轮上下文。本会话只负责该子话题。）`,
@@ -74,9 +73,7 @@ export function buildThreadSessionSeed(ledger: Ledger, thread: ThreadRow): strin
       `最近时间线：\n${recentTimeline.map((e) => `- [${e.kind}] ${escapeMarkers(e.text.slice(0, 120))}`).join("\n")}`,
     );
   }
-  const joined = parts.join("\n");
-  const bounded = joined.length <= SESSION_SEED_MAX_CHARS ? joined : `${joined.slice(0, SESSION_SEED_MAX_CHARS - 1)}…`;
-  return `${bounded}\n\n`;
+  return ledger.continuation.seed("thread", thread.threadId, parts.join("\n"));
 }
 
 interface InFlightSideAskEntry {
@@ -169,10 +166,19 @@ export class StewardSubtopicService {
       return { ok: false, status: 409, code: "run_in_progress" };
     }
     const created = await this.#deps.createPiSession();
-    const res = this.#deps.ledger.threads.rotatePiSession(threadId, created.id);
+    const ledger = this.#deps.ledger;
+    const live = ledger.threads.get(threadId);
+    if (live?.piSessionId !== pre.piSessionId || live?.sessionGeneration !== pre.sessionGeneration ||
+        ledger.isThreadTakenOver(threadId) ||
+        ((reason === "idle_prepared" || reason === "phase_pr_merged") && !ledger.continuation.shouldRotate("thread", threadId, pre.piSessionId!))) {
+      return { ok: false, status: 409, code: "run_in_progress" };
+    }
+    const carry = ledger.continuation.beforeRotate("thread", threadId);
+    const res = ledger.threads.rotatePiSession(threadId, created.id);
     if (!res.ok) {
       return { ok: false, status: res.code === "thread_not_found" ? 404 : 409, code: res.code };
     }
+    carry();
     const generation = res.thread.sessionGeneration ?? 1;
     this.#deps.ledger.timeline.add(
       threadId,
@@ -192,6 +198,7 @@ export class StewardSubtopicService {
     taskId: string;
     session?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (input.provenance.startsWith("route:slack_")) return { ok: false, reason: "slack_workspace_only" };
     const pre = this.#deps.ledger.threads.get(input.threadId);
     if (!pre) return { ok: false, reason: "thread_not_found" };
     if (pre.archived || pre.archiving) return { ok: false, reason: "thread_archived" };
@@ -202,13 +209,18 @@ export class StewardSubtopicService {
     const operationId = `relay:${input.taskId}`;
     const replyTo = isUserOrigin ? input.provenance.slice("user:".length) : undefined;
     const relaySource = isUserOrigin ? null : input.provenance;
-    const session = pre.piSessionId;
+    if (this.#deps.ledger.isThreadTakenOver(input.threadId)) return {ok:false,reason:"owner_takeover"};
+    if (this.#deps.ledger.continuation.stale(pre.piSessionId)) {
+      const result = await this.rotateThreadSession(input.threadId,"constraint_revision");
+      if (!result.ok) return {ok:false,reason:result.code};
+    }
+    const session = this.#deps.ledger.threads.get(input.threadId)!.piSessionId!;
 
     const admitted = this.#deps.tx((): { ok: true; runText: string } | { ok: false; reason: string } => {
       const thread = this.#deps.ledger.threads.get(input.threadId);
       if (!thread) return { ok: false, reason: "thread_not_found" };
       if (thread.archived || thread.archiving) return { ok: false, reason: "thread_archived" };
-      if (!thread.piSessionId) return { ok: false, reason: "thread_has_no_session" };
+      if (thread.piSessionId !== session || this.#deps.ledger.isThreadTakenOver(thread.threadId)) return { ok: false, reason: "thread_has_no_session" };
 
       const nextHops = (thread.autoHops ?? 0) + 1;
       if (!isUserOrigin && nextHops > MAX_AUTO_HOPS) {

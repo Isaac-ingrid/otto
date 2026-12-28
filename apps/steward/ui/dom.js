@@ -135,6 +135,6 @@ export function providerIcon(provider) {
 export function renderMobileCount(root, summary, t) {
   const mobile = root.querySelector('#mobile-count');
   mobile.textContent = String(summary.needs);
-  mobile.parentElement.setAttribute('aria-label', t('threadsNeedYou', { count: summary.needs }));
+  mobile.parentElement.setAttribute('aria-label', t('activityNeedYou', { count: summary.needs }));
   mobile.hidden = summary.needs === 0;
 }

@@ -49,17 +49,17 @@ export interface BrowserTestServer {
   close(): Promise<void>;
 }
 
-export async function startBrowserTestServer(): Promise<BrowserTestServer> {
+export async function startBrowserTestServer(modelOptional = false): Promise<BrowserTestServer> {
   const network = installLoopbackFetchGuard();
   try {
-    return await createBrowserTestServer(network);
+    return await createBrowserTestServer(network, modelOptional);
   } catch (error) {
     network.restore();
     throw error;
   }
 }
 
-async function createBrowserTestServer(network: ReturnType<typeof installLoopbackFetchGuard>): Promise<BrowserTestServer> {
+async function createBrowserTestServer(network: ReturnType<typeof installLoopbackFetchGuard>, modelOptional: boolean): Promise<BrowserTestServer> {
   ensureCloudflareLoader();
 
   const { installGlobals } = await import("../node-host/globals.ts");
@@ -91,7 +91,7 @@ async function createBrowserTestServer(network: ReturnType<typeof installLoopbac
 
   const loginSecret = Array.from({ length: 4 }, (_, i) => `segment${i + 10}`).join("-");
   const env: Record<string, unknown> = {
-    STEWARD_MODEL: JSON.stringify({ provider: "faux", modelId: "faux-1" }),
+    ...(!modelOptional ? { STEWARD_MODEL: JSON.stringify({ provider: "faux", modelId: "faux-1" }) } : {}),
     ASSETS: createAssets(resolve(appDir, "ui")),
     LOGIN_RATE_LIMITER: createRateLimiter(),
     WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),
@@ -120,7 +120,7 @@ async function createBrowserTestServer(network: ReturnType<typeof installLoopbac
   env.OTTO_PUBLIC_ORIGIN = baseUrl;
 
   await stewardInstance.configureBrowserPasswordForTests(loginSecret);
-  await stewardInstance.setModelConfig("faux", "sk-test-model-seed", "faux-1");
+  if (!modelOptional) await stewardInstance.setModelConfig("faux", "sk-test-model-seed", "faux-1");
 
   const internal = stewardInstance as unknown as {
     ledger: Ledger;

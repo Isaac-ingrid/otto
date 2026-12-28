@@ -29,6 +29,24 @@ export async function runSweepOrchestration(
   // 1. Committees: settle whenever all members are terminal (idle/broken/lost).
   for (const cmt of deps.ledger.committees.listRunning()) {
     try {
+      if (cmt.phase) {
+        const { council, get } = deps.ledger.committees;
+        for (const seat of council.seats(cmt.committeeId)) {
+          if (seat.status !== "pending") continue;
+          const worker = deps.ledger.workers.get(seat.workerId);
+          const timeout = !isTerminal(worker?.state) && now - (worker?.createdAt ?? cmt.createdAt) >= deps.orchestrationStuckMs();
+          council.settle(get(cmt.committeeId)!,seat.workerId,undefined,timeout);
+          if (timeout && worker) await deps.dispatcher.interruptWorker({workerId:seat.workerId,
+            provenance:"watchdog",cmdId:"council-timeout:"+seat.workerId});
+        }
+        const live = get(cmt.committeeId)!;
+        if ((live.phase === "finalizing" || (live.phase === "awaiting_synthesis" && live.preset?.rounds === 1))
+          && council.finalize(live.committeeId, live.phaseRevision)) {
+          committeesAdvanced++;
+          void deps.drainWakes();
+        }
+        continue;
+      }
       const firstMember = cmt.memberWorkerIds[0];
       if (!firstMember) continue;
       const ready = deps.ledger.committees.onMemberSettled(firstMember);

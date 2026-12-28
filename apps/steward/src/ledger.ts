@@ -1,3 +1,6 @@
+import { createPlaybook } from "./playbook.ts";
+import { createContinuation } from "./continuation.ts";
+import { createTakeovers } from "./ledger-takeovers.ts";
 // The memory module's ledger half (issue #5, steward.md §2): every sh_* table belongs to this
 // module family and callers reach it only through the returned interface — never with raw SQL.
 // Cohesive slices live in sibling modules: ledger-types.ts, ledger-machines.ts, ledger-events.ts,
@@ -33,6 +36,7 @@ import {
 import type { AutoSharePolicy, AutoSharePolicyUpdateInput } from "./artifact-share-scan.ts";
 import { createBudget } from "./budget.ts";
 import { createTelemetry } from "./telemetry.ts";
+import { consultScope, createConsultations, revisionOf, workerReserve } from "./consultations.ts";
 import { createCommitteesAndAdvisor } from "./committee.ts";
 import { createNotes } from "./notes.ts";
 import { createParallelGroups } from "./parallel-groups.ts";
@@ -48,6 +52,7 @@ import { toPersistedAccount } from "./account-slots.ts";
 import { createMachineRepoStores } from "./ledger-machines.ts";
 import { createLedgerEventReducer } from "./ledger-events.ts";
 import { createLedgerViews } from "./ledger-views.ts";
+import { createIntentStore } from "./intent-watches.ts";
 import { createRetentionStore } from "./ledger-retention.ts";
 import {
   DEFAULT_QUIET_POLICY,
@@ -268,9 +273,22 @@ export type {
   AutoSharePolicyUpdateInput,
 };
 
+// ADR-0037 applies to the owner's direct commands only. Model-dispatched
+// read-only workers still use the normal wake and recovery paths.
+export function isDirectReadonlyWorker(worker: WorkerRow | null): boolean {
+  return worker?.cmdId?.startsWith("readonly:") === true;
+}
+
 export function createLedger(deps: LedgerDeps) {
+  const core = createCoreLedger(deps);
+  return { ...core, intentWatches: createIntentStore(deps.sql, deps.now ?? Date.now, core) };
+}
+
+export type CoreLedger = ReturnType<typeof createCoreLedger>;
+function createCoreLedger(deps: LedgerDeps) {
   const { sql } = deps;
   const now = deps.now ?? Date.now;
+  const takeovers = createTakeovers(sql,now);
   let txDepth = 0;
   const apiTokens = createApiTokenStore({ sql, now });
   const apiEvents = createApiEventStore({ sql, now, isInTx: () => txDepth > 0 });
@@ -346,6 +364,8 @@ export function createLedger(deps: LedgerDeps) {
 
   // The notes half of the memory module (issue #18, steward.md §2.3-§2.5): layered
   // knowledge with a two-phase write. Same SQL handle, same transaction wrapper.
+  const playbook = createPlaybook({sql,tx,now});
+  const continuation = createContinuation(sql,tx,now);
   const notes = createNotes({ sql, tx, now });
   const search = createWorkspaceSearch({ sql, notes, now });
   const machineStatus = createMachineStatus({
@@ -420,6 +440,15 @@ export function createLedger(deps: LedgerDeps) {
   // ---- threads / workers -----------------------------------------------------------------------
 
   const threads = {
+    // Display-only metadata. Never modify dispatch state, read markers or routing order.
+    updateWorkflow(threadId: string, revision: number, doneMeans: string | null, nextAction: string | null) {
+      return sql`UPDATE sh_thread SET doneMeans = ${doneMeans}, nextAction = ${nextAction},
+          workflowRevision = workflowRevision + 1
+        WHERE threadId = ${threadId} AND workflowRevision = ${revision} AND archived = 0 AND archiving = 0
+          AND (doneMeans IS ${doneMeans} OR NOT EXISTS (SELECT 1 FROM sh_thread_constraint
+            WHERE threadId = ${threadId} AND kind = 'acceptance' AND status = 'active'))
+        RETURNING workflowRevision`.length === 1;
+    },
     create(input: NewThreadInput): ThreadRow {
       const threadId = input.threadId ?? `t_${ulid()}`;
       const ts = now();
@@ -921,6 +950,7 @@ export function createLedger(deps: LedgerDeps) {
           ? JSON.stringify(normalizeLineageEngines(input.lineageEngines, input.agent))
           : null;
       return tx(() => {
+        if (takeovers.occupied(input.threadId)) throw new Error("owner_takeover");
         sql`
           INSERT INTO sh_worker (
             workerId, threadId, deviceId, repoId, agent, account, branch, mode, state, worktreeStatus, cmdId, parentWorker,
@@ -1454,7 +1484,7 @@ export function createLedger(deps: LedgerDeps) {
         SELECT * FROM sh_worker WHERE deviceId = ${deviceId}
       `.map(viewWorker);
       for (const worker of rows) {
-        if (isSupersededOutcome(worker.lastOutcome)) continue;
+        if (isSupersededOutcome(worker.lastOutcome) || takeovers.current(worker.threadId)?.workerId === worker.workerId) continue;
         const snap = snapshots.find((s) => s.workerId === worker.workerId);
         if (!snap) continue; // not this deployment's business (pruned / other device)
         if (typeof snap.hasWorktree === "boolean") {
@@ -1651,6 +1681,15 @@ export function createLedger(deps: LedgerDeps) {
       return tx(() => {
         const worker = workers.get(workerId);
         if (!worker || worker.state === "broken") return false;
+        if (worker.workerRelation==="sibling") {
+          const ticket=consults.forWorker(workerId);
+          if (ticket) {
+            consults.cancel(ticket.requestId);
+            sql`UPDATE sh_worker SET state='idle',lastOutcome='cancelled' WHERE workerId=${workerId}`;
+            recomputeThreadState(worker.threadId);
+            return true;
+          }
+        }
         // Issue #14: a start that dies while an offline ask was open settles the ask too —
         // the offer row must not sit `offered`/`waiting` on top of a broken worker, and the
         // `offline:` question would otherwise pin the Thread in waiting_you forever.
@@ -1977,6 +2016,7 @@ export function createLedger(deps: LedgerDeps) {
       // relay (finding 4) — same resolution the dispatcher uses for the base.
       const pointerWorker = fromWorkerRow.branch ? fromWorkerRow : workers.latestBranchOnThread(threadId);
       return assembleBrief({
+        constraints: continuation.hard("thread",threadId).text,
         threadId,
         goal: thread.goal ?? thread.title,
         state: thread.summary,
@@ -2401,6 +2441,9 @@ export function createLedger(deps: LedgerDeps) {
           INSERT INTO sh_timeline (threadId, ts, kind, text, refs)
           VALUES (${threadId}, ${tsNow}, ${kind}, ${text}, ${refs ? JSON.stringify(refs) : null})
         `;
+        if (kind === "started" && typeof refs?.workerId === "string") {
+          roleSuggestions.workerStarted(workers.get(refs.workerId)?.cmdId ?? null, tsNow);
+        }
         if (threadId !== null) sql`UPDATE sh_thread SET lastActivityAt = ${tsNow} WHERE threadId = ${threadId}`;
         const ownerRoleId =
           threadId !== null
@@ -3103,6 +3146,24 @@ export function createLedger(deps: LedgerDeps) {
       } = {},
     ): void {
       const ts = now();
+      // ADR-0037: the deterministic notification already carries the evidence.
+      // Suppress the bookkeeping wake before it can merge into a model turn.
+      const directWorker = kind === "event" && /^(?:report|settled|corrupt_event|event_apply_failed|queue_returned|external_activity):([^:]+):/.exec(dedupeKey);
+      if (directWorker && isDirectReadonlyWorker(workers.get(directWorker[1]!))) return;
+      if (kind === "followup" && dedupeKey.startsWith("cooldown_due:") && opts.dueAt !== undefined) {
+        // A device/slot cooldown can cover both direct and model-managed sessions.
+        // Keep the actual hold and deterministic resume list intact.
+        const hold = cooldowns.listActive(undefined, opts.dueAt - 1).find(row =>
+          dedupeKey === `cooldown_due:${row.deviceId}:${row.scopeKey}:${Math.floor(row.limitedUntil / 60000)}`);
+        if (hold?.parkedWorkerIds.length) {
+          const managed = hold.parkedWorkerIds.filter(id => !isDirectReadonlyWorker(workers.get(id)));
+          if (!managed.length) return;
+          if (managed.length !== hold.parkedWorkerIds.length) {
+            const name = machines.get(hold.deviceId)?.name ?? hold.deviceId;
+            text = `【额度冷却恢复】机器 ${name} 上的 ${hold.scopeKey} 冷却窗口已到期，挂起会话：${managed.join(", ")}`;
+          }
+        }
+      }
       const autoHops = Math.max(0, Math.trunc(opts.autoHops ?? 0));
       let resolvedSession = opts.targetSession;
       let resolvedRoleId = opts.targetRoleId ?? null;
@@ -3138,6 +3199,7 @@ export function createLedger(deps: LedgerDeps) {
       const open = sql<{ id: number; text: string }>`
         SELECT id, text FROM sh_wake
         WHERE kind = ${kind} AND status = 'pending' AND targetSession = ${targetSession}
+          AND COALESCE(relaySource, '') = ${relaySource ?? ""}
           AND COALESCE(targetRoleId, '') = ${resolvedRoleId ?? ""}
           AND (${resolvedRoleId === null ? 1 : 0} = 1 OR COALESCE(threadId, '') = ${wakeThreadId ?? ""})
           AND (leaseExpiresAt IS NULL OR leaseExpiresAt <= ${ts})
@@ -3812,6 +3874,7 @@ export function createLedger(deps: LedgerDeps) {
     timeline.add(worker.threadId, 'question', text, { qid, workerId: worker.workerId });
     sql`UPDATE sh_thread SET unread = 1 WHERE threadId = ${worker.threadId}`;
     notifications.queue(`question:${qid}`, 'failure_push', worker.threadId, worker.workerId, qid);
+    if (isDirectReadonlyWorker(worker)) return;
     wakes.queue('event', `question:${qid}`, eventWakeText({
       thread: threads.get(worker.threadId), worker, machine: machines.get(worker.deviceId),
       report: null, settled: { outcome: 'broken', errorClass: null, text }, notified: true, questionId: qid,
@@ -3864,7 +3927,44 @@ export function createLedger(deps: LedgerDeps) {
     },
   });
 
+  const consults = createConsultations({
+    sql,
+    tx,
+    now,
+    worker: workers.get,
+    thread: threads.get,
+    role: roles.get,
+    report: reports.latestForWorker,
+    site: (repo, device) => !!repos.get(repo, device) && !!machines.get(device)?.online,
+    withdraw: workers.settleWithdrawnStart,
+    takeover: takeovers.occupied,
+    artifact: profilesAndArtifacts.artifacts.store,
+    note: (id, text, refs) => timeline.add(id, "note", text, refs),
+    ask: (threadId, qid, text) => questions.insert({ threadId, qid, text }),
+  });
   const committeesAndAdvisor = createCommitteesAndAdvisor({
+    reserveAdvisor(workerId, requestId, targetId) {
+      const w = workers.get(workerId)!;
+      const t = threads.get(w.threadId)!;
+      const report = reports.latestForWorker(workerId);
+      return !!consults.reserve({
+        threadId: t.threadId,
+        requestId,
+        kind: "consult",
+        sourceKind: "worker",
+        sourceId: workerId,
+        targetKind: "readonly_worker",
+        targetId,
+        subjectRevision: revisionOf(report),
+        reservedCost: workerReserve,
+        scope: consultScope(w, t, report, "consult"),
+      });
+    },
+    tx,
+    queueCouncil(threadId,id,text) {
+      wakes.queue("event","committee:"+id,text,{priority:"normal",threadId,operationId:"event:council:"+id,autoHops:(threads.get(threadId)?.autoHops ?? 0)+1});
+      timeline.add(threadId,"note","Council · "+id+" 已完成",{committeeId:id});
+    },
     sql,
     now,
     machines,
@@ -3928,6 +4028,7 @@ export function createLedger(deps: LedgerDeps) {
   const recipes = createSquadRecipeStore({ sql, tx, now });
 
   const { applyPendingEvents } = createLedgerEventReducer({
+    consults,
     sql,
     tx,
     now,
@@ -3999,11 +4100,15 @@ export function createLedger(deps: LedgerDeps) {
   });
 
   return {
+    playbook,
+    continuation,
+    takeovers, isThreadTakenOver: takeovers.occupied,
     machines, machineStatus, offlineDispatches, repos, threads, workers, reports, questions, timeline, notifications, outbound, retention,
     runs, ownerInputs, webRequests, wakes, notes, budget, telemetry, routines, followups, offers, skillOffers, handoff, proposals, cooldowns, inboundSources, skippedEvents, views, applyPendingEvents, recomputeThreadState, debug,
     prConsent, search,
     profiles: profilesAndArtifacts.profiles,
     artifacts: profilesAndArtifacts.artifacts,
+    consults,
     committees: committeesAndAdvisor.committees,
     advisorProposalForSpawnedWorker: committeesAndAdvisor.advisorProposalForSpawnedWorker,
     qualityGates,

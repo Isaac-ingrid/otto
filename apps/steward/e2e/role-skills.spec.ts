@@ -135,9 +135,14 @@ test.describe("ADR-0026 Stage 3: Managed Role Skills browser E2E", () => {
       await signInToWorkspace(page, server);
       const dialog = page.locator("#dialog");
 
-      // 1. Open Control Plane -> Skills tab; verify 9 tabs remain unchanged and Managed Skills pane renders.
+      // 1. Open Control Plane -> Skills tab; verify all tabs including Recipes and Managed Skills pane renders.
       await page.locator('button[data-action="roles"]').first().click();
-      await expect(dialog.locator(".cp-tabs button")).toHaveCount(9);
+      const tabs = dialog.locator(".cp-tabs button");
+      await expect(tabs).toHaveCount(10);
+      expect(await tabs.evaluateAll(buttons => buttons.map(b => b.id))).toEqual(
+        ["memory", "roles", "projects", "profiles", "recipes", "schedules", "telemetry", "skills", "worktrees", "ops"]
+          .map(tab => "cp-tab-" + tab),
+      );
       await dialog.locator("#cp-tab-skills").click();
       const managedSection = dialog.locator('[data-managed-skills-section="1"]');
       await expect(managedSection).toBeVisible();

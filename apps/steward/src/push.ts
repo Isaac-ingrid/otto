@@ -1,7 +1,7 @@
 // Optional, content-free Web Push. The inbox is always authoritative; push is a best-effort
 // wake-up signal, never a transport for decisions, task text or sign-in links.
 import { buildPushPayload, type PushSubscription } from "@block65/webcrypto-web-push";
-import { isInQuietWindow, nextQuietWindowEndMs } from "./quiet-policy.ts";
+import { needsWebPush, pushDecision, isInQuietWindow, nextQuietWindowEndMs } from "./quiet-policy.ts";
 import type { SqlExecutor } from "./schema.ts";
 
 const MAX_DEVICES = 8;
@@ -138,12 +138,24 @@ export class PushService {
   reconcile(): void {
     if (!this.settings().available) return;
     const now = Date.now();
-    this.sql`INSERT OR IGNORE INTO sh_push_job (outboundId, endpoint, kind, createdAt, dueAt)
-      SELECT o.id, s.endpoint, CASE WHEN o.questionId IS NOT NULL THEN 'attention' ELSE 'done' END, o.sentAt, ${now}
-      FROM sh_outbound o JOIN sh_push_sub s ON s.createdAt <= o.sentAt
-      WHERE o.status = 'sent' AND o.kind = 'card' AND o.sentAt >= ${now - MAX_AGE_MS}
-        AND o.holdReason IS NULL
-        AND (o.questionId IS NOT NULL OR o.id LIKE 'notify:report:%')`;
+    // Bound memory even on a busy day with many quiet reports.
+    let cursor = 0;
+    for (;;) {
+      const rows = this.sql<{ n: number; id: string; kind: string; questionId: string | null; payload: string; sentAt: number }>`
+        SELECT o.rowid AS n, o.id, o.kind, o.questionId, o.payload, o.sentAt FROM sh_outbound o
+        WHERE o.rowid > ${cursor} AND o.status = 'sent' AND o.kind = 'card' AND o.sentAt >= ${now - MAX_AGE_MS}
+          AND o.holdReason IS NULL AND EXISTS (
+            SELECT 1 FROM sh_push_sub s WHERE s.createdAt <= o.sentAt AND NOT EXISTS (
+              SELECT 1 FROM sh_push_job j WHERE j.endpoint = s.endpoint AND j.outboundId = o.id))
+        ORDER BY o.rowid LIMIT 64`;
+      for (const row of rows) {
+        cursor = row.n;
+        if (!needsWebPush(row)) continue;
+        this.sql`INSERT OR IGNORE INTO sh_push_job (outboundId, endpoint, kind, createdAt, dueAt)
+          SELECT ${row.id}, endpoint, 'attention', ${row.sentAt}, ${now} FROM sh_push_sub WHERE createdAt <= ${row.sentAt}`;
+      }
+      if (rows.length < 64) break;
+    }
   }
 
   /** Retry at most six times in the first 24h. 404/410 invalidates that browser's subscription. */
@@ -173,10 +185,14 @@ export class PushService {
       }
     })();
     for (const job of jobs) {
-      if (job.kind === "attention") {
-        const open = this.sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_outbound o JOIN sh_question q ON q.qid = o.questionId
-          WHERE o.id = ${job.outboundId} AND q.status = 'open'`[0]!.n;
-        if (!open) {
+      if (job.kind === "attention" || (job.kind === "done" && job.outboundId.startsWith("notify:report:"))) {
+        const row = this.sql<{ id: string; kind: string; questionId: string | null; payload: string }>`
+          SELECT id, kind, questionId, payload FROM sh_outbound WHERE id = ${job.outboundId}`[0];
+        // Retire pre-upgrade ordinary completions and recheck any question at delivery time.
+        const decision = row && pushDecision(row);
+        const qid = decision?.questionId;
+        if ((!decision && (row || job.kind === "attention")) ||
+            (qid && !this.sql`SELECT 1 FROM sh_question WHERE qid = ${qid} AND status = 'open'`.length)) {
           this.sql`UPDATE sh_push_job SET sentAt = ${Date.now()} WHERE outboundId = ${job.outboundId} AND endpoint = ${job.endpoint}`;
           continue;
         }

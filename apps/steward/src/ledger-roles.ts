@@ -24,6 +24,7 @@ export {
 };
 
 export interface ResidentRoleRow {
+  playbookRevision?: number;
   roleId: string;
   slug: string;
   name: string;
@@ -83,6 +84,7 @@ const viewRole = (r: Record<string, unknown>): ResidentRoleRow => ({
   name: r.name as string,
   status: (r.status === "paused" || r.status === "archived" ? r.status : "active") as RoleStatus,
   soulText: r.soulText as string,
+  playbookRevision: Number(r.playbookRevision ?? 0),
   piSessionId: (r.piSessionId as string | null) ?? null,
   sessionGeneration: typeof r.sessionGeneration === "number" ? r.sessionGeneration : 1,
   sessionRotatedAt: typeof r.sessionRotatedAt === "number" ? r.sessionRotatedAt : null,

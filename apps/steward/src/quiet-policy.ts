@@ -125,15 +125,45 @@ export type OutboundTier = "silent" | "critical" | "quiet";
  */
 export function classifyOutboundTier(
   row: { id: string; questionId: string | null },
-  parsed: { private?: boolean },
+  parsed: { private?: boolean; card?: unknown },
 ): OutboundTier {
-  if (parsed.private === true) return "silent";
+  if (parsed.private) return "silent";
   if (row.questionId !== null) return "critical";
+  // ADR-0038 revises ADR-0029. Only a real consent button promotes a completion.
+  // Never match strings inside untrusted report text.
+  const buttons = (parsed.card as { buttons?: unknown } | undefined)?.buttons;
+  if (row.id.startsWith("notify:report:") && Array.isArray(buttons) &&
+      buttons.some(b => b?.action === "pr_approve")) return "critical";
+  // ask_user binds routing questions via the button qid, not sh_outbound.questionId.
+  if (row.id.startsWith("ask:") && Array.isArray(buttons) &&
+      buttons.some(b => /^ask(?:new)?:/.test(b?.action))) return "critical";
+  if (/^(gate|race|offer):/.test(row.id)) return "critical";
   if (CRITICAL_OUTBOUND_PREFIXES.some((prefix) => row.id.startsWith(prefix))) {
     return "critical";
   }
   return "quiet";
 }
+
+/** One admission rule for live delivery, quiet-hours release and crash recovery.
+ * Quiet rows may still reach the webhook digest. They never schedule Web Push. */
+export function pushDecision(row: { kind: string; id: string; questionId: string | null; payload: string }) {
+  if (row.kind !== "card") return null;
+  try {
+    const parsed = JSON.parse(row.payload);
+    if (classifyOutboundTier(row, parsed) !== "critical") return null;
+    let questionId = row.questionId;
+    if (!questionId && row.id.startsWith("ask:")) {
+      const button = parsed.card?.buttons?.find((b: { action?: string }) => /^ask(?:new)?:/.test(b?.action ?? ""));
+      questionId = button?.action.split(":")[1];
+      if (!questionId) return null;
+    }
+    if (row.id.startsWith("race:")) questionId = row.id;
+    if (row.id.startsWith("gate:")) questionId = row.id.split(":").slice(0, 2).join(":");
+    return { questionId };
+  } catch { return null; }
+}
+
+export const needsWebPush = (row: Parameters<typeof pushDecision>[0]) => pushDecision(row) !== null;
 
 export const DEFAULT_QUIET_POLICY: Readonly<QuietPolicy> = Object.freeze({
   enabled: false,

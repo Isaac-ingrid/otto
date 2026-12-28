@@ -163,6 +163,9 @@ export function classifyHandoffSource(
 ):
   | { ok: true; handoffCase: InPlaceHandoffCase }
   | { ok: false; code: "already_superseded" | "worker_not_handoffable" | "gate_active"; reason: string } {
+  if (ledger.isThreadTakenOver(source.threadId)) {
+    return {ok:false,code:"worker_not_handoffable",reason:"owner_takeover"};
+  }
   if (isSupersededOutcome(source.lastOutcome)) {
     return {
       ok: false,

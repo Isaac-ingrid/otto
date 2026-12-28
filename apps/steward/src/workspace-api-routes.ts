@@ -10,15 +10,18 @@ export interface WorkspaceApiRouteProbe {
 
 const WORKSPACE_API_GET_PATHS = new Set<string>([
   "/app/api/workspace",
+  "/app/api/diagnostics/bundle",
   "/app/api/search",
   "/app/api/telemetry",
   "/app/api/messages/around",
   "/app/api/messages/page",
   "/app/api/settings",
+  "/app/api/settings/continuation",
   "/app/api/settings/quiet-policy",
   "/app/api/settings/auto-handoff",
   "/app/api/settings/auto-share",
   "/app/api/settings/api-tokens",
+  "/app/api/settings/external",
   "/app/api/sessions",
   "/app/api/memory",
   "/app/api/profiles",
@@ -37,6 +40,7 @@ const WORKSPACE_API_GET_PATHS = new Set<string>([
 ]);
 
 const WORKSPACE_API_GET_PATTERNS: readonly RegExp[] = [
+  /^\/app\/api\/threads\/[\w-]{1,128}\/constraints$/,
   /^\/app\/api\/threads\/[\w-]{1,128}\/messages$/,
   /^\/app\/api\/roles\/[\w-]{1,128}\/messages$/,
   /^\/app\/api\/role-skills\/[A-Za-z0-9_-]{1,128}$/,
@@ -46,21 +50,25 @@ const WORKSPACE_API_GET_PATTERNS: readonly RegExp[] = [
 ];
 
 const WORKSPACE_API_PATCH_PATTERNS: readonly RegExp[] = [
+  /^\/app\/api\/threads\/[\w-]{1,128}\/workflow$/,
   /^\/app\/api\/threads\/[\w-]{1,128}$/,
 ];
 
 const WORKSPACE_API_PUT_PATHS = new Set<string>([
+  "/app/api/settings/continuation",
   "/app/api/settings/quiet-policy",
   "/app/api/settings/auto-handoff",
   "/app/api/settings/auto-share",
 ]);
 
 const WORKSPACE_API_POST_PATHS = new Set<string>([
+  "/app/api/delegations/readonly",
   "/app/api/threads",
   "/app/api/settings/webauthn/register/options",
   "/app/api/settings/webauthn/register/verify",
   "/app/api/settings/webauthn/remove",
   "/app/api/settings/api-tokens",
+  "/app/api/settings/external",
   "/app/api/push/subscribe",
   "/app/api/push/unsubscribe",
   "/app/api/push/test",
@@ -77,6 +85,7 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/machines/directories/browse",
   "/app/api/sessions/revoke",
   "/app/api/messages",
+  "/app/api/handoff",
   "/app/api/actions",
   "/app/api/turn/stop",
   "/app/api/side-ask",
@@ -90,6 +99,9 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/inbound-sources",
   "/app/api/projects",
   "/app/api/thread-deps",
+  "/app/api/playbook",
+  "/app/api/council",
+  "/app/api/intent-watches",
   "/app/api/fanouts/cancel",
   "/app/api/fanouts/draft-plan",
   "/app/api/ops",
@@ -97,8 +109,8 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
 ]);
 
 const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
-  /^\/app\/api\/workers\/[\w.-]{1,128}\/(?:diff|stop|reconcile|checkpoint|distill|cold-handoff|handoff)$/,
-  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop|read|rotate-session)$/,
+  /^\/app\/api\/workers\/[\w.-]{1,128}\/(?:diff|review|stop|reconcile|checkpoint|distill|cold-handoff|handoff)$/,
+  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop|read|rotate-session|takeover|constraints)$/,
   /^\/app\/api\/repos\/skills\/(?:list|read|write|delete)$/,
   /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/cleanup$/,
@@ -112,23 +124,28 @@ const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
 /** Canonical sample probes covering every static and dynamic route registered in `workspace-api.ts`. */
 export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   ...[...WORKSPACE_API_GET_PATHS].map((path): WorkspaceApiRouteProbe => ({ method: "GET", path })),
+  { method: "GET", path: "/app/api/threads/t_probe/constraints" },
+  { method: "POST", path: "/app/api/threads/t_probe/constraints" },
   { method: "GET", path: "/app/api/threads/t_probe/messages" },
   { method: "GET", path: "/app/api/roles/role_probe/messages" },
   { method: "GET", path: "/app/api/role-skills/skl_probe" },
   { method: "GET", path: "/app/api/machines/dev_probe/worktrees/audit" },
   { method: "GET", path: "/app/api/machines/dev_probe/accounts" },
   { method: "GET", path: "/app/api/artifacts/art_probe/frame-url" },
+  { method: "PATCH", path: "/app/api/threads/t_probe/workflow" },
   { method: "PATCH", path: "/app/api/threads/t_probe" },
   ...[...WORKSPACE_API_POST_PATHS]
     .filter((path) => path !== "/app/api/logout")
     .map((path): WorkspaceApiRouteProbe => ({ method: "POST", path })),
   { method: "POST", path: "/app/api/workers/w_probe/diff" },
+  { method: "POST", path: "/app/api/workers/w_probe/review" },
   { method: "POST", path: "/app/api/workers/w_probe/stop" },
   { method: "POST", path: "/app/api/workers/w_probe/reconcile" },
   { method: "POST", path: "/app/api/workers/w_probe/checkpoint" },
   { method: "POST", path: "/app/api/workers/w_probe/distill" },
   { method: "POST", path: "/app/api/workers/w_probe/cold-handoff" },
   { method: "POST", path: "/app/api/workers/w_probe/handoff" },
+  { method: "POST", path: "/app/api/threads/t_probe/takeover" },
   { method: "POST", path: "/app/api/threads/t_probe/archive" },
   { method: "POST", path: "/app/api/threads/t_probe/stop" },
   { method: "POST", path: "/app/api/threads/t_probe/read" },

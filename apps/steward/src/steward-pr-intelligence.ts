@@ -144,7 +144,7 @@ export class StewardPrIntelligenceService {
     const fb = this.deps.prWatches.getFeedback(watch.id);
     const activeFb = fb && (!targetHead || fb.head === targetHead) ? fb : null;
     const combined = this.deps.prWatches.buildCombinedAction(watch, targetHead);
-    const actionPrompt = combined.prompt ?? record?.repairPrompt ?? null;
+    const actionPrompt = this.deps.ledger.isThreadTakenOver(watch.threadId) ? null : combined.prompt ?? record?.repairPrompt ?? null;
     return {
       ok: true,
       watch,
@@ -476,6 +476,8 @@ export class StewardPrIntelligenceService {
     });
     if (!prepared.ok) return prepared;
 
+    if (opts?.dispatchReadonlyWorker && this.deps.ledger.isThreadTakenOver(watch.threadId))
+      return {ok:false,code:"git_failed",message:"owner_takeover"};
     if (opts?.dispatchReadonlyWorker && opts.provenanceMsgId) {
       const cmdId = `blindreview:${watchId}:${prepared.diff.headSha.slice(0, 12)}`;
       const existingWorker = this.deps.ledger.workers.byCommand(cmdId);
@@ -485,6 +487,7 @@ export class StewardPrIntelligenceService {
       const spawnedWorkerId = `w_${ulid()}`;
       const holdForDrain = targetDraining || this.deps.connectorProto.isDeviceDraining(deviceId);
       const regTx = this.deps.ledger.tx(() => {
+        if (this.deps.ledger.isThreadTakenOver(watch.threadId)) return {ok:false as const,reason:"owner_takeover"};
         const freshMachine = this.deps.ledger.machines.get(deviceId);
         if (!freshMachine) {
           return { ok: false as const, reason: `机器 ${deviceId} 已不存在，无法派发零检出 PR 盲审。` };

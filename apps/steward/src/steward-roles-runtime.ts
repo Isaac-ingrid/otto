@@ -11,6 +11,38 @@ import { formatRoleSuggestionSummary, roleCoversRepo } from "./role-templates.ts
 import { errorText, type EnqueueOutboundInput } from "./steward-types.ts";
 import { escapeMarkers } from "./wake-text.ts";
 
+import { resolveConsultationTarget, type ConsultationRoute } from "./roles-routing.ts";
+import { digestQuestion, validManifest } from "./council.ts";
+import {
+  consultScope,
+  revisionOf,
+  scopeOf,
+  workerReserve,
+  parseConsultationAnswer,
+  type Admission,
+  type ConsultRequest,
+  type ConsultScope,
+  type ResultKind,
+} from "./consultations.ts";
+
+export type RoleConsultInput = {
+  threadId: string;
+  workerId: string;
+  sourceRoleId: string | null;
+  targetRoleId: string;
+  subjectRevision: string;
+  requestId: string;
+  readRequestId?: string;
+  topic: "changes" | "tests" | "contract" | "risk" | "review";
+};
+type ConsultExecution = {
+  clarify: (route: ConsultationRoute, ticket: ConsultRequest, prompt: string) => Promise<string>;
+  isolated: (
+    route: ConsultationRoute,
+    base: Omit<Admission, "reservedCost" | "targetKind" | "targetId">,
+    prompt: string,
+  ) => Promise<ConsultRequest | null>;
+};
 export interface RolesRuntimeDeps {
   ledger: Ledger;
   tx: <T>(fn: () => T) => T;
@@ -28,10 +60,9 @@ export interface RolesRuntimeDeps {
   logChannel?: (reason: string, detail: string) => void;
 }
 
-const ROLE_SEED_MAX_CHARS = 2_000;
-
 /** First-turn trusted system context injected once when a Role PiSession opens or rotates. */
 export function buildRoleSessionSeed(ledger: Ledger, role: ResidentRoleRow): string {
+  role = ledger.roles.get(role.roleId) ?? role;
   const scopeDesc =
     role.scopeMode === "all_repos"
       ? "全部已登记仓库"
@@ -55,9 +86,15 @@ export function buildRoleSessionSeed(ledger: Ledger, role: ResidentRoleRow): str
     });
     parts.push(`本岗位活跃事项：\n${lines.join("\n")}`);
   }
-  const joined = parts.join("\n");
-  const bounded = joined.length <= ROLE_SEED_MAX_CHARS ? joined : `${joined.slice(0, ROLE_SEED_MAX_CHARS - 1)}…`;
-  return `${bounded}\n\n`;
+  return ledger.continuation.seed("role", role.roleId, parts.join("\n"));
+}
+
+// Loaded at generation time, outside the permanent transcript and separate from Charter and Memory.
+export function playbookForRun(ledger:Ledger, role:ResidentRoleRow|null, operationId?:string) {
+  if (!operationId || !role?.playbookRevision || role.status==="archived") return "";
+  const run = ledger.runs.get(operationId);
+  if (!run || run.status!=="open" || (run.roleId && run.roleId!==role.roleId)) return "";
+  return ledger.playbook.load(role.roleId,operationId);
 }
 
 export class StewardRolesRuntime {
@@ -81,6 +118,10 @@ export class StewardRolesRuntime {
     const current = this.#deps.ledger.roles.get(roleId);
     if (!current || current.status === "archived") {
       return { sessionId: "1", needsSeed: false };
+    }
+    if (current.piSessionId && this.#deps.ledger.continuation.stale(current.piSessionId)) {
+      const rotated = await this.rotateRoleSession(roleId, "constraint_revision");
+      if (rotated.ok) return { sessionId: rotated.sessionId, needsSeed: true };
     }
     if (current.piSessionId) {
       return {
@@ -135,10 +176,19 @@ export class StewardRolesRuntime {
       return { ok: false, status: 409, code: "run_in_progress" };
     }
     const created = await this.#deps.createPiSession();
-    const res = this.#deps.ledger.roles.rotatePiSession(roleId, created.id);
+    const ledger = this.#deps.ledger;
+    const live = ledger.roles.get(roleId);
+    if (live?.piSessionId !== pre.piSessionId || live?.sessionGeneration !== pre.sessionGeneration ||
+        ledger.threads.list().some(t => t.ownerRoleId === roleId && ledger.isThreadTakenOver(t.threadId)) ||
+        (reason === "idle_prepared" && !ledger.continuation.shouldRotate("role", roleId, pre.piSessionId!))) {
+      return { ok: false, status: 409, code: "run_in_progress" };
+    }
+    const carry = ledger.continuation.beforeRotate("role", roleId);
+    const res = ledger.roles.rotatePiSession(roleId, created.id);
     if (!res.ok) {
       return { ok: false, status: res.code === "role_not_found" ? 404 : 409, code: res.code };
     }
+    carry();
     const generation = res.role.sessionGeneration;
     this.#deps.ledger.timeline.add(
       null,
@@ -159,6 +209,7 @@ export class StewardRolesRuntime {
     taskId: string;
     session?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (input.provenance.startsWith("route:slack_")) return { ok: false, reason: "slack_workspace_only" };
     const preRole = this.#deps.ledger.roles.get(input.roleId);
     if (!preRole || preRole.status === "archived") {
       return { ok: false, reason: "role_archived_or_missing" };
@@ -188,7 +239,7 @@ export class StewardRolesRuntime {
 
     const admitted = this.#deps.tx((): { ok: true; runText: string } | { ok: false; reason: string } => {
       const role = this.#deps.ledger.roles.get(input.roleId);
-      if (!role || role.status === "archived" || !role.piSessionId) {
+      if (!role || role.status === "archived" || role.piSessionId !== session) {
         return { ok: false, reason: "role_archived_or_missing" };
       }
       if (!isUserOrigin && role.status !== "active") {
@@ -258,6 +309,157 @@ export class StewardRolesRuntime {
     return { ok: true };
   }
 
+  // Consult and Review have no pi run, tool registry, writer fallback or
+  // inherited history. Even the question is selected from a closed vocabulary.
+  async consult(input: RoleConsultInput, run: ConsultExecution) {
+    const l = this.#deps.ledger,
+      c = l.consults;
+    const { threadId, workerId, targetRoleId, subjectRevision, topic } = input;
+    const requestId = input.readRequestId ?? input.requestId;
+    const t = l.threads.get(threadId),
+      w = l.workers.get(workerId);
+    const review = topic === "review";
+    const route = resolveConsultationTarget(l, threadId, workerId, targetRoleId, review ? "review" : "consult");
+    const refused = { status: "cancelled", resultKind: "out_of_scope" };
+    if (!route || !t || !w || (input.sourceRoleId && t.ownerRoleId !== input.sourceRoleId)) return refused;
+    const report = l.reports.latestForWorker(workerId);
+    if (!report || report.status !== "done" || revisionOf(report) !== subjectRevision || w.state !== "idle")
+      return refused;
+    const sourceKind = input.sourceRoleId ? ("role" as const) : ("steward" as const);
+    const sourceId = input.sourceRoleId ?? "steward";
+    const view = (r: ConsultRequest) => {
+      const result = c.get(r.requestId)!;
+      const usable = c.usable(result);
+      return {
+        requestId,
+        rootRequestId: r.rootRequestId,
+        subjectRevision,
+        status: result.status,
+        resultKind: result.resultKind === "answered" && !usable ? "expired" : result.resultKind,
+        resultArtifactId: c.current(result) ? result.resultArtifactId : null,
+        answer: usable ? l.artifacts.get(result.resultArtifactId!)?.content : undefined,
+      };
+    };
+    const old = c.get(requestId);
+    if (old) {
+      const s = scopeOf(old);
+      return s.workerId === workerId &&
+        s.reviewer === targetRoleId &&
+        s.topic === topic &&
+        old.subjectRevision === subjectRevision &&
+        old.sourceKind === sourceKind &&
+        old.sourceId === sourceId
+        ? view(old)
+        : refused;
+    }
+    if (input.readRequestId !== undefined) return refused;
+    const kind = review
+      ? "review"
+      : topic === "contract"
+        ? "contract_clarify"
+        : topic === "risk"
+          ? "consult"
+          : "fact_query";
+    const scope: ConsultScope = { ...consultScope(w, t, report, kind), reviewer: route.roleId, topic };
+    const base: Omit<Admission, "reservedCost" | "targetKind" | "targetId"> = {
+      threadId,
+      requestId,
+      sourceKind,
+      sourceId,
+      subjectRevision,
+      kind,
+      scope,
+    };
+    const cached = l.artifacts.latestForWorker(workerId, "patch");
+    const patch = cached && cached.headSha === subjectRevision && cached.threadId === threadId ? cached : null;
+    if (patch) scope.patchId = patch.artifactId;
+
+    // Facts are answered locally. Do not ask a model to infer test results.
+    const fact =
+      topic === "changes" && patch
+        ? { artifactId: patch.artifactId, sha256: patch.sha256, files: patch.files }
+        : topic === "changes" && report.changes
+          ? { changes: report.changes }
+          : topic === "tests" && report.tests
+            ? { ran: report.tests.ran, passed: report.tests.passed }
+            : null;
+    const local = (resultKind: ResultKind, text: string) =>
+      l.tx(() => {
+        const r = c.reserve({
+          ...base,
+          targetKind: "artifact",
+          targetId: scope.diagnosisId ?? scope.patchId ?? "report:" + workerId + ":" + report.seq,
+          reservedCost: 0,
+        });
+        if (!r || !c.claim(r)) return refused;
+        c.charge(r, 0, "local:" + r.executionIdempotencyKey);
+        c.finish(r, resultKind, text);
+        return view(r);
+      });
+    const priorId = c.diagnosis(threadId, base, scope);
+    const prior = priorId && l.artifacts.get(priorId);
+    if (prior && prior.content) {
+      scope.diagnosisId = prior.artifactId;
+      return local("answered", prior.content);
+    }
+    if (fact) return local("answered", JSON.stringify(fact));
+    if (topic === "tests") return local("insufficient_evidence", "账本缺少该版本测试回执。");
+
+    const question = review
+      ? "独立复核指定版本的代码变更，列出可复现的阻断问题和证据。"
+      : topic === "contract"
+        ? "核对接口契约的兼容性及需要 Owner 决定的变更。"
+        : topic === "risk"
+          ? "评估该版本变更的风险和缺失证据。"
+          : "核对指定版本实际变更的文件。";
+    const evidence = patch?.content ?? "";
+    if (!review && evidence && evidence.length <= 16000) {
+      // An existing specialist sees only the exact authorized patch. No
+      // session tools, private memory or standing access to any other repo.
+      const r = c.reserve({ ...base, targetKind: "role", targetId: route.roleId, reservedCost: workerReserve });
+      if (!r) return refused;
+      try {
+        const text = await run.clarify(route, r, question + "\n" + subjectRevision + "\n" + evidence);
+        const outcome = parseConsultationAnswer(text);
+        c.finish(r, outcome.kind, outcome.body);
+      } catch {
+        if (c.get(requestId)?.status === "pending") {
+          c.cancel(requestId);
+          l.questions.insert({
+            qid: "consult:" + requestId,
+            threadId,
+            text: "本次会诊无法在可验证的费用上限内启动，请决定是否另行安排。",
+          });
+        } else c.finish(r, "unavailable", "岗位无法完成受限澄清。");
+      }
+      return view(r);
+    }
+
+    // Fresh, single-purpose worker. Reconstruct every field. In particular no
+    // tool argument, report, summary, seed, playbook or owner note is a prompt.
+    const baseSha = patch?.baseSha ?? subjectRevision;
+    scope.manifest = {
+      schemaVersion: 1,
+      repositories: [{ repoId: route.repoId, baseSha, dirtyPolicy: "reject" }],
+      constraintRevision: scope.constraintRevision,
+      questionDigest: digestQuestion(question),
+    };
+    if (
+      !validManifest(scope.manifest, question) ||
+      (patch && (!patch.baseSha || !evidence || evidence.length > 64000))
+    )
+      return local("insufficient_evidence", "无法确认完整复核基线。");
+    const prompt = [
+      question,
+      "仅核查证据，不得修改、审批或转问。证据不足或需改动已确认约束时明确报告阻塞。",
+      JSON.stringify(scope.manifest),
+      "subjectRevision=" + subjectRevision,
+      evidence,
+    ].join("\n");
+    const ticket = await run.isolated(route, base, prompt);
+    return ticket ? view(ticket) : local("unavailable", "没有符合范围和写谱系要求的只读执行者。");
+  }
+
   /** Role <-> Role peer handoff (`handoff_to_role`) wrapped with PEER_AGENT_HANDOFF envelope. */
   async handoffBetweenRoles(input: {
     fromRoleId: string;
@@ -267,6 +469,8 @@ export class StewardRolesRuntime {
     taskId: string;
     session: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }> {
+    if (this.#deps.ledger.runs.openRows(input.session).some(r => r.relaySource?.startsWith("route:slack_")))
+      return { ok: false, reason: "slack_workspace_only" };
     const preFrom = this.#deps.ledger.roles.get(input.fromRoleId);
     const preTarget = this.#deps.ledger.roles.get(input.targetRoleId);
     if (!preFrom || preFrom.status === "archived") return { ok: false, reason: "source_role_invalid" };
@@ -296,7 +500,7 @@ export class StewardRolesRuntime {
     const admitted = this.#deps.tx((): { ok: true; runText: string } | { ok: false; reason: string } => {
       const fromRole = this.#deps.ledger.roles.get(input.fromRoleId);
       const targetRole = this.#deps.ledger.roles.get(input.targetRoleId);
-      if (!fromRole || fromRole.status === "archived" || !targetRole || targetRole.status !== "active" || !targetRole.piSessionId) {
+      if (!fromRole || fromRole.status === "archived" || !targetRole || targetRole.status !== "active" || targetRole.piSessionId !== session) {
         return { ok: false, reason: "role_state_changed" };
       }
       const thread = input.threadId ? this.#deps.ledger.threads.get(input.threadId) : null;

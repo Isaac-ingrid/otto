@@ -97,7 +97,7 @@ export class ArtifactAutoShareCoordinator {
       if (!policy.enabled) return { action: "disabled" };
 
       const artifact = this.deps.ledger.artifacts.get(artifactId);
-      if (!artifact || !isShareableArtifactKind(artifact.kind) || !policy.kinds.includes(artifact.kind)) {
+      if (!artifact || artifact.metadata?.internalConsult || !isShareableArtifactKind(artifact.kind) || !policy.kinds.includes(artifact.kind)) {
         return { action: "skipped_kind" };
       }
 

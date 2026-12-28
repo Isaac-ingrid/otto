@@ -340,9 +340,11 @@ export interface FauxRequestRecord {
   /** First identity line of `otto-role` (kept compact so static wake-marker docs don't pollute serialized test requests). */
   rolePromptHead?: string | null;
   roleCharter?: string | null;
+  rolePlaybook?: string | null;
   roleSkillsIndex?: string | null;
   roleNotes?: string | null;
   projectSpec?: string | null;
+  handoffMaterials?: string | null;
   tools?: string[];
   toolSchemaChars?: number;
   totalPromptChars?: number;
@@ -449,9 +451,11 @@ export function buildStewardModels(config: StewardModelConfig, apiKey: string | 
         at: Date.now(),
         userText: textOf((lastUser as { content?: unknown } | undefined)?.content),
         brief: sections.get("otto-situation") ?? null,
+        handoffMaterials: sections.get("otto-handoff-materials") ?? null,
         notes: sections.get("otto-notes") ?? null,
         rolePromptHead: sections.get("otto-role")?.split("\n")[0] ?? null,
         roleCharter: sections.get("otto-role-charter") ?? null,
+        rolePlaybook: sections.get("otto-role-playbook") ?? null,
         roleSkillsIndex: sections.get("otto-role-skills-index") ?? null,
         roleNotes: sections.get("otto-role-notes") ?? null,
         projectSpec: sections.get("otto-project-spec") ?? null,

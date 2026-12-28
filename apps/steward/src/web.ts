@@ -268,7 +268,11 @@ export interface WebDeps {
   workspace: Pick<
     WorkspaceApiDeps,
     | "budget"
+    | "externalSettings"
+    | "delegateReadonly"
+    | "diagnosticBundle"
     | "submitMessage"
+    | "submitHandoff"
     | "submitAction"
     | "stopTurn"
     | "sideAsk"
@@ -284,6 +288,8 @@ export interface WebDeps {
     | "revoke"
     | "addDirectory"
     | "browseDirectory"
+    | "submitReview"
+    | "reviewCapable"
     | "diffWorker"
     | "checkpointWorker"
     | "distillWorker"
@@ -296,10 +302,14 @@ export interface WebDeps {
     | "stopWorker"
     | "coldHandoffWorker"
     | "handoffWorker"
+    | "ownerTakeovers"
     | "hasInPlaceHandoffCapability"
     | "getMachineDrainState"
     | "stopThread"
     | "cancelFanout"
+    | "spawnCouncil"
+    | "onCouncilFinalized"
+    | "armInspections"
     | "draftPlanFromCommittee"
     | "archiveThread"
     | "diagnosePrWatch"
@@ -355,6 +365,7 @@ interface SessionRow {
   sid: string;
   publicId: string;
   csrf: string;
+  strongAuth: boolean;
   recent: boolean;
 }
 
@@ -733,6 +744,7 @@ export class WebApp {
       sid,
       publicId: await sessionPublicId(sid),
       csrf: row.csrf,
+      strongAuth,
       recent: strongAuth && now - row.createdAt <= 10 * 60_000,
     };
   }
@@ -782,6 +794,7 @@ export class WebApp {
         revokeOtherSessions: (currentSid) => this.revokeOtherSessions(currentSid),
         audit: (reason, detail) => this.#deps.audit(reason, detail),
         accountOpInFlight: this.#accountOpInFlight,
+        signHandoff: payload => mac(this.#deps.secrets[0]!, "owner-handoff-v1:" + payload),
         ...this.#deps.workspace,
       });
     }

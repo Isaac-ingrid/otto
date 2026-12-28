@@ -45,6 +45,7 @@ export interface ConnState {
   connEpoch?: number;
   directoryBrowse?: boolean;
   workerDiff?: boolean;
+  reviewGuardV1?: boolean;
   workerCheckpoint?: boolean;
   repoSkills?: boolean;
   worktreeAudit?: boolean;
@@ -57,6 +58,7 @@ export interface ConnState {
   accountOps?: boolean;
   /** ADR-0030: the connector supports cross-engine in-place handoff + local L1 checkpoint injection. */
   inPlaceHandoff?: boolean;
+  ownerTakeover?: boolean;
   /** ADR-0031: the connector supports single-frame `artifact_upload` HTML/screenshot uploads. */
   artifactUpload?: boolean;
   /** ADR-0035: live drain state reported via `machine_status` (ephemeral per connection). */
@@ -401,6 +403,10 @@ export class HistorySubscriptions {
       return;
     }
     const targetWorker = this.deps.ledger.workers.get(cmd.workerId);
+    if (targetWorker && this.deps.ledger.isThreadTakenOver(targetWorker.threadId) && (cmd.kind === "send" || cmd.args?.then)) {
+      this.deps.sendError(connection,"bad_request","owner_takeover",cmd.id);
+      return;
+    }
     if (targetWorker?.lastOutcome?.startsWith("superseded:")) {
       this.deps.sendError(connection, "bad_request", "worker_superseded", cmd.id);
       return;

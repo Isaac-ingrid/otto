@@ -16,6 +16,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { migrationGate } from "./migration.ts";
 import { installGlobals } from "./globals.ts";
 import { createAssets, createRateLimiter, loadVars, parsePublicOrigin } from "./env.ts";
 import { createNamespace } from "./namespace.ts";
@@ -40,6 +41,9 @@ const port = Number(process.env.PORT ?? 8787);
 const hostname = process.env.HOST ?? "0.0.0.0";
 
 await mkdir(dirname(dbPath), { recursive: true });
+
+const authority = migrationGate(dbPath, process.argv.slice(2), process.env.OTTO_LOCAL_CONTROL);
+if (!authority) process.exit(0);
 
 const db = new DatabaseSync(dbPath);
 db.exec("PRAGMA journal_mode = WAL");
@@ -90,6 +94,7 @@ const server = await startServer({
 
 console.log(`[otto] steward listening on http://${hostname}:${port} (db ${dbPath})`);
 
+process.send?.({ type: "listening" });
 let closing = false;
 async function shutdown(signal: string): Promise<void> {
   if (closing) return;
@@ -98,8 +103,10 @@ async function shutdown(signal: string): Promise<void> {
   await runtime.stop();
   server.close();
   db.close();
+  authority!.close();
   process.exit(0);
 }
 
+process.on("disconnect", () => void shutdown("disconnect"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));

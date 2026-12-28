@@ -113,6 +113,7 @@ interface StoredFeedbackRow {
 
 interface Notice { id: string; watchId: string; threadId: string; text: string }
 export interface PrWatchDeps {
+  isThreadTakenOver?: (threadId:string)=>boolean;
   sql: SqlExecutor;
   tx<T>(fn: () => T): T;
   threadExists(id: string): boolean;
@@ -176,6 +177,40 @@ export class PrWatchService {
     return this.stuckThresholdOverrideMs ?? this.deps.stuckThresholdMs ?? PR_WATCH_STUCK_THRESHOLD_MS;
   }
 
+  // A watch commission may cache diagnosis per head. An inspection must read
+  // fresh failure details even on the same head and must never call diagnosis.
+  async inspect(url: string): Promise<import("./inspection.ts").Facts> {
+    const target = parsePrUrl(url);
+    const mode = "checks-and-statuses";
+    if (!target || !this.deps.read) return { state: "unconfigured" };
+    const read = await this.deps.read(target, mode);
+    if (!read.ok) return { state: "error" };
+    const e = read.evidence;
+    if (e.state === "closed" || e.state === "merged") {
+      return { state: "observed", revision: e.head, result: e.state, details: e.head };
+    }
+    const failures = e.state === "failure" ? await this.deps.readFailureDetail?.(target, e.head, mode) : null;
+    if (e.state === "failure" && (!failures?.items.length || failures.head !== e.head)) return { state: "stale" };
+    const feedback = await this.deps.readFeedbackDetail?.(target, e.head);
+    if (!feedback || feedback.head !== e.head || feedback.truncated && feedback.reviewDecision === "none") {
+      return { state: "stale" };
+    }
+    // Hash external data as opaque evidence. Never put raw comments/logs in
+    // a prompt, a wake, a draft or a proposed action.
+    const checks = failures?.items.map(item => ({
+      name: item.name,
+      reason: JSON.stringify([item.conclusion, item.failedStep, item.summaryText, item.annotations, item.logExcerpt]),
+    })) ?? [];
+    const review = feedback.reviewDecision;
+    const merge = feedback.mergeState;
+    return {
+      state: "observed", revision: e.head, eventId: feedback.reviewCursor,
+      result: e.state, checks, payload: [review, merge, e.checks, e.pending, e.failed],
+      details: [e.head.slice(0, 12), e.state, review, merge, ...checks.map(c => c.name)].join(" · "),
+      ...(review === "none" && e.state !== "failure" ? { threshold: { key: "unreviewed5d", days: 5 } } : {}),
+    };
+  }
+
   get(id: string): PrWatchRow | null {
     return this.sql<PrWatchRow>`SELECT * FROM sh_pr_watch WHERE id = ${id}`[0] ?? null;
   }
@@ -203,7 +238,7 @@ export class PrWatchService {
       diagnosis,
       diagnosisStatus,
       effectiveDiagnosis,
-      repairPrompt,
+      repairPrompt:this.deps.isThreadTakenOver?.(watch.threadId) ? "" : repairPrompt,
       createdAt: row.createdAt,
       updatedAt: row.updatedAt,
     };

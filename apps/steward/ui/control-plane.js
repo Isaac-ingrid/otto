@@ -1,6 +1,7 @@
 // Memory, Proactive Schedules, PR Watch & Controlled Repository Skills owner control plane (2A + 2B).
 // Built strictly with h() text nodes from dom.js — zero HTML sinks, zero inline styles, zero LLM calls.
 import { h, icon } from './dom.js';
+import { createWatchPane } from './intent-watches.js';
 import { formatClock, formatDay, formatUsd, safeUrl } from './format.js';
 import { localeTag, t, tOr } from './i18n.js';
 import { nextRovingItem } from './model.js';
@@ -146,6 +147,7 @@ export function createControlPlane(deps) {
     cp.rev += 1;
     bump();
   };
+  const watches = createWatchPane({ ...deps, touch });
   const profilesPane = createProfilesPane({ request, uuid, toast, touch, refreshWorkspace });
   const recipesPane = createRecipesPane({ request, uuid, toast, touch, refreshWorkspace });
   const rolesPane = createRolesPane({ request, uuid, toast, touch, refreshWorkspace, openRole });
@@ -1020,6 +1022,7 @@ export function createControlPlane(deps) {
     const lim = cp.schedules.budget;
 
     return h('div', { class: 'cp-pane' },
+      watches(),
       renderSchedulesBudgetCard(lim, () => {
         cp.tab = 'telemetry';
         telemetryPane.ensureLoaded();

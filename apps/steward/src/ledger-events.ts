@@ -47,7 +47,12 @@ import {
   type WorkerRow,
 } from "./ledger-types.ts";
 
+import { consultationResult, scopeOf, type Consultations } from "./consultations.ts";
+import { extractWorkerSettledUsage } from "./telemetry.ts";
+import { matchesReceipt, type CouncilSeatObservedReceipt } from "./council.ts";
+
 export interface LedgerEventReducerDeps {
+  consults: Consultations;
   sql: LedgerSql;
   tx: <T>(fn: () => T) => T;
   now: () => number;
@@ -370,6 +375,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                 `已隔离并跳过损坏的 worker 事件（${workerId} seq=${next.seq}）：${detail.slice(0, 160)}`,
                 { workerId, seq: next.seq, corruptEvent: true },
               );
+              if (w.workerRelation === "sibling" && deps.consults.forWorker(workerId)) return;
               wakes.queue(
                 "event",
                 `corrupt_event:${workerId}:${next.seq}`,
@@ -433,6 +439,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
                     `worker 事件处理连续失败 ${attempts} 次（${workerId} seq=${next.seq}，未跳过事件，等待重试）：${detail.slice(0, 160)}`,
                     { workerId, seq: next.seq, applyError: true, attempts },
                   );
+                  if (w.workerRelation === "sibling" && deps.consults.forWorker(workerId)) return;
                   wakes.queue(
                     "event",
                     `event_apply_failed:${workerId}:${next.seq}`,
@@ -563,13 +570,171 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       return;
     }
 
+    // Council seats are single-use. Late reports and replay may advance delivery, never a closed seat.
+    if (worker.workerRelation === "sibling" && sql`SELECT 1 FROM sh_council_round_member
+        WHERE workerId=${workerId} AND status!='pending'`.length) {
+      if ((type === "settled" || type === "broken") && !["idle","broken","lost"].includes(worker.state))
+        sql`UPDATE sh_worker SET state='idle',lastOutcome='cancelled',updatedAt=${now()} WHERE workerId=${workerId}`;
+      sql`UPDATE worker_ack SET processedUpTo=${seq} WHERE workerId=${workerId}`;
+      return;
+    }
+
+    // After explicit forgetting, old external transcripts are untrusted even
+    // when reports arrive late via durable replay. Preserve delivery and state.
+    if (sql`SELECT 1 FROM sh_context_state WHERE scopeKind='worker' AND scopeId=${workerId}`.length) {
+      if (type==="report") event={workerId,seq,type,ts,status:event.status,summary:"[removed]"};
+      if (type==="progress") event={workerId,seq,type,ts,phase:"[removed]"};
+      if (type==="settled") event={...event,lastText:undefined,errorMessage:undefined};
+    }
+
+    // Dedicated, single-answer workers never enter normal worker orchestration.
+    // The caller's inbox transaction includes both the receipt CAS and watermark.
+    const consult = worker.workerRelation === "sibling" ? deps.consults.forWorker(workerId) : undefined;
+    if (consult) {
+      const c = deps.consults,
+        scope = scopeOf(consult);
+      const live = consult.status === "running" && (type === "progress" || c.current(consult));
+      const closeEvent = () => {
+        sql`UPDATE worker_ack SET processedUpTo=${seq} WHERE workerId=${workerId}`;
+      };
+      if (type === "settled" || type === "broken") {
+        const usage = extractWorkerSettledUsage(event);
+        const charged = usage.costUsd !== null && c.charge(consult, usage.costUsd, "worker:" + workerId + ":" + seq);
+        const outcome = type === "broken" ? "broken" : String(event.outcome ?? "");
+        if (
+          type === "settled" &&
+          (charged || (usage.costUsd === null && !["idle", "broken"].includes(worker.state)))
+        )
+          telemetry.recordWorkerSettled({
+            workerId,
+            seq,
+            at: ts,
+            threadId: worker.threadId,
+            deviceId: worker.deviceId,
+            repoId: worker.repoId,
+            agent: worker.agent,
+            outcome,
+            event,
+          });
+        if (consult.status === "running") {
+          if (!live) c.cancel(consult.requestId);
+          else if (scope.manifest) {
+            // Do not expose an unmeasured verdict through normal reports. Read
+            // the first in-order report only once the measured receipt arrives.
+            // Quarantined envelopes remain in the inbox. Apply the very same
+            // key validation on replay so they can never supply the verdict.
+            let candidate: Record<string, unknown> | null = null;
+            for (const row of sql<InboxEventRow>`SELECT workerId,seq,payload FROM event_inbox
+                WHERE workerId=${workerId} AND seq<${seq}
+                AND CASE WHEN json_valid(payload) THEN json_extract(payload,'$.type')='report' ELSE 0 END
+                ORDER BY seq`) {
+              try {
+                const report = parseStoredInboxEvent(row.payload, workerId, row.seq);
+                if (report.type !== "report") continue;
+                candidate = report;
+                break;
+              } catch (error) {
+                if (!(error instanceof MalformedInboxEventError)) throw error;
+              }
+            }
+            const answer = candidate;
+            const verified =
+              outcome === "reported" &&
+              !!answer &&
+              matchesReceipt(
+                scope.manifest,
+                event.councilReceipt as CouncilSeatObservedReceipt,
+                "review",
+                workerId,
+                scope.repoId,
+              );
+            const body = verified
+              ? [
+                  str(answer.summary),
+                  str(answer.answer),
+                  ...(Array.isArray(answer.decisions) ? answer.decisions.filter((v) => typeof v === "string") : []),
+                  str(answer.question),
+                ].filter(Boolean).join("\n")
+              : "";
+            const classification = consultationResult(body);
+            c.finish(
+              consult,
+              !verified
+                ? "insufficient_evidence"
+                : classification !== "answered"
+                  ? classification
+                  : answer.status === "needs_decision"
+                    ? "conflict"
+                    : answer.status === "done"
+                      ? "answered"
+                      : "insufficient_evidence",
+              body,
+              verified ? "inbox:" + workerId + ":" + seq : undefined,
+            );
+          } else c.finish(consult, "unavailable", "顾问未返回有效结论。");
+        }
+        sql`UPDATE sh_worker SET state='idle',lastEventAt=${ts},updatedAt=${now()},
+            lastOutcome=COALESCE(lastOutcome,${"settled:" + outcome}) WHERE workerId=${workerId} AND state NOT IN ('idle','broken')`;
+        timeline.add(worker.threadId, "settled", "会诊执行结束", { workerId, seq, requestId: consult.requestId });
+        recomputeThreadState(worker.threadId);
+        closeEvent();
+        return;
+      }
+      if (!live || type === "report") {
+        closeEvent();
+        if (!live) {
+          if (consult.status === "running") c.cancel(consult.requestId);
+          if (type === "report")
+            timeline.add(worker.threadId, "note", "迟到会诊，仅记历史", {
+              workerId,
+              seq,
+              requestId: consult.requestId,
+            });
+          return;
+        }
+        if (scope.manifest || sql`SELECT 1 FROM sh_report WHERE workerId=${workerId} LIMIT 1`.length) return;
+        const summary = str(event.summary) ?? "",
+          answer = str(event.answer);
+        const status = event.status === "done" ? "done" : "blocked";
+        sql`INSERT INTO sh_report(workerId,seq,threadId,status,summary,answer,decisions,receivedAt)
+            VALUES(${workerId},${seq},${worker.threadId},${status},${summary},${answer},
+            ${Array.isArray(event.decisions) ? JSON.stringify(event.decisions) : null},${now()})`;
+        sql`UPDATE sh_worker SET lastOutcome=${"reported:" + status},lastEventAt=${ts} WHERE workerId=${workerId}`;
+        const body = [
+          summary,
+          answer,
+          ...(Array.isArray(event.decisions) ? event.decisions.filter((x) => typeof x === "string") : []),
+          str(event.question),
+        ]
+          .filter(Boolean)
+          .join("\n");
+        const classification = consultationResult(body);
+        const kind =
+          classification !== "answered"
+            ? classification
+            : event.status === "needs_decision"
+              ? "conflict"
+              : status === "blocked"
+                ? "insufficient_evidence"
+                : "answered";
+        const result = c.finish(consult, kind, body);
+        if (result?.resultKind === "answered" && consult.sourceKind === "worker") return "advisor_done";
+        return;
+      }
+      if (!["started", "progress", "proposal"].includes(type)) {
+        timeline.add(worker.threadId, "note", "会诊进度", { workerId, seq, requestId: consult.requestId });
+        closeEvent();
+        return;
+      }
+    }
     // ADR-0030 Decision 5: terminal fence for superseded workers. Late events advance
     // `worker_ack.processedUpTo` without mutating worker state/lastOutcome, opening questions,
     // marking unread, queueing wakes/notifications, or firing gate/parallel/committee/advisor hooks.
     // Two explicit exceptions: (1) late `report` records a non-authoritative timeline note;
     // (2) late `settled(error, rate_limited)` updates the source slot's `sh_agent_cooldown` row
     // without parking the superseded worker.
-    if (isSupersededOutcome(worker.lastOutcome)) {
+    if (isSupersededOutcome(worker.lastOutcome) ||
+        sql`SELECT 1 FROM sh_owner_takeover WHERE workerId=${workerId} AND releasedAt IS NULL`.length) {
       if (type === "report") {
         const status =
           event.status === "blocked" || event.status === "needs_decision" ? event.status : "done";
@@ -604,7 +769,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
     // Issue #14: an event from the machine is contact, whatever the DO believed during the
     // drop — the unreachable mark dies with the first real news.
     sql`UPDATE sh_worker SET unreachable = 0 WHERE workerId = ${workerId}`;
-    if (type === 'started' || type === 'resumed') {
+    if (type === 'started' || type === 'resumed' || (type === 'settled' && event.councilReceipt)) {
       recordModelObservations(workerId, event);
     }
     switch (type) {
@@ -832,7 +997,8 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         );
         let relayDone = false;
         if (status === "done") {
-          const capturedBp = profilesAndArtifacts.artifacts.captureBlueprintFromReport({
+          const capturedBp = isSibling && committeesAndAdvisor.committees.activeForWorker(workerId)?.phase
+            ? null : profilesAndArtifacts.artifacts.captureBlueprintFromReport({
             worker: freshWorker,
             status,
             summary: str(event.summary) ?? "",
@@ -1154,7 +1320,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           outcome,
           event,
         });
-        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId, event.councilReceipt);
         if (readyCommittee) {
           const cmtThread = threads.get(readyCommittee.threadId);
           wakes.queue(
@@ -1199,7 +1365,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         if (!isWorkerInCancelledFanout(worker.threadId, workerId)) {
           recordBrokenQuestion(worker, `q_${workerId}_${seq}`, str(event.reason) ?? '自动恢复未成功，需要你决定下一步。');
         }
-        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId);
+        const readyCommittee = committeesAndAdvisor.committees.onMemberSettled(workerId, event.councilReceipt);
         if (readyCommittee) {
           const cmtThread = threads.get(readyCommittee.threadId);
           wakes.queue(

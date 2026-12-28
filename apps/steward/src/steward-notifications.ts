@@ -7,6 +7,7 @@ import { renderChangeReports } from "./notes.ts";
 import type { PushService } from "./push.ts";
 import {
   classifyOutboundTier,
+  needsWebPush,
   isInQuietWindow,
   nextQuietWindowEndMs,
 } from "./quiet-policy.ts";
@@ -261,9 +262,17 @@ export class StewardNotificationService {
       }
       // Review S6: place htmlReportLine inside `did` bullets BEFORE footer AND first in quiet-merge
       // `sectionDid` so MAX_DID_ITEMS truncation never drops the visual report notice.
-      const baseDid = didBullets(report);
+      const direct = worker.cmdId?.startsWith("readonly:") && worker.mode === "readonly";
+      const baseDid = direct ? [
+        `执行者 / Agent · ${worker.agent} @ ${machineName} · 只读 / Read only`,
+        report.git
+          ? `Git · HEAD ${report.git.head ?? "?"} · dirty ${report.git.dirty} · ahead ${report.git.ahead}`
+          : "Git · 未采集 / unavailable",
+        "未独立验证 / Unverified · " + (report.leftovers?.join(", ") || "Agent conclusions & tests / 自述与测试"),
+      ] : didBullets(report);
+      const conclusion = direct ? "Agent 自述 / Assessment · " + report.summary : report.summary;
       const mergedDid = htmlReportLine ? [htmlReportLine, ...baseDid] : baseDid;
-      const enrichedCard = reportCardFor(report, worker, machineName, thread.title, detailsUrl ?? undefined, mergedDid);
+      const enrichedCard = reportCardFor({ ...report, summary: conclusion }, worker, machineName, thread.title, detailsUrl ?? undefined, mergedDid);
       return {
         card: enrichedCard,
         ...(consent
@@ -274,7 +283,7 @@ export class StewardNotificationService {
               section: {
                 kind: "report",
                 tone: toneOfReport(report.status),
-                conclusion: report.summary,
+                conclusion,
                 did: mergedDid,
                 ...(report.labels?.length ? { labels: report.labels } : {}),
                 ...(needsYou !== undefined ? { needsYou } : {}),
@@ -623,10 +632,6 @@ export class StewardNotificationService {
         }
       }
       if (useDigest) {
-        if (this.deps.push.settings().available && quietItems.some((item) => this.isPushEligible(item.row))) {
-          this.deps.push.queue(`quietdigest:${now}`, "digest");
-          pushEnqueued = true;
-        }
         this.deps.ledger.quietPolicy.markDigestFlushed(now);
       } else {
         for (const item of quietItems) {
@@ -855,15 +860,9 @@ export class StewardNotificationService {
     });
   }
 
-  private isPushEligible(row: OutboundDeliveryRow): boolean {
-    // Only durable cards needing the owner's input and worker reports; not LLM replies,
-    // machine presence, routine chatter or private card text. No message content leaves here.
-    return row.kind === "card" && (row.questionId !== null || row.id.startsWith("notify:report:"));
-  }
-
   private queuePushJobSync(row: OutboundDeliveryRow): boolean {
-    if (!this.deps.push.settings().available || !this.isPushEligible(row)) return false;
-    this.deps.push.queue(row.id, row.questionId ? "attention" : "done");
+    if (!this.deps.push.settings().available || !needsWebPush(row)) return false;
+    this.deps.push.queue(row.id, "attention");
     return true;
   }
 

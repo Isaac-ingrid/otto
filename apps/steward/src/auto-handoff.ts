@@ -101,6 +101,7 @@ export async function runAutoRateLimitHandoff(
     return { action: "skipped", reason: "below_threshold" };
   }
   const source = ledger.workers.get(info.workerId);
+  if (source && ledger.isThreadTakenOver(source.threadId)) return { action:"skipped",reason:"owner_takeover" };
   if (!source || source.state !== "idle" || source.lastOutcome !== "error:rate_limited") {
     return { action: "skipped", reason: "source_not_parked" };
   }
@@ -330,6 +331,7 @@ export async function runHandoffSourceMissingFallback(
   const { ledger } = deps;
   const failedWorker = ledger.workers.get(failedWorkerId);
   if (!failedWorker || !failedWorker.repoId) return { ok: false };
+  if (ledger.isThreadTakenOver(failedWorker.threadId)) return {ok:false};
   if (!ledger.workers.markHandoffSourceMissing(failedWorkerId)) {
     return { ok: false };
   }
@@ -406,6 +408,7 @@ export async function runHandoffSourceMissingFallback(
   });
   const fallbackPrompt =
     "原会话的本地工作区目录与分支均已不存在，现已自动开启干净新会话承接该 Thread 的未完成工作。请先阅读交接简报与仓库当前状态，继续完成原定任务并在结束时调用 report 汇报。";
+  if (ledger.isThreadTakenOver(thread.threadId)) return {ok:false};
   const res = await deps.startFallbackNewSession({
     thread,
     deviceId: failedWorker.deviceId,

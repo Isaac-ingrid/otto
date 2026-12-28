@@ -66,7 +66,8 @@ export function executeRestampSuggestion(
   if (suggestion.createdAt !== expectedCreatedAt) {
     throw new WorkspaceError("suggestion_stale", 409, { expectedCreatedAt, currentCreatedAt: suggestion.createdAt });
   }
-  if (parseDepReadySuggestionDedupeKey(suggestion.dedupeKey) || !suggestion.proposedActionJson) {
+  if (suggestion.provenance.startsWith("inspection:") ||
+      parseDepReadySuggestionDedupeKey(suggestion.dedupeKey) || !suggestion.proposedActionJson) {
     throw new WorkspaceError("restamp_unsupported", 409);
   }
   let parsedRaw: unknown;

@@ -1,5 +1,6 @@
 // ADR-0023 (§4.1 & §5.3): Per-session guard state partitioning, Home -> Thread `relay_to_thread`
 // tool, and deterministic two-way write-scope enforcement in `beforeTool`.
+import { slackRestricted, SLACK_BOUNDARY } from "./role-guard.ts";
 import { Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { ThreadRow } from "../ledger.ts";
@@ -12,6 +13,7 @@ export interface SessionGuardState {
   guardProvenance?: string;
   dispatchedTarget?: string;
   searchedOperationId?: string;
+  consultedOperationId?: string;
   actionAttemptedOperationId?: string;
   prWatchAttemptedOperationId?: string;
   prAlternativeAttemptedOperationId?: string;
@@ -38,6 +40,7 @@ export function createSessionGuardStore() {
       state.dispatchedTarget = undefined;
       state.explicitFindThreadId = undefined;
       state.searchedOperationId = undefined;
+      state.consultedOperationId = undefined;
       state.actionAttemptedOperationId = undefined;
       state.prWatchAttemptedOperationId = undefined;
       state.prAlternativeAttemptedOperationId = undefined;
@@ -80,6 +83,7 @@ export function defineRelayToThreadTool(
         return err("refused: relay_to_thread 只能在 Home 主对话或所属常驻岗位主会话中调用，子话题会话内不可跨话题转发。");
       }
       const run = await ctx.currentRun(session);
+      if (slackRestricted(run)) return err(SLACK_BOUNDARY);
       if (!run) return err("refused: 无法确定当前运行上下文（fail-closed），禁止转发。");
       const isDirectUserTurn = run.kind === "user" || (run.kind === "verify" && run.provenance.startsWith("user:"));
       let originKind: "user" | "event" | "routine" | "followup";

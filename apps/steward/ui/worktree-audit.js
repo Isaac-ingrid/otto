@@ -717,6 +717,7 @@ export function createWorktreeAuditPane(deps) {
           ? h('span', { class: 'cp-badge accent' }, t('wtBadgeMerged', { base: baseLabel }))
           : null,
       item.pushed ? h('span', { class: 'cp-badge' }, t('gitPushed')) : null,
+      item.ownerTakenOver ? h('span', { class: 'cp-badge warn' }, t('takeACTIVE')) : null,
       item.locked ? h('span', { class: 'cp-badge warn' }, t('wtBadgeLocked')) : null,
       item.category === 'active' ? h('span', { class: 'cp-badge accent' }, t('wtActiveProtectedBadge')) : null,
       !item.managedByOtto ? h('span', { class: 'cp-badge' }, t('wtExternalReadonlyBadge')) : null),

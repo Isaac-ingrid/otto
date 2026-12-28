@@ -144,6 +144,13 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
         activeCommitteesByThread.set(row.threadId, row.n);
       }
       return {
+        // Keep presentation hints out of the model-facing ThreadRow.
+        workflowFacets: sql<{ threadId: string; doneMeans: string | null; nextAction: string | null; workflowRevision: number }>`
+          SELECT threadId, doneMeans, nextAction, workflowRevision FROM sh_thread
+          WHERE workflowRevision <> 0 OR doneMeans IS NOT NULL OR nextAction IS NOT NULL`,
+        openQuestions: sql<{ threadId: string; qid: string; askedAt: number }>`
+          SELECT threadId, qid, askedAt FROM sh_question WHERE status = 'open' AND threadId IS NOT NULL
+          ORDER BY askedAt, qid`,
         archivedCount: threads.archivedCount(),
         activePrWatches: sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n,
         threads: threads.list(opts).map((thread) => {
@@ -174,6 +181,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
             prWatches: sql<{
               id: string;
               url: string;
+              observedAt: number;
               nextCheckAt: number;
               head: string | null;
               observedState: string | null;
@@ -190,7 +198,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
               fbTriageJson: string | null;
               fbTriageStatus: PrDiagnosisStatus | null;
             }>`
-              SELECT w.id, w.url, w.nextCheckAt, w.head, w.observedState, w.failed, w.pending, w.watchGoal,
+              SELECT w.id, w.url, w.nextCheckAt, COALESCE(w.checkedAt, w.createdAt) AS observedAt, w.head, w.observedState, w.failed, w.pending, w.watchGoal,
                      d.snapshotJson, d.diagnosisJson, d.diagnosisStatus,
                      f.head AS fbHead, f.mergeState AS fbMergeState, f.reviewDecision AS fbReviewDecision,
                      f.snapshotJson AS fbSnapshotJson, f.triageJson AS fbTriageJson, f.triageStatus AS fbTriageStatus
@@ -231,6 +239,7 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
               return {
                 id: r.id,
                 url: r.url,
+                observedAt: r.observedAt,
                 nextCheckAt: r.nextCheckAt,
                 head: r.head,
                 observedState: r.observedState,

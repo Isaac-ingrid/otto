@@ -19,15 +19,15 @@ const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const options = {
   absWorkingDir: appDir,
   entryPoints: ["node-host/main.ts"],
-  outfile: "dist/node/steward-node.mjs",
+  outfile: process.argv.includes("--local") ? "dist/local/node/steward-node.mjs" : "dist/node/steward-node.mjs",
   bundle: true,
   platform: "node",
   format: "esm",
   target: "node22",
-  sourcemap: true,
+  sourcemap: !process.argv.includes("--local"),
   logLevel: "info",
   // `ws` stays external so the bundle keeps working from `apps/steward/node_modules`.
-  external: ["ws", "node:*"],
+  external: process.argv.includes("--local") ? ["node:*", "bufferutil", "utf-8-validate"] : ["ws", "node:*"],
   alias: {
     "cloudflare:workers": join(appDir, "node-host/cloudflare-workers.ts"),
     "cloudflare:email": join(appDir, "node-host/cloudflare-email.ts"),

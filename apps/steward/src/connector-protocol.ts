@@ -1,3 +1,5 @@
+import type { OwnerTakeovers } from "./owner-takeover.ts";
+import { isTakeoverCommand } from "@isaac2ingrid/protocol";
 // Connector protocol handling: hello/welcome handshake, command acks/results, event
 // ingestion/reduction, and directory browsing/registration (protocol §4.2-4.3, §6.1-6.4,
 // §6.6 directory, issues #8/#10/#12/#13/#15/#21/#27). Extracted from steward.ts as part of
@@ -87,7 +89,7 @@ import {
   type WorkerDiffResult,
 } from "@isaac2ingrid/protocol";
 import { ambiguousWakeText, commandAttentionWakeText, escapeMarkers } from "./wake-text.ts";
-import type { Ledger, OutboundDeliveryRow, WorkerRow } from "./ledger.ts";
+import { isDirectReadonlyWorker, type Ledger, type OutboundDeliveryRow, type WorkerRow } from "./ledger.ts";
 import type { SqlExecutor } from "./schema.ts";
 import type { ConnState, OutboxRow } from "./steward-types.ts";
 import { WorkspaceError } from "./workspace.ts";
@@ -130,6 +132,7 @@ function commandInstruction(kind: string, payload: string): string {
   } catch {
     // unparsable payload: fall through to the generic label
   }
+  if (kind === "send" && args.reviewGuard) return "版本锚定批注返修";
   if (kind === "send" || kind === "interrupt") {
     const thenText = (args.then as { text?: unknown } | undefined)?.text;
     const text = typeof args.text === "string" ? args.text : typeof thenText === "string" ? thenText : "";
@@ -146,6 +149,7 @@ function versionRangesOverlap(a: { min: number; max: number }, b: { min: number;
 
 /** Dependencies the module borrows from the Steward Durable Object. */
 export interface ConnectorProtocolDeps {
+  ownerTakeovers?: OwnerTakeovers;
   sql: SqlExecutor;
   tx: <T>(fn: () => T) => T;
   ledger: Ledger;
@@ -233,7 +237,11 @@ export class ConnectorProtocol {
     finish(result: WorktreeAuditReadResult): void;
   }>();
   private worktreeCleanupTimeoutMs = WORKTREE_CLEANUP_TIMEOUT_MS;
+  cleaningRepository(deviceId:string,repoId:string) {
+    return [...this.worktreeCleanupReads.values()].some(r => r.deviceId === deviceId && r.repos.has(repoId));
+  }
   private readonly worktreeCleanupReads = new Map<string, {
+    repos:Set<string>;
     deviceId: string;
     connectionId: string;
     finish(result: WorktreeCleanupReadResult): void;
@@ -280,7 +288,11 @@ export class ConnectorProtocol {
   handlePing(connection: Connection, raw: unknown): void {
     const parsed = PingMessageSchema.safeParse(raw);
     if (!parsed.success) return;
-    connection.send(JSON.stringify({ t: "pong", re: parsed.data.id } satisfies PongMessage));
+    const state = connection.state as ConnState | null;
+    const device = state?.deviceId;
+    const observeTakeovers = state?.ownerTakeover && device && this.deps.connFor(device)?.id === connection.id
+      ? this.deps.ownerTakeovers?.heartbeat(device,parsed.data.takeovers) : undefined;
+    connection.send(JSON.stringify({ t: "pong", re: parsed.data.id, observeTakeovers } satisfies PongMessage));
   }
 
   /** ADR-0035: live drain view read from the active connector connection state (survives DO hibernation). */
@@ -526,6 +538,7 @@ export class ConnectorProtocol {
       connEpoch: hello.connEpoch,
       directoryBrowse: hello.capabilities?.directoryBrowse === true,
       workerDiff: hello.capabilities?.workerDiff === true,
+      reviewGuardV1: hello.capabilities?.reviewGuardV1 === true,
       workerCheckpoint: hello.capabilities?.workerCheckpoint === true,
       repoSkills: hello.capabilities?.repoSkills === true,
       worktreeAudit: hello.capabilities?.worktreeAudit === true,
@@ -536,6 +549,7 @@ export class ConnectorProtocol {
       premergeVerify: hello.capabilities?.premergeVerify === true,
       accountOps: hello.capabilities?.accountOps === true,
       inPlaceHandoff: hello.capabilities?.inPlaceHandoff === true,
+      ownerTakeover: hello.capabilities?.ownerTakeover === true,
       artifactUpload: hello.capabilities?.artifactUpload === true,
       draining: hello.draining === true,
       drainingSince: hello.draining === true ? (hello.drainingSince ?? Date.now()) : null,
@@ -643,6 +657,7 @@ export class ConnectorProtocol {
         SELECT cmdId FROM outbox WHERE deviceId = ${auth.deviceId} AND state = 'queued' AND kind = 'start_worker' AND held = 0 AND notAfter IS NULL
       `.map((r) => r.cmdId),
     );
+    if (hello.capabilities?.ownerTakeover) this.deps.ownerTakeovers?.heartbeat(auth.deviceId,[],true);
     this.redeliverOutbox(auth.deviceId);
     this.queueWaitedStartNotices(auth.deviceId, before);
     // A reconnect is also the natural catch-up point for events persisted but not yet reduced
@@ -677,6 +692,9 @@ export class ConnectorProtocol {
       SELECT cmdId, kind, held, workerId FROM outbox WHERE deviceId = ${deviceId} AND state IN ('queued', 'sent') ORDER BY cseq
     `;
     for (const row of pending) {
+      if (isTakeoverCommand(row.kind)) continue; // wait for a read-only status reply
+      if (row.kind === "start_worker" && row.cmdId.startsWith("takeover-review:") &&
+          !this.deps.ownerTakeovers?.capable(deviceId)) continue;
       // ADR-0035 Decision 1 + review SF-7: queued-start replay on reconnect skips a draining machine
       // AND promotes any unheld `start_worker` into standard drain-hold (`notAfter = NULL`) so a
       // 15–30m drain never kills it with `not_after` or `ack_timeout`.
@@ -720,6 +738,10 @@ export class ConnectorProtocol {
     const ack = parsed.data;
     const row = this.sql<OutboxRow>`SELECT * FROM outbox WHERE cmdId = ${ack.re}`[0];
     if (!row || row.deviceId !== deviceId) return;
+    if (isTakeoverCommand(row.kind) && ack.status !== "accepted") {
+      if (ack.status === "duplicate" && ack.result?.ok) this.deps.ownerTakeovers?.result(deviceId,ack.re,ack.result.data);
+      return;
+    }
     if (ack.status === "accepted") {
       this.sql`UPDATE outbox SET state = 'accepted' WHERE cmdId = ${ack.re} AND state IN ('sent', 'queued')`;
       this.deps.relayWebCmd(ack.re, ack, false);
@@ -780,6 +802,10 @@ export class ConnectorProtocol {
     const parsed = CmdResultMessageSchema.safeParse(raw);
     if (!parsed.success) return;
     const result = parsed.data;
+    if (result.re.startsWith("status:") || result.re.startsWith("takeover:")) {
+      this.deps.ownerTakeovers?.result(deviceId,result.re,result.ok ? result.data : null);
+      return;
+    }
     const command = this.sql<OutboxRow>`SELECT * FROM outbox WHERE cmdId = ${result.re}`[0];
     if (!command || command.deviceId !== deviceId) return;
     if (command.kind === "register_repo") return this.settleDirectoryRegistration(command, result);
@@ -910,6 +936,7 @@ export class ConnectorProtocol {
         ? `「${safe}」没有送达：这个会话此刻正被机器上的另一个 pi 进程使用（可能是本人在键盘上继续）。`
         : `「${safe}」没有送达：连接器在投递前重启了，worker 从未收到这条指令。`;
     this.deps.ledger.timeline.add(worker.threadId, "note", text, { cmdId, workerId: row.workerId, code });
+    if (cmdId.startsWith("readonly:") || isDirectReadonlyWorker(worker)) return;
     this.deps.ledger.wakes.queue(
       "event",
       `attention:${cmdId}`,
@@ -996,6 +1023,12 @@ export class ConnectorProtocol {
     }
     const worker = this.deps.ledger.workers.get(row.workerId);
     if (!worker) return;
+    const ticket=this.deps.ledger.consults.forWorker(worker.workerId);
+    if (ticket || cmdId.startsWith("advisor-reply:")) {
+      if (ticket) this.deps.ledger.consults.hold(ticket.requestId);
+      this.deps.ledger.timeline.add(worker.threadId,"note","会诊命令投递结果未知，不自动重发。",{cmdId,workerId:worker.workerId});
+      return;
+    }
     const instruction = escapeMarkers(commandInstruction(row.kind, row.payload));
     this.deps.ledger.timeline.add(
       worker.threadId,
@@ -1003,6 +1036,7 @@ export class ConnectorProtocol {
       `命令结果不确定（${via}）：连接器在投递「${instruction}」时崩溃，无法判断 worker 是否已收到。不会自动重发。`,
       { cmdId, workerId: row.workerId, ambiguous: true },
     );
+    if (cmdId.startsWith("readonly:") || isDirectReadonlyWorker(worker)) return;
     this.deps.ledger.wakes.queue(
       "event",
       `ambiguous:${cmdId}`,
@@ -1457,6 +1491,11 @@ export class ConnectorProtocol {
     return { state: "pending", id: input.id };
   }
 
+  reviewConnection(deviceId: string): string | undefined {
+    const conn = this.deps.connFor(deviceId);
+    return (conn?.state as ConnState | null)?.reviewGuardV1 ? conn?.id : undefined;
+  }
+
   diffWorker(input: WorkerDiffRequestInput, signal: AbortSignal): Promise<WorkerDiffPayload> {
     const worker = this.deps.ledger.workers.get(input.workerId);
     if (!worker) throw new WorkspaceError("not_found", 404);
@@ -1525,6 +1564,7 @@ export class ConnectorProtocol {
   }
 
   checkpointWorker(workerId: string, signal: AbortSignal): Promise<WorkerCheckpointPayload> {
+    if (this.deps.ledger.continuation.revoked(workerId)) throw new WorkspaceError("constraint_changed",409);
     const worker = this.deps.ledger.workers.get(workerId);
     if (!worker) throw new WorkspaceError("not_found", 404);
     const fallback = () => {
@@ -1546,6 +1586,10 @@ export class ConnectorProtocol {
         if (!this.workerCheckpointReads.delete(id)) return;
         clearTimeout(timer);
         signal.removeEventListener("abort", abort);
+        if (this.deps.ledger.continuation.revoked(workerId)) {
+          reject(new WorkspaceError("constraint_changed",409));
+          return;
+        }
         if (result.ok) {
           resolve(result.checkpoint);
           return;
@@ -1760,6 +1804,11 @@ export class ConnectorProtocol {
     if (!connection) throw new WorkspaceError("machine_offline", 409);
     const connectionState = connection.state as ConnState | null;
     if (!connectionState?.worktreeAudit) throw new WorkspaceError("unsupported", 409);
+    if (op.targets.some(target => {
+      const w = target.kind === "worker" ? this.deps.ledger.workers.get(target.workerId) : null;
+      return this.deps.ledger.isThreadTakenOver(w?.threadId) ||
+        this.deps.ledger.takeovers.branchTaken(deviceId,target.repoId,target.expectedBranch);
+    })) throw new WorkspaceError("owner_takeover",409);
     if (this.worktreeCleanupReads.size >= 8) throw new WorkspaceError("busy", 429);
     const id = ulid();
     return new Promise((resolve, reject) => {
@@ -1783,7 +1832,8 @@ export class ConnectorProtocol {
       };
       const abort = () => finish({ ok: false, code: "cleanup_failed" });
       const timer = setTimeout(() => finish({ ok: false, code: "cleanup_timeout" }), this.worktreeCleanupTimeoutMs);
-      this.worktreeCleanupReads.set(id, { deviceId, connectionId: connection.id, finish });
+      this.worktreeCleanupReads.set(id, { deviceId, connectionId: connection.id, finish,
+        repos:new Set([...op.targets.map(t => t.repoId),...(op.pruneRepoIds ?? [])]) });
       signal.addEventListener("abort", abort, { once: true });
       if (signal.aborted) {
         abort();

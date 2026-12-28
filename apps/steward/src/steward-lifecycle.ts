@@ -95,6 +95,7 @@ export class StewardLifecycleService {
       savedPlan = parsed.cleanupPlan;
     }
 
+    if (input.archived && this.deps.ledger.isThreadTakenOver(input.threadId)) throw new WorkspaceError("owner_takeover",409);
     const thread = this.deps.ledger.threads.get(input.threadId);
     if (!thread) throw new WorkspaceError("thread_not_found", 404);
     if (input.archived && thread.archiving && !savedPlan && this.pendingArchiveRequestsFor(thread.threadId, key).some((r) => r.hasPlan)) {
@@ -364,6 +365,7 @@ export class StewardLifecycleService {
         if (!parsed.req) continue;
         const req = JSON.parse(parsed.req) as { threadId?: string; archived?: boolean; cleanupPolicy?: ThreadCleanupPolicy };
         if (!req.threadId || req.archived !== true) continue;
+        if (this.deps.ledger.isThreadTakenOver(req.threadId)) continue;
         claimedThreads.add(req.threadId);
         await this.archiveThread({ id: reqId, threadId: req.threadId, archived: true, cleanupPolicy: req.cleanupPolicy ?? "auto" });
       } catch (err) {
@@ -372,6 +374,7 @@ export class StewardLifecycleService {
     }
     for (const thread of this.deps.ledger.threads.listArchiving()) {
       // A failed replay must not be finalized by a different request with a different plan.
+      if (this.deps.ledger.isThreadTakenOver(thread.threadId)) continue;
       if (claimedThreads.has(thread.threadId)) continue;
       try {
         await this.archiveThread({
@@ -463,10 +466,13 @@ export class StewardLifecycleService {
     const thread = this.deps.ledger.threads.get(input.threadId);
     if (!thread) throw new WorkspaceError("thread_not_found", 404);
 
+    const consultWorkers = (input.stopWorkers || input.cancelOrchestration)
+      ? this.deps.ledger.consults.stop(thread.threadId) : [];
     const work = (async (): Promise<ThreadStopResult> => {
       const workers: Array<{ workerId: string; outcome: WorkerStopOutcome }> = [];
-      if (input.stopWorkers) {
+      if (input.stopWorkers || consultWorkers.length) {
         for (const w of this.deps.ledger.workers.listByThread(thread.threadId)) {
+          if (!input.stopWorkers && !consultWorkers.includes(w.workerId)) continue;
           if (!(ACTIVE_WORKER_STATES as readonly string[]).includes(w.state)) continue;
           const outcome = await this.stopWorkerCore(w, `${key}:${w.workerId}`);
           workers.push({ workerId: w.workerId, outcome });

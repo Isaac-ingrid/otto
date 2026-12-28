@@ -127,6 +127,8 @@ export function verifySendInFlightAgainstLedger(args: {
       );
     }
     case "advisor": {
+      const request = ledger.consults.get(inFlight.consultId);
+      if (request && (!ledger.consults.usable(request) || request.sourceId!==worker.workerId)) return false;
       const prop = ledger.proposals.get(inFlight.consultId);
       if (
         !prop ||

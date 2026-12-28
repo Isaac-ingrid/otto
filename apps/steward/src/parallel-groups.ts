@@ -976,6 +976,10 @@ async function enqueuePreparedParallelWriteLegs(
       if (deps.ledger.parallelGroups.get(args.groupId)?.status === "cancelled") {
         break;
       }
+      if (deps.ledger.isThreadTakenOver(args.threadId)) throw new Error("owner_takeover");
+      const roleId = deps.ledger.threads.get(args.threadId)?.ownerRoleId;
+      const playbook = roleId && deps.ledger.roles.get(roleId)?.playbookRevision
+        ? deps.ledger.playbook.load(roleId,leg.workerId) : "";
       const legDraining = Boolean(deps.isDeviceDraining?.(leg.deviceId));
       if (legDraining) {
         deps.ledger.workers.setQueuedForDrain(leg.workerId);
@@ -988,7 +992,7 @@ async function enqueuePreparedParallelWriteLegs(
           threadId: args.threadId,
           repoId: leg.repoId,
           mode: "write",
-          prompt: leg.fullPrompt,
+          prompt: playbook + leg.fullPrompt,
           ...(leg.agent !== "pi" ? { agent: leg.agent } : {}),
           ...(leg.account ? { account: leg.account } : {}),
           ...(leg.validModel ? { model: leg.validModel, modelSource: leg.modelSource } : {}),
@@ -1028,6 +1032,7 @@ export async function executeDispatchPlan(
   input: DispatchPlanInput,
 ): Promise<DispatchPlanOutcome> {
   const { ledger } = deps;
+  if (ledger.isThreadTakenOver(input.threadId)) return {kind:"refused",reason:"owner_takeover"};
   const groupId = `pgrp_${input.cmdId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
   const existing = ledger.parallelGroups.get(groupId);
   if (existing) {

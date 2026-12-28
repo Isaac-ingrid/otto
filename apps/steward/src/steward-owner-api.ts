@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { AgentProfileSchema, ARTIFACT_KINDS, isValidInboundSource, ROLE_ID_RE, ulid, type ArtifactKind, type ServerKey, type SurfaceScope } from "@isaac2ingrid/protocol";
 import type { OutboundWebhookKind, OutboundWebhookStore } from "./channel/webhooks.ts";
 import { ownerAuthorized } from "./deployment-auth.ts";
+import { externalHandoffDraft } from "./owner-handoff.ts";
 import { parseOwnerCommand, type Dispatcher } from "./dispatch.ts";
 import {
   GENERIC_WEBHOOK_MAX_BYTES,
@@ -211,6 +212,8 @@ export class StewardOwnerApiService {
       allowStopCommand?: boolean;
     },
   ): Promise<Response> {
+    const draft = externalHandoffDraft(parsed.text);
+    if (draft) return draft;
     const noStore = { "cache-control": "no-store" } as const;
     let targetThread: ReturnType<Ledger["threads"]["get"]> = null;
     let targetRole: ReturnType<Ledger["roles"]["get"]> = null;
@@ -498,6 +501,7 @@ export class StewardOwnerApiService {
   }
 
   async handleInboundWebhook(source: InboundWebhookSource, request: Request): Promise<Response> {
+    if (source === "slack") return new Response("unauthorized", { status: 401 });
     const nowCheck = Date.now();
     const clientIp = request.headers.get("CF-Connecting-IP")?.trim() || "unknown";
     const badSigRetry = this.rateWindowRetryAfterSec(
@@ -833,7 +837,7 @@ export class StewardOwnerApiService {
     }
     const action = typeof body.action === "string" ? body.action : "";
     const rawSource = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
-    const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) ? rawSource : undefined;
+    const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) && rawSource !== "slack" ? rawSource : undefined;
     if (action === "configure") {
       if (!source || typeof body.secret !== "string" || body.secret.trim().length < 8) {
         return Response.json({ error: "invalid_source_or_secret" }, { status: 400 });

@@ -213,6 +213,7 @@ export function createPrDiagnosisModal(deps) {
       const promptText = data?.actionPrompt || data?.repairPrompt;
       if (status === 200 && promptText) {
         const targetThread = data.watch?.threadId || opts.threadId;
+        if (deps.isFrozen?.(targetThread)) return toast(t('takeACTIVE'));
         if (targetThread) {
           fillContinuation(targetThread, promptText);
           toast(t('prDiagPrefilledToast'));
@@ -414,7 +415,7 @@ export function createPrDiagnosisModal(deps) {
     const diagStatus = data?.diagnosisStatus;
     const skipKey = snap ? prDiagnosisSkipKey(diagStatus) : null;
     const targetThread = watch?.threadId || state.threadId;
-    const actionPrompt = data?.actionPrompt || data?.repairPrompt;
+    const actionPrompt = deps.isFrozen?.(targetThread) ? null : data?.actionPrompt || data?.repairPrompt;
     const dispatchLabelKey = prActionButtonKey(data?.actionKind);
 
     return h('div', { class: 'cp-pane pr-diag-pane' },

@@ -2728,4 +2728,331 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX IF NOT EXISTS idx_sh_squad_recipe_enabled ON sh_squad_recipe (enabled, recipeId)`;
     },
   },
+  {
+    id: "083_owner_takeover",
+    up: (sql) => {
+      sql`CREATE TABLE IF NOT EXISTS sh_owner_takeover (
+        takeoverId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        workerId TEXT NOT NULL,
+        deviceId TEXT NOT NULL,
+        repoId TEXT NOT NULL,
+        branch TEXT NOT NULL,
+        initialHead TEXT,
+        status TEXT NOT NULL CHECK (status IN
+          ('PREPARING','ACTIVE','RETURNING','RELEASED','ABANDONED')),
+        returnHead TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        releasedAt INTEGER,
+        CHECK ((releasedAt IS NULL) = (status IN ('PREPARING','ACTIVE','RETURNING')))
+      )`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS sh_takeover_active_thread
+        ON sh_owner_takeover(threadId) WHERE releasedAt IS NULL`;
+      sql`CREATE UNIQUE INDEX IF NOT EXISTS sh_takeover_active_branch
+        ON sh_owner_takeover(deviceId, repoId, branch) WHERE releasedAt IS NULL`;
+      sql`CREATE TABLE IF NOT EXISTS sh_takeover_phase (
+        cmdId TEXT PRIMARY KEY, takeoverId TEXT NOT NULL, seq INTEGER NOT NULL,
+        payload TEXT NOT NULL, payloadDigest TEXT NOT NULL, receipt TEXT, syncError TEXT,
+        refusedThread TEXT UNIQUE, UNIQUE(takeoverId, seq)
+      )`;
+      sql`CREATE TABLE IF NOT EXISTS sh_takeover_review (
+        takeoverId TEXT PRIMARY KEY, head TEXT NOT NULL, workerId TEXT UNIQUE
+      )`;
+      sql`CREATE TABLE IF NOT EXISTS sh_takeover_reminder (
+        takeoverId TEXT PRIMARY KEY, head TEXT, enabled INTEGER NOT NULL DEFAULT 1,
+        remindAt INTEGER, dismissed INTEGER NOT NULL DEFAULT 0
+      )`;
+    },
+  },
+  {
+    id: "084_thread_workflow_facets",
+    up: (sql) => {
+      ignoringDuplicateColumn(() => { sql`ALTER TABLE sh_thread ADD COLUMN doneMeans TEXT`; });
+      ignoringDuplicateColumn(() => { sql`ALTER TABLE sh_thread ADD COLUMN nextAction TEXT`; });
+      ignoringDuplicateColumn(() => { sql`ALTER TABLE sh_thread ADD COLUMN workflowRevision INTEGER NOT NULL DEFAULT 0`; });
+    },
+  },
+  {
+    id: "085_thread_constraints_and_continuation",
+    up: (sql) => {
+      // A deferred 011 also defers 070. SQLite accepts dangling trigger columns here,
+      // then rejects the next table rename while reparsing the schema.
+      if (!hasTable(sql, "sh_thread") || !hasTable(sql, "sh_resident_role")) return false;
+      ignoringDuplicateColumn(() => { sql`ALTER TABLE sh_thread ADD COLUMN constraintRevision INTEGER NOT NULL DEFAULT 0`; });
+      sql`CREATE TABLE IF NOT EXISTS sh_thread_constraint (
+        constraintId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('goal', 'acceptance', 'boundary', 'decision')),
+        revision INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL CHECK (status IN ('active', 'superseded', 'removed')),
+        body TEXT,
+        sourceRef TEXT NOT NULL,
+        approvedBy TEXT NOT NULL,
+        approvedAt INTEGER NOT NULL,
+        supersedesId TEXT,
+        removedAt INTEGER
+      )`;
+      sql`CREATE INDEX IF NOT EXISTS idx_thread_constraint_active
+        ON sh_thread_constraint(threadId, status, kind)`;
+      sql`CREATE TABLE IF NOT EXISTS sh_continuation_brief (
+        scopeKind TEXT NOT NULL CHECK (scopeKind IN ('thread', 'role')),
+        scopeId TEXT NOT NULL,
+        sessionGeneration INTEGER NOT NULL,
+        sourceCursor TEXT NOT NULL,
+        constraintRevision INTEGER NOT NULL,
+        dependencyManifestJson TEXT NOT NULL,
+        dependencyDigest TEXT NOT NULL,
+        sourceRevision TEXT NOT NULL,
+        policyRevision TEXT NOT NULL,
+        briefJson TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        expiresAt INTEGER NOT NULL,
+        PRIMARY KEY (scopeKind, scopeId)
+      )`;
+      // Operational metadata only. Retain attempt fingerprints across expiry and restarts.
+      sql`CREATE TABLE IF NOT EXISTS sh_context_policy (
+        id INTEGER PRIMARY KEY CHECK(id=1), mode TEXT NOT NULL, preferFresh INTEGER NOT NULL,
+        revision INTEGER NOT NULL, budgetDay INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0
+      )`;
+      sql`CREATE TABLE IF NOT EXISTS sh_context_state (
+        scopeKind TEXT NOT NULL, scopeId TEXT NOT NULL, staleSession TEXT, smartInput TEXT,
+        PRIMARY KEY(scopeKind, scopeId)
+      )`;
+      sql`CREATE TRIGGER IF NOT EXISTS sh_context_member_insert AFTER INSERT ON sh_thread WHEN new.ownerRoleId IS NOT NULL BEGIN
+        DELETE FROM sh_continuation_brief WHERE scopeKind='role' AND scopeId=new.ownerRoleId;
+      END`;
+      sql`CREATE TRIGGER IF NOT EXISTS sh_context_member_delete AFTER DELETE ON sh_thread BEGIN
+        DELETE FROM sh_continuation_brief WHERE (scopeKind='role' AND scopeId=old.ownerRoleId)
+          OR (scopeKind='thread' AND scopeId=old.threadId);
+      END`;
+      // A departed member must invalidate even the old Role's materialized context.
+      sql`CREATE TRIGGER IF NOT EXISTS sh_context_membership AFTER UPDATE OF ownerRoleId, archived ON sh_thread
+        WHEN old.ownerRoleId IS NOT new.ownerRoleId OR old.archived != new.archived BEGIN
+        DELETE FROM sh_continuation_brief WHERE (scopeKind='role' AND scopeId IN (old.ownerRoleId,new.ownerRoleId))
+          OR (scopeKind='thread' AND scopeId=new.threadId);
+        INSERT INTO sh_context_state(scopeKind,scopeId,staleSession)
+          SELECT 'role',roleId,piSessionId FROM sh_resident_role
+          WHERE (roleId=old.ownerRoleId OR (roleId=new.ownerRoleId AND new.constraintRevision>0))
+            AND piSessionId IS NOT NULL
+          ON CONFLICT(scopeKind,scopeId) DO UPDATE SET staleSession=excluded.staleSession;
+      END`;
+    },
+  },
+  {
+    id: "086_council_and_role_playbook",
+    up(sql) {
+      if (!hasTable(sql, "sh_committee_run") || !hasTable(sql, "sh_resident_role")) return false;
+      sql`CREATE TABLE sh_council_preset (
+        presetId TEXT PRIMARY KEY,
+        revision INTEGER NOT NULL DEFAULT 1,
+        label TEXT NOT NULL,
+        specJson TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`ALTER TABLE sh_committee_run ADD COLUMN phase TEXT`;
+      sql`ALTER TABLE sh_committee_run ADD COLUMN phaseRevision INTEGER NOT NULL DEFAULT 0`;
+      sql`ALTER TABLE sh_committee_run ADD COLUMN presetSnapshotJson TEXT`;
+      sql`ALTER TABLE sh_committee_run ADD COLUMN evidenceManifestJson TEXT`;
+      sql`ALTER TABLE sh_committee_run ADD COLUMN synthesisArtifactId TEXT`;
+      sql`CREATE TABLE sh_council_round_member (
+        committeeId TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        seatId TEXT NOT NULL,
+        workerId TEXT NOT NULL,
+        status TEXT NOT NULL,
+        observedBaselineJson TEXT,
+        resultArtifactId TEXT,
+        settledAt INTEGER,
+        PRIMARY KEY (committeeId, round, seatId)
+      )`;
+      sql`ALTER TABLE sh_resident_role ADD COLUMN playbookRevision INTEGER NOT NULL DEFAULT 0`;
+      sql`CREATE TABLE sh_role_playbook_entry (
+        entryId TEXT PRIMARY KEY,
+        roleId TEXT NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('principle', 'workflow', 'deliverable')),
+        appliesWhen TEXT,
+        body TEXT NOT NULL,
+        revision INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL CHECK (status IN ('proposed', 'active', 'superseded', 'retired')),
+        sourceRef TEXT NOT NULL,
+        evidenceRefsJson TEXT,
+        approvedBy TEXT,
+        approvedAt INTEGER,
+        supersedesId TEXT
+      )`;
+      sql`CREATE INDEX idx_role_playbook_active
+        ON sh_role_playbook_entry(roleId, status, category)`;
+      sql`CREATE UNIQUE INDEX idx_council_worker ON sh_council_round_member(workerId)`;
+      sql`CREATE TABLE sh_role_playbook_execution (
+        roleId TEXT NOT NULL, executionId TEXT NOT NULL, playbookRevision INTEGER NOT NULL,
+        entriesJson TEXT NOT NULL, loadedAt INTEGER NOT NULL, verificationJson TEXT,
+        PRIMARY KEY(roleId, executionId)
+      )`;
+    },
+  },
+  {
+    id: "087_intent_watches_and_inspection",
+    up(sql) {
+      if (!hasTable(sql, "sh_role_suggestion")) return false;
+      sql`CREATE TABLE sh_watch_observation (
+        watchId TEXT NOT NULL,
+        subjectKey TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        observationState TEXT NOT NULL CHECK (observationState IN ('observed','offline','stale','unconfigured','error')),
+        fingerprint TEXT,
+        observedSince INTEGER,
+        observedAt INTEGER NOT NULL,
+        lastSuccessfulAt INTEGER,
+        lastThresholdKey TEXT,
+        lastNotifiedFingerprint TEXT,
+        PRIMARY KEY (watchId, subjectKey)
+      )`;
+      sql`ALTER TABLE sh_role_suggestion ADD COLUMN subjectKey TEXT`;
+      sql`ALTER TABLE sh_role_suggestion ADD COLUMN issueKey TEXT`;
+      sql`ALTER TABLE sh_role_suggestion ADD COLUMN subjectRevision TEXT`;
+      sql`ALTER TABLE sh_role_suggestion ADD COLUMN startedAt INTEGER`;
+      sql`CREATE INDEX idx_role_suggestion_owner_dedup
+        ON sh_role_suggestion(subjectKey, issueKey, subjectRevision)`;
+      sql`CREATE TABLE sh_intent_watch (
+        watchId TEXT PRIMARY KEY, boundaryJson TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('draft','active','paused','revoked','dead')),
+        createdAt INTEGER NOT NULL, owner TEXT NOT NULL, confirmedAt INTEGER,
+        nextAt INTEGER, operationId TEXT, conclusion TEXT, reportJson TEXT
+      )`;
+      sql`CREATE INDEX idx_intent_watch_due ON sh_intent_watch(status, nextAt)`;
+    },
+  },
+  {
+    id: "088_bounded_consultation_and_review",
+    up: (sql) => {
+      sql`CREATE TABLE sh_consult_root (
+        rootRequestId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        originRef TEXT NOT NULL,
+        policySnapshotJson TEXT NOT NULL,
+        usedRequests INTEGER NOT NULL DEFAULT 0,
+        activeRequests INTEGER NOT NULL DEFAULT 0,
+        usedReviewRounds INTEGER NOT NULL DEFAULT 0,
+        reservedCost REAL NOT NULL DEFAULT 0,
+        settledCost REAL NOT NULL DEFAULT 0,
+        expiresAt INTEGER NOT NULL,
+        stoppedAt INTEGER
+      )`;
+      sql`CREATE TABLE sh_consult_request (
+        requestId TEXT PRIMARY KEY,
+        rootRequestId TEXT NOT NULL,
+        parentRequestId TEXT,
+        kind TEXT NOT NULL CHECK (kind IN ('fact_query', 'contract_clarify', 'reproduce', 'consult', 'review')),
+        sourceKind TEXT NOT NULL CHECK (sourceKind IN ('worker', 'role', 'steward')),
+        sourceId TEXT NOT NULL,
+        targetKind TEXT NOT NULL CHECK (targetKind IN ('artifact', 'worker', 'role', 'readonly_worker')),
+        targetId TEXT NOT NULL,
+        subjectRevision TEXT,
+        scopeSnapshotJson TEXT NOT NULL,
+        evidenceRefsJson TEXT,
+        depth INTEGER NOT NULL DEFAULT 1,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'running', 'settled', 'cancelled', 'expired')),
+        /** 单次请求保守预留金额、实际结算金额与费用恢复状态，支撑崩溃后精确对账 */
+        reservedCost REAL NOT NULL DEFAULT 0,
+        settledCost REAL,
+        executionIdempotencyKey TEXT NOT NULL UNIQUE,
+        costSettlementState TEXT NOT NULL CHECK (
+          costSettlementState IN ('reserved', 'settled', 'released', 'unknown_held')
+        ),
+        costReceiptRef TEXT,
+        resultKind TEXT CHECK (
+          resultKind IS NULL OR resultKind IN (
+            'answered', 'insufficient_evidence', 'conflict', 'out_of_scope', 'unavailable', 'expired'
+          )
+        ),
+        resultArtifactId TEXT,
+        createdAt INTEGER NOT NULL,
+        settledAt INTEGER
+      )`;
+      sql`CREATE INDEX idx_consult_request_root
+        ON sh_consult_request(rootRequestId, status)`;
+    },
+  },
+  {
+    id: "089_external_delegation_and_slack",
+    up(sql) {
+      sql`CREATE TABLE sh_external_bot (
+        botId TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        credentialVerifier TEXT NOT NULL,
+        scopeJson TEXT NOT NULL,
+        quotaPolicyJson TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1,
+        createdAt INTEGER NOT NULL,
+        revokedAt INTEGER
+      )`;
+      sql`CREATE TABLE sh_external_request (
+        botId TEXT NOT NULL,
+        requestId TEXT NOT NULL,
+        requestDigest TEXT NOT NULL,
+        threadId TEXT,
+        subjectRevision TEXT,
+        botRevision INTEGER NOT NULL,
+        resultSubmissionAllowed INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL,
+        resultDigest TEXT,
+        resultReceivedAt INTEGER,
+        scopedResultRef TEXT,
+        createdAt INTEGER NOT NULL,
+        expiresAt INTEGER NOT NULL,
+        requestJson TEXT NOT NULL,
+        responseJson TEXT NOT NULL,
+        PRIMARY KEY (botId, requestId)
+      )`;
+      sql`CREATE TABLE sh_slack_installation (
+        installationId TEXT PRIMARY KEY,
+        teamId TEXT NOT NULL,
+        appId TEXT NOT NULL,
+        botUserId TEXT NOT NULL,
+        sealedBotToken TEXT NOT NULL,
+        sealedSigningSecret TEXT NOT NULL,
+        channelId TEXT NOT NULL,
+        routeId TEXT NOT NULL UNIQUE,
+        repoId TEXT NOT NULL,
+        roleId TEXT NOT NULL,
+        workspaceOrigin TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        revision INTEGER NOT NULL DEFAULT 1,
+        createdAt INTEGER NOT NULL,
+        revokedAt INTEGER
+      )`;
+      sql`CREATE TABLE sh_slack_reply_binding (
+        bindingId TEXT PRIMARY KEY,
+        threadId TEXT NOT NULL,
+        installationId TEXT NOT NULL,
+        channelId TEXT NOT NULL,
+        rootTs TEXT NOT NULL,
+        routeId TEXT NOT NULL,
+        createdAt INTEGER NOT NULL,
+        disabledAt INTEGER
+      )`;
+      sql`CREATE TABLE sh_slack_reply_outbox (
+        deliveryKey TEXT PRIMARY KEY,
+        bindingId TEXT NOT NULL,
+        replyKind TEXT NOT NULL CHECK (replyKind IN ('ack', 'needs_owner', 'summary')),
+        payloadJson TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('pending', 'sending', 'sent', 'uncertain', 'failed', 'cancelled')),
+        claimToken TEXT,
+        leaseUntil INTEGER,
+        providerTs TEXT,
+        nextAttemptAt INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        lastError TEXT,
+        createdAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL
+      )`;
+      sql`CREATE UNIQUE INDEX idx_slack_team ON sh_slack_installation(teamId) WHERE revokedAt IS NULL`;
+      sql`CREATE UNIQUE INDEX idx_slack_thread ON sh_slack_reply_binding(threadId)`;
+      sql`CREATE INDEX idx_slack_due ON sh_slack_reply_outbox(status,nextAttemptAt,leaseUntil)`;
+      sql`CREATE INDEX idx_external_quota ON sh_external_request(botId,createdAt)`;
+    },
+  },
 ];

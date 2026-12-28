@@ -75,6 +75,13 @@ export async function readBoundedText(
   return { ok: true, text: new TextDecoder().decode(res.bytes) };
 }
 
+export function externalRoute(path: string) {
+  const bot = /^\/api\/external\/(submit_request|get_request_status|submit_result)$/.exec(path);
+  if (bot) return { bot: bot[1]! };
+  const slack = /^\/owner\/in\/slack\/([\w-]{1,64})$/.exec(path);
+  return slack ? { slack: slack[1]! } : null;
+}
+
 /** Authoritative path parser shared by the edge worker (`index.ts`) and DO (`steward.ts`). */
 export function parseInboundWebhookPath(pathname: string): InboundRouteSource | null {
   if (pathname === "/owner/in/github") return "github";

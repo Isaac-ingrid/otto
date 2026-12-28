@@ -175,6 +175,9 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
       const hasProject = hasTable("sh_project");
 
       const executePass = (isDry: boolean): RetentionPruneResult => {
+        if (!isDry && hasTable("sh_continuation_brief")) {
+          sql`DELETE FROM sh_continuation_brief WHERE expiresAt <= ${nowMs}`;
+        }
         const eventInbox = countOrDelete(
           isDry,
           "event_inbox",
@@ -215,7 +218,8 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
         const webRequests = countOrDelete(
           isDry,
           "sh_web_request",
-          where`createdAt < ${webReqCutoff} AND status = 'done'`,
+          // Confirmed handoffs hold both the original external references and replay identity.
+          where`createdAt < ${webReqCutoff} AND status = 'done' AND id NOT LIKE 'readonly:%' AND id NOT LIKE 'handoff:%'`,
         );
 
         const roleSuggestions = hasRoleSuggestions

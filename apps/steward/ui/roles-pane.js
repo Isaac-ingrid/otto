@@ -16,6 +16,7 @@ import {
 } from './roles-pane-forms.js';
 
 export const ROLES_PANE_I18N_KEYS = [
+  'pbExport', 'pbImport', 'pbPreview', 'pbCollision',
   'cpTabRoles',
   'cpRolesTemplatesTitle',
   'cpRolesSeedBtn',
@@ -155,6 +156,31 @@ export function createRolesPane(deps) {
       st.status = 'error';
     }
     if (seq === loadSeq) touch();
+  }
+
+  async function transferBundle(roleId, file) {
+    try {
+      if (roleId) {
+        const {status,data} = await request('/app/api/playbook',{action:'export',roleId});
+        if (status!==200) throw new Error();
+        const url = URL.createObjectURL(new Blob([JSON.stringify(data.files,null,2)],{type:'application/json'}));
+        h('a',{href:url,download:roleId+'.bundle.json'}).click();
+        setTimeout(()=>URL.revokeObjectURL(url),1000);
+        return;
+      }
+      if (!file || file.size>512*1024) throw new Error();
+      const files = JSON.parse(await file.text());
+      const preview = await request('/app/api/playbook',{action:'preview',files});
+      if (preview.status!==200) throw new Error();
+      if (preview.data.conflicts.length) {
+        window.alert(t('pbCollision')+'\n'+JSON.stringify(preview.data.conflicts,null,2));
+        return;
+      }
+      if (!window.confirm(t('pbPreview')+'\n'+JSON.stringify(files,null,2))) return;
+      const result = await request('/app/api/playbook',{action:'import',files});
+      if (!result.data?.applied) throw new Error();
+      await Promise.all([load(),refreshWorkspace()]);
+    } catch { toast(t('cpActionFailed')); }
   }
 
   async function mutateRoles(payload, busyKey, toastKey) {
@@ -463,6 +489,9 @@ export function createRolesPane(deps) {
             dataset: { templateId: tpl.templateId, focus: `cp-roles-tpl:${tpl.templateId}` },
             onclick: () => void mutateRoles({ action: 'seed_template', templateId: tpl.templateId, withRoute: true }, `seed:${tpl.templateId}`, 'cpRolesSeededToast'),
           }, icon('sparkle'), ' ', `${t('cpRolesSeedBtn')}: ${tpl.name}`))),
+        h('details',{class:'cp-list'},h('summary',null,t('pbImport'),' / ',t('pbExport')),
+          h('label',null,t('pbImport'),h('input',{type:'file',accept:'.json',onchange:e=>void transferBundle(null,e.target.files[0])})),
+          activeRoles.map(r=>h('button',{type:'button',class:'cp-mini-btn',onclick:()=>void transferBundle(r.roleId)},t('pbExport'),' · ',r.name))),
         renderRoleEditorForm({
           ed: st.editor,
           repos: st.repos,

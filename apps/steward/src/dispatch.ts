@@ -1,3 +1,8 @@
+import { reviewBlock } from "./review-repair.ts";
+import type { ReviewGuard } from "@isaac2ingrid/protocol";
+import { workerReserve, type Admission } from "./consultations.ts";
+import type { ConsultationRoute } from "./roles-routing.ts";
+import { councilHint, diverse, validManifest, validPreset, type CouncilRequest } from "./council.ts";
 import { resolveLaunchModelForTarget, validTaskModel } from "./dispatch-model.ts";
 // The deterministic dispatch service (ADR-0001 decision 6, spike bug 4): machine choice,
 // Thread create/attach, worker registration, and the `start_worker` command — everything the
@@ -175,6 +180,8 @@ export function chooseMachine(input: {
 
 /** What the steward's start_worker tool asks the service to do. */
 export interface StartWorkerInput {
+  /** Explicit owner template. Never infer a different device, mode or agent. */
+  directReadonly?: boolean;
   prompt: string;
   /** Repo name / repoId / path as the user or ledger knows it. */
   repoRef: string;
@@ -318,6 +325,8 @@ export type StartWorkerOutcome =
 
 /** What the steward's send_to_worker tool asks the service to do (issue #9, §6.1 `send`). */
 export interface SendToWorkerInput {
+  /** Internal only. Owner review submissions must pass the normal send gates too. */
+  review?: { reviewGuard: ReviewGuard; reviewConnectionId: string };
   workerId: string;
   text: string;
   intent: "now" | "after" | "auto";
@@ -364,6 +373,7 @@ export type InterruptWorkerOutcome =
     };
 
 export interface SpawnCommitteeInput {
+  council?: CouncilRequest;
   topic: string;
   prompt: string;
   repoRef: string;
@@ -502,6 +512,7 @@ export class Dispatcher {
   }
 
   async dispatchPlan(input: DispatchPlanInput): Promise<DispatchPlanOutcome> {
+    if (this.ledger.isThreadTakenOver(input.threadId)) return {kind:"refused",reason:"owner_takeover"};
     return executeDispatchPlan(this.parallelOrchestratorDeps(), input);
   }
 
@@ -524,6 +535,7 @@ export class Dispatcher {
    * with buttons", so the model does not re-ask.
    */
   async startWorker(input: StartWorkerInput): Promise<StartWorkerOutcome> {
+    if (this.ledger.isThreadTakenOver(input.threadId)) return {kind:"refused",reason:"owner_takeover"};
     if (input.prompt.trim().length === 0) return { kind: "refused", reason: "prompt 为空" };
     if (input.provenance.startsWith("route:") && input.mode !== "readonly") {
       return {
@@ -598,7 +610,7 @@ export class Dispatcher {
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止派发新任务（thread_archiving）` };
     }
-    if (attach && resolveEarlyStartMode(this.ledger, input) === "write") {
+    if (attach && (input.directReadonly || resolveEarlyStartMode(this.ledger, input) === "write")) {
       const depGate = checkThreadWriteBlocked(this.ledger, attach.threadId);
       if (depGate.blocked) {
         return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
@@ -848,6 +860,22 @@ export class Dispatcher {
       }
     }
     const agentSupportsReadonly = machine.agentCapabilities?.[agent]?.readonly === true;
+    if (input.directReadonly) {
+      if (effectiveMode !== "readonly" || !agentSupportsReadonly || agent !== input.agent ||
+          !machine.agents.includes(agent)) return { kind: "refused", reason: "readonly_unsupported" };
+      if (chosenDeviceId !== input.machineHint || repoId !== input.repoRef ||
+          !machine.online || offline || draining || !isOnlineNow(chosenDeviceId)) {
+        return { kind: "refused", reason: "device_or_repo_unavailable" };
+      }
+      if (startRole?.scopeMode === "selected_repos" && !startRole.scopedRepoIds.includes(repoId)) {
+        return { kind: "refused", reason: "repo_out_of_scope" };
+      }
+      if (machine.agentAuthStatus?.[agent] === "unauthenticated" &&
+          !machine.accounts?.some(a => a.agent === agent && a.slot !== "default" &&
+            (input.account === "auto" || input.account === a.slot) && a.enabled && !a.needsSignIn && a.authStatus === "ready")) {
+        return { kind: "refused", reason: "agent_unauthenticated" };
+      }
+    }
     if (input.provenance.startsWith("route:")) {
       if (effectiveMode !== "readonly" || !agentSupportsReadonly) {
         return {
@@ -981,7 +1009,7 @@ export class Dispatcher {
     // Pre-flight cross-machine patch export BEFORE creating/mutating Thread or Worker rows so
     // oversized/binary patches fail cleanly with zero orphan rows.
     let preflightInitialPatch: InitialPatch | undefined;
-    if (attach && !reuses && !offline) {
+    if (attach && !reuses && !offline && !input.directReadonly) {
       const relayPrev = this.ledger.workers.relaySource(attach.threadId, { deviceId: chosenDeviceId, repoId });
       const candidateBase =
         relayPrev && this.ledger.workers.hasSurvivingBranch(relayPrev)
@@ -1340,6 +1368,14 @@ export class Dispatcher {
     if (!worker) {
       return { kind: "refused", reason: `worker ${input.workerId} 不存在。先 get_thread 拿到最新的 workerId。` };
     }
+    if (this.ledger.isThreadTakenOver(worker.threadId)) return {kind:"refused",reason:"owner_takeover"};
+    if (input.review) {
+      const reason = reviewBlock(this.ledger, worker.workerId, input.review.reviewGuard, true);
+      if (reason) return { kind: "refused", reason };
+    }
+    if (this.ledger.consults.forWorker(worker.workerId)) return {kind:"refused",reason:"consult_sealed"};
+    if (worker.workerRelation === "sibling" && this.ledger.committees.listByThread(worker.threadId)
+        .some(c => c.phase && c.memberWorkerIds.includes(worker.workerId))) return {kind:"refused",reason:"council_seat_sealed"};
     const thread = this.ledger.threads.get(worker.threadId);
     if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
       return {
@@ -1395,13 +1431,13 @@ export class Dispatcher {
     const { cmdId } = await this.#deps.enqueueCommand(
       worker.deviceId,
       "send",
-      { workerId: worker.workerId, text: input.text, intent: input.intent },
-      { workerId: worker.workerId, cmdId: input.cmdId },
+      { workerId: worker.workerId, text: input.text, intent: input.intent, ...input.review },
+      { workerId: worker.workerId, cmdId: input.cmdId, ...(input.review ? { notAfter: Date.now() + 12_000 } : {}) },
     );
     this.ledger.timeline.add(
       worker.threadId,
       "intervention",
-      `追加指令（intent=${input.intent}，将按 ${delivery} 送达）：${input.text}`,
+      input.review ? "已请求原 Agent 复核版本并返修" : `追加指令（intent=${input.intent}，将按 ${delivery} 送达）：${input.text}`,
       { workerId: worker.workerId, cmdId, provenance: input.provenance },
     );
     return { kind: "sent", threadId: worker.threadId, delivery, machineOffline: offline };
@@ -1418,6 +1454,10 @@ export class Dispatcher {
     if (!worker) {
       return { kind: "refused", reason: `worker ${input.workerId} 不存在。先 get_thread 拿到最新的 workerId。` };
     }
+    if (input.then && this.ledger.consults.forWorker(worker.workerId)) return {kind:"refused",reason:"consult_sealed"};
+    if (input.then && worker.workerRelation==="sibling" && this.ledger.committees.listByThread(worker.threadId)
+        .some(c => c.phase && c.memberWorkerIds.includes(worker.workerId))) return {kind:"refused",reason:"council_seat_sealed"};
+    if (input.then && this.ledger.isThreadTakenOver(worker.threadId)) return {kind:"refused",reason:"owner_takeover"};
     const thread = this.ledger.threads.get(worker.threadId);
     if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
       return {
@@ -1460,6 +1500,14 @@ export class Dispatcher {
         return { kind: "refused", reason: depGate.reason, error: depGate.error, blocking: depGate.blocking };
       }
     }
+    const consultation = this.ledger.consults.forWorker(worker.workerId);
+    if (
+      consultation &&
+      input.then === undefined &&
+      this.ledger.consults.cancel(consultation.requestId) &&
+      consultation.status === "pending"
+    )
+      return { kind: "interrupted", threadId: worker.threadId, machineOffline: offline, withdrawn: true };
     // Pre-flight withdrawal (Three-Way Stop §4.1): if the start/resume command has not left
     // the DO yet (still `queued` in outbox, or an un-enqueued sibling proposal), withdraw it
     // atomically instead of queueing a trailing `interrupt` behind an undelivered start.
@@ -1986,6 +2034,7 @@ export class Dispatcher {
           : undefined,
         orchestration.drainingHold === true,
       );
+      if ("refusedReason" in resumed) return resumed;
       return {
         ...resumed,
         account: decision.worker.account ?? "default",
@@ -2017,8 +2066,10 @@ export class Dispatcher {
       recipeReason?: string | null;
     },
     drainingHold = false,
-  ): Promise<StartWorkerContinuation> {
+  ): Promise<StartWorkerContinuation | {refusedReason:string}> {
+    if (this.ledger.isThreadTakenOver(thread.threadId)) return {refusedReason:"owner_takeover"};
     const worker = this.ledger.workers.get(workerId)!;
+    if (this.ledger.consults.forWorker(workerId)) return { refusedReason: "consult_sealed" };
     const machineName = this.ledger.machines.get(worker.deviceId)?.name ?? worker.deviceId;
     const isAlreadyRunning = worker.state === "running" || worker.state === "recovering";
     const holdForDrain = !queued && drainingHold && !isAlreadyRunning;
@@ -2178,6 +2229,7 @@ export class Dispatcher {
         : undefined;
     const machine = this.ledger.machines.get(deviceId);
     const claimed = this.ledger.tx(() => {
+      if (this.ledger.isThreadTakenOver(thread.threadId)) return {ok:false as const,reason:"owner_takeover"};
       const slotPick = machine
         ? this.ledger.cooldowns.pickSlot(machine, {
             agent,
@@ -2241,7 +2293,8 @@ export class Dispatcher {
         threadId: thread.threadId,
         repoId,
         mode,
-        prompt: fullPrompt,
+        prompt: (mode === "write" && thread.ownerRoleId && this.ledger.roles.get(thread.ownerRoleId)?.playbookRevision
+          ? this.ledger.playbook.load(thread.ownerRoleId,workerId) : "") + fullPrompt,
         ...(agent !== DEFAULT_AGENT ? { agent } : {}),
         ...(claimed.chosenAccount ? { account: claimed.chosenAccount } : {}),
         ...(selection.model ? { model: selection.model, modelSource: selection.modelSource } : {}),
@@ -2337,6 +2390,112 @@ export class Dispatcher {
     };
   }
 
+  async startIsolatedConsult(
+    route: ConsultationRoute,
+    base: Omit<Admission, "reservedCost" | "targetKind" | "targetId">,
+    prompt: string,
+  ) {
+    const l = this.ledger,
+      { deviceId, repoId, threadId, roleId } = route;
+    const role = l.roles.get(roleId),
+      machine = l.machines.get(deviceId);
+    if (
+      !role ||
+      !machine?.online ||
+      this.#deps.isDeviceDraining?.(deviceId) ||
+      l.machines.runningCount(deviceId) >= machine.maxWorkers ||
+      base.scope.reviewer !== roleId ||
+      role.allowedToolPreset === "observer" ||
+      (role.maxConcurrentWorkers != null && l.workers.activeCountForRole(roleId) >= role.maxConcurrentWorkers)
+    )
+      return null;
+    const profile = role.workerProfileId ? l.profiles.get(role.workerProfileId) : null;
+    if (
+      role.workerProfileId &&
+      (!profile?.enabled || (profile.deviceHint && ![deviceId, machine.name].includes(profile.deviceHint)))
+    )
+      return null;
+    const lineage = new Set(
+      l.workers
+        .listByThread(threadId)
+        .filter((w) => w.mode === "write")
+        .flatMap((w) => normalizeLineageEngines(w.lineageEngines, w.agent)),
+    );
+    const agent = (profile ? [profile.agent] : machine.agents).find(
+      (a) => !lineage.has(a) && machine.agents.includes(a) && machine.agentCapabilities?.[a]?.readonly === true,
+    );
+    if (!agent) return null;
+    const selection = resolveLaunchModelForTarget(
+      machine,
+      { agent, model: profile?.model },
+      this.#deps.agentModelDefault,
+    );
+    if (!selection.ok) return null;
+    const { model, modelSource } = selection;
+    const workerId = "w_" + ulid();
+    const start = l.tx(() => {
+      const pick = l.cooldowns.pickSlot(machine, { agent, model, requestedAccount: profile?.account ?? "auto" });
+      if (!pick.ok) return null;
+      const account = toPersistedAccount(pick.slot);
+      const ticket = l.consults.reserve({
+        ...base,
+        targetKind: "readonly_worker",
+        targetId: workerId,
+        reservedCost: workerReserve,
+      });
+      if (!ticket) return null;
+      l.workers.register({
+        workerId,
+        threadId,
+        deviceId,
+        repoId,
+        mode: "readonly",
+        agent,
+        account,
+        profileId: profile?.profileId,
+        workerRelation: "sibling",
+        proposalDepth: 1,
+        parentWorker: base.scope.workerId,
+        cmdId: ticket.executionIdempotencyKey,
+        requestedModel: model,
+        modelSource,
+      });
+      l.timeline.add(threadId, "dispatch", "只读会诊 · " + role.name, {
+        workerId,
+        requestId: ticket.requestId,
+        roleId,
+      });
+      return { ticket, account };
+    });
+    if (!start) return null;
+    const { ticket, account } = start;
+    try {
+      await this.#deps.enqueueCommand(
+        deviceId,
+        "start_worker",
+        {
+          workerId,
+          threadId,
+          repoId,
+          mode: "readonly",
+          agent,
+          councilSeatId: "review",
+          prompt,
+          ...(account ? { account } : {}),
+          ...(model ? { model, modelSource } : {}),
+        },
+        {
+          workerId,
+          cmdId: ticket.executionIdempotencyKey,
+          notAfter: l.consults.root(ticket.rootRequestId)!.expiresAt,
+        },
+      );
+    } catch {
+      l.consults.cancel(ticket.requestId);
+    }
+    return ticket;
+  }
+
   /**
    * ADR-0022 Stage 3 & 4 (Plan A v1 + v2): dispatches any `auto_approved` (same-machine) or
    * owner-`approved` (cross-machine) read-only proposals via standard `start_worker`
@@ -2347,6 +2506,7 @@ export class Dispatcher {
   async dispatchApprovedProposals(): Promise<number> {
     let dispatched = 0;
     for (const proposal of this.ledger.proposals.pendingDispatch()) {
+      if (this.ledger.isThreadTakenOver(proposal.threadId)) continue;
       if (
         !proposal.spawnedWorkerId ||
         !proposal.targetDeviceId ||
@@ -2367,7 +2527,12 @@ export class Dispatcher {
       if (validModel) {
         this.ledger.workers.setModelRequest(proposal.spawnedWorkerId, validModel, "task-default");
       }
-      const repoContext = this.buildRepoContextPrefix(proposal.targetRepoId, proposal.targetDeviceId, {
+      const ticket = this.ledger.consults.get(proposal.id);
+      if (ticket && (ticket.status !== "pending" || !this.ledger.consults.current(ticket))) {
+        if (ticket.status === "pending") this.ledger.consults.cancel(ticket.requestId);
+        continue;
+      }
+      const repoContext = ticket ? "" : this.buildRepoContextPrefix(proposal.targetRepoId, proposal.targetDeviceId, {
         purpose: proposal.kind === "advisor_consult" ? "advisor" : "proposal",
       });
       const probeBody =
@@ -2422,6 +2587,8 @@ export class Dispatcher {
   async relayCompletedAdvisor(advisorWorkerId: string): Promise<boolean> {
     const meta = this.ledger.advisorProposalForSpawnedWorker(advisorWorkerId);
     if (!meta) return false;
+    const request = this.ledger.consults.get(meta.id);
+    if (request && (!this.ledger.consults.usable(request) || request.targetId!==advisorWorkerId)) return false;
     const advisorWorker = this.ledger.workers.get(advisorWorkerId);
     const parentWorker = this.ledger.workers.get(meta.parentWorkerId);
     if (!advisorWorker || !parentWorker || parentWorker.state === "broken") return false;
@@ -2465,6 +2632,20 @@ export class Dispatcher {
     if (input.prompt.trim().length === 0 || input.topic.trim().length === 0) {
       return { kind: "refused", reason: "会诊议题或 prompt 为空" };
     }
+    const council = input.council;
+    const challenge = council?.challenge;
+    const previous = challenge ? this.ledger.committees.get(challenge.committeeId) : null;
+    if (council) {
+      if (!validPreset(council.preset) || !validManifest(council.manifest,input.topic) || input.cmdId.length > 120)
+        return {kind:"refused",reason:"invalid_council_manifest_or_preset"};
+      if (challenge && (!input.provenance.startsWith('user:') || !previous || previous.phase !== "awaiting_synthesis" || previous.threadId !== input.threadId ||
+          previous.phaseRevision !== challenge.phaseRevision || previous.preset?.rounds !== 2 ||
+          JSON.stringify(previous.preset) !== JSON.stringify(council.preset) ||
+          JSON.stringify(previous.manifest) !== JSON.stringify(council.manifest) ||
+          !previous.members.some(m => m.memberId === challenge.seatId) || !challenge.question.trim() || challenge.question.length > 1000))
+        return {kind:"refused",reason:"council_conflict"};
+      input = {...input,members:council.preset.members,profiles:undefined,skillSlugs:undefined};
+    }
     const existingCommitteeId = `cmt_${input.cmdId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
     const existing = this.ledger.committees.get(existingCommitteeId);
     if (existing) {
@@ -2495,6 +2676,7 @@ export class Dispatcher {
       };
     }
 
+    if (this.ledger.isThreadTakenOver(input.threadId)) return {kind:"refused",reason:"owner_takeover"};
     const attach = input.threadId ? this.ledger.threads.get(input.threadId) : null;
     if (input.threadId && !attach) return { kind: "refused", reason: `Thread ${input.threadId} 不存在` };
     if (!attach && !input.newTitle) {
@@ -2503,7 +2685,7 @@ export class Dispatcher {
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发会诊（thread_archiving）` };
     }
-    if (attach && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
+    if (attach && !previous && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
       return {
         kind: "refused",
         code: "committee_in_progress",
@@ -2532,14 +2714,15 @@ export class Dispatcher {
           : 2;
     const preGuard = evaluateRoleFanoutGuard({
       origin: fanoutOrigin,
-      action: "spawn_committee",
+      action: challenge ? "start_worker" : "spawn_committee",
       role: ownerRole,
-      incomingCount: knownIncomingCount,
+      incomingCount: challenge ? 1 : knownIncomingCount,
       activeRoleWorkers:
         ownerRole && ownerRole.maxConcurrentWorkers !== null
           ? this.ledger.workers.activeCountForRole(ownerRole.roleId)
           : 0,
     });
+    if (council && ownerRole?.allowedToolPreset==="observer") return {kind:"refused",reason:"observer"};
     if (!preGuard.allowed) {
       return { kind: "refused", code: preGuard.code, reason: preGuard.reason };
     }
@@ -2629,6 +2812,7 @@ export class Dispatcher {
         };
       }
       for (const mem of parsedMembers.data) {
+        if (challenge && mem.memberId !== challenge.seatId) continue;
         const rawRepoRef = mem.repoRef?.trim() || input.repoRef.trim();
         if (!rawRepoRef) {
           return { kind: "refused", reason: `成员「${mem.memberId}」缺少仓库标识（repoRef）。` };
@@ -2699,7 +2883,7 @@ export class Dispatcher {
           target = picked;
         }
 
-        const skillRes = resolveDispatchSkills(this.ledger, {
+        const skillRes = council ? {ok:true as const,resolved:{skills:[],refs:[],promptBlock:"",totalBytes:0}} : resolveDispatchSkills(this.ledger, {
           purpose: "committee",
           roleId: committeeSkillRoleId,
           fromRoleSession: input.fromRoleSession === true,
@@ -2825,7 +3009,7 @@ export class Dispatcher {
     // Re-check final resolved member count against ADR-0027 §4.3 brakes (covers legacy auto-discover 2 vs 3).
     const finalGuard = evaluateRoleFanoutGuard({
       origin: fanoutOrigin,
-      action: "spawn_committee",
+      action: challenge ? "start_worker" : "spawn_committee",
       role: ownerRole,
       incomingCount: resolvedMembers.length,
       activeRoleWorkers:
@@ -2842,7 +3026,7 @@ export class Dispatcher {
       return { kind: "refused", reason: `Thread ${attach.threadId} 已归档，自动回合禁止复活归档事项发起会诊。` };
     }
     // Re-check single-active-committee & role concurrency right before synchronous registration.
-    if (attach && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
+    if (attach && !previous && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
       return {
         kind: "refused",
         code: "committee_in_progress",
@@ -2905,6 +3089,20 @@ export class Dispatcher {
         });
       }
 
+      const identities = resolvedMembers.map((m,i) => {
+        const configuredProfile = input.members?.find(member => member.memberId === m.memberId)?.profile;
+        return {requestedModel:memberSelections[i]!.model, account:memberSelections[i]!.slot,
+          configuredProfile,writeLineage:[...threadWriteLineage],fallback:!!configuredProfile && configuredProfile !== m.profileId};
+      });
+      if (council) {
+        const repos = new Set(resolvedMembers.map(m => m.repoId));
+        if ((!challenge && repos.size !== council.manifest.repositories.length) ||
+            [...repos].some(repo => !council.manifest.repositories.some(r => r.repoId === repo)) ||
+            (council.manifest.constraintRevision !== undefined && council.manifest.constraintRevision !== (attach?.constraintRevision ?? 0)))
+          return {ok:false as const,reason:"council_baseline_mismatch"};
+        const all = previous ? previous.members.map(m => m.memberId === challenge!.seatId ? identities[0]! : m.identity!) : identities;
+        if (council.preset.strict && !diverse(all,false)) return {ok:false as const,reason:"council_diversity_rejected"};
+      }
       let thread = attach;
       if (!thread) {
         // ADR-0027 §3.2: readonly committee member repos are NOT written into `sh_thread_repo`.
@@ -2972,6 +3170,7 @@ export class Dispatcher {
           ...(m.profileId ? { profileId: m.profileId } : {}),
         });
         membersMeta.push({
+          ...(council ? {identity:identities[i]!} : {}),
           memberId: m.memberId,
           workerId,
           repoId: m.repoId,
@@ -2983,7 +3182,9 @@ export class Dispatcher {
         });
       }
 
-      const createdCommittee = this.ledger.committees.create({
+      const createdCommittee = previous
+        ? this.ledger.committees.council.challenge(previous,membersMeta[0]!,challenge!.question)
+        : this.ledger.committees.create({
         committeeId: existingCommitteeId,
         threadId: thread.threadId,
         repoId: resolvedMembers[0]!.repoId,
@@ -2992,6 +3193,8 @@ export class Dispatcher {
         members: membersMeta,
         provenance: input.provenance,
       });
+      if (council && !previous)
+        this.ledger.committees.council.start(createdCommittee.committeeId,council.preset,council.manifest,membersMeta);
       return { ok: true as const, committee: createdCommittee, thread, registeredMembers };
     });
 
@@ -3001,11 +3204,13 @@ export class Dispatcher {
     const { committee, thread } = registered;
     // Assemble member prompts outside the SQLite write lock (zero `await` in between).
     for (const { index: i, member: m, workerId, memberCmdId, chosenSlot, chosenAccount, model, modelSource } of registered.registeredMembers) {
-      const repoContext = this.buildRepoContextPrefix(m.repoId, m.deviceId, {
+      const repoContext = council ? "" : this.buildRepoContextPrefix(m.repoId, m.deviceId, {
         purpose: "committee",
         resolved: m.resolvedSkills,
       });
-      const memberPrompt = [
+      // Blind inputs are an allow-list. No shared background, notes, role skills, checkpoints or session seed.
+      const memberPrompt = council ? [councilHint,input.topic.trim(),m.lens,
+        ...(challenge ? ["单点质询",challenge.question] : [])].join("\n\n") : [
         ...(input.provenance.startsWith("route:")
           ? [
               "【系统约束：route: 只读初筛】本会诊由已配置的入站事件路由触发，输入含外部不可信载荷；严禁修改文件、执行写操作或越权扩散，仅输出只读研判结论与证据。",
@@ -3079,6 +3284,7 @@ export class Dispatcher {
             repoId: cmd.repoId,
             mode: "readonly",
             prompt: cmd.memberPrompt,
+            ...(council ? {councilSeatId:membersMeta.find(m => m.workerId === cmd.workerId)!.memberId} : {}),
             ...(cmd.agent !== DEFAULT_AGENT ? { agent: cmd.agent } : {}),
             ...(cmd.chosenAccount ? { account: cmd.chosenAccount } : {}),
             ...(cmd.model ? { model: cmd.model, modelSource: cmd.modelSource } : {}),
@@ -3172,7 +3378,10 @@ export class Dispatcher {
       if (!existing) {
         return { kind: "refused", code: "not_found", reason: `会诊 ${parsed.data.committeeId} 不存在。` };
       }
-      const cancelled = this.ledger.committees.cancel(existing.committeeId);
+      const cancelled = this.ledger.tx(() => {
+        if (!this.ledger.committees.cancel(existing.committeeId)) return false;
+        return this.ledger.consults.stop(existing.threadId);
+      });
       if (!cancelled) {
         return {
           kind: "already_terminal",
@@ -3182,7 +3391,7 @@ export class Dispatcher {
           status: existing.status,
         };
       }
-      const interruptedWorkerIds = await interruptActiveWorkers(existing.memberWorkerIds);
+      const interruptedWorkerIds = await interruptActiveWorkers([...existing.memberWorkerIds,...cancelled]);
       this.ledger.recomputeThreadState(existing.threadId);
       this.ledger.timeline.add(
         existing.threadId,
@@ -3204,7 +3413,10 @@ export class Dispatcher {
     if (!existingGroup) {
       return { kind: "refused", code: "not_found", reason: `并行施工组 ${groupId} 不存在。` };
     }
-    const cancelledGroup = this.ledger.parallelGroups.cancel(existingGroup.groupId);
+    const cancelledGroup = this.ledger.tx(() => {
+      if (!this.ledger.parallelGroups.cancel(existingGroup.groupId)) return false;
+      return this.ledger.consults.stop(existingGroup.threadId);
+    });
     if (!cancelledGroup) {
       return {
         kind: "already_terminal",
@@ -3242,6 +3454,7 @@ export class Dispatcher {
       ...(existingGroup.architectWorkerId ? [existingGroup.architectWorkerId] : []),
       ...existingGroup.legWorkerIds,
       ...verifierWorkerIds,
+      ...cancelledGroup,
     ];
     const interruptedWorkerIds = await interruptActiveWorkers(workerIds);
     this.ledger.recomputeThreadState(existingGroup.threadId);
@@ -3535,6 +3748,7 @@ export class Dispatcher {
     if (this.ledger.qualityGates.getByBuilderSeq(builderWorkerId, builderSeq)) return;
     const builder = this.ledger.workers.get(builderWorkerId);
     if (!builder || builder.mode !== "write") return;
+    if (this.ledger.isThreadTakenOver(builder.threadId) || isSupersededOutcome(builder.lastOutcome)) return;
     const reports = this.ledger.workers.reportsForWorker(builderWorkerId);
     const report = reports.find((r) => r.seq === builderSeq) ?? reports.at(-1);
     if (!report || report.status !== "done") return;
@@ -3648,6 +3862,7 @@ export class Dispatcher {
     let reviewPatchExcerpt: string | null = null;
 
     const isBuilderGateStillValid = (): boolean => {
+      if (this.ledger.isThreadTakenOver(builder.threadId)) return false;
       const freshBuilder = this.ledger.workers.get(builderWorkerId);
       if (!freshBuilder || freshBuilder.gateStatus !== "pending_review") return false;
       if (freshBuilder.groupId) {
@@ -3827,6 +4042,7 @@ export class Dispatcher {
 
     const verifierWorkerId = `w_${ulid()}`;
     const claimedVerifier = this.ledger.tx(() => {
+      if (this.ledger.isThreadTakenOver(builder.threadId)) return {ok:false as const,reason:"owner_takeover"};
       const targetMachine = this.ledger.machines.get(target.deviceId);
       if (!targetMachine) return { ok: false as const, reason: "盲审目标机器已不存在。" };
       const selection = resolveLaunchModelForTarget(targetMachine, target, this.#deps.agentModelDefault);

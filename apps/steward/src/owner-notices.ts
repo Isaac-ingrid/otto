@@ -19,7 +19,7 @@ export const NO_MODEL_KEY_NOTICE =
 
 /** The same notice for a web-only deployment, where the key goes into the workspace's Settings and
  *  the Feishu-era commands do not exist. */
-export const NO_MODEL_KEY_WEB_NOTICE = "⚠️ 还没有连接模型。请打开右上角「设置 → 模型服务」，添加 API 密钥并测试连接，然后重新发送这条消息。";
+export const NO_MODEL_KEY_WEB_NOTICE = "现在可以在工作台直接发起只读检查，无需 Steward 密钥。要使用自然语言委托，请在「设置 → 模型服务」连接模型。";
 
 /** The provider rejected the key itself: 401/403 authentication failures in the model error
  *  detail (DeepSeek answers `Authentication Fails, Your api key ... is invalid`). Retrying

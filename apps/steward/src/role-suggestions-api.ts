@@ -427,7 +427,7 @@ async function executeAcceptSuggestion(
         ownerRoleId: role.roleId,
         createdFromMsg: `user:web:${id}`,
       });
-      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, created.threadId, expectedCreatedAt);
+      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, created.threadId, expectedCreatedAt, "applied");
       const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, thread: created };
       saveReplay(deps.ledger, key, reqSig, out);
       return out;
@@ -448,7 +448,7 @@ async function executeAcceptSuggestion(
     }
     const accepted = deps.tx(() => {
       deps.ledger.notes.confirm(note.noteId, `user:web:${id}`, { reported: true });
-      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, suggestion.threadId, expectedCreatedAt);
+      const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, suggestion.threadId, expectedCreatedAt, "applied");
       const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, noteId: note.noteId };
       saveReplay(deps.ledger, key, reqSig, out);
       return out;
@@ -504,7 +504,7 @@ async function executeAcceptSuggestion(
           !deps.ledger.deps.hasMergeObserver(edge.satisfyRef)
             ? ("no_merge_observer" as const)
             : undefined;
-        const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId, expectedCreatedAt);
+        const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId, expectedCreatedAt, "applied");
         const out = {
           ok: true,
           id,
@@ -614,7 +614,7 @@ async function executeAcceptSuggestion(
   }
   await deps.armPrWatches?.();
   const accepted = deps.tx(() => {
-    const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId, expectedCreatedAt);
+    const updated = deps.ledger.roleSuggestions.markAccepted(roleId, suggestionId, act.threadId, expectedCreatedAt, "applied");
     const out = { ok: true, id, suggestion: updated, renderedSummary: rendered.summary, watch };
     saveReplay(deps.ledger, key, reqSig, out);
     return out;

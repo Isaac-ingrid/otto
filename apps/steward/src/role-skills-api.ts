@@ -19,6 +19,30 @@ import {
 } from "./ledger.ts";
 import { WorkspaceError } from "./workspace.ts";
 
+import { exportRoleBundle, importRoleBundle, type RoleBundle } from "./role-bundle.ts";
+import { PlaybookError, type Rule } from "./playbook.ts";
+
+export function roleMethods(ledger: Ledger, actor:string, b:Record<string,unknown>) {
+  const roleId = String(b.roleId ?? "");
+  const action = b.action;
+  if (action === "export") return {files:exportRoleBundle(ledger,roleId)};
+  if (action === "preview" || action === "import") {
+    try { return importRoleBundle(ledger,b.files as RoleBundle,action==="import",actor); }
+    catch (e) { if (e instanceof PlaybookError) throw e; throw new PlaybookError("invalid_bundle"); }
+  }
+  if (action === "propose") {
+    const rule = b.rule as Rule;
+    return {entryId:ledger.playbook.propose(roleId,rule,actor,[rule?.body,rule?.appliesWhen].join("\n"))};
+  }
+  if (action === "verify") {
+    ledger.playbook.verify(roleId,String(b.executionId),String(b.entryRef),String(b.reviewId),actor);
+    return {verified:true};
+  }
+  if (!Number.isSafeInteger(b.base)) throw new PlaybookError("bad_revision");
+  if (action!=="adopt" && action!=="undo" && action!=="edit" && action!=="once") throw new PlaybookError("bad_action");
+  return ledger.playbook.decide(roleId,String(b.entryId),Number(b.base),action,actor,typeof b.body==="string"?b.body:undefined);
+}
+
 export interface RoleSkillsApiDeps {
   ledger: Ledger;
   tx: <T>(fn: () => T) => T;

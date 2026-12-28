@@ -20,7 +20,13 @@ import type { StoredArtifact } from "./profiles-artifacts.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
 
+import { createCouncilStore } from "./council-store.ts";
+import type { CouncilEvidenceManifest, CouncilPhase, CouncilPreset, SeatIdentity } from "./council.ts";
+import type { StoreArtifactInput } from "./profiles-artifacts.ts";
+
 export interface CommitteeMemberMeta {
+  identity?: SeatIdentity;
+  challenge?: string;
   memberId: string;
   workerId: string;
   repoId: string;
@@ -32,6 +38,11 @@ export interface CommitteeMemberMeta {
 }
 
 export interface CommitteeRunRow {
+  phase: CouncilPhase | null;
+  phaseRevision: number;
+  preset: CouncilPreset | null;
+  manifest: CouncilEvidenceManifest | null;
+  synthesisArtifactId: string | null;
   committeeId: string;
   threadId: string;
   repoId: string | null;
@@ -103,6 +114,11 @@ function viewCommitteeRow(r: Record<string, unknown>): CommitteeRunRow {
   const status: CommitteeRunRow["status"] =
     statusRaw === "completed" || statusRaw === "cancelled" ? statusRaw : "running";
   return {
+    phase: (r.phase ?? null) as CouncilPhase | null,
+    phaseRevision: Number(r.phaseRevision ?? 0),
+    preset: r.presetSnapshotJson ? JSON.parse(String(r.presetSnapshotJson)) : null,
+    manifest: r.evidenceManifestJson ? JSON.parse(String(r.evidenceManifestJson)) : null,
+    synthesisArtifactId: r.synthesisArtifactId ? String(r.synthesisArtifactId) : null,
     committeeId: String(r.committeeId),
     threadId: String(r.threadId),
     repoId: typeof r.repoId === "string" && r.repoId.length > 0 ? r.repoId : null,
@@ -162,7 +178,10 @@ export function formatAdvisorReplyBody(args: {
 }
 
 export function createCommitteesAndAdvisor(deps: {
+  reserveAdvisor: (workerId:string,requestId:string,targetId:string)=>boolean;
   sql: SqlExecutor;
+  tx: <T>(fn:()=>T)=>T;
+  queueCouncil: (threadId:string,id:string,text:string)=>void;
   now: () => number;
   machines: {
     get: (deviceId: string) => {
@@ -215,6 +234,7 @@ export function createCommitteesAndAdvisor(deps: {
   };
   isDeviceDraining?: (deviceId: string) => boolean;
   artifacts: {
+    store: (input:StoreArtifactInput)=>StoredArtifact;
     latestForWorker: (workerId: string, kind?: "blueprint" | "patch" | "diagnosis" | "review_verdict") => StoredArtifact | null;
     captureDiagnosisFromReport: (args: {
       threadId: string;
@@ -237,6 +257,9 @@ export function createCommitteesAndAdvisor(deps: {
       mode: string;
       state: string;
       lastOutcome: string | null;
+      account?: string|null;
+      lastObservedModel?: {id:string}|null;
+      launchObservedModel?: {id:string}|null;
       workerRelation?: string;
       proposalDepth?: number;
       profileId?: string | null;
@@ -294,7 +317,9 @@ export function createCommitteesAndAdvisor(deps: {
     }
   };
 
+  const council = createCouncilStore(deps, (id):CommitteeRunRow|null => committees.get(id));
   const committees = {
+    council,
     create(input: {
       committeeId?: string;
       threadId: string;
@@ -351,7 +376,9 @@ export function createCommitteesAndAdvisor(deps: {
     },
 
     /** CAS cancel by ID (`running` -> `cancelled`). Returns updated row or null if already terminal. */
-    cancel(committeeId: string): CommitteeRunRow | null {
+    cancel(committeeId: string, revision?:number): CommitteeRunRow | null {
+      const current = committees.get(committeeId);
+      if (current?.phase) return council.cancel(committeeId,revision ?? current.phaseRevision);
       const ts = now();
       sql`
         UPDATE sh_committee_run
@@ -371,17 +398,22 @@ export function createCommitteesAndAdvisor(deps: {
       sql`
         UPDATE sh_committee_run
         SET status = 'completed', completedAt = ${ts}
-        WHERE threadId = ${threadId} AND status = 'running'
+        WHERE threadId = ${threadId} AND status = 'running' AND phase IS NULL
       `;
+      for (const c of active) if (c.phase) council.cancel(c.committeeId,c.phaseRevision);
       return active.map((c) => c.committeeId);
     },
 
     /** Checks whether `workerId` completes all members of a running committee; captures member
      *  diagnosis artifacts immediately on settle, and once all members are terminal marks the
      *  committee `completed` and builds the bounded (<= 6 KiB) `⟦event committee_ready⟧` wake. */
-    onMemberSettled(workerId: string): CommitteeBarrierReady | null {
+    onMemberSettled(workerId: string, receipt?:unknown): CommitteeBarrierReady | null {
       const active = committees.activeForWorker(workerId);
       if (!active) return null;
+      if (active.phase) {
+        council.settle(active,workerId,receipt);
+        return null;
+      }
 
       // Capture structured diagnosis artifact for the settling member immediately (idempotent).
       ensureMemberDiagnosis(active, workerId);
@@ -493,7 +525,7 @@ export function createCommitteesAndAdvisor(deps: {
     const activeCooldown = deps.cooldowns.activeLookup(machine.deviceId);
     const supportsStrictReadonly = (kind: string): boolean => {
       const reported = machine.agentCapabilities?.[kind]?.readonly;
-      if (!(typeof reported === "boolean" ? reported : kind !== "command")) return false;
+      if (reported!==true) return false;
       return deps.cooldowns.hasAvailableSlotOnMachine(machine, kind, { activeCooldown }).ok;
     };
 
@@ -609,10 +641,10 @@ export function createCommitteesAndAdvisor(deps: {
         requestedMode: "readonly",
         excludeAgents: lineageSet,
       });
-      if (res.ok && res.online && !res.draining) {
+      if (res.ok && res.online && !res.draining && res.deviceId===worker.deviceId && res.repoId===worker.repoId) {
         const machine = deps.machines.get(res.deviceId);
         const canReadonly =
-          machine?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
+          machine?.agentCapabilities?.[res.agent]?.readonly === true;
         if (canReadonly && !lineageSet.has(res.agent)) {
           targetDeviceId = res.deviceId;
           targetRepoId = res.repoId;
@@ -629,10 +661,10 @@ export function createCommitteesAndAdvisor(deps: {
           repoRef,
           requestedMode: "readonly",
         });
-        if (fallbackRes.ok && fallbackRes.online && !fallbackRes.draining) {
+        if (fallbackRes.ok && fallbackRes.online && !fallbackRes.draining && fallbackRes.deviceId===worker.deviceId && fallbackRes.repoId===worker.repoId) {
           const machine = deps.machines.get(fallbackRes.deviceId);
           const canReadonly =
-            machine?.agentCapabilities?.[fallbackRes.agent]?.readonly ?? (fallbackRes.agent !== "command");
+            machine?.agentCapabilities?.[fallbackRes.agent]?.readonly === true;
           if (canReadonly) {
             inLineageAdvisorProfile = {
               deviceId: fallbackRes.deviceId,
@@ -647,7 +679,9 @@ export function createCommitteesAndAdvisor(deps: {
     }
 
     if (!targetDeviceId || !targetRepoId || !selectedAgent) {
-      const repoMatches = deps.repos.machinesHaving(repoRef);
+      // A matching display name on another machine conveys no grant.
+      const repoMatches = deps.repos.machinesHaving(repoRef).filter(m =>
+        m.deviceId===worker.deviceId && m.repoId===worker.repoId);
       const isDraining = (deviceId: string) => Boolean(deps.isDeviceDraining?.(deviceId));
       // ADR-0035 review MF-12: always prefer healthy non-draining online machines over a draining
       // host (even the builder's own machine), falling back to a draining host only when all
@@ -714,7 +748,7 @@ export function createCommitteesAndAdvisor(deps: {
 
     const proposalId = `prop_${ulid()}`;
     const spawnedWorkerId = `w_${ulid()}`;
-    const cmdId = `proposal:${proposalId}`;
+    const cmdId = `consult:${proposalId}`;
     const formattedPrompt = formatAdvisorConsultPrompt({
       parentWorkerId: args.workerId,
       parentAgent: worker.agent,
@@ -735,6 +769,10 @@ export function createCommitteesAndAdvisor(deps: {
       return;
     }
 
+    if (!deps.reserveAdvisor(args.workerId,proposalId,spawnedWorkerId)) {
+      recordRejected("quota_exceeded","二诊超出原委托的授权范围或预算。");
+      return;
+    }
     const advisorAccount = toPersistedAccount(advisorSlotPick.slot);
     deps.workers.register({
       workerId: spawnedWorkerId,

@@ -76,6 +76,7 @@ export interface AuditedWorktreeItemView {
   mergedIntoBase: boolean;
   unmerged: boolean;
   highRisk: boolean;
+  ownerTakenOver?: boolean;
   selectable: boolean;
   safeCleanable: boolean;
   requiresRiskConfirm: boolean;
@@ -218,7 +219,10 @@ export function buildMachineWorktreeAuditResponse(input: {
     let category: WorktreeAuditCategory;
     let orphanReason: WorktreeOrphanReason | null = null;
 
-    if (!wt.managedByOtto) {
+    const ownerTakenOver = ledger.isThreadTakenOver(resolvedThreadId) ||
+      ledger.takeovers.branchTaken(deviceId,wt.repoId,wt.branch);
+    if (ownerTakenOver) category = "active";
+    else if (!wt.managedByOtto) {
       category = "external_unmanaged";
     } else if (isLocalActive || isStewardActive || isThreadBusy) {
       category = "active";
@@ -291,6 +295,7 @@ export function buildMachineWorktreeAuditResponse(input: {
       mergedIntoBase: wt.mergedIntoBase,
       unmerged,
       highRisk,
+      ownerTakenOver,
       selectable,
       safeCleanable,
       requiresRiskConfirm,

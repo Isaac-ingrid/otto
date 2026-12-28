@@ -120,6 +120,22 @@ export class RoutineService {
     this.#deps = deps;
   }
 
+  // Fixed L0 check. Neither branch of the normal triggered-probe model path
+  // is used here. The Connector still verifies the locally approved digest.
+  async inspectProbe(deviceId: string, repoId: string, probeName: string): Promise<import("./inspection.ts").Facts> {
+    const machine = this.ledger.machines.get(deviceId);
+    if (!machine?.approvedProbes?.includes(probeName) || !this.#deps.runProbe ||
+        !this.ledger.repos.get(repoId, deviceId)) return { state: "unconfigured" };
+    if (!machine.online) return { state: "offline" };
+    const res = await this.#deps.runProbe(deviceId, { repoId, probeName });
+    if (!res.ok) return { state: res.code === "machine_offline" ? "offline"
+      : ["unapproved", "not_registered_repo", "not_found", "unsupported"].includes(res.code) ? "unconfigured" : "error" };
+    if (res.probeName !== probeName) return { state: "stale" };
+    const { triggered, summary, data } = res.output;
+    return { state: "observed", revision: probeName, result: triggered ? "failure" : "success",
+      details: escapeMarkers(summary || probeName), payload: triggered ? { summary, data } : null };
+  }
+
   private get ledger(): Ledger {
     return this.#deps.ledger;
   }
@@ -365,6 +381,15 @@ export class RoutineService {
    * probes execute locally at zero LLM tokens when `triggered === false`; instruction/triggered
    * probe routines queue a ⟦routine⟧ wake.
    */
+  async #deferTakenOver(routine:RoutineRow) {
+    if (!this.ledger.isThreadTakenOver(routine.threadId)) return false;
+    if (routine.scheduleKind === "once") {
+      const retry = this.ledger.routines.rearmOnce(routine.routineId,this.now()+600_000,"deferred:owner_takeover");
+      if (retry) await this.#arm(retry);
+    } else this.ledger.routines.recordOutcome(routine.routineId,"skipped:owner_takeover");
+    return true;
+  }
+
   async fire(routineId: string, schedule?: { id?: string; time?: number }): Promise<void> {
     const routine = this.ledger.routines.get(routineId);
     if (!routine) {
@@ -373,6 +398,12 @@ export class RoutineService {
     }
     if (routine.status !== "active") {
       await this.#cancelScheduleOf(schedule?.id ?? routine.scheduleId);
+      return;
+    }
+    if (this.ledger.isThreadTakenOver(routine.threadId)) {
+      const op = `routine:${routineId}:${schedule?.time ?? Math.floor(this.now()/1000)}`;
+      if (this.ledger.routines.beginFire(routineId, op, "skipped:owner_takeover"))
+        await this.#deferTakenOver(routine);
       return;
     }
     if (routine.roleId) {
@@ -448,6 +479,7 @@ export class RoutineService {
   /** Stage 3 zero-token local probe execution: runs approved local script via ConnectorProtocol.
    *  When `triggered === false`, records `silent:probe_untriggered` with ZERO Steward LLM calls. */
   async #fireProbe(routine: RoutineRow, operationId: string): Promise<void> {
+    if (this.ledger.isThreadTakenOver(routine.threadId)) return;
     if (!this.ledger.routines.beginFire(routine.routineId, operationId, "probe_running")) return;
     if (!routine.deviceId || !routine.probeName || !this.#deps.runProbe) {
       this.ledger.routines.recordOutcome(routine.routineId, "probe_error:unconfigured");
@@ -457,6 +489,7 @@ export class RoutineService {
       probeName: routine.probeName,
       ...(routine.repoId ? { repoId: routine.repoId } : {}),
     });
+    if (this.ledger.isThreadTakenOver(routine.threadId)) { await this.#deferTakenOver(routine); return; }
     if (!res.ok) {
       if (res.code === "machine_draining" && routine.scheduleKind === "once") {
         // ADR-0035 review SF-8: defer a one-shot probe instead of permanently retiring it as `done`.
@@ -580,6 +613,11 @@ export class RoutineService {
   async fireFollowup(followupId: string): Promise<void> {
     const followup = this.ledger.followups.get(followupId);
     if (!followup || followup.status !== "open") return;
+    if (this.ledger.isThreadTakenOver(followup.threadId)) {
+      const sched = await this.#deps.schedule(new Date(this.now()+600_000),"fireFollowup",{followupId},{idempotent:true});
+      this.ledger.followups.setScheduleId(followupId,sched.id);
+      return;
+    }
     if (!this.ledger.followups.beginFire(followupId, "fired")) return; // duplicate fire
     const thread = this.ledger.threads.get(followup.threadId);
     const nextHops = (thread?.autoHops ?? 0) + 1;

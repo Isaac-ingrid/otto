@@ -5,7 +5,27 @@ import { resolveStartWorkerRepoTarget, roleCoversRepo } from "../role-templates.
 import { verifyRouteForRole } from "../roles-routing.ts";
 import { resolveSessionRoleBinding } from "./role-brief.ts";
 
+// Inspection has no general-purpose tools, even for an all-repos triage Role.
+// Inputs are capabilities bound by the host. There are no model-controlled
+// repository IDs, action payloads, urgency flags or arbitrary commands.
+export const INSPECTION_TOOLS = ["read_watch_evidence", "read_approved_probe", "record_finding"] as const;
+export function isToolPermittedInInspectionTurn(name: string, args: Record<string, unknown>) {
+  return INSPECTION_TOOLS.some(tool => tool === name) && Object.keys(args).length === 0;
+}
+
+// Admission mints route:slack_<installationId>. The marker survives deletion
+// of the route and must win even over a claimed user ref in a derived turn.
+export function slackRestricted(run?: {
+  operationId: string; provenance?: string; relaySource?: string | null;
+} | null) {
+  return Boolean(run && (run.operationId.startsWith("webhook:slack:") ||
+    run.provenance?.startsWith("route:slack_") || run.relaySource?.startsWith("route:slack_")));
+}
+
+export const SLACK_BOUNDARY = "Slack · read-only triage. Continue in Otto Workspace / 仅限分诊，请回工作台操作。";
+
 export const OBSERVER_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
+  "consult_role",
   "start_worker",
   "spawn_committee",
   "dispatch_plan",
@@ -52,8 +72,11 @@ export const TRIAGE_EVENT_BLOCKED_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 /** Tool names removed from model exposure for `session` (`conv.configure({ tools: { remove } })`). */
-export function exposedToolRemovalNames(ledger: Ledger, session: string): ReadonlySet<string> {
+export function exposedToolRemovalNames(ledger: Ledger, session: string, tools: readonly { name: string }[] = []): ReadonlySet<string> {
   const remove = new Set<string>();
+  if (ledger.runs.openRows(session).some(slackRestricted)) {
+    for (const tool of tools) remove.add(tool.name);
+  }
   const { boundThread, boundRole } = resolveSessionRoleBinding(ledger, session);
 
   if (session !== "1") {
@@ -61,6 +84,7 @@ export function exposedToolRemovalNames(ledger: Ledger, session: string): Readon
   }
   if (!boundRole || boundRole.status === "archived") {
     remove.add("suggest_role_action");
+    remove.add("propose_playbook");
     remove.add("read_role_skill");
   } else {
     remove.add("thread_dep_add");
@@ -166,6 +190,15 @@ export function enforceRoleToolBoundary(
   boundThread: ThreadRow | null,
   boundRole: ResidentRoleRow | null,
 ): { block?: string; args?: Record<string, unknown> } {
+  if (slackRestricted(run)) return { block: SLACK_BOUNDARY };
+  if (run?.provenance.startsWith("consult:") || run?.operationId.startsWith("consult:"))
+    return {block:"consultation_has_no_tools"};
+  if (callName==="consult_role" && (run?.kind!=="user" || !run.provenance.startsWith("user:") ||
+      run.draftOnly || (boundRole && boundRole.allowedToolPreset==="observer")))
+    return {block:"consultation_requires_owner_turn"};
+  if (run?.provenance.startsWith("inspection:")) {
+    return isToolPermittedInInspectionTurn(callName, rawArgs) ? {} : { block: "inspection_boundary" };
+  }
   if (run?.draftOnly && !isToolPermittedInDraftOnlyTurn(callName, rawArgs)) {
     return {
       block: `refused: 当前回合为「起草施工方案」只读草案模式（draftOnly），禁止调用 ${callName}${callName === "start_worker" ? "（写模式）" : ""}；请调用 suggest_role_action(kind='launch_plan') 提交待审建议交由 Owner 批准。`,

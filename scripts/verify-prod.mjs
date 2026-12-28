@@ -7,7 +7,7 @@
  *    notification state (`otto notify status`).
  * 2. Local vs. remote `steward-node.mjs` SHA-256 bundle alignment.
  * 3. Remote VPS `/opt/otto/doctor.sh` health check (systemd services, TLS cert window, SQLite backup, outbox).
- * 4. Remote SQLite migrations (`050`–`082` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
+ * 4. Remote SQLite migrations (`050`–`089` tables, columns, and indexes) and connected machine snapshot (`sh_machine`).
  * 5. Zero-secret loopback route liveness & auth/HMAC/session gate checks (`PROD_LOOPBACK_PROBES`).
  */
 import { execFileSync } from "node:child_process";
@@ -52,6 +52,7 @@ export function buildRemoteSchemaCheckScript(dbPath = "/var/lib/otto/steward.sql
   }
 
   const sqlBatch = [
+    `SELECT 'MIGRATION:' || id FROM _migrations WHERE id='${PROD_SCHEMA_EXPECTATIONS.latestMigration}';`,
     `SELECT 'TABLE:' || name FROM sqlite_master WHERE type='table' AND name IN (${tableInClause}) ORDER BY name;`,
     ...colQueries,
     `SELECT 'IDX:' || name FROM sqlite_master WHERE type='index' AND name IN (${indexInClause}) ORDER BY name;`,
@@ -148,7 +149,7 @@ export function runVerifyProdCli() {
     failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 3. SQLite migrations (050–082) & machine state
+  // 3. SQLite migrations (050–089) & machine state
   section(`3/4 Cloud SQLite Migrations (${PROD_SCHEMA_EXPECTATIONS.migrationRange}) & Machine Snapshot`);
   try {
     const sqlOut = execFileSync("bash", [remoteSh, buildRemoteSchemaCheckScript()], {
@@ -182,6 +183,9 @@ export function runVerifyProdCli() {
       .filter((key) => !foundCols.has(key));
     const missingIndexes = PROD_SCHEMA_EXPECTATIONS.indexes.filter((idx) => !foundIndexes.has(idx));
     const gaps = [...missingTables, ...missingCols, ...missingIndexes];
+    if (!sqlOut.split(/\r?\n/).includes('MIGRATION:' + PROD_SCHEMA_EXPECTATIONS.latestMigration)) {
+      gaps.push(PROD_SCHEMA_EXPECTATIONS.latestMigration);
+    }
 
     if (gaps.length === 0) {
       pass(

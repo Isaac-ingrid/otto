@@ -404,6 +404,15 @@ export function extractOwnerTypedSegments(raw: string): string[] {
   return segments;
 }
 
+/** For a dedicated confirmation field, the entire value must be owner text.
+ * Unlike note excerpts, no trusted substring can authorize a mixed payload. */
+export function isOwnerConfirmationText(body: string): boolean {
+  if (!body || body !== body.trim() || body.includes("\0") ||
+      /<(?:suppliedMaterials|external_summary)\b|\[PEER_AGENT_HANDOFF\]|⟦/iu.test(body)) return false;
+  const segments = extractOwnerTypedSegments(body);
+  return segments.length === 1 && segments[0] === body;
+}
+
 /** Verifies `draftText` appears verbatim at a clause boundary inside an owner-typed segment. */
 export function matchesOwnerVerbatimExcerpt(rawMessage: string, draftText: string): boolean {
   const quote = normalizeNoteText(draftText);

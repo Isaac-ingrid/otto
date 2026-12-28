@@ -141,7 +141,7 @@ function resolveFindingRef(
   if (artCommitteeId) {
     const srcCmt = ledger.committees.get(artCommitteeId);
     if (srcCmt) {
-      if (srcCmt.status !== "completed") {
+      if (srcCmt.status !== "completed" || (srcCmt.phase && srcCmt.phase !== "completed") || ledger.isThreadTakenOver(srcCmt.threadId)) {
         return {
           ok: false,
           code: "committee_not_completed",
@@ -211,7 +211,7 @@ export function resolveLaunchPlanTarget(
     if (!cmt) {
       return { ok: false, code: "committee_not_found", reason: `来源会诊 ${action.sourceCommitteeId} 不存在。` };
     }
-    if (cmt.status !== "completed") {
+    if (cmt.status !== "completed" || (cmt.phase && cmt.phase !== "completed") || ledger.isThreadTakenOver(cmt.threadId)) {
       return {
         ok: false,
         code: "committee_not_completed",

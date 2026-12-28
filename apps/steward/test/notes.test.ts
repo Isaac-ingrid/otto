@@ -1091,6 +1091,9 @@ describe("notes trust gates: the evidence rules (PR #44 review finding 3)", () =
       fauxAssistantMessage([fauxToolCall("no_action", { reason: "记账完成" })]),
     );
     await fake.emit("report", workerId, { type: "report", status: "done", summary: "任务完成" });
+    // emit() only sends the WebSocket frame. Do not observe an empty wake
+    // queue before the report has even reached Steward's durable inbox.
+    await fake.waitForEventsAck(workerId);
     await waitRunsSettled();
 
     const requests = await modelRequests();

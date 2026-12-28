@@ -81,6 +81,7 @@ describe("search tool authority boundary", () => {
     let run = { operationId: "user:om_1", kind: "user", provenance: "user:om_1", routedThreadId: null };
     const webSearch = vi.fn(async () => ({ searchedAt: "2026-11-12T01:00:00Z", results: [{ title: "A", url: "https://example.com", snippet: "text" }] }));
     const ctx = {
+      ledger: { continuation: { stale: () => false } },
       buildBrief: () => "",
       currentRun: async () => run,
       ownerMessageText: async () => "请查今天的天气",
@@ -133,7 +134,7 @@ describe("search tool authority boundary", () => {
       routedThreadId: null,
     };
     const ctx = {
-      ledger: { threads: { get: () => null }, notes: { renderResidentSection: () => "" } },
+      ledger: { continuation: { stale: () => false }, threads: { get: () => null }, notes: { renderResidentSection: () => "" } },
       buildBrief: () => "",
       currentRun: async () => run,
       checkProvenanceRef: async () => true,

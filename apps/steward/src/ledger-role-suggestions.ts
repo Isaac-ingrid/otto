@@ -34,6 +34,10 @@ export interface RoleSuggestionRow {
   resolvedThreadId: string | null;
   createdAt: number;
   decidedAt: number | null;
+  subjectKey: string | null;
+  issueKey: string | null;
+  subjectRevision: string | null;
+  startedAt: number | null;
 }
 
 export interface InboundRouteRow {
@@ -82,6 +86,10 @@ const viewSuggestion = (r: Record<string, unknown>): RoleSuggestionRow => {
     resolvedThreadId: (r.resolvedThreadId as string | null) ?? null,
     createdAt: Number(r.createdAt ?? 0),
     decidedAt: typeof r.decidedAt === "number" ? r.decidedAt : null,
+    subjectKey: (r.subjectKey as string | null) ?? null,
+    issueKey: (r.issueKey as string | null) ?? null,
+    subjectRevision: (r.subjectRevision as string | null) ?? null,
+    startedAt: typeof r.startedAt === "number" ? r.startedAt : null,
   };
 };
 
@@ -150,6 +158,32 @@ export function createRoleSuggestionAndRouteStores(deps: {
   };
 
   const roleSuggestions = {
+    // Only the receipt of a started worker counts. The command embeds the generation
+    // that the Owner actually saw. A receipt may race the acceptance transaction.
+    workerStarted(cmdId: string | null, at: number) {
+      const match = /^(?:role-sug|suggest):(sug_[\w-]+):(\d+)(?::(?:arch|leg\d+))?$/.exec(cmdId ?? "");
+      if (!match) return;
+      sql`UPDATE sh_role_suggestion SET startedAt = ${at}
+          WHERE suggestionId = ${match[1]!} AND createdAt = ${Number(match[2])}
+            AND startedAt IS NULL AND status IN ('pending','snoozed','accepted')`;
+    },
+    // Projection for the authenticated Owner only. Never feed this into Role briefs.
+    ownerPending() {
+      reopenExpiredSnoozed();
+      const groups = new Map<string, { title: string; rationale: string; threadId: string | null;
+        subjectKey: string; inspection: boolean; members: {roleId: string; suggestionId: string; createdAt: number}[] }>();
+      for (const row of sql<RoleSuggestionRow>`SELECT roleId, suggestionId, createdAt, title, rationale,
+          threadId, provenance, subjectKey, issueKey, subjectRevision FROM sh_role_suggestion
+          WHERE status = 'pending' AND subjectKey IS NOT NULL AND issueKey IS NOT NULL
+            AND subjectRevision IS NOT NULL ORDER BY createdAt DESC, suggestionId`) {
+        const key = JSON.stringify([row.subjectKey, row.issueKey, row.subjectRevision]);
+        const group = groups.get(key) ?? { title: row.title, rationale: row.rationale, threadId: row.threadId,
+          subjectKey: row.subjectKey!, inspection: row.provenance.startsWith("inspection:"), members: [] };
+        group.members.push({ roleId: row.roleId, suggestionId: row.suggestionId, createdAt: row.createdAt });
+        groups.set(key, group);
+      }
+      return [...groups.values()];
+    },
     get(suggestionId: string): RoleSuggestionRow | null {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_role_suggestion WHERE suggestionId = ${suggestionId}`[0];
       if (!row) return null;
@@ -194,6 +228,9 @@ export function createRoleSuggestionAndRouteStores(deps: {
       repoId?: string | null;
       threadId?: string | null;
       proposedAction?: ProposedRoleAction | null;
+      subjectKey?: string | null;
+      issueKey?: string | null;
+      subjectRevision?: string | null;
       provenance: string;
     }): { outcome: "created" | "refreshed" | "suppressed_cooldown"; suggestion: RoleSuggestionRow } {
       return tx(() => {
@@ -201,13 +238,17 @@ export function createRoleSuggestionAndRouteStores(deps: {
         const ts = now();
         const actionJson = input.proposedAction ? JSON.stringify(ProposedRoleActionSchema.parse(input.proposedAction)) : null;
         const severity: SuggestionSeverity = input.severity ?? "info";
+        const { subjectKey = null, issueKey = null, subjectRevision = null } = input;
+        if (input.provenance.startsWith("inspection:") && (severity === "urgent" || actionJson || !subjectKey || !issueKey || !subjectRevision)) {
+          throw new Error("inspection_boundary");
+        }
         const existingRow = sql<Record<string, unknown>>`
           SELECT * FROM sh_role_suggestion WHERE roleId = ${input.roleId} AND dedupeKey = ${input.dedupeKey} LIMIT 1
         `[0];
         if (existingRow) {
           const existing = viewSuggestion(existingRow);
-          if (existing.status === "dismissed" && existing.quietUntil !== null && ts < existing.quietUntil) {
-            return { outcome: "suppressed_cooldown", suggestion: existing };
+          if (existing.provenance.startsWith("inspection:") !== input.provenance.startsWith("inspection:")) {
+            throw new Error("inspection_key_reserved");
           }
           if (existing.status === "pending" || existing.status === "snoozed") {
             // Plan §4.2 / ADR-0024 Decision 7: while pending/snoozed, ONLY refresh rationale so a
@@ -219,6 +260,21 @@ export function createRoleSuggestionAndRouteStores(deps: {
             `;
             return { outcome: "refreshed", suggestion: roleSuggestions.get(existing.suggestionId)! };
           }
+        }
+        // Legacy suggestions use their Role-local key. Versioned ones retain the
+        // same cooldown even when a producer changes its dedupeKey.
+        const cooldown = (row: RoleSuggestionRow) =>
+          (row.status === "dismissed" && row.quietUntil !== null && ts < row.quietUntil) ||
+          (row.status === "accepted" && row.startedAt !== null && ts < row.startedAt + 14 * 86_400_000);
+        const candidates = subjectKey && issueKey && subjectRevision
+          ? sql<Record<string, unknown>>`SELECT * FROM sh_role_suggestion WHERE roleId = ${input.roleId}
+              AND subjectKey = ${subjectKey} AND issueKey = ${issueKey} AND subjectRevision = ${subjectRevision}
+              AND status IN ('dismissed','accepted')`
+          : existingRow && (existingRow.subjectRevision ?? null) === subjectRevision ? [existingRow] : [];
+        const quiet = candidates.map(viewSuggestion).find(cooldown);
+        if (quiet) return { outcome: "suppressed_cooldown", suggestion: quiet };
+        if (existingRow) {
+          const existing = viewSuggestion(existingRow);
           const nextCreatedAt = Math.max(ts, existing.createdAt + 1);
           sql`
             UPDATE sh_role_suggestion SET
@@ -229,6 +285,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
               threadId = ${input.threadId ?? null},
               proposedActionJson = ${actionJson},
               provenance = ${input.provenance},
+              subjectKey = ${subjectKey}, issueKey = ${issueKey}, subjectRevision = ${subjectRevision}, startedAt = NULL,
               status = 'pending',
               snoozedUntil = NULL,
               quietUntil = NULL,
@@ -243,11 +300,12 @@ export function createRoleSuggestionAndRouteStores(deps: {
         sql`
           INSERT INTO sh_role_suggestion (
             suggestionId, roleId, dedupeKey, severity, title, rationale, repoId, threadId,
-            proposedActionJson, provenance, status, createdAt
+            proposedActionJson, provenance, status, createdAt, subjectKey, issueKey, subjectRevision
           )
           VALUES (
             ${suggestionId}, ${input.roleId}, ${input.dedupeKey}, ${severity}, ${input.title}, ${input.rationale},
-            ${input.repoId ?? null}, ${input.threadId ?? null}, ${actionJson}, ${input.provenance}, 'pending', ${ts}
+            ${input.repoId ?? null}, ${input.threadId ?? null}, ${actionJson}, ${input.provenance}, 'pending', ${ts},
+            ${subjectKey}, ${issueKey}, ${subjectRevision}
           )
         `;
         return { outcome: "created", suggestion: roleSuggestions.get(suggestionId)! };
@@ -306,7 +364,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
         const actionJson = JSON.stringify(ProposedRoleActionSchema.parse(nextAction));
         const nextCreatedAt = Math.max(now(), current.createdAt + 1);
         sql`
-          UPDATE sh_role_suggestion SET proposedActionJson = ${actionJson}, createdAt = ${nextCreatedAt}
+          UPDATE sh_role_suggestion SET proposedActionJson = ${actionJson}, createdAt = ${nextCreatedAt}, startedAt = NULL
           WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;
@@ -317,6 +375,7 @@ export function createRoleSuggestionAndRouteStores(deps: {
       suggestionId: string,
       resolvedThreadId?: string | null,
       expectedCreatedAt?: number,
+      receipt?: "applied",
     ): RoleSuggestionRow {
       return tx(() => {
         const current = roleSuggestions.get(suggestionId);
@@ -326,7 +385,8 @@ export function createRoleSuggestionAndRouteStores(deps: {
           throw onStoreError("suggestion_stale", { expectedCreatedAt, currentCreatedAt: current.createdAt });
         }
         sql`
-          UPDATE sh_role_suggestion SET status = 'accepted', resolvedThreadId = ${resolvedThreadId ?? current.threadId ?? null}, decidedAt = ${now()}
+          UPDATE sh_role_suggestion SET status = 'accepted', resolvedThreadId = ${resolvedThreadId ?? current.threadId ?? null},
+            startedAt = COALESCE(startedAt, ${receipt === "applied" ? now() : null}), decidedAt = ${now()}
           WHERE suggestionId = ${suggestionId} AND createdAt = ${current.createdAt}
         `;
         return roleSuggestions.get(suggestionId)!;

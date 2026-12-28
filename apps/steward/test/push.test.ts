@@ -106,7 +106,7 @@ describe("opt-in Web Push", () => {
     expect(sends.mock.calls[1]![0]).toBe(endpoint);
   });
 
-  it("recovers a settled report after a crash without replaying a delivered alert", async () => {
+  it("recovers a consent report but skips ordinary completions after a crash without replaying a delivered alert", async () => {
     const { config, subscription } = await keys();
     const sends = vi.fn(async () => new Response(null, { status: 201 }));
     const result = await runInDurableObject(ownerStub(), async (instance: Steward) => {
@@ -116,15 +116,30 @@ describe("opt-in Web Push", () => {
       const now = Date.now();
       sql`INSERT INTO sh_outbound (id, channel, kind, receiveId, payload, urgency, status, nextAttemptAt, createdAt, sentAt)
         VALUES (${"notify:report:crash"}, ${"local"}, ${"card"}, ${"owner"}, ${"{}"}, ${"quiet"}, ${"sent"}, ${now}, ${now}, ${now})`;
+      const consent = JSON.stringify({ card: { text: "secret business text", buttons: [{ action: "pr_approve" }] } });
+      sql`INSERT INTO sh_outbound (id,channel,kind,receiveId,payload,urgency,status,nextAttemptAt,createdAt,sentAt)
+        VALUES ('notify:report:approval:1','local','card','owner',${consent},'push','sent',${now},${now},${now})`;
+      sql`INSERT INTO sh_question(qid,threadId,text,askedAt) VALUES ('q_push',NULL,'secret business text',${now})`;
+      const ask = JSON.stringify({ card: { text: "secret business text", buttons: [{ action: "ask:q_push:0" }] } });
+      for (const id of ["ask:push", "notify:resume_failed:job"]) {
+        sql`INSERT INTO sh_outbound (id,channel,kind,receiveId,payload,urgency,status,nextAttemptAt,createdAt,sentAt)
+          VALUES (${id},'local','card','owner',${ask},'push','sent',${now},${now},${now})`;
+      }
       service.reconcile();
+      expect(sql`SELECT outboundId,kind FROM sh_push_job ORDER BY outboundId`).toEqual([
+        { outboundId: "ask:push", kind: "attention" },
+        { outboundId: "notify:report:approval:1", kind: "attention" },
+        { outboundId: "notify:resume_failed:job", kind: "attention" },
+      ]);
       service.reconcile();
       await service.drain();
       service.reconcile();
       await service.drain();
       return sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_push_job WHERE sentAt IS NOT NULL`[0]!.n;
     });
-    expect(result).toBe(1);
-    expect(sends).toHaveBeenCalledTimes(1);
+    expect(result).toBe(3);
+    expect(sends).toHaveBeenCalledTimes(3);
+    expect(JSON.stringify(sends.mock.calls)).not.toContain("secret business text");
   });
 
   it("queues once per outbound id, encrypts generic content and retires an expired endpoint", async () => {

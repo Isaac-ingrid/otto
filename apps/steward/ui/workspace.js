@@ -6,6 +6,9 @@
 //
 // Everything on screen is built with h() (dom.js) from text nodes: nothing a message, an agent
 // or a repository contains is ever parsed as HTML.
+import { localPanel } from './onboarding.js';
+import { addTakeoverReminders, takeoverPanel } from './owner-takeover.js';
+import { isOwnerHandoff, openOwnerHandoff } from './owner-handoff.js';
 import { h, icon, paintIcons, providerIcon, renderMobileCount } from './dom.js';
 import { applyStatic, getLocale, localeTag, setLocale, t, tOr } from './i18n.js';
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, safeUrl, trimOpenMarkup } from './format.js';
@@ -16,6 +19,7 @@ import { controlPlaneCounts, createControlPlane } from './control-plane.js';
 import { createPrDiagnosisModal } from './pr-diagnosis.js';
 import { applyThreadState, lastTimelineId, mergeTimeline } from './thread-frames.js';
 import { createSearchPalette } from './search-palette.js';
+import { externalPanel } from './external-view.js';
 import { renderApiTokensPanel } from './api-tokens-view.js';
 import {
   isShareableArtifactKind,
@@ -47,7 +51,7 @@ import {
   fanoutStoppedToastText,
   launchPlanErrorMessage,
   reconcileDraftRequestedCommittees,
-  renderThreadFanoutCard,
+  renderThreadFanoutCard, renderCouncilForm,
 } from './fanout-view.js';
 import { formatWorkerAgentSlotLabel } from './account-slots-view.js';
 import { createAccountSlotsController } from './account-slots-controller.js';
@@ -62,8 +66,12 @@ import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { createArtifactFrameController, isHtmlArtifactKind } from './artifact-frame.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
+
+import { activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton } from './activity-view.js';
+import { reviewLines, checkReviewAnchor } from './model.js';
+import { reviewAllowed, commentPanel, patchNodes, reviewNode } from './diff-review-view.js';
 
 const $ = (selector) => document.querySelector(selector);
 const cap = (word) => word.charAt(0).toUpperCase() + word.slice(1);
@@ -73,6 +81,9 @@ let detailsOverlay = null;
 
 const state = {
   snapshot: null,
+  activity: null,
+  visit: {},
+  review: null,
   csrf: '',
   selected: null,
   selectedRole: null,
@@ -275,17 +286,129 @@ function buttonLabel(button) {
 const cardTitle = (card) => (KNOWN_TITLES[card.title] ? t(KNOWN_TITLES[card.title]) : card.title);
 const cardHeading = (card) => cardTitle(card) || card.body[0] || t(`kind${cap(card.kind)}`);
 
+const undoWindow = createUndoWindow(window, document,
+  () => navigator.onLine && state.connection === 'live' && !state.fatal,
+  visible => { $('.decision-undo').hidden = !visible; });
+
+function drawActivity() {
+  if (!state.activity || state.review || !state.snapshot) return;
+  const root = $('#activity-view');
+  preservingFocus(root, () => renderActivity(root, {
+    snapshot: state.snapshot, filter: state.activity, project: activeProjectLens(), visit: state.visit,
+    navigate: activity => go({ activity }),
+    refresh: () => {
+      state.visit = {};
+      $('.activity-list').replaceChildren();
+      drawActivity();
+    },
+    cardNode: item => item.takeover ? takeoverControls(threadById(item.threadId), true) :
+      cardNode(item, item.id, true, item.skillOffer, item, item.depReady, item.htmlDecision),
+    edit: editWorkflow,
+  }));
+}
+
+function editWorkflow(thread) {
+  const dialog = $('#workflow-dialog');
+  const field = value => h('textarea', { maxlength: 1000, rows: 3 }, value ?? '');
+  const done = field(thread.workflow.doneMeans);
+  const next = field(thread.workflow.nextAction);
+  const error = h('p', { role: 'alert', class: 'diff-error' });
+  const save = h('button', { class: 'button primary', type: 'submit' }, t('activitySave'));
+  const form = h('form', { class: 'workflow-form' }, h('h2', null, thread.title),
+    h('label', null, t('activityDone'), done), h('label', null, t('activityNext'), next),
+    error, save, h('button', { class: 'button quiet', type: 'button', onclick: () => dialog.close() }, t('close')));
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const { status } = await request(`/app/api/threads/${thread.id}/workflow`, {
+        doneMeans: done.value, nextAction: next.value, workflowRevision: thread.workflow.workflowRevision,
+      }, 'PATCH');
+      if (status === 200 && form.isConnected) dialog.close();
+      else error.textContent = status === 409 ? t('activityConflict') : t('actionFailed');
+      await refresh();
+    } catch { error.textContent = t('actionFailed'); }
+    finally { save.disabled = false; }
+  });
+  const facts = h('details', null, h('summary', null, t('contextFacts')));
+  form.append(facts);
+  const path = `/app/api/threads/${thread.id}/constraints`;
+  request(path).then(({ status, data }) => {
+    if (status !== 200 || !facts.isConnected) return;
+    done.readOnly = data.facts.some(f => f.status === 'active' && f.kind === 'acceptance');
+    facts.className = 'context-facts';
+    const names = { boundary: t('fact_boundary'), goal: t('fact_goal'), acceptance: t('fact_acceptance'), decision: t('fact_decision') };
+    const kind = h('select', null, Object.entries(names).map(([value, label]) => h('option', { value }, label)));
+    const body = h('input', { type: 'text', maxlength: 4000, 'aria-label': t('contextFacts') });
+    body.addEventListener('paste', e => e.preventDefault());
+    body.addEventListener('drop', e => e.preventDefault());
+    const button = (key, onclick) => h('button', { type: 'button', class: 'button quiet', onclick }, t(key));
+    let replacing;
+    const commit = async change => {
+      try {
+        const res = await request(path, { ...change, revision: data.revision, confirm: true });
+        if (res.status !== 200) { error.textContent = t('contextError'); return; }
+        dialog.close();
+        await refresh();
+      } catch { error.textContent = t('actionFailed'); }
+    };
+    facts.append(h('p', { class: 'dialog-copy' }, t('contextNotice')));
+    for (const f of data.facts) {
+      facts.append(h('p', null, names[f.kind], ' · ', f.status === 'active' ? f.body : t('contextReplaced') + ' #' + f.revision,
+        f.status === 'active' && button('contextReplace', () => {
+          kind.value = f.kind;
+          kind.disabled = true;
+          replacing = f.constraintId;
+          body.value = f.body;
+          body.focus();
+        }),
+        button('contextRemove', () => {
+          if (window.confirm(t('contextRemove') + '?')) void commit({ action: 'remove', constraintId: f.constraintId });
+        })));
+    }
+    facts.append(kind, body, button('contextConfirm', () => commit({
+      action: replacing ? 'replace' : 'approve', constraintId: replacing, kind: kind.value, body: body.value.trim(),
+    })));
+  }).catch(() => { error.textContent = t('actionFailed'); });
+  dialog.replaceChildren(form);
+  dialog.showModal();
+}
+
+function decideCard(button, extra) {
+  const { card: id, action } = button.dataset;
+  const item = liveDecision(state.snapshot, id);
+  if (!item || state.busyCards.has(id)) return toast(t('activityStale'));
+  const version = decisionVersion(item);
+  const commit = () => {
+    if (!liveDecision(state.snapshot, id, version)) return toast(t('activityStale'));
+    return act(id, action, extra);
+  };
+  if (canUndo(item, action) && !extra.note && !extra.repoId) return undoWindow.stage(commit);
+  undoWindow.cancel();
+  // Dedicated PR and routine confirmation buttons in Chat already state their intent.
+  // In Activity, mobile and review always ask again before a consequential decision.
+  if (state.activity || state.review || matchMedia('(max-width: 650px)').matches ||
+      item.hasDeferredAction || /^(depready:start|racepick:|gate:|skill_offer_accept|rolesug:|asknew:|pr_approve)/.test(action) ||
+      (action.startsWith('ask:') && !item.htmlDecision)) {
+    if (!window.confirm(t('activityConfirm', { action: [item.title, button.textContent, action].join(' · ') }))) return;
+  }
+  return commit();
+}
+
 function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, depReady = null, htmlDecision = null) {
   const busy = state.busyCards.has(cardId);
+  const decision = open ? liveDecision(state.snapshot, cardId) : null;
+  if (open && !decision) return h('div', { class: 'card activity-stale' }, t('activityStale'));
   const depSlot = resolveCardDepReadySlot({
     card, cardId, open, depReady, busy, selections: state.depReadySelections,
-    onChange: () => { renderFeed(false); renderContext(); },
+    onChange: () => { renderFeed(false); renderContext(); drawActivity(); },
   });
   const selectedOptId = open && htmlDecision ? (state.cardSelections.get(cardId) ?? null) : null;
   const selectedOpt = selectedOptId && htmlDecision ? (htmlDecision.options.find((o) => o.id === selectedOptId) ?? null) : null;
   const draftNote = open && htmlDecision ? (state.cardAnnotations.get(cardId) ?? '') : '';
   const frameOpen = Boolean(open && htmlDecision && state.openCardFrames.has(cardId));
   const actions = [
+    ...(decision?.id.startsWith('race:') ? [reviewButton(decision.threadId, null, cardId.slice(5))] : []),
     ...depSlot.leadingActions,
     ...depSlot.buttons.map((button) => {
       const label = buttonLabel(button);
@@ -318,7 +441,7 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
       disabled: busy ? true : null,
     }, icon('sparkle'), t('actionSkillOfferPreview')));
   }
-  const canAnswer = canAnswerCard(card, cardId, open);
+  const canAnswer = canAnswerCard(card, cardId, open) && !decision?.hasDeferredAction;
   const reportArtMatch = (card.kind === 'report' || card.kind === 'update')
     ? (card.body ?? []).map((line) => /\b(art_[0-9A-HJKMNP-TV-Z]{26})\b/.exec(String(line))?.[1] ?? null).find(Boolean) ?? null
     : null;
@@ -355,6 +478,11 @@ function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, dep
       projectAttr?.projectSlug ? renderProjectSlugBadge(projectAttr.projectSlug, projectAttr.projectName) : null),
     cardTitle(card) ? h('h3', { class: 'card-title' }, cardTitle(card)) : null,
     card.body.length ? h('div', { class: 'card-body' }, card.body.map(markup)) : null,
+    decision ? h('div', { class: 'decision-context' },
+      h('p', null, card.kind === 'memory' || cardId.startsWith('skilloffer:') ? t('activityOptional') :
+        card.kind === 'question' && !decision.hasDeferredAction && !/^(race|gate|prwatchapproval|depstale):/.test(cardId)
+          ? t('activityQuestion') : t('activityWhy')),
+      h('small', null, t('activityEvidence', { ref: cardId }), ' · ', new Date(decision.at).toLocaleString(localeTag()))) : null,
     depSlot.infoNode,
     frameBox,
     draftBox,
@@ -393,6 +521,7 @@ function renderTop() {
 }
 
 function renderConnection() {
+  if (state.connection !== 'live') { undoWindow.cancel(); cancelReviewCheck(); }
   $('#connection').dataset.state = state.connection;
   $('#connection-label').textContent = t(state.connection === 'live' ? 'live' : state.connection);
 }
@@ -479,7 +608,11 @@ function renderSidebar() {
   const homeHref = urlFor(null, null, null);
   $('.all-conversation').setAttribute('href', homeHref);
   $('.brand')?.setAttribute('href', homeHref);
-  const isHomeActive = !state.selected && !state.selectedRole;
+  const isHomeActive = !state.selected && !state.selectedRole && !state.activity;
+  const activityLink = $('.activity-link');
+  activityLink.href = activityHref(state.activity, state.projectSlug);
+  activityLink.classList.toggle('active', !!state.activity);
+  activityLink.setAttribute('aria-current', state.activity ? 'page' : 'false');
   $('.all-conversation').classList.toggle('active', isHomeActive);
   if (!isHomeActive) $('.all-conversation').removeAttribute('aria-current');
   else $('.all-conversation').setAttribute('aria-current', 'page');
@@ -616,7 +749,9 @@ function setProjectFilter(nextSlug, { push = true } = {}) {
     : clean;
   if (resolved === state.projectSlug) return;
   state.projectSlug = resolved;
-  if (push) history.pushState(null, '', urlFor(state.selected, state.session, state.selectedRole, resolved));
+  state.visit = {};
+  if (state.activity) renderPane();
+  if (push) history.pushState(null, '', state.activity ? activityHref(state.activity, resolved) : urlFor(state.selected, state.session, state.selectedRole, resolved));
   if (state.snapshot) {
     renderSidebar();
     renderFeed(false);
@@ -794,14 +929,37 @@ async function cancelFanoutAction(target) {
   }
 }
 
-async function draftPlanFromCommitteeAction(committeeId) {
+async function submitCouncil(payload) {
+  try {
+    const {status,data} = await request('/app/api/council',{id:uuid(),...payload});
+    if (status!==200) toast(data?.reason || data?.error || t('cpActionFailed'));
+    else if (data.saved) toast(t('cSave')+' ✓');
+    await refresh();
+  } catch { toast(t('cpActionFailed')); }
+}
+async function submitPlaybook(payload) {
+  try {
+    const {status,data} = await request('/app/api/playbook',payload);
+    if (status===409) window.alert([t('pbConflict'),data.category,data.appliesWhen,'− '+(data.current || '—'),'+ '+data.proposed].join('\n'));
+    else if (status!==200) toast(data?.error==='policy_change_forbidden' ? t('pbForbidden') : t('cpActionFailed'));
+    else if (data.once && state.selectedRole===payload.roleId) {
+      const input = $('#message-input');
+      input.value += '\n'+t('pbOnceHint')+' · '+data.once;
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+      input.focus();
+    } else if (data.adopted) toast(t('pbActive')+' · v'+data.revision);
+    await Promise.all([refresh(),loadRolesDetail()]);
+  } catch { toast(t('cpActionFailed')); }
+}
+
+async function draftPlanFromCommitteeAction(committeeId,phaseRevision) {
   const busyTag = committeeId ? `draft:${committeeId}` : null;
   if (!busyTag || state.fanoutBusy.has(busyTag) || state.draftRequestedCommittees.has(committeeId)) return;
   state.fanoutBusy.add(busyTag);
   renderFeed(false);
   try {
     const { status, data } = await request('/app/api/fanouts/draft-plan', {
-      id: uuid(),
+      id: uuid(),phaseRevision,
       committeeId,
     });
     if ((status === 200 || status === 202) && data?.ok) {
@@ -968,7 +1126,8 @@ function renderFeed(stick) {
         findingsOpenState,
         memberOpenState,
         onCancelFanout: (target) => void cancelFanoutAction(target),
-        onDraftPlan: (committeeId) => void draftPlanFromCommitteeAction(committeeId),
+        onCouncil:submitCouncil,
+        onDraftPlan: (committeeId,revision) => void draftPlanFromCommitteeAction(committeeId,revision),
         onViewSuggestion: (roleId) => { go({ role: roleId }); },
       });
       fanoutStripEl.hidden = !fanoutNode;
@@ -1068,7 +1227,11 @@ function renderFeed(stick) {
           role: activeRole, suggestions: roleSuggestions, busyKey: state.roleSugBusy,
           selectedRepos: state.depReadySelections,
           onSelectRepo: (sid, val) => { state.depReadySelections.set(sid, val); renderFeed(false); },
-          onDecide: (rid, sid, action, createdAt, extra) => void decideRoleSuggestion(rid, sid, action, createdAt, extra),
+          onDecide: (rid, sid, action, createdAt, extra) => {
+            const commit = () => decideRoleSuggestion(rid, sid, action, createdAt, extra);
+            if (action === 'snooze' || action === 'dismiss') return undoWindow.stage(commit);
+            return commit();
+          },
           onRefresh: () => { void Promise.all([refresh(), loadRolesDetail()]); },
           onOpenThread: (tid) => go({ thread: tid }),
           onOpenMachines: () => openDialog('machines'),
@@ -1088,6 +1251,7 @@ function renderFeed(stick) {
         banner.replaceChildren(
           h('span', null, t('scopeNotice')),
           h('div', { class: 'scope-banner-actions' },
+            h('button', { type: 'button', onclick: () => editWorkflow(thread) }, t('contextFacts')),
             h('button', { type: 'button', dataset: { action: 'edit-thread', thread: thread.id } }, t('editSubtopicBtn')),
             h('button', { type: 'button', dataset: { action: 'all' } }, `${t('backToAll')} ↗`)),
         );
@@ -1221,8 +1385,27 @@ function renderSessionHeader(thread, worker) {
 function renderPane() {
   const thread = state.selected ? threadById(state.selected) : null;
   const worker = thread && state.session ? thread.workers.find((entry) => entry.id === state.session) ?? null : null;
-  $('.conversation').hidden = Boolean(worker);
-  $('#session-view').hidden = !worker;
+  const reviewThread = state.review && threadById(state.review.thread);
+  if (!reviewThread) state.review = null;
+  const wide = !!(state.activity || state.review);
+  $('#workspace').classList.toggle('wide', wide);
+  $('#activity-view').hidden = !state.activity || !!state.review;
+  $('#review-view').hidden = !state.review;
+  $('#thread-review').hidden = !thread?.workers.some(canInspectWorkerDiff);
+  $('.conversation').hidden = wide || Boolean(worker);
+  $('#session-view').hidden = wide || !worker;
+  if (wide) {
+    unmountViewer();
+    if (reviewThread) renderReview(reviewThread);
+    else {
+      $('#review-view').replaceChildren();
+      drawActivity();
+    }
+    return;
+  }
+  $('#activity-view .activity-pinned').replaceChildren();
+  drawn.delete('review');
+  $('#review-view').replaceChildren();
   if (!worker) {
     unmountViewer();
     return;
@@ -1238,6 +1421,7 @@ function renderPane() {
     handle: mountSessionViewer($('#session-body'), {
       workerId: worker.id,
       agentLabel: agentName(worker.agent),
+      isFrozen: () => threadById(thread.id)?.frozen || findWorker(worker.id)?.outcome?.startsWith('superseded:'),
       isActive: () => {
         const live = findWorker(worker.id);
         return live ? isActiveWorker(live) : false;
@@ -1250,21 +1434,30 @@ function renderPane() {
   };
 }
 
-/** The first thing a new deployment needs: a model key, then a machine. One notice at a time. */
+
 function renderSetup() {
   renderOnboarding();
   const banner = $('#setup-banner');
-  const needsKey = state.settings !== null && !state.settings.model?.apiKey;
-  const needsMachine = !needsKey && state.snapshot.machines.every((machine) => machine.revoked);
-  const which = needsKey ? 'model' : needsMachine ? 'machine' : null;
-  redraw('setup', [getLocale(), which], () => {
-    banner.hidden = which === null;
-    banner.classList.toggle('machine-hint', which === 'machine');
-    const forKey = which === 'model';
-    banner.replaceChildren(...(which === null ? [] : [
-      icon(forKey ? 'shield' : 'laptop'),
-      h('span', null, forKey ? t('setupModel') : t('setupMachine')),
-      h('button', { type: 'button', class: forKey ? 'button primary' : 'text-button', dataset: { action: forKey ? 'account' : 'machines', focus: 'setup' } }, forKey ? t('setupModelAction') : t('setupMachineAction')),
+  const machines = state.snapshot.machines;
+  const panel = $('#local-onboarding');
+  const hasModel = state.settings?.model?.apiKey;
+  const eligible = machines.map(m => [m.id, m.name, m.online, m.revoked, m.draining, m.agents, m.readonlyAgents,
+    m.repoPolicies, m.accountGroups.map(g => [g.agent, g.slots.map(s => s.slot)])]);
+  redraw('local-panel', [getLocale(), state.selected, state.selectedRole, eligible, hasModel, state.snapshot.threads.length === 0], () => {
+    panel.hidden = !!state.selectedRole;
+    panel.replaceChildren(localPanel({
+      machines, threadId: state.selected, request, settings: openDialog,
+      expanded: hasModel === false && !state.selected && !state.snapshot.threads.length,
+      opened: async thread => { await refresh(); go({ thread }); },
+    }));
+  });
+  const needsMachine = hasModel && machines.every(machine => machine.revoked);
+  redraw('setup', [getLocale(), needsMachine], () => {
+    banner.hidden = !needsMachine;
+    banner.classList.toggle('machine-hint', !!needsMachine);
+    banner.replaceChildren(...(!needsMachine ? [] : [
+      icon('laptop'), h('span', null, t('setupMachine')),
+      h('button', { type: 'button', class: 'text-button', dataset: { action: 'machines', focus: 'setup' } }, t('setupMachineAction')),
     ]));
   });
 }
@@ -1309,7 +1502,7 @@ function renderComposer() {
     : activeRole
       ? t('rolePlaceholder', { slug: activeRole.slug })
       : t(thread ? 'scopedPlaceholder' : 'inputPlaceholder');
-  $('#composer-status').textContent = sideMode
+  $('#composer-status').textContent = isOwnerHandoff(inputVal) ? t('toOttoHint') : sideMode
     ? t('sideAskHint')
     : mention
       ? t('roleMentionHint', { slug: mention.role.slug })
@@ -1408,7 +1601,13 @@ function activityItem(entry) {
   return thread ? h('a', { class: 'activity-link', href: urlFor(thread.id, null), dataset: { nav: thread.id } }, body) : body;
 }
 
+function takeoverControls(thread, reminder = false) {
+  return takeoverPanel(thread, { request, refresh, uuid, toast, select,
+    authenticated: () => Boolean(state.csrf && !state.fatal) }, reminder);
+}
+
 function attentionNode(item) {
+  if (item.takeover) return takeoverControls(threadById(item.threadId), true);
   const inFeed = state.snapshot.messages.some((message) => message.id === item.id);
   const thread = item.threadId ? threadById(item.threadId) : null;
   const projAttr = {
@@ -1423,13 +1622,13 @@ function attentionNode(item) {
 function bumpDiff() {
   state.diffRev += 1;
   if (state.snapshot) renderContext();
-  if (state.dialog?.type === 'diff') bumpDialog();
+  if (state.review) renderPane();
 }
 
 function ensureDiffEntry(workerId) {
   let entry = state.workerDiffs.get(workerId);
   if (!entry) {
-    entry = { open: false, status: 'idle', data: null, byFile: new Map(), selectedFile: null, filePatches: new Map(), error: null };
+    entry = { draft: { items: [], busy: false }, open: false, status: 'idle', data: null, byFile: new Map(), selectedFile: null, filePatches: new Map(), error: null };
     state.workerDiffs.set(workerId, entry);
   }
   return entry;
@@ -1437,19 +1636,20 @@ function ensureDiffEntry(workerId) {
 
 async function loadWorkerFileDiff(workerId, filePath) {
   const entry = ensureDiffEntry(workerId);
-  const existing = entry.filePatches.get(filePath);
+  const filePatches = entry.filePatches;
+  const existing = filePatches.get(filePath);
   if (existing?.status === 'loading' || existing?.status === 'ready') return;
-  entry.filePatches.set(filePath, { status: 'loading', patch: '', truncated: false, error: null });
+  filePatches.set(filePath, { status: 'loading', patch: '', truncated: false, error: null });
   bumpDiff();
   try {
     const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/diff`, { filePath });
     if (status === 200 && data) {
-      entry.filePatches.set(filePath, { status: 'ready', patch: data.patch ?? '', truncated: Boolean(data.patchTruncated), error: null });
+      filePatches.set(filePath, { status: 'ready', data, patch: data.patch ?? '', truncated: Boolean(data.patchTruncated), error: null });
     } else {
-      entry.filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: data?.error ?? 'diff_failed' });
+      filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: data?.error ?? 'diff_failed' });
     }
   } catch {
-    entry.filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: 'diff_failed' });
+    filePatches.set(filePath, { status: 'error', patch: '', truncated: false, error: 'diff_failed' });
   }
   bumpDiff();
 }
@@ -1461,7 +1661,10 @@ async function loadWorkerDiff(workerId, force = false) {
   if (entry.status === 'loading' || (!force && entry.status === 'ready')) return;
   entry.status = 'loading';
   entry.error = null;
-  if (force) entry.filePatches.clear();
+  if (force) {
+    entry.filePatches = new Map();
+    entry.selectedFile = null;
+  }
   bumpDiff();
   try {
     const { status, data } = await request(`/app/api/workers/${encodeURIComponent(workerId)}/diff`, {});
@@ -1495,21 +1698,131 @@ function toggleWorkerDiff(workerId) {
 function selectWorkerDiffFile(workerId, filePath) {
   const entry = ensureDiffEntry(workerId);
   entry.selectedFile = filePath || null;
+  if (state.review) state.review.limit = 1200;
   if (entry.selectedFile && entry.data) {
     const meta = entry.data.files.find((f) => f.path === entry.selectedFile);
-    if (!meta?.binary && (entry.data.patchTruncated || !entry.byFile.has(entry.selectedFile))) {
+    if (!meta?.binary && (entry.data.patchTruncated || !entry.byFile.has(entry.selectedFile) ||
+        (state.review && entry.data.files.length > 1))) {
       void loadWorkerFileDiff(workerId, entry.selectedFile);
     }
   }
   bumpDiff();
 }
 
-function openDiffDialog(workerId) {
-  const entry = ensureDiffEntry(workerId);
-  if (entry.status === 'idle') void loadWorkerDiff(workerId);
-  state.dialog = { type: 'diff', rev: 0, workerId, returnFocus: `expand-diff:${workerId}` };
-  drawn.delete('dialog');
-  renderDialog();
+function openReview(threadId, workerId, groupId) {
+  const thread = threadById(threadId);
+  if (!thread) return;
+  const group = !workerId && thread.fanouts.parallelGroups.find(g =>
+    groupId ? g.groupId === groupId : ['race', 'split'].includes(g.topology));
+  const worker = !group && (workerId ? thread.workers.find(w => w.id === workerId) :
+    [...thread.workers].reverse().find(canInspectWorkerDiff));
+  if (!worker && !group) return toast(t('activityStale'));
+  releaseDetailsOverlay({ restoreFocus: false });
+  state.review = { thread: thread.id, worker: worker?.id, group: group?.groupId,
+    split: state.review?.split ?? !matchMedia('(max-width: 650px)').matches, limit: 1200 };
+  if (worker) void loadWorkerDiff(worker.id, true);
+  renderPane();
+}
+
+let reviewEpoch = 0;
+function cancelReviewCheck() { reviewEpoch++; }
+window.addEventListener('offline', cancelReviewCheck);
+window.addEventListener('pagehide', cancelReviewCheck);
+document.addEventListener('visibilitychange', () => { if (document.hidden) cancelReviewCheck(); });
+
+function addComment(draft, anchor, data) {
+  if (draft.busy) return;
+  const others = draft.items.filter(item => item !== draft.choosing);
+  if (others.length >= 8 || new Set([anchor.path, ...others.map(i => i.anchor.path)]).size > 4)
+    return toast(t('reviewLimit'));
+  const item = { anchor: { ...anchor, comment: draft.choosing?.anchor.comment ?? '' },
+    revision: data.revision, branch: data.branch, direct: data.reviewGuardV1 === true };
+  if (draft.choosing) draft.items.splice(draft.items.indexOf(draft.choosing), 1, item);
+  else draft.items.push(item);
+  draft.choosing = null;
+  draft.error = '';
+  bumpDiff();
+  $('#review-view').querySelectorAll('.review-comment textarea')[draft.items.indexOf(item)]?.focus();
+}
+
+async function submitComments(draft, route) {
+  const review = state.review, epoch = reviewEpoch;
+  if (!review || draft.busy || !draft.items.length || draft.choosing) return;
+  const direct = route === 'direct';
+  const available = () => state.review === review && epoch === reviewEpoch && !document.hidden &&
+    navigator.onLine && state.connection === 'live' && !state.fatal &&
+    reviewAllowed(threadById(review.thread), findWorker(review.worker), direct);
+  if (!available()) return toast(t('reviewOffline'));
+  if (draft.items.some(d => !d.anchor.comment.trim())) return toast(t('reviewMissing'));
+  draft.busy = true;
+  draft.error = '';
+  bumpDiff();
+  const workerId = encodeURIComponent(review.worker);
+  let submitting = false;
+  try {
+    const live = new Map();
+    await Promise.all([...new Set(draft.items.map(d => d.anchor.path))].map(async path => {
+      const { status, data } = await request(`/app/api/workers/${workerId}/diff`, { filePath: path, contextLines: 3 });
+      if (status === 200 && data) live.set(path, { data, lines: reviewLines(data, path, review.worker) });
+    }));
+    if (!available()) { draft.error = t('reviewOffline'); return; }
+    const anchors = [], moved = [];
+    for (const item of draft.items) {
+      const current = live.get(item.anchor.path);
+      const result = checkReviewAnchor(item.anchor, current?.lines ?? []);
+      if (!current || result.status === 'stale' || item.revision !== current.data.revision ||
+          item.branch !== current.data.branch || item.branch !== findWorker(review.worker).branch ||
+          (direct && (!item.direct || current.data.reviewGuardV1 !== true))) {
+        draft.error = t('reviewStale'); return;
+      }
+      if (result.status === 'moved') {
+        moved.push(item.anchor.path + ' · ' + item.anchor.line + ' → ' + result.anchor.line +
+          '\n' + result.anchor.hunkHeader + '\n' + result.anchor.quotedLines.join('\n'));
+      }
+      anchors.push(result.anchor);
+    }
+    if (moved.length && !window.confirm(t('reviewMoved') + '\n\n' + moved.join('\n\n'))) return;
+    if (!available()) { draft.error = t('reviewOffline'); return; }
+    const { revision, branch } = draft.items[0];
+    const body = { route, threadId: review.thread, revision, branch, anchors };
+    const signature = JSON.stringify(body);
+    if (signature !== draft.signature) {
+      draft.signature = signature;
+      draft.requestId = uuid();
+    }
+    submitting = true;
+    const { status, data } = await request(`/app/api/workers/${workerId}/review`, { ...body, requestId: draft.requestId });
+    if (status !== 200 || !data?.ok) {
+      const code = data?.error;
+      draft.error = code === 'stale_diff' ? t('reviewStale') :
+        !code || code === 'review_unconfirmed' ? t('reviewUnknown') : t('reviewConflict', { code });
+      if (status === 409 && code !== 'review_unconfirmed') draft.signature = null;
+      return;
+    }
+    draft.items = [];
+    draft.signature = null;
+    toast(t('reviewSent'));
+    void refresh();
+  } catch {
+    draft.error = submitting ? t('reviewUnknown') : t('reviewOffline');
+  } finally {
+    draft.busy = false;
+    bumpDiff();
+  }
+}
+
+function renderReview(thread) {
+  const review = state.review;
+  redraw('review', [getLocale(), review, thread.workers, thread.fanouts, thread.frozen, thread.dependsOn,
+    state.snapshot.attention, state.diffRev], () => {
+    const body = worker => {
+      const draft = ensureDiffEntry(worker.id).draft;
+      return [diffBodyNode(worker, true), commentPanel(thread, worker, draft, bumpDiff, route => submitComments(draft, route))];
+    };
+    $('#review-view').replaceChildren(reviewNode(thread, review, state.snapshot.attention, body,
+      split => { review.split = split; renderPane(); },
+      () => { state.review = null; drawn.delete('review'); renderPane(); }));
+  });
 }
 
 function workerStopToastText(outcome, threadId) {
@@ -1908,16 +2221,10 @@ async function archiveThread(threadId, archived, cleanupPolicy = 'auto') {
   }
 }
 
-function diffPatchNode(patch, truncated, maxLines) {
-  const parsed = parseDiffLines(patch, maxLines);
-  return [
-    h('div', { class: 'diff-patch', tabindex: '0' }, parsed.lines.map((line) => h('div', { class: `diff-line diff-${line.kind}` },
-      h('span', { class: 'diff-ln' }, line.oldLine ?? ''),
-      h('span', { class: 'diff-ln' }, line.newLine ?? ''),
-      h('span', { class: 'diff-code' }, line.text)))),
-    parsed.truncated ? h('p', { class: 'diff-note' }, t('diffLinesTruncated', { shown: parsed.lines.length, total: parsed.totalLines })) : null,
-    truncated ? h('p', { class: 'diff-note' }, t('diffPatchTruncated')) : null,
-  ];
+function diffPatchNode(patch, truncated, maxLines, wide, comments = null) {
+  const review = wide && state.review;
+  return patchNodes(patch, truncated, maxLines, review?.split,
+    review ? () => { review.limit += 1200; renderPane(); } : null, comments);
 }
 
 function diffBodyNode(worker, inDialog = false) {
@@ -1935,20 +2242,24 @@ function diffBodyNode(worker, inDialog = false) {
       h('div', { class: 'diff-toolbar-actions' }, h('button', { type: 'button', class: 'button quiet', dataset: { action: 'refresh-diff', worker: worker.id, focus: `refresh-diff:${worker.id}` } }, t('refreshDiff'))));
   }
   const data = entry.data;
-  const maxLines = inDialog ? 2500 : 1000;
+  const maxLines = inDialog ? state.review.limit : 1000;
+  const comments = source => inDialog ? {
+    workerId: worker.id, path: entry.selectedFile ?? (data.files.length === 1 ? data.files[0].path : null),
+    data: source, add: a => addComment(entry.draft, a, source),
+  } : null;
   let patchView = null;
   if (!data.files.length && !data.patch) patchView = h('p', { class: 'diff-note' }, t('diffEmpty', { base: data.base }));
   else if (!entry.selectedFile) {
-    patchView = data.patchTruncated && !data.patch ? h('p', { class: 'diff-note' }, t('diffSelectFileHint')) : diffPatchNode(data.patch, data.patchTruncated, maxLines);
+    patchView = data.patchTruncated && !data.patch ? h('p', { class: 'diff-note' }, t('diffSelectFileHint')) : diffPatchNode(data.patch, data.patchTruncated, maxLines, inDialog, comments(data));
   } else {
     const meta = data.files.find((f) => f.path === entry.selectedFile);
-    const cached = !data.patchTruncated ? entry.byFile.get(entry.selectedFile) : null;
+    const cached = !data.patchTruncated && (!inDialog || data.files.length === 1) ? entry.byFile.get(entry.selectedFile) : null;
     const single = entry.filePatches.get(entry.selectedFile);
     if (meta?.binary) patchView = h('p', { class: 'diff-note' }, t('diffBinaryFile'));
-    else if (cached) patchView = diffPatchNode(cached, false, maxLines);
+    else if (cached) patchView = diffPatchNode(cached, false, maxLines, inDialog, comments(data));
     else if (!single || single.status === 'loading') patchView = h('p', { class: 'diff-note', role: 'status' }, t('diffFileLoading'));
     else if (single.status === 'error') patchView = h('p', { class: 'diff-error', role: 'alert' }, t(diffErrorKey(single.error)));
-    else patchView = single.patch ? diffPatchNode(single.patch, single.truncated, maxLines) : h('p', { class: 'diff-note' }, t('diffNoFilePatch'));
+    else patchView = single.patch ? diffPatchNode(single.patch, single.truncated, maxLines, inDialog, comments(single.data)) : h('p', { class: 'diff-note' }, t('diffNoFilePatch'));
   }
   return h('div', { class: 'worker-diff-drawer' },
     h('div', { class: 'diff-toolbar' },
@@ -1967,6 +2278,8 @@ function diffBodyNode(worker, inDialog = false) {
         dataset: { action: 'select-diff-file', worker: worker.id, path: file.path, focus: `diff-file:${worker.id}:${file.path}` },
       },
       h('span', { class: `diff-file-status status-${file.status}` }, file.status),
+      file.status === 'U' ? h('span', null, t('reviewUntracked')) : null,
+      file.binary ? h('span', null, t('diffBinaryFile')) : null,
       h('span', { class: 'diff-file-path', title: file.oldPath ? `${file.oldPath} → ${file.path}` : file.path }, file.oldPath ? `${file.oldPath} → ${file.path}` : file.path),
       file.binary ? null : h('span', null, h('span', { class: 'git-stat-add' }, `+${file.insertions}`), ' ', h('span', { class: 'git-stat-del' }, `−${file.deletions}`))))) : null,
     data.filesTruncated ? h('p', { class: 'diff-note' }, t('diffFilesTruncated')) : null,
@@ -2136,6 +2449,7 @@ function renderContext() {
         threads: snapshot.threads,
         repos: state.rolesDetail?.repos ?? availableReposForPicker(snapshot.machines),
         closeButton: close,
+        onPlaybook:submitPlaybook,
         onOpenMemory: (roleId) => openControlPlaneTab('memory', { layer: 'role', roleId }),
       }));
     } else if (!thread) {
@@ -2178,6 +2492,7 @@ function renderContext() {
       const cancellingOrch = state.stoppingThreadPlans.has(`orch:${thread.id}`);
       sections.push(
         h('header', { class: 'context-header' }, h('h2', null, t('threadDetails')), close),
+        ...(!thread.archived && !thread.frozen ? [renderCouncilForm(thread,submitCouncil)] : []),
         h('section', { class: 'context-section' },
           h('h2', { class: 'thread-detail-title' }, thread.title),
           h('div', { class: 'thread-badge-row' },
@@ -2217,10 +2532,11 @@ function renderContext() {
               : t('rotateSessionBtn', { gen: thread.sessionGeneration ?? 1 })) : null,
             h('button', {
               type: 'button', class: 'button quiet',
-              disabled: archiving || (!thread.archived && hasActive) ? true : null,
+              disabled: thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
               title: !thread.archived && hasActive ? t('archiveActiveHint') : null,
               dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
             }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))))),
+        takeoverControls(thread),
         waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
         renderThreadDependenciesSection({
           thread,
@@ -2568,7 +2884,8 @@ function securitySection() {
           },
           formatAgo: ago,
           formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
-        }));
+        }),
+    state.onboarding ? null : externalPanel(request));
 }
 
 function sharingSettingsSection() {
@@ -2777,6 +3094,28 @@ function threadAutoHandoffSection(thread) {
       : null);
 }
 
+function continuationSection() {
+  const policy = state.snapshot?.continuationPolicy;
+  const modes = ['on_demand', 'idle_prepare', 'idle_smart'];
+  const mode = h('select', { id: 'context-mode' }, modes.map(m => h('option', { value: m }, t(m))));
+  mode.value = policy?.mode ?? 'idle_prepare';
+  const fresh = h('input', { type: 'checkbox', checked: policy?.preferFresh || null });
+  const save = h('button', { type: 'button', class: 'button primary' }, t('activitySave'));
+  save.addEventListener('click', async () => {
+    save.disabled = true;
+    try {
+      const result = await request('/app/api/settings/continuation', { mode: mode.value, preferFresh: fresh.checked }, 'PUT');
+      if (result.status !== 200) return toast(t('actionFailed'));
+      await refresh();
+      toast(t('contextSaved'));
+    } catch { toast(t('actionFailed')); }
+    finally { save.disabled = false; }
+  });
+  return h('section', { class: 'model-form' },
+    h('h3', null, h('label', { for: 'context-mode' }, t('continuationTitle'))), mode,
+    h('p', { class: 'dialog-copy' }, t('contextCost')), h('label', null, fresh, t('contextFresh')), save);
+}
+
 function autoHandoffSection() {
   const saved = state.autoHandoffPolicy ?? state.snapshot?.autoHandoffPolicy ?? {
     enabled: true,
@@ -2868,7 +3207,7 @@ function accountSection() {
       ? [securitySection()]
       : activeTab === 'sharing'
         ? [sharingSettingsSection(), pushSection(), quietPolicySection()]
-        : [autoHandoffSection()];
+        : [continuationSection(), autoHandoffSection()];
   return [
     h(
       'div',
@@ -3311,13 +3650,6 @@ function dialogContent() {
     };
   }
   if (state.dialog.type === 'archive-confirm') return { title: t('archiveConfirmTitle'), body: archiveConfirmSection() };
-  if (state.dialog.type === 'diff') {
-    const worker = findWorker(state.dialog.workerId);
-    return {
-      title: t('diffDialogTitle', { branch: worker?.branch ?? state.dialog.workerId }),
-      body: worker ? diffBodyNode(worker, true) : h('p', { class: 'diff-note' }, t('sessionMissing')),
-    };
-  }
   if (state.dialog.type === 'artifact-preview') {
     const aid = state.dialog.artifactId;
     const cid = state.dialog.cardId ?? null;
@@ -3376,6 +3708,7 @@ function openPrDiagnosisDialog(watchId, opts = {}) {
 }
 
 const prDiagnosisModal = createPrDiagnosisModal({
+  isFrozen: id => threadById(id)?.frozen,
   request: (path, body) => request(path, body),
   uuid,
   toast,
@@ -3408,6 +3741,11 @@ const controlPlane = createControlPlane({
     setProjectFilter(slug);
   },
   openPrDiagnosis: (watchId, opts) => openPrDiagnosisDialog(watchId, opts),
+  getSnapshot: () => state.snapshot,
+  fillInspectionDraft: (id, text) => {
+    const prior = state.drafts.get(id ?? 'all');
+    fillThreadComposer(id, prior?.trim() ? prior + '\n' + text : text);
+  },
   prefillPrFix: (watchId, opts) => prDiagnosisModal.prefillQuickFix(watchId, opts),
   serverNow,
 });
@@ -3595,7 +3933,7 @@ function renderDialog() {
     type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'diff' ? [state.diffRev, state.dialog.workerId] : null,
     type === 'artifact-preview' ? [state.dialog.artifactId, state.artifactFrameRevs.get(state.dialog.artifactId) ?? 0] : null,
-    type === 'control-plane' ? [controlPlane.signature(), snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.draining, m.slots, m.repoPolicies]), minuteBucket()] : null,
+    type === 'control-plane' ? [controlPlane.signature(), snapshot?.intentWatches, snapshot?.ownerFindings, snapshot?.controlPlaneSummary, (snapshot?.machines ?? []).map((m) => [m.id, m.online, m.draining, m.slots, m.repoPolicies]), minuteBucket()] : null,
     type === 'checkpoint' ? [checkpointModal.signature()] : null,
     type === 'pr-diagnosis' ? [prDiagnosisModal.signature()] : null,
     type === 'search' ? [searchPalette.signature(), snapshot?.threads?.length ?? 0] : null,
@@ -3603,7 +3941,7 @@ function renderDialog() {
     type === 'role-archive' ? [state.roleArchiveDraft?.roleId, state.roleArchiveDraft?.successorRoleId, state.roleArchiveDraft?.needsExpand, state.roleArchiveDraft?.expandScope, state.roleArchiveDraft?.saving, state.roleArchiveDraft?.error] : null,
     type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
     type === 'artifact-share' ? [state.artifactShareModal?.artifact?.id, state.artifactShareModal?.shares, state.artifactShareModal?.loading, state.artifactShareModal?.loadError, state.artifactShareModal?.showAllShares, state.artifactShareModal?.flagged, state.artifactShareBusy, state.confirmRevokeShareId] : null,
-    type === 'account' ? [state.settingsTab, state.settings, state.apiTokens, state.apiTokenBusy, state.apiTokensLoadError, state.apiTokensShowInactive, state.confirmRevokeApiTokenId, state.revealedApiToken, state.autoSharePolicy, state.autoShareDraft, state.autoShareLoadError, state.autoShareShowAll, state.activeAutoShareCount, state.artifactShares, state.artifactShareBusy, state.confirmRevokeShareId, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online, machine.draining])] : null];
+    type === 'account' ? [state.settingsTab, state.settings, state.apiTokens, state.apiTokenBusy, state.apiTokensLoadError, state.apiTokensShowInactive, state.confirmRevokeApiTokenId, state.revealedApiToken, state.autoSharePolicy, state.autoShareDraft, state.autoShareLoadError, state.autoShareShowAll, state.activeAutoShareCount, state.artifactShares, state.artifactShareBusy, state.confirmRevokeShareId, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.continuationPolicy, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online, machine.draining])] : null];
   if (type !== 'account' && state.revealedApiToken) state.revealedApiToken = null;
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
@@ -3955,6 +4293,7 @@ async function refresh() {
 function accept(data) {
   const first = state.snapshot === null;
   state.csrf = data.csrf;
+  addTakeoverReminders(data);
   state.snapshot = data;
   state.skew = data.now - Date.now();
   for (const message of data.messages) {
@@ -3962,7 +4301,8 @@ function accept(data) {
   }
   if (state.projectSlug && !resolveActiveProjectLens(data.projects, state.projectSlug)) {
     state.projectSlug = null;
-    history.replaceState(null, '', urlFor(state.selected, state.session, state.selectedRole, null));
+    state.visit = {};
+    history.replaceState(null, '', state.activity ? activityHref(state.activity) : urlFor(state.selected, state.session, state.selectedRole, null));
   }
   if (state.selectedRole && !roleById(state.selectedRole)) {
     state.selectedRole = null;
@@ -4321,6 +4661,25 @@ function send() {
     void postSideAsk(text, targetThread, { draftScopeKey: originScopeKey, roleId: targetRole });
     return;
   }
+  if (isOwnerHandoff(text)) {
+    const scope = scopeKey();
+    openOwnerHandoff({
+      text, requestId: uuid(), threads: state.snapshot.threads, selected: state.selected,
+      repos: availableReposForPicker(state.snapshot.machines), request,
+      opened: async thread => {
+        state.drafts.delete(scope);
+        if (scopeKey() === scope) {
+          input.value = '';
+          state.replyTo = null;
+          resizeInput();
+        }
+        await refresh();
+        if (threadById(thread)) go({ thread, project: null });
+        else location.assign(urlFor(thread, null));
+      },
+    });
+    return;
+  }
   const mention = !state.selected && !state.selectedRole ? parseAtMentionRole(text, state.snapshot?.roles) : null;
   if (mention && !mention.strippedText) return;
   const targetRoleId = state.selectedRole ?? mention?.role.roleId ?? null;
@@ -4394,6 +4753,7 @@ async function stopTurn() {
 async function act(cardId, action, extra = {}) {
   if (state.busyCards.has(cardId)) return;
   state.busyCards.add(cardId);
+  drawActivity();
   renderFeed(false);
   renderContext();
   try {
@@ -4413,6 +4773,7 @@ async function act(cardId, action, extra = {}) {
     toast(t('actionFailed'));
   } finally {
     state.busyCards.delete(cardId);
+    drawActivity();
     renderFeed(false);
     renderContext();
   }
@@ -4760,7 +5121,7 @@ async function loadSettings(initial = false, { skipPush = false } = {}) {
       state.setupChecked = true;
       let skipped = false;
       try { skipped = localStorage.getItem('otto.setup.securitySkipped') === 'true'; } catch { /* Storage may be unavailable. */ }
-      const step = initialSetupStep(data, state.snapshot.messages.length > 0, skipped);
+      const step = initialSetupStep(data, state.snapshot.messages.length > 0, skipped, true);
       if (step) setSetupStep(step);
       else if (state.initialDialog) {
         const type = state.initialDialog;
@@ -5542,13 +5903,15 @@ const scopeKey = () => (state.selectedRole ? `role:${state.selectedRole}` : (sta
 /** Where the address says we are: a role, a thread, within it one worker's recorded session, and an optional `?project=<slug>` lens. */
 const routeFromLocation = () => {
   const project = parseProjectQuerySlug(location.search);
+  const query = new URLSearchParams(location.search);
+  if (query.get('view') === 'activity') return { activity: activityFilter(query.get('filter')), project };
   const roleMatch = /^\/app\/roles\/([\w-]+)\/?$/.exec(location.pathname);
   if (roleMatch) return { thread: null, worker: null, role: roleMatch[1], project };
   const match = /^\/app\/threads\/([\w-]+)(?:\/workers\/([\w.-]+))?\/?$/.exec(location.pathname);
   return { thread: match?.[1] ?? null, worker: match?.[2] ?? null, role: null, project };
 };
 
-function go({ thread = null, worker = null, role = null, project = undefined } = {}, { push = true } = {}) {
+function go({ thread = null, worker = null, role = null, project = undefined, activity = null } = {}, { push = true } = {}) {
   const nextRole = !thread && role && roleById(role) ? role : null;
   const next = !nextRole && thread && threadById(thread) ? thread : null;
   const nextWorker = next && worker && threadById(next).workers.some((entry) => entry.id === worker) ? worker : null;
@@ -5561,8 +5924,16 @@ function go({ thread = null, worker = null, role = null, project = undefined } =
       : null);
   const input = $('#message-input');
   state.drafts.set(scopeKey(), input.value);
-  const changed = next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
+  const changed = activity !== state.activity || next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
   const projectChanged = nextProject !== state.projectSlug;
+  state.review = null;
+  drawn.delete('review');
+  state.activity = activity;
+  if (changed || projectChanged) {
+    state.visit = {};
+    undoWindow.cancel();
+    $('#activity-view .activity-list').replaceChildren();
+  }
   if (changed) {
     state.replyTo = null;
     state.historySlice = null;
@@ -5574,8 +5945,8 @@ function go({ thread = null, worker = null, role = null, project = undefined } =
   input.value = state.drafts.get(scopeKey()) ?? '';
   const sideLocked = isSideAskInput(input.value) && state.sideAskingScopes.has(activeScopeId());
   $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(input.value);
-  if (push && (changed || projectChanged)) history.pushState(null, '', urlFor(next, nextWorker, nextRole, nextProject));
-  setMobile('chat');
+  if (push && (changed || projectChanged)) history.pushState(null, '', activity ? activityHref(activity, nextProject) : urlFor(next, nextWorker, nextRole, nextProject));
+  setMobile(activity ? 'activity' : 'chat');
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
   renderAll({ stick: changed });
@@ -5686,7 +6057,7 @@ function changeLanguage(locale) {
 function jumpTo(messageId) {
   const message = state.snapshot.messages.find((entry) => entry.id === messageId);
   if (!message) return false;
-  if (state.selected && message.threadId !== state.selected) select(message.threadId);
+  if (state.activity || (state.selected && message.threadId !== state.selected)) select(message.threadId);
   setMobile('chat');
   releaseDetailsOverlay({ restoreFocus: false });
   const target = document.getElementById(messageId);
@@ -5793,6 +6164,7 @@ $('#dialog').addEventListener('pointercancel', () => {
   backdropPointerDownOutside = false;
 });
 document.addEventListener('keydown', (event) => {
+  if ($('#owner-handoff')?.open) return;
   if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
     if (!state.onboarding && !state.fatal && !isDialogBusy()) {
       event.preventDefault();
@@ -5846,6 +6218,7 @@ document.addEventListener('click', (event) => {
   if (link && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
     closeDialog();
+    if (link.dataset.nav === 'activity') return go({ activity: state.activity ?? 'needs' });
     go(link.dataset.nav === 'all' ? {} : { thread: link.dataset.nav, worker: link.dataset.worker ?? null });
     return;
   }
@@ -5853,6 +6226,10 @@ document.addEventListener('click', (event) => {
   if (!button) return;
   const { dataset } = button;
   if (dataset.locale) return changeLanguage(dataset.locale);
+  if (['cold-handoff-worker', 'handoff-worker'].includes(dataset.action) && dataset.warm !== 'true' &&
+      !window.confirm(t('activityConfirm', { action: button.textContent + ' · ' + dataset.worker }))) return;
+  if (dataset.mobileView === 'activity') return go({ activity: state.activity ?? 'needs' });
+  if (dataset.mobileView === 'chat' && (state.review || state.activity)) return go({ thread: state.selected });
   if (dataset.mobileView) return setMobile(dataset.mobileView);
   if (dataset.cardFrameAction === 'toggle-card-frame') {
     const cardId = dataset.card;
@@ -5864,6 +6241,7 @@ document.addEventListener('click', (event) => {
     }
     renderFeed(false);
     renderContext();
+    drawActivity();
     return;
   }
   if (dataset.cardFrameAction === 'reload-card-frame') {
@@ -5872,7 +6250,7 @@ document.addEventListener('click', (event) => {
     }
     return;
   }
-  if (dataset.card && dataset.action) {
+  if (dataset.card && dataset.action && !['preview-skill-offer', 'open-artifact-dialog'].includes(dataset.action)) {
     if (dataset.action.startsWith('open_role:')) {
       const targetRoleId = dataset.action.slice('open_role:'.length);
       if (targetRoleId) {
@@ -5890,7 +6268,7 @@ document.addEventListener('click', (event) => {
       return;
     }
     const cardNote = state.cardAnnotations.get(dataset.card);
-    return void act(dataset.card, dataset.action, {
+    return void decideCard(button, {
       ...(dataset.repoId ? { repoId: dataset.repoId } : {}),
       ...(dataset.targetMode ? { targetMode: dataset.targetMode } : {}),
       ...(dataset.targetToken ? { targetToken: dataset.targetToken } : {}),
@@ -5905,6 +6283,7 @@ document.addEventListener('click', (event) => {
     return worker ? go({ thread: thread.id, worker: worker.id }) : undefined;
   }
   if (dataset.reply) {
+    if (state.activity) select(state.snapshot.attention.find(c => c.id === dataset.reply)?.threadId ?? null);
     releaseDetailsOverlay({ restoreFocus: false });
     setMobile('chat');
     state.replyTo = dataset.reply;
@@ -6012,9 +6391,9 @@ document.addEventListener('click', (event) => {
     case 'close-dialog': return closeDialog({ confirmDirty: true });
     case 'sidebar': return toggleSidebar();
     case 'details': return detailsOpen() ? closeDetails() : openDetails();
-    case 'attention':
-      select(null);
-      return openDetails();
+    case 'attention': return go({ activity: 'needs' });
+    case 'review-changes': return openReview(dataset.thread || state.selected, dataset.worker, dataset.group);
+    case 'undo-decision': return undoWindow.cancel();
     case 'close-details': return closeDetails();
     case 'clear-search':
       state.filter = '';
@@ -6150,7 +6529,7 @@ document.addEventListener('click', (event) => {
       state.autoShareShowAll = !state.autoShareShowAll;
       return bumpDialog();
     case 'select-diff-file': return selectWorkerDiffFile(dataset.worker, dataset.path);
-    case 'open-diff-dialog': return openDiffDialog(dataset.worker);
+    case 'open-diff-dialog': return openReview(state.selected, dataset.worker);
     case 'open-checkpoint':
       state.dialog = { type: 'checkpoint', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
@@ -6322,9 +6701,11 @@ try {
 } catch { /* Storage may be unavailable. */ }
 {
   const route = routeFromLocation();
-  state.selected = route.thread;
+  state.activity = route.activity ?? null;
+  if (state.activity) setMobile('activity');
+  state.selected = route.thread ?? null;
   state.session = route.worker;
-  state.selectedRole = route.role;
+  state.selectedRole = route.role ?? null;
   state.projectSlug = route.project;
 }
 resizeInput();

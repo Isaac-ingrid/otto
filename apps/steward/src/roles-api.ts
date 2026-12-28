@@ -119,6 +119,7 @@ export function readRolesControlPlane(ledger: Ledger, isDeviceOnline?: (deviceId
     const today = usageByRole.get(role.roleId) ?? { costUsd: 0, tokens: 0 };
     return {
       ...role,
+      playbook:ledger.playbook.list(role.roleId).filter(e => e.status==='active' || e.status==='proposed'),
       pendingSuggestions: pendingCounts.get(role.roleId) ?? 0,
       routeCount: roleRoutes.length,
       routineCount: roleRoutines.length,
@@ -351,6 +352,8 @@ export function mutateInboundRoutesControlPlane(deps: RolesApiDeps, body: Record
             throw new WorkspaceError("bad_request", 400, { issues: validated.error.issues });
           }
           const data = validated.data;
+          // Slack routes are minted with an installation and cannot be repurposed.
+          if (data.source === "slack" || data.routeId?.startsWith("slack_")) throw new WorkspaceError("bad_request", 400);
           if (data.repoId) {
             const known = deps.ledger.repos.list().some((r) => r.repoId === data.repoId);
             if (!known) throw new WorkspaceError("repo_not_found", 404, { repoId: data.repoId });

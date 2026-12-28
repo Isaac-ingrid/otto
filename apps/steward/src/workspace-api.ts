@@ -1,3 +1,7 @@
+import { reviewBlock, reviewRevision } from "./review-repair.ts";
+import { ReviewRepairSchema, type ReviewRepair, TakeoverAction } from "@isaac2ingrid/protocol";
+import { type OwnerTakeovers } from "./owner-takeover.ts";
+import { externalHandoffDraft, reviewHandoff, type HandoffService } from "./owner-handoff.ts";
 // The workspace's HTTP API (ADR-0004): one read endpoint and four owner mutations, all
 // behind the signed session cookie the Worker already verified. Mutations additionally need
 // the session's CSRF token in a header, a same-origin Origin, and a JSON body — so a form
@@ -7,6 +11,7 @@ import { isThinkingLevel, parseThinkingDeclaration, type ComposerModelInput, typ
 import type { ConnectionTestResult } from "./llm/connection-test.ts";
 import type { BudgetState } from "./budget.ts";
 import {
+  DirectReadonlyDelegationSchema,
   AgentModelIdSchema,
   CancelFanoutInputSchema,
   DirectoryBrowseArgsSchema,
@@ -127,6 +132,10 @@ import {
 } from "./cold-handoff.ts";
 import type { AccountLoginChallengeView } from "./account-ops.ts";
 import { handleMachineAccountsMutation, type AccountOpInFlightMap } from "./account-ops-api.ts";
+import { roleMethods } from "./role-skills-api.ts";
+import { PlaybookError } from "./playbook.ts";
+import { councilAction } from "./council-api.ts";
+import { WatchError } from "./intent-watches.ts";
 import { MAX_BODY_BYTES, readJson } from "./http-json.ts";
 export { MAX_BODY_BYTES, readJson };
 
@@ -247,11 +256,16 @@ export interface ThreadStopResult {
 }
 
 export interface WorkspaceApiDeps {
+  externalSettings?: (origin: string, body?: Record<string, unknown>) => Promise<Response>;
+  delegateReadonly?(d: import("@isaac2ingrid/protocol").DirectReadonlyDelegation): Promise<{status: number; body: Record<string, unknown>}>;
+  diagnosticBundle?(): string;
   ledger: Ledger;
   budget(): BudgetState;
   devices(): WorkspaceDevice[];
   now(): number;
   submitMessage(input: WorkspaceInput): Promise<void>;
+  signHandoff?: HandoffService["sign"];
+  submitHandoff?: HandoffService["submit"];
   submitAction(input: WorkspaceActionInput): Promise<void>;
   /** ADR-0017 / ADR-0023: stop the turn the owner is watching in the given scope (`null`/omitted = Home).
    *  Absent in deployments/test doubles that never open a model session. */
@@ -288,6 +302,8 @@ export interface WorkspaceApiDeps {
   revoke?(deviceId: string): void;
   addDirectory?(input: MachineDirectoryInput): Promise<MachineDirectoryResult>;
   browseDirectory?(input: MachineDirectoryBrowseInput, signal: AbortSignal): Promise<DirectoryListing>;
+  submitReview?(input: ReviewRepair, signal: AbortSignal): Promise<void>;
+  reviewCapable?(deviceId: string): boolean;
   diffWorker?(input: WorkerDiffRequestInput, signal: AbortSignal): Promise<WorkerDiffPayload>;
   checkpointWorker?(workerId: string, signal: AbortSignal): Promise<WorkerCheckpointPayload>;
   distillWorker?(input: { id: string; workerId: string; mode: DistillMode }, signal: AbortSignal): Promise<DistillResult>;
@@ -312,6 +328,7 @@ export interface WorkspaceApiDeps {
   stopWorker?(input: WorkerStopInput): Promise<WorkerStopResult>;
   coldHandoffWorker?(input: ColdHandoffWorkerInput): Promise<ColdHandoffWorkerOutcome>;
   handoffWorker?(input: InPlaceHandoffInput): Promise<InPlaceHandoffOutcome>;
+  ownerTakeovers?: OwnerTakeovers;
   hasInPlaceHandoffCapability?(deviceId: string): boolean;
   getMachineDrainState?(deviceId: string): { draining: boolean; drainingSince: number | null };
   stopThread?(input: ThreadStopInput): Promise<ThreadStopResult>;
@@ -360,8 +377,11 @@ export interface WorkspaceApiDeps {
       share: ArtifactShareView | null;
     }>;
   };
+  armInspections?: () => Promise<void>;
+  onCouncilFinalized?: () => void;
+  spawnCouncil?: Parameters<typeof councilAction>[1];
   cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
-  draftPlanFromCommittee?(input: { id: string; committeeId: string }): Promise<Record<string, unknown>>;
+  draftPlanFromCommittee?(input: { id: string; committeeId: string; phaseRevision?:number }): Promise<Record<string, unknown>>;
   archiveThread?(input: ThreadArchiveInput): Promise<ThreadArchiveResult>;
   diagnosePrWatch?(input: PrWatchDiagnosisInput, signal: AbortSignal): Promise<PrWatchDiagnosisResponse>;
   githubToken?(): string | undefined;
@@ -390,6 +410,7 @@ export interface ApiSession {
   /** Non-reversible public identifier of this session (matches `/app/api/sessions` entries). */
   publicId?: string;
   csrf: string;
+  strongAuth?: boolean;
   /** Passkey enrollment/removal, revoking other sessions, and high-risk ops mutations require a recent password or passkey ceremony. */
   recent: boolean;
 }
@@ -412,6 +433,7 @@ function sameSecret(a: string, b: string): boolean {
 }
 
 export function parseApiMessage(body: Record<string, unknown>): { id?: string; text: string; replyTo?: string; threadId?: string; roleId?: string } {
+  if ("suppliedMaterials" in body || "ownerInstruction" in body) throw new WorkspaceError("bad_request");
   const { id, text, replyTo, threadId, roleId } = body;
   if (id !== undefined && (typeof id !== "string" || !REQUEST_ID.test(id))) throw new WorkspaceError("bad_request");
   if (typeof text !== "string" || text.trim() === "" || text.length > MAX_MESSAGE_CHARS) throw new WorkspaceError("bad_request");
@@ -653,6 +675,17 @@ function readWorkspaceTelemetry(
 }
 
 export async function handleWorkspaceApi(request: Request, url: URL, session: ApiSession, deps: WorkspaceApiDeps): Promise<Response> {
+  const constraints = /^\/app\/api\/threads\/([\w-]{1,128})\/constraints$/.exec(url.pathname);
+  if (constraints && request.method === "GET") {
+    const thread = deps.ledger.threads.get(constraints[1]!);
+    if (!thread) return json({error:"thread_not_found"},404);
+    return json({revision:thread.constraintRevision, facts:deps.ledger.continuation.list(thread.threadId,true)});
+  }
+  if (url.pathname === "/app/api/settings/continuation" && request.method === "GET")
+    return json({policy:deps.ledger.continuation.policy()});
+  if (url.pathname === "/app/api/diagnostics/bundle" && request.method === "GET" && deps.diagnosticBundle) {
+    return json({ preview: deps.diagnosticBundle() });
+  }
   if (url.pathname === "/app/api/workspace") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
     const includeArchived = url.searchParams.get("includeArchived") === "1";
@@ -665,6 +698,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         includeArchived,
         isDeviceOnline: deps.rolesApi?.isDeviceOnline,
         getMachineDrainState: deps.getMachineDrainState,
+        canTakeOver: id => deps.ownerTakeovers?.capable(id) === true,
         hasInPlaceHandoffCapability: deps.hasInPlaceHandoffCapability,
         accountLogins: deps.accountLogins,
       }),
@@ -740,6 +774,10 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       });
     }
     if (request.method !== "PUT") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/settings/external") {
+    if (request.method === "GET" && deps.externalSettings) return deps.externalSettings(url.origin);
+    if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
   }
   if (url.pathname === "/app/api/settings/api-tokens") {
     if (request.method === "GET") {
@@ -968,7 +1006,11 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   const origin = request.headers.get("origin");
   const requireOrigin =
     deps.requireOrigin ||
+    url.pathname === "/app/api/settings/external" ||
+    url.pathname === "/app/api/handoff" ||
+    url.pathname === "/app/api/delegations/readonly" ||
     url.pathname === "/app/api/settings/quiet-policy" ||
+    url.pathname === "/app/api/settings/continuation" ||
     url.pathname === "/app/api/settings/auto-handoff" ||
     url.pathname === "/app/api/settings/auto-share" ||
     url.pathname === "/app/api/settings/api-tokens" ||
@@ -984,6 +1026,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname === "/app/api/projects" ||
     /^\/app\/api\/projects\/[\w-]{1,128}\/threads$/.test(url.pathname) ||
     url.pathname === "/app/api/thread-deps" ||
+    url.pathname === "/app/api/intent-watches" ||
+    url.pathname === "/app/api/council" ||
+    url.pathname === "/app/api/playbook" ||
     url.pathname === "/app/api/fanouts/cancel" ||
     url.pathname === "/app/api/fanouts/draft-plan" ||
     url.pathname === "/app/api/ops" ||
@@ -997,7 +1042,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname.startsWith("/app/api/repos/skills/") ||
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
-    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop|rotate-session))?$/.test(url.pathname) ||
+    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop|rotate-session|takeover|workflow|constraints))?$/.test(url.pathname) ||
     url.pathname === "/app/api/sessions/revoke" ||
     url.pathname.startsWith("/app/api/push/");
   if (!sameSecret(request.headers.get("x-csrf-token") ?? "", session.csrf) || (requireOrigin ? origin !== url.origin : origin !== null && origin !== url.origin)) {
@@ -1006,7 +1051,32 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return json({ error: "json_required" }, 415);
 
   try {
+    if (url.pathname === "/app/api/delegations/readonly" && request.method === "POST" && deps.delegateReadonly) {
+      const parsed = DirectReadonlyDelegationSchema.safeParse(await readJson(request));
+      if (!parsed.success) return json({ error: "bad_request" }, 400);
+      const d = parsed.data;
+      return await runIdempotentFanoutRequest(deps, "readonly:" + d.requestId, JSON.stringify(d), async () => {
+        if (!deps.devices().some(m => m.deviceId === d.deviceId && !m.revoked && m.online)) {
+          return { status: 409, body: { error: "device_unavailable" } };
+        }
+        return deps.delegateReadonly!(d);
+      });
+    }
+    if (constraints && request.method==="POST") {
+      const body=await readJson(request);
+      const by="user:workspace:"+(session.publicId ?? "owner");
+      if (!deps.ledger.continuation.confirm(constraints[1]!,by,body))
+        return json({error:"invalid_or_stale_confirmation"},409);
+      deps.controlPlane?.onChanged?.();
+      return json({ok:true});
+    }
     if (request.method === "PUT") {
+      if (url.pathname === "/app/api/settings/continuation") {
+        const policy=deps.ledger.continuation.configure(await readJson(request));
+        if (!policy) return json({error:"bad_request"},400);
+        deps.controlPlane?.onChanged?.();
+        return json({policy});
+      }
       if (url.pathname === "/app/api/settings/quiet-policy") {
         const body = await readJson(request);
         const current = deps.ledger.quietPolicy.get();
@@ -1050,6 +1120,24 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       }
       return json({ error: "method_not_allowed" }, 405);
     }
+    const workflowMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/workflow$/.exec(url.pathname);
+    if (workflowMatch && request.method === "PATCH") {
+      const body = await readJson(request);
+      const { workflowRevision, doneMeans, nextAction } = body;
+      const valid = (v: unknown): v is string | null => v === null ||
+        (typeof v === "string" && v.length <= 1000 && !v.includes("\0"));
+      const projection = deps.ledger.continuation.list(workflowMatch[1]!).filter(f => f.kind === "acceptance")
+        .map(f => f.body).join("\n");
+      if (Object.keys(body).length !== 3 || (!valid(doneMeans) && doneMeans !== projection) || !valid(nextAction) ||
+          typeof workflowRevision !== "number" || !Number.isSafeInteger(workflowRevision) || workflowRevision < 0) {
+        return json({ error: "bad_request" }, 400);
+      }
+      if (!deps.ledger.threads.updateWorkflow(workflowMatch[1]!, workflowRevision, doneMeans?.trim() || null, nextAction?.trim() || null)) {
+        return json({ error: "workflow_conflict" }, 409);
+      }
+      deps.controlPlane?.onChanged?.();
+      return json({ workflowRevision: workflowRevision + 1 });
+    }
     const threadPatchMatch = /^\/app\/api\/threads\/([\w-]{1,128})$/.exec(url.pathname);
     if (request.method === "PATCH" && !threadPatchMatch) {
       return json({ error: "method_not_allowed" }, 405);
@@ -1066,9 +1154,13 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
          url.pathname === "/app/api/settings/webauthn/register/verify" ||
          url.pathname === "/app/api/settings/webauthn/remove" ||
          url.pathname === "/app/api/settings/api-tokens" ||
+         url.pathname === "/app/api/settings/external" ||
          url.pathname === "/app/api/recipes" ||
          url.pathname === "/app/api/inbound-sources") && !session.recent) {
       return json({ error: "reauth_required" }, 403);
+    }
+    if (url.pathname === "/app/api/settings/external" && deps.externalSettings) {
+      return await deps.externalSettings(url.origin, await readJson(request));
     }
     if (url.pathname === "/app/api/push/subscribe" && deps.pushSubscribe) {
       const { subscription, timeZone, quiet } = await readJson(request);
@@ -1293,8 +1385,17 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (!outcome.revoked) return json({ error: "not_found" }, 404);
       return json({ ok: true, revoked: true, wasCurrent: outcome.wasCurrent });
     }
+    if (url.pathname === "/app/api/handoff" && request.method === "POST" && deps.submitHandoff && deps.signHandoff) {
+      const body = await readJson(request);
+      // Owner API login links alone cannot establish the human confirmation boundary.
+      if (body.previewToken !== undefined && !session.strongAuth) return json({ error: "reauth_required" }, 403);
+      return await reviewHandoff(deps.ledger, { sign: deps.signHandoff, submit: deps.submitHandoff },
+        session.sid, deps.now(), body, sameSecret);
+    }
     if (url.pathname === "/app/api/messages") {
       const input = parseMessage(await readJson(request));
+      const draft = externalHandoffDraft(input.text);
+      if (draft) return draft;
       await deps.submitMessage(input);
       return json({ id: input.id, accepted: true }, 202);
     }
@@ -1340,6 +1441,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const cookie = ["otto_session=", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0", ...(secure ? ["Secure"] : [])].join("; ");
       return json({ ok: true }, 200, { "set-cookie": cookie });
     }
+    const reviewMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/review$/.exec(url.pathname);
+    if (reviewMatch && request.method === "POST" && deps.submitReview) {
+      const parsed = ReviewRepairSchema.safeParse(await readJson(request));
+      if (!parsed.success || parsed.data.anchors.some(a => a.workerId !== reviewMatch[1]))
+        throw new WorkspaceError("invalid_review");
+      const input = parsed.data;
+      return await runIdempotentFanoutRequest(deps, "review:" + input.requestId, JSON.stringify(input), async () => {
+        try {
+          await deps.submitReview!(input, request.signal);
+          return { status: 200, body: { ok: true, route: input.route } };
+        } catch (error) {
+          if (error instanceof WorkspaceError && error.status === 409)
+            return { status: 409, body: { ok: false, error: error.code, ...error.details } };
+          throw error;
+        }
+      });
+    }
     const workerDiffMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/diff$/.exec(url.pathname);
     if (workerDiffMatch && deps.diffWorker) {
       const body = await readJson(request);
@@ -1351,7 +1469,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       }
       const parsed = WorkerDiffArgsSchema.safeParse({ ...body, workerId: workerDiffMatch[1]! });
       if (!parsed.success) throw new WorkspaceError("bad_request", 400);
-      return json(await deps.diffWorker(parsed.data, request.signal));
+      const id = parsed.data.workerId;
+      const revision = reviewRevision(deps.ledger, id);
+      const diff = await deps.diffWorker(parsed.data, request.signal);
+      const worker = deps.ledger.workers.get(id);
+      if (!worker || !revision || revision !== reviewRevision(deps.ledger, id)) return json(diff);
+      const target = { threadId: worker.threadId, branch: diff.branch, revision };
+      return json({ ...diff, revision, reviewGuardV1: deps.reviewCapable?.(worker.deviceId) === true &&
+        !reviewBlock(deps.ledger, id, target, true) });
+    }
+    const takeoverMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/takeover$/.exec(url.pathname);
+    if (takeoverMatch && request.method === "POST" && deps.ownerTakeovers) {
+      const parsed = TakeoverAction.safeParse(await readJson(request));
+      if (!parsed.success || !REQUEST_ID.test(parsed.data.id)) throw new WorkspaceError("bad_request");
+      const body = parsed.data, threadId = takeoverMatch[1]!;
+      // Detail contains a local path. It must never enter sh_web_request.
+      if (body.action === "detail" || body.action === "reconcile") return json(await deps.ownerTakeovers.action(threadId,body));
+      return json(await deps.ownerTakeovers.action(threadId,body),202);
     }
     const archiveMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/archive$/.exec(url.pathname);
     if (archiveMatch && deps.archiveThread) {
@@ -1838,7 +1972,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const action = typeof body.action === "string" ? body.action : "";
       const hasSourceInput = body.source !== undefined && body.source !== null && body.source !== "";
       const rawSource = typeof body.source === "string" ? body.source.trim().toLowerCase() : "";
-      const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) ? rawSource : undefined;
+      const source: InboundWebhookSource | undefined = isValidInboundSource(rawSource) && rawSource !== "slack" ? rawSource : undefined;
       if (action === "configure") {
         if (!source || typeof body.secret !== "string" || body.secret.trim().length < 8) {
           return json({ error: "invalid_source_or_secret" }, 400);
@@ -1901,6 +2035,39 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const body = await readJson(request);
       return json(mutateThreadDepsControlPlane(buildProjectsDeps(), body));
     }
+    if (url.pathname === "/app/api/intent-watches") {
+      const body = await readJson(request);
+      try {
+        if (body.action === "confirm") await deps.armInspections?.();
+        const result = deps.ledger.intentWatches.action("user:workspace:" + (session.publicId ?? "owner"), body);
+        deps.controlPlane?.onChanged?.();
+        return json(result);
+      } catch (err) {
+        if (err instanceof WatchError) return json({ error: err.message }, 400);
+        throw err;
+      }
+    }
+    if (url.pathname === "/app/api/playbook" || url.pathname === "/app/api/council") {
+      const body = await readJson(request,512*1024);
+      const actor = "user:workspace:"+(session.publicId ?? "owner");
+      if (url.pathname === "/app/api/playbook") {
+        try {
+          const result = roleMethods(deps.ledger,actor,body);
+          deps.controlPlane?.onChanged?.();
+          return json(result);
+        } catch (err) {
+          if (err instanceof PlaybookError) return json({error:err.message,...err.details},err.message==="playbook_conflict"?409:400);
+          throw err;
+        }
+      }
+      if (!deps.spawnCouncil || typeof body.id !== "string" || !REQUEST_ID.test(body.id)) throw new WorkspaceError("bad_request",400);
+      return await runIdempotentFanoutRequest(deps,"council:"+body.id,JSON.stringify(body),async () => {
+        const result = await councilAction(deps.ledger,deps.spawnCouncil!,body,actor);
+        if (body.action === "finalize") deps.onCouncilFinalized?.();
+        deps.controlPlane?.onChanged?.();
+        return {status:200,body:result};
+      });
+    }
     if (url.pathname === "/app/api/fanouts/cancel" && deps.cancelFanout) {
       const body = await readJson(request);
       const id = typeof body.id === "string" ? body.id : "";
@@ -1935,9 +2102,10 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         throw new WorkspaceError("bad_request", 400);
       }
       const reqKey = `fanout:draft-plan:${id}`;
-      const fingerprint = JSON.stringify({ committeeId });
+      const phaseRevision = typeof body.phaseRevision === "number" ? body.phaseRevision : undefined;
+      const fingerprint = JSON.stringify({ committeeId,phaseRevision });
       return await runIdempotentFanoutRequest(deps, reqKey, fingerprint, async () => {
-        const result = await deps.draftPlanFromCommittee!({ id, committeeId });
+        const result = await deps.draftPlanFromCommittee!({ id, committeeId,phaseRevision });
         return { status: result.alreadyPending ? 200 : 202, body: result };
       });
     }

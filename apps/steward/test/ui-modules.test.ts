@@ -1,3 +1,5 @@
+import { WATCH_KEYS } from "../ui/intent-watches.js";
+import { ACTIVITY_KEYS } from "../ui/activity-view.js";
 import { renderMobileCount } from "../ui/dom.js";
 // The workspace's browser code, tested where it can be: the pure modules (format.js, model.js,
 // i18n.js) run here directly, and the files that need a DOM are checked as shipped — through
@@ -19,6 +21,7 @@ import {
   DRAFT_PLAN_GRACE_MS,
   FANOUT_VIEW_I18N_KEYS,
   cancelFanoutErrorMessage,
+  councilStatus,
   fanoutStoppedToastText,
   groupFindingsBySeverity,
   launchPlanErrorMessage,
@@ -70,7 +73,7 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 // design §6) — it is included here for the sink scan and the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = ["workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "owner-takeover.js", "onboarding.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -182,25 +185,26 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
     }
     // Keys built from data: card kinds, worker states, connection states, and the copy tables.
+    for (const mode of ['on_demand', 'idle_prepare', 'idle_smart']) used.add(mode);
     for (const status of ['saved', 'verification_failed', 'verified', 'busy', 'conflict']) used.add(`modelDraft_${status}`);
     for (const kind of ["question", "consent", "offline", "offer", "memory"]) used.add(`kind${kind[0]!.toUpperCase()}${kind.slice(1)}`);
     for (const state of ["queued", "starting", "running", "recovering", "idle", "broken"]) used.add(`worker${state[0]!.toUpperCase()}${state.slice(1)}`);
     for (const state of ["connecting", "live", "reconnecting", "disconnected"]) used.add(state);
     // The session viewer labels the bookkeeping entries an agent writes by kind (session-model.js).
     for (const kind of ["session", "model", "thinking_level", "compaction", "branch_summary", "custom", "label", "session_info", "usage", "context_edit", "system", "summary", "info", "error"]) used.add(`svMeta_${kind}`);
-    for (const key of [...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...ACCOUNT_SLOTS_I18N_KEYS, ...API_TOKENS_I18N_KEYS, ...ARTIFACT_SHARE_I18N_KEYS, ...OPS_I18N_KEYS, ...RECIPES_PANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
+    for (const key of [...WATCH_KEYS, ...ACTIVITY_KEYS, ...Object.values(ACTION_KEYS), ...Object.values(ARTIFACT_KIND_KEYS), ...Object.values(GATE_STATUS_KEYS), ...Object.values(KNOWN_TITLES), ...Object.values(FATAL_COPY).flat(), ...Object.values(DIFF_ERROR_KEYS), ...Object.values(WORKTREE_STATUS_KEYS), ...CONTROL_PLANE_I18N_KEYS, ...MANAGED_SKILLS_I18N_KEYS, ...FANOUT_VIEW_I18N_KEYS, ...ACCOUNT_SLOTS_I18N_KEYS, ...API_TOKENS_I18N_KEYS, ...ARTIFACT_SHARE_I18N_KEYS, ...OPS_I18N_KEYS, ...RECIPES_PANE_I18N_KEYS, ...PROFILES_I18N_KEYS, ...ROLE_VIEW_I18N_KEYS, ...ROLES_PANE_I18N_KEYS, ...PROJECT_VIEW_I18N_KEYS, ...PROJECTS_PANE_I18N_KEYS, ...DEP_OBSERVER_I18N_KEYS, ...DEP_READY_I18N_KEYS, ...PROJECT_ACTION_PANEL_I18N_KEYS, ...PR_DIAGNOSIS_I18N_KEYS, ...SEARCH_PALETTE_I18N_KEYS, ...SUBTOPICS_I18N_KEYS, ...TELEMETRY_I18N_KEYS, ...WORKTREE_AUDIT_I18N_KEYS]) used.add(key);
     expect(used.size).toBeGreaterThan(60);
     expect([...used].filter((key) => !(key in STRINGS))).toEqual([]);
   });
 
   it("names every timeline event the ledger writes", () => {
-    for (const kind of ["user_instruction", "dispatch", "started", "progress", "report", "question", "settled", "lost", "resumed", "machine_status", "note", "stall", "routine", "followup"]) {
+    for (const kind of ["user_instruction", "handoff_materials", "dispatch", "started", "progress", "report", "question", "settled", "lost", "resumed", "machine_status", "note", "stall", "routine", "followup"]) {
       expect(`kind_${kind}` in STRINGS, kind).toBe(true);
     }
   });
@@ -1609,6 +1613,17 @@ describe("ADR-0027 Stage 4 fan-out & Role brakes UI helpers", () => {
     }
   });
 
+  it("separates council eligibility and incomplete outcomes in both locales", () => {
+    const prev = getLocale();
+    try {
+      for (const lang of ["en","zh"] as const) {
+        setLocale(lang);
+        const keys = ["pending","absent","failed","returned","incomparable","rejected","degraded","verified","unknown"];
+        expect(new Set(keys.map(k => councilStatus(k))).size).toBe(keys.length);
+      }
+    } finally { setLocale(prev); }
+  });
+
   it("groups findings strictly by severity order and validates autoFanout / maxConcurrentWorkers", () => {
     const grouped = groupFindingsBySeverity([
       { severity: "info", title: "Note" },
@@ -1964,7 +1979,7 @@ describe("ADR-0031 UI artifact-frame postMessage validation and zero-auto-submit
           renderMobileCount(root, summarize(snapshot), t);
           expect(mobile.textContent).toBe(String(count));
           expect(mobile.hidden).toBe(count === 0);
-          expect(attributes.get("aria-label")).toBe(lang === "en" ? `Threads · ${count} pending` : `事项，${count} 个待处理`);
+          expect(attributes.get("aria-label")).toBe(lang === "en" ? `Activity · ${count} pending` : `动态，${count} 个待处理`);
         }
       }
     } finally {
