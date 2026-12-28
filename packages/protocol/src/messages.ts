@@ -12,7 +12,7 @@ export const PROTOCOL_VERSION = { min: 1, max: 1 } as const;
 const ProtocolRangeSchema = z.object({ min: z.number().int(), max: z.number().int() });
 
 const AgentCapabilitySchema = z.object({
-  kind: z.string(),
+  kind: z.string().refine(kind => kind !== "human", "human is a provenance marker"),
   version: z.string(),
   capabilities: z.record(z.string(), z.boolean()),
   modelCatalog: AgentModelCatalogSchema.optional(),
@@ -90,6 +90,7 @@ export const HelloMessageSchema = z.object({
   capabilities: z.object({
     directoryBrowse: z.boolean().optional(),
     workerDiff: z.boolean().optional(),
+    reviewGuardV1: z.boolean().optional(),
     workerCheckpoint: z.boolean().optional(),
     repoSkills: z.boolean().optional(),
     worktreeAudit: z.boolean().optional(),
@@ -100,6 +101,7 @@ export const HelloMessageSchema = z.object({
     premergeVerify: z.boolean().optional(),
     accountOps: z.boolean().optional(),
     inPlaceHandoff: z.boolean().optional(),
+    ownerTakeover: z.boolean().optional(),
     artifactUpload: z.boolean().optional(),
   }).optional(),
   approvedProbes: z.array(z.string().min(1).max(80)).max(64).optional(),

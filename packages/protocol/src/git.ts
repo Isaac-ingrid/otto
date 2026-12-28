@@ -55,6 +55,49 @@ export type WorkerDiffArgs = z.infer<typeof WorkerDiffArgsSchema>;
 export const WorkerDiffFileStatusSchema = z.enum(["A", "M", "D", "R", "U"]);
 export type WorkerDiffFileStatus = z.infer<typeof WorkerDiffFileStatusSchema>;
 
+const digest = z.string().regex(/^[a-f0-9]{64}$/);
+const sha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const reviewPath = z.string().refine(isSafeRelativeGitPath).refine(p => !/[\r\n\uFFFD]/.test(p));
+const versionFields = {
+  path: reviewPath,
+  oldPath: reviewPath.optional(),
+  baseSha: sha,
+  headSha: sha.optional(),
+  patchDigestVersion: z.literal(1),
+};
+
+export const ReviewAnchorSchema = z.strictObject({
+  workerId: z.string().regex(/^[\w.-]{1,128}$/),
+  ...versionFields,
+  patchDigest: digest,
+  side: z.enum(["old", "new"]),
+  line: z.number().int().positive().max(2147483647),
+  hunkHeader: z.string().max(1024).regex(/^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@[^\0\n]*$/),
+  // v1 quotes start at the target and include the diff sigils, even for empty lines.
+  quotedLines: z.array(z.string().min(1).max(2048).regex(/^[^\0\n]+$/)).min(1).max(3),
+  comment: z.string().trim().min(1).max(2000).regex(/^[^\0]+$/),
+});
+export type ReviewAnchor = z.infer<typeof ReviewAnchorSchema>;
+
+export const ReviewRepairSchema = z.strictObject({
+  requestId: z.string().regex(/^[\w-]{8,96}$/),
+  threadId: z.string().regex(/^[\w-]{1,128}$/),
+  branch: z.string().min(1).max(256),
+  revision: digest,
+  route: z.enum(["otto", "direct"]).default("otto"),
+  // worker_diff allows four concurrent reads per Connector.
+  anchors: z.array(ReviewAnchorSchema).min(1).max(8).refine(a => new Set(a.map(x => x.path)).size <= 4),
+});
+export type ReviewRepair = z.infer<typeof ReviewRepairSchema>;
+
+export const ReviewGuardSchema = z.strictObject({
+  threadId: ReviewRepairSchema.shape.threadId,
+  revision: digest,
+  branch: ReviewRepairSchema.shape.branch,
+  files: z.array(z.strictObject({ ...versionFields, expectedPatchDigest: digest })).min(1).max(4),
+});
+export type ReviewGuard = z.infer<typeof ReviewGuardSchema>;
+
 export const WorkerDiffFileSchema = z.object({
   path: z.string().min(1).max(4096),
   oldPath: z.string().min(1).max(4096).optional(),
@@ -62,7 +105,9 @@ export const WorkerDiffFileSchema = z.object({
   insertions: z.number().int().nonnegative(),
   deletions: z.number().int().nonnegative(),
   binary: z.boolean(),
-});
+  patchDigest: digest.optional(),
+  patchDigestVersion: z.literal(1).optional(),
+}).refine(f => (f.patchDigest === undefined) === (f.patchDigestVersion === undefined));
 export type WorkerDiffFile = z.infer<typeof WorkerDiffFileSchema>;
 
 export const WorkerDiffCommitSchema = z.object({

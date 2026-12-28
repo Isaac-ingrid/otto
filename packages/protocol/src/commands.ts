@@ -1,5 +1,6 @@
 // Commands (DO -> connector) and their acks/results, docs/design/connector-do-protocol.md §4.2, §6.2-6.3.
 import { z } from "zod";
+export * from "./owner-takeover.ts";
 import { RepoSchema } from "./messages.ts";
 
 export const RegisterRepoArgsSchema = z.strictObject({

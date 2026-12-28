@@ -50,23 +50,23 @@ export const InboundThreadStrategySchema = z.enum(INBOUND_THREAD_STRATEGIES);
 export type InboundThreadStrategy = (typeof INBOUND_THREAD_STRATEGIES)[number];
 
 export const GENERIC_INBOUND_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-export const INBOUND_SOURCE_RE = /^(?:github|gitlab|linear|generic:[a-z0-9][a-z0-9-]{0,31})$/;
+export const INBOUND_SOURCE_RE = /^(?:github|gitlab|linear|slack|generic:[a-z0-9][a-z0-9-]{0,31})$/;
 export const INBOUND_ROUTE_SOURCES = ["github", "gitlab", "linear"] as const;
-export type InboundRouteSource = "github" | "gitlab" | "linear" | `generic:${string}`;
+export type InboundRouteSource = "github" | "gitlab" | "linear" | "slack" | `generic:${string}`;
 
 export function isValidInboundSource(raw: unknown): raw is InboundRouteSource {
   return typeof raw === "string" && INBOUND_SOURCE_RE.test(raw);
 }
 
 export function isNonGitInboundSource(source: string): boolean {
-  return source === "linear" || source.startsWith("generic:");
+  return source === "slack" || source === "linear" || source.startsWith("generic:");
 }
 
 export const InboundRouteSourceSchema = z
   .string()
   .trim()
   .toLowerCase()
-  .regex(INBOUND_SOURCE_RE, "Invalid inbound source (expected github, gitlab, linear, or generic:<slug>)") as unknown as z.ZodType<InboundRouteSource>;
+  .regex(INBOUND_SOURCE_RE, "Invalid inbound source (expected github, gitlab, linear, slack, or generic:<slug>)") as unknown as z.ZodType<InboundRouteSource>;
 
 export const InboundRouteFilterSchema = z.strictObject({
   teams: z.array(z.string().trim().min(1).max(64)).max(16).optional(),
