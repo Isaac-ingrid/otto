@@ -36,7 +36,7 @@ Otto 保持严格单 Owner、单租户信任根。面向外部推广绝不直接
   - `Activity` 从现有 Snapshot 派生，不引入第二套待办与已读表；Thread 工作维度的必要字段（`doneMeans / nextAction / workflowRevision`）由迁移 `084` 扩展，`waitingOn` 由真实账本事实确定性推导；
   - 移动端底栏升级、阻塞审批永不折叠、Visit-locked 防拇指误触排序（冻结位置不冻结新鲜度）、分风险等级 Undo 与最小 4 要素决策卡；
   - 原生 vanilla JS Unified/Split Diff 切换与 `race` / `split` 分语义结构化对比。
-- **[ADR-0043 Part A](../adr/0043-external-delegation-scoped-bots-and-slack-loop.md)（Owner 主动 `/to-otto` 单向交入，Proposed）** 与 **[ADR-0036](../adr/0036-owner-takeover.md)（Owner Takeover，Proposed）**：计划在 Wave 1 独立上线（Part A 默认无迁移、不依赖 `089` 与 Wave 3），打通“外部探索 → 主动交入 → 满足接管条件后人工接管 → 交回固定 SHA 验收”。
+- **[ADR-0043 Part A](../adr/0043-external-delegation-scoped-bots-and-slack-loop.md)（Owner 主动 `/to-otto` 单向交入，Accepted）** 与 **[ADR-0036](../adr/0036-owner-takeover.md)（Owner Takeover，Accepted）**：已在 Wave 1 独立落地（Part A 无独立迁移、不依赖 `089` 与 Wave 3），打通“外部探索 → 主动交入 → 满足接管条件后人工接管 → 交回固定 SHA 验收”。
 
 ### Wave 2 · 护城河深化（做正确的事 + 跨天保真 + 可教性）
 - **[ADR-0039](../adr/0039-durable-thread-constraints-and-idle-context.md)（会话外硬约束保真、里程碑换窗与两阶段空闲维护 · 迁移 `085`）**：建立 `sh_thread_constraint` 与 `sh_continuation_brief`，消除 `buildThreadSessionSeed` 截断丢失早期约束的风险，区分解除与遗忘正文防复活，提供三档直白维护策略与 Connector 回收前 L1 顺手采集。
@@ -54,18 +54,18 @@ Otto 保持严格单 Owner、单租户信任根。面向外部推广绝不直接
 
 ## 3. 后续 ADR 总索引与跨 ADR 依赖图
 
-> 当前 `apps/steward/src/schema.ts` 已落盘至 `082_inbound_adapters_and_recipes`；`083–089` 为规划预留编号，**仅在实际实施对应持久化功能时写入 `schema.ts`、`prod-verify-manifest.ts` 与 `AGENTS.md`**。遵循 `schema.ts:27–37` 一次性迁移登记约束，任何已发布迁移 ID（含 `086`、`089`）严禁事后追加 DDL——首次实施须原子落库完整 DDL（若确需拆分 DDL 落地时间则分配新迁移 ID）。
+> 当前 `apps/steward/src/schema.ts` 已落盘至 `089_external_delegation_and_slack`（`083–089` 已同步写入 `schema.ts`、`prod-verify-manifest.ts`、`scripts/verify-prod.mjs` 与 `AGENTS.md`）。遵循 `schema.ts:27–37` 一次性迁移登记约束，任何已发布迁移 ID（含 `086`、`089`）严禁事后追加 DDL——后续演进须分配新迁移 ID。
 
-| ADR | 文件与链接 | 波次与分部状态 | 预留 Steward SQLite 迁移 | 核心职责 |
+| ADR | 文件与链接 | 波次与分部状态 | Steward SQLite 迁移 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
-| **ADR-0036** | [0036-owner-takeover.md](../adr/0036-owner-takeover.md) | Wave 1（Proposed） | `083_owner_takeover` | 人工接管独立 Worktree、双端冻结守卫与远端 SHA 交回验收 |
-| **ADR-0037** | [0037-local-first-onboarding-and-model-optional.md](../adr/0037-local-first-onboarding-and-model-optional.md) | Wave 1（Proposed） | 默认无 | `otto local` 正式形态、无额外 Key 首日只读委托、迁移切换与脱敏诊断包 |
-| **ADR-0038** | [0038-activity-surface-diff-review-and-decision-economy.md](../adr/0038-activity-surface-diff-review-and-decision-economy.md) | Part A/B: Wave 1 · Part C: Wave 2（Proposed） | `084_thread_workflow_facets` | `Activity` 宽屏视图、决策分层与移动端防误触、Split Diff 与版本锚定行级批注 |
-| **ADR-0039** | [0039-durable-thread-constraints-and-idle-context.md](../adr/0039-durable-thread-constraints-and-idle-context.md) | Wave 2（Proposed） | `085_thread_constraints_and_continuation` | 会话外硬约束保真、遗忘防复活、里程碑换窗与两阶段空闲接续准备 |
-| **ADR-0040** | [0040-verified-team-council-and-living-playbook.md](../adr/0040-verified-team-council-and-living-playbook.md) | Wave 2 · 原子 DDL，Part A / B 独立启用（Proposed） | `086_council_and_role_playbook`（A/B 完整 DDL 原子安装） | Part A 多模型 Verified Team Council；Part B 对话即教学 Living Playbook 与 Role Bundle |
-| **ADR-0041** | [0041-intent-watches-and-look-around-inspection.md](../adr/0041-intent-watches-and-look-around-inspection.md) | Wave 3（Proposed） | `087_intent_watches_and_inspection` | 4 类意图巡检、L0 三源零 Token 预检、窄权限 `Inspection Turn` 与变化/跨 Role 去重 |
-| **ADR-0042** | [0042-bounded-inter-agent-consultation-and-cross-role-review.md](../adr/0042-bounded-inter-agent-consultation-and-cross-role-review.md) | Wave 3（Proposed） | `088_bounded_consultation_and_review` | 产物优先协作、五维根预算与单请求成本恢复、跨 Role `Consult / Review`、防间接污染盲审与 `Status never wakes` |
-| **ADR-0043** | [0043-external-delegation-scoped-bots-and-slack-loop.md](../adr/0043-external-delegation-scoped-bots-and-slack-loop.md) | Part A: Wave 1 · Part B/C: Wave 3（Proposed） | Part A 默认无；Part B/C `089_external_delegation_and_slack`（B/C 完整 DDL 原子安装） | Part A `/to-otto` 主动交入；Part B 低信任外部 Bot 主体；Part C 原生 Slack 双向闭环 |
+| **ADR-0036** | [0036-owner-takeover.md](../adr/0036-owner-takeover.md) | Wave 1（Accepted） | `083_owner_takeover` | 人工接管独立 Worktree、双端冻结守卫与远端 SHA 交回验收 |
+| **ADR-0037** | [0037-local-first-onboarding-and-model-optional.md](../adr/0037-local-first-onboarding-and-model-optional.md) | Wave 1（Accepted） | 默认无 | `otto local` 正式形态、无额外 Key 首日只读委托、迁移切换与脱敏诊断包 |
+| **ADR-0038** | [0038-activity-surface-diff-review-and-decision-economy.md](../adr/0038-activity-surface-diff-review-and-decision-economy.md) | Part A/B: Wave 1 · Part C: Wave 2（Accepted） | `084_thread_workflow_facets` | `Activity` 宽屏视图、决策分层与移动端防误触、Split Diff 与版本锚定行级批注 |
+| **ADR-0039** | [0039-durable-thread-constraints-and-idle-context.md](../adr/0039-durable-thread-constraints-and-idle-context.md) | Wave 2（Accepted） | `085_thread_constraints_and_continuation` | 会话外硬约束保真、遗忘防复活、里程碑换窗与两阶段空闲接续准备 |
+| **ADR-0040** | [0040-verified-team-council-and-living-playbook.md](../adr/0040-verified-team-council-and-living-playbook.md) | Wave 2 · 原子 DDL，Part A / B 独立启用（Accepted） | `086_council_and_role_playbook`（A/B 完整 DDL 原子安装） | Part A 多模型 Verified Team Council；Part B 对话即教学 Living Playbook 与 Role Bundle |
+| **ADR-0041** | [0041-intent-watches-and-look-around-inspection.md](../adr/0041-intent-watches-and-look-around-inspection.md) | Wave 3（Accepted） | `087_intent_watches_and_inspection` | 4 类意图巡检、L0 三源零 Token 预检、窄权限 `Inspection Turn` 与变化/跨 Role 去重 |
+| **ADR-0042** | [0042-bounded-inter-agent-consultation-and-cross-role-review.md](../adr/0042-bounded-inter-agent-consultation-and-cross-role-review.md) | Wave 3（Accepted） | `088_bounded_consultation_and_review` | 产物优先协作、五维根预算与单请求成本恢复、跨 Role `Consult / Review`、防间接污染盲审与 `Status never wakes` |
+| **ADR-0043** | [0043-external-delegation-scoped-bots-and-slack-loop.md](../adr/0043-external-delegation-scoped-bots-and-slack-loop.md) | Part A: Wave 1 · Part B/C: Wave 3（Accepted） | Part A 无独立迁移；Part B/C `089_external_delegation_and_slack`（B/C 完整 DDL 原子安装） | Part A `/to-otto` 主动交入；Part B 低信任外部 Bot 主体；Part C 原生 Slack 双向闭环 |
 
 > **依赖图图例**：`──▶` 表示硬前置依赖（必须先落地或同步对齐）；`- - ▶` 表示可选复用（非硬阻塞，独立上线仍可用）；波次按 `Wave 1 → Wave 2 → Wave 3` 推荐交付。
 

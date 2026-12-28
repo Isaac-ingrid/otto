@@ -1,6 +1,6 @@
 # ADR-0042: Bounded Inter-Agent Consultation & Cross-Role Review
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; implemented and verified across steward workerd & node)
 Wave: Wave 3 (P1)
 Prerequisites: [ADR-0024](0024-resident-roles.md)、[ADR-0027](0027-bounded-role-fanout.md)、[ADR-0030](0030-cross-engine-in-place-handoff.md)（写谱系 `lineageEnginesJson`）、[ADR-0036](0036-owner-takeover.md)（接管冻结）
 Related / Supersedes: 扩展 [committee.ts](../../apps/steward/src/committee.ts)（`advisor_consult`）与 [steward-roles-runtime.ts](../../apps/steward/src/steward-roles-runtime.ts)（`handoffBetweenRoles`）；复用 [ADR-0040](0040-verified-team-council-and-living-playbook.md) Part A 的证据清单与盲审隔离原则；严格隔离于 [ADR-0043](0043-external-delegation-scoped-bots-and-slack-loop.md) 的外部 Bot 身份体系

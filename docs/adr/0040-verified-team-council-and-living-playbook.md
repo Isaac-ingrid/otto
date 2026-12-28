@@ -1,6 +1,6 @@
 # ADR-0040: Verified Team Council & Living Playbook
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; Parts A & B implemented and verified across connector, steward workerd & node, and Chromium Playwright)
 Wave: Wave 2 (P1 · 迁移 `086` 原子落库完整 DDL 后，Part A 与 Part B 的功能逻辑、开关与验收各自独立发布)
 Prerequisites: Track 0 `AgentProfile.model` 全线透传修复、[ADR-0024](0024-resident-roles.md)、[ADR-0026](0026-managed-role-skills.md)、[ADR-0027](0027-bounded-role-fanout.md)、[ADR-0030](0030-cross-engine-in-place-handoff.md)（写谱系）、[ADR-0031](0031-sandboxed-html-artifacts-and-visual-evidence.md)（可选可视化决策页）
 Related / Supersedes: 扩展 [ADR-0027](0027-bounded-role-fanout.md) 只读会诊为多模型 Verified Team Council；扩展 [ADR-0024](0024-resident-roles.md) 岗位工作法演化；可选引用 [ADR-0039](0039-durable-thread-constraints-and-idle-context.md) 约束版本（不构成硬阻塞）；为 [ADR-0042](0042-bounded-inter-agent-consultation-and-cross-role-review.md) 提供证据清单与独立审阅契约

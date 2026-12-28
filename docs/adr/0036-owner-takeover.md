@@ -1,6 +1,6 @@
 # ADR-0036: Owner Takeover — 人工接管与工作区所有权移交
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; implemented and verified across protocol, connector, and steward workerd & node)
 
 Related: [ADR-0030](0030-cross-engine-in-place-handoff.md)（原地接力、事件栅栏与 L1 检查点）。
 

@@ -1,6 +1,6 @@
 # ADR-0038: Activity Surface, Unified Diff Review & Decision Economy
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; Parts A–C implemented and verified across protocol, connector, steward workerd & node, and Chromium Playwright)
 Wave: Part A & B: Wave 1 (P0) · Part C: Wave 2 (P1)
 Prerequisites: [ADR-0016](0016-dark-instrument-panel-theme.md)、[ADR-0023](0023-conversable-thread-subtopics.md)、[ADR-0027](0027-bounded-role-fanout.md)、[ADR-0029](0029-always-on-governance-and-quiet-routing.md)、[ADR-0031](0031-sandboxed-html-artifacts-and-visual-evidence.md)、[worktree-diff-and-archive-cleanup.md](../plan/worktree-diff-and-archive-cleanup.md)
 Related / Supersedes: 扩展 [ADR-0029](0029-always-on-governance-and-quiet-routing.md) 通知分类（普通完成默认安静）；引用 [ADR-0036](0036-owner-takeover.md) 人工接管冻结；与 [ADR-0039](0039-durable-thread-constraints-and-idle-context.md) 分权（0038 管呈现与交互，0039 管长期硬约束保真）；为 [ADR-0041](0041-intent-watches-and-look-around-inspection.md) 提供统一注意力语义

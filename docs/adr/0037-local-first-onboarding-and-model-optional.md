@@ -1,6 +1,6 @@
 # ADR-0037: Local-First Runtime, Model-Optional Delegation & Redacted Diagnostic Bundle
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; implemented and verified across protocol, connector, steward workerd & node, and Chromium Playwright)
 Wave: Wave 1 (P0)
 Prerequisites: 现有 Node 24 同构运行时（[node-host.md](../design/node-host.md)）、[ADR-0010](0010-browser-password-authentication.md)、[ADR-0018](0018-native-windows-connector.md)、[ADR-0021](0021-local-agent-model-selection.md)、[ADR-0028](0028-local-agent-account-slots.md)
 Related / Supersedes: [产品宪章](../product-charter.md)、[外部推广路线图](../plan/external-launch-roadmap.md)、[ADR-0036](0036-owner-takeover.md)（接入统一人工接管守卫）、[ADR-0043](0043-external-delegation-scoped-bots-and-slack-loop.md)（Part A `/to-otto` 本地交入入口）

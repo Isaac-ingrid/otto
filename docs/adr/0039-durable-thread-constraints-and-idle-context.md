@@ -1,6 +1,6 @@
 # ADR-0039: Durable Thread Constraints, Phase Rollover & Idle Context Maintenance
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; implemented and verified across connector, steward workerd & node, and Chromium Playwright)
 Wave: Wave 2 (P1 · Wave 2 共享事实基础)
 Prerequisites: [ADR-0023](0023-conversable-thread-subtopics.md)、[ADR-0029](0029-always-on-governance-and-quiet-routing.md)（安全会话轮换与 `decideContinuation`）、[ADR-0030](0030-cross-engine-in-place-handoff.md)（L1 Checkpoint 采集）、[ADR-0036](0036-owner-takeover.md)（接管冻结）
 Related / Supersedes: 扩展 [ADR-0029](0029-always-on-governance-and-quiet-routing.md) 会话种子与接续维护；承接 [ADR-0038](0038-activity-surface-diff-review-and-decision-economy.md) 的 `doneMeans` 投影；为 [ADR-0040](0040-verified-team-council-and-living-playbook.md)、[ADR-0041](0041-intent-watches-and-look-around-inspection.md)、[ADR-0042](0042-bounded-inter-agent-consultation-and-cross-role-review.md) 与 [ADR-0043](0043-external-delegation-scoped-bots-and-slack-loop.md) 提供可追溯、可撤销的跨代际约束基座

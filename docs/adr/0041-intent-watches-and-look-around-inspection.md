@@ -1,6 +1,6 @@
 # ADR-0041: Intent-Based Watches & Look Around Zero-Token Inspection
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; implemented and verified across steward workerd & node and Chromium Playwright)
 Wave: Wave 3 (P1)
 Prerequisites: [ADR-0019](0019-pr-watch-owner-confirmation.md)、[ADR-0024](0024-resident-roles.md)、[ADR-0029](0029-always-on-governance-and-quiet-routing.md)、[ADR-0038](0038-activity-surface-diff-review-and-decision-economy.md)（统一注意力分层语义）
 Related / Supersedes: 复用现有 Routine / Probe / PR Watch 调度底座，补齐 [orca-deep-dive-2026.md](../research/orca-deep-dive-2026.md) 主题 6 的主动巡检与建议反馈闭环；可选读取 [ADR-0039](0039-durable-thread-constraints-and-idle-context.md) 的长期目标与约束（不构成硬阻塞）；与 [ADR-0036](0036-owner-takeover.md) 接管冻结保持一致

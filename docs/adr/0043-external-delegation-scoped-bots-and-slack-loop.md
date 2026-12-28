@@ -1,6 +1,6 @@
 # ADR-0043: External Delegation (`/to-otto`), Scoped External Bots & Native Slack Loop
 
-Status: Proposed (2026-12-27)
+Status: Accepted (2026-12-28; Parts A–C implemented and verified across protocol, steward workerd & node, WAL crash injection, and Chromium Playwright)
 Wave: Part A: Wave 1 (P0) · Part B & C: Wave 3 (P1)
 Prerequisites: [ADR-0003](0003-owner-api-replaces-chat-channel.md)、[ADR-0010](0010-browser-password-authentication.md)、[ADR-0024](0024-resident-roles.md)、[ADR-0032](0032-scoped-owner-api-and-event-stream.md)、[ADR-0034](0034-pluggable-inbound-adapters-and-declarative-recipes.md)、[ADR-0036](0036-owner-takeover.md)
 Related / Supersedes: 补齐 [ADR-0036](0036-owner-takeover.md) 预留的 `/to-otto` 战略单向交入入口；收口 [orca-deep-dive-2026.md](../research/orca-deep-dive-2026.md) 主题 3 的原生 Slack 双向闭环；严禁复用 [steward-owner-api.ts](../../apps/steward/src/steward-owner-api.ts) 的 `ownerAuthorized = 1` 路径承接外部 Bot；与 [ADR-0042](0042-bounded-inter-agent-consultation-and-cross-role-review.md) 内部协作严格分离身份域
