@@ -1,7 +1,7 @@
 # ADR-0009: Threads become conversable sub-topics with their own pi session
 
 Status: accepted (2026-12-04). Amends ADR-0001 decision 1, ADR-0003 decisions 1, 3 and 5, and the
-**Thread** entry in `CONTEXT.md`. Plan and staging: [docs/plan/conversable-thread-subtopics.md](../plan/conversable-thread-subtopics.md).
+**Thread** entry in `CONTEXT.md`. Plan and staging: [docs/plan/archive/conversable-thread-subtopics.md](../plan/archive/conversable-thread-subtopics.md).
 Stage 1 of that plan (paging, Home focus, explicit Thread creation, worker tree) does not depend on this ADR.
 
 ## Context

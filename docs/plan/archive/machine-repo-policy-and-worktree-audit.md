@@ -1,22 +1,22 @@
 # 机器仓库策略与陈旧 Worktree 巡检清理实施方案
 
 状态：已落地（Stage 1–3 全部完成）
-前置依赖：[ADR-0001（Web Workspace）](../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../adr/0002-dark-instrument-panel-theme.md)、[ADR-0008（本地自主权与跨仓安全边界）](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)、[Worktree Diff 与归档自动清理方案](./worktree-diff-and-archive-cleanup.md)、[Conductor 0.95 借鉴评估](./conductor-0.95-adoptions.md)
+前置依赖：[ADR-0001（Web Workspace）](../../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../../adr/0002-dark-instrument-panel-theme.md)、[ADR-0008（本地自主权与跨仓安全边界）](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)、[Worktree Diff 与归档自动清理方案](worktree-diff-and-archive-cleanup.md)、[Conductor 0.95 借鉴评估](conductor-0.95-adoptions.md)
 
 实施顺序：**Stage 1（`048_repo_policy_and_worktree_audit` 迁移 + `hello.repos` 写策略透传 + Connector 只读巡检与受控清理引擎） → Stage 2（Steward 账本交叉对账分类器 + `GET .../worktrees/audit` & `POST .../worktrees/cleanup` 接口与路由审计门禁） → Stage 3（控制面「机器与 Worktree 巡检」面板、机器弹窗深链入口与高危二次确认门禁）**。
 
 ## 1. 背景与真实痛点
 
-已落地的 [Worktree Diff 与归档自动清理方案](./worktree-diff-and-archive-cleanup.md)（`042_worktree_lifecycle`）打通了「归档单个 Thread 时顺手回收关联工作树」的闭环，但在真实多机高频编码场景下仍存在四个明显的运维盲区：
+已落地的 [Worktree Diff 与归档自动清理方案](worktree-diff-and-archive-cleanup.md)（`042_worktree_lifecycle`）打通了「归档单个 Thread 时顺手回收关联工作树」的闭环，但在真实多机高频编码场景下仍存在四个明显的运维盲区：
 
 1. **缺少跨事项全局体检视角**：
    - 当 Owner 开启过大量实验性写工作树、归档时选择了 `keep`（保留工作树）、归档时机器恰好离线且后续队列超时，或者大量事项长期处于 `idle` 未归档状态时，`~/.otto/worktrees/<repoName>-<pathHash>/` 下会静默堆积数十个工作树副本（含各自独立的编译产物或虚拟环境），占用数 GB 甚至数十 GB 磁盘空间，而 Web 端没有任何全局体积与分布视图。
 2. **崩溃残留的「无主孤儿目录」无法通过现有命令回收**：
-   - 现有 `cleanup_worktree` 命令（[`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)）强依赖传入 `workerId` 并在 Connector `LocalStore.worker` 表中查到记录。如果 Connector 在 `git worktree add` 中途异常断电崩溃、本地 SQLite 重置，或目录删除半途失败，磁盘与 Git 元数据中就会留下没有对应 `workerId` 的孤儿工作树目录或悬空 `prunable` 记录，现有单事项归档入口完全无法触达。
+   - 现有 `cleanup_worktree` 命令（[`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)）强依赖传入 `workerId` 并在 Connector `LocalStore.worker` 表中查到记录。如果 Connector 在 `git worktree add` 中途异常断电崩溃、本地 SQLite 重置，或目录删除半途失败，磁盘与 Git 元数据中就会留下没有对应 `workerId` 的孤儿工作树目录或悬空 `prunable` 记录，现有单事项归档入口完全无法触达。
 3. **陈旧未合并分支缺少集中盘点与防误删分级**：
    - 散落在不同历史事项里的 `otto/<slug>-<n>` 分支究竟哪些已经合入默认主干、哪些已经超过 N 天无提交但仍含未合入代码或 `dirty` 未提交修改，目前只能逐个点开历史 Thread 的 Diff 抽屉人工排查。
 4. **本地仓库级并发与隔离策略在 Web 端不可见**：
-   - Connector 本地已经维护了完整的仓库写策略（[`apps/connector/src/write-policy.ts`](../../apps/connector/src/write-policy.ts)：`isolation: 'worktree' | 'in-place'`、`concurrency: 'parallel' | 'serial'`）、生命周期 Hooks（`setup` / `archive`）及 `pi --approve` 授权状态，但 `hello.repos` 与 Steward `sh_repo` 尚未同步 `isolation` 与 `concurrency` 字段，导致 Owner 在 Web 控制面看不到某仓库为何在排队（`serial`）或为何原地修改主工作区（`in-place`）。
+   - Connector 本地已经维护了完整的仓库写策略（[`apps/connector/src/write-policy.ts`](../../../apps/connector/src/write-policy.ts)：`isolation: 'worktree' | 'in-place'`、`concurrency: 'parallel' | 'serial'`）、生命周期 Hooks（`setup` / `archive`）及 `pi --approve` 授权状态，但 `hello.repos` 与 Steward `sh_repo` 尚未同步 `isolation` 与 `concurrency` 字段，导致 Owner 在 Web 控制面看不到某仓库为何在排队（`serial`）或为何原地修改主工作区（`in-place`）。
 
 ## 2. 现状盘点与相对初稿的五项代码库对齐修正
 
@@ -24,11 +24,11 @@
 
 | 对齐维度 | 初稿设想 | 代码库真实结构 | 本方案定稿设计 |
 | --- | --- | --- | --- |
-| **1. 账本交叉对账表** | 与 `sh_thread_repo` 交叉对账 | [`schema.ts`](../../apps/steward/src/schema.ts) 中 `sh_thread_repo (threadId, repoId)` 仅存多对多关联，**不含 `workerId`、分支名或工作树路径**；真实绑定关系分布在 Connector `LocalStore.worker` 与 Steward `sh_worker` + `sh_thread` + `sh_pr_consent` | 采用**双端联合对账**：Connector 扫描 Git 工作树、`~/.otto/worktrees` 受管目录与本地 `worker` 表上报原始事实；Steward 结合 `sh_worker`、`sh_thread` 与 `sh_pr_consent` 完成四态权威分类 |
-| **2. 仓库策略模型** | 展示「仓库最大并发写工作树数、默认基准分支」 | [`write-policy.ts`](../../apps/connector/src/write-policy.ts) 与 [`connector-app.ts`](../../apps/connector/src/connector-app.ts) 中，并发上限在机器级为 `limits.maxWorkers`，仓库级策略为二元正交组合 `isolation ('worktree' \| 'in-place')` × `concurrency ('parallel' \| 'serial')` + `defaultBranch` + `hooks` + `projectApproved` | 扩展 `RepoSchema` 与 `048` 迁移将 `writeIsolation` / `writeConcurrency` 缓存进 `sh_repo`（机器离线亦可只读查看），与机器级 `maxWorkers`、`defaultBranch`、Hooks 审批态同屏展示；策略修改保持 CLI 专属（`otto repo-config`） |
+| **1. 账本交叉对账表** | 与 `sh_thread_repo` 交叉对账 | [`schema.ts`](../../../apps/steward/src/schema.ts) 中 `sh_thread_repo (threadId, repoId)` 仅存多对多关联，**不含 `workerId`、分支名或工作树路径**；真实绑定关系分布在 Connector `LocalStore.worker` 与 Steward `sh_worker` + `sh_thread` + `sh_pr_consent` | 采用**双端联合对账**：Connector 扫描 Git 工作树、`~/.otto/worktrees` 受管目录与本地 `worker` 表上报原始事实；Steward 结合 `sh_worker`、`sh_thread` 与 `sh_pr_consent` 完成四态权威分类 |
+| **2. 仓库策略模型** | 展示「仓库最大并发写工作树数、默认基准分支」 | [`write-policy.ts`](../../../apps/connector/src/write-policy.ts) 与 [`connector-app.ts`](../../../apps/connector/src/connector-app.ts) 中，并发上限在机器级为 `limits.maxWorkers`，仓库级策略为二元正交组合 `isolation ('worktree' \| 'in-place')` × `concurrency ('parallel' \| 'serial')` + `defaultBranch` + `hooks` + `projectApproved` | 扩展 `RepoSchema` 与 `048` 迁移将 `writeIsolation` / `writeConcurrency` 缓存进 `sh_repo`（机器离线亦可只读查看），与机器级 `maxWorkers`、`defaultBranch`、Hooks 审批态同屏展示；策略修改保持 CLI 专属（`otto repo-config`） |
 | **3. 外部自建工作树物理保护** | 遍历 `git worktree list --porcelain` | `git worktree list` 会同时列出**主工作区（`repo.path`）**以及用户在 `~/.otto/worktrees/` 之外手动执行 `git worktree add` 创建的私人工作树 | 强物理围栏：主工作区直接排除；路径 `realpath` 不在 `realpath(${stateDir}/worktrees)` 下的条目一律标为 `external_unmanaged`（仅只读提示，**协议层与文件系统层双重禁止删除**） |
 | **4. 无 `workerId` 孤儿目录回收** | 复用单 worker 清理逻辑 | 崩溃残留目录或悬空 Git worktree 元数据可能无 `workerId`，现有 `cleanupWorktree(workerId)` 会报 `not_found` | 新增受控 `worktree_cleanup` 操作，同时支持按 `workerId` 回收（联动 `archive` hook 与 `sh_worker.worktreeStatus = 'cleaned'`）与按受管相对子路径 `<repoDir>/<slug>` 回收孤儿目录 + `git worktree prune` |
-| **5. 跨平台磁盘体积扫描** | 直接统计目录体积 | Connector 支持 macOS / Linux / Windows 原生运行（[`win32.ts`](../../apps/connector/src/win32.ts)），调用外部 `du` 在 Windows 不可用，而无上限递归 `node_modules` 会阻塞事件循环 | 采用纯 Node `fs/promises` 异步 `opendir` + `lstat`（严禁跟随符号链接），内置单工作树条目预算上限（`25,000` 个文件系统条目）与总超时保护；超预算时诚实标记 `diskComplete: false`（前端渲染为 `≥ X MB`） |
+| **5. 跨平台磁盘体积扫描** | 直接统计目录体积 | Connector 支持 macOS / Linux / Windows 原生运行（[`win32.ts`](../../../apps/connector/src/win32.ts)），调用外部 `du` 在 Windows 不可用，而无上限递归 `node_modules` 会阻塞事件循环 | 采用纯 Node `fs/promises` 异步 `opendir` + `lstat`（严禁跟随符号链接），内置单工作树条目预算上限（`25,000` 个文件系统条目）与总超时保护；超预算时诚实标记 `diskComplete: false`（前端渲染为 `≥ X MB`） |
 
 ## 3. 核心安全边界与设计不变量（对齐 ADR-0008）
 
@@ -48,7 +48,7 @@
 
 ### 4.1 仓库写策略透传与数据库迁移 `048_repo_policy_and_worktree_audit`
 
-1. **Protocol 扩展（[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts)）**：
+1. **Protocol 扩展（[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts)）**：
    - 在 `RepoSchema` 中增加可选写策略结构（向后兼容旧版 Connector）：
      ```ts
      export const RepoWritePolicySchema = z.object({
@@ -57,15 +57,15 @@
      });
      ```
    - 在 `HelloMessageSchema.shape.capabilities` 中新增 `worktreeAudit: z.boolean().optional()`。
-   - 在 [`apps/connector/src/connector-app.ts`](../../apps/connector/src/connector-app.ts) 的 `snapshot().repos` 与 [`repository.ts`](../../apps/connector/src/repository.ts) 注册回包中附带 `writePolicy: r.writePolicy`。
-2. **Steward SQLite 迁移 `048_repo_policy_and_worktree_audit`（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）**：
+   - 在 [`apps/connector/src/connector-app.ts`](../../../apps/connector/src/connector-app.ts) 的 `snapshot().repos` 与 [`repository.ts`](../../../apps/connector/src/repository.ts) 注册回包中附带 `writePolicy: r.writePolicy`。
+2. **Steward SQLite 迁移 `048_repo_policy_and_worktree_audit`（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）**：
    - 使用 `ignoringDuplicateColumn` 为 `sh_repo` 增加持久化策略缓存列：
      - `writeIsolation TEXT NOT NULL DEFAULT 'worktree'`（`plain` 仓库落盘时默认 `'in-place'`）；
      - `writeConcurrency TEXT NOT NULL DEFAULT 'parallel'`（`plain` 仓库落盘时默认 `'serial'`）；
      - `repoPath TEXT`（复用已有 `path` 列对外只读输出，供机器与巡检视图展示本地挂载路径与默认分支 `defaultBranch`）。
-   - 扩展 [`ledger.ts`](../../apps/steward/src/ledger.ts) 的 `recordRepository` 与 `RepoSummaryRow`，使机器离线时控制面仍可读取各仓库最近一次同步的完整策略配置。
+   - 扩展 [`ledger.ts`](../../../apps/steward/src/ledger.ts) 的 `recordRepository` 与 `RepoSummaryRow`，使机器离线时控制面仍可读取各仓库最近一次同步的完整策略配置。
 
-### 4.2 Connector 无状态巡检与清理协议帧（[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts)）
+### 4.2 Connector 无状态巡检与清理协议帧（[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts)）
 
 沿用 `worker_diff` 与 `repo_skill_op` 的无状态请求-响应通道（不走持久化 `outbox`，断线即快速失败由前端感知，写入幂等由 Steward `sh_web_request` 保障）：
 
@@ -165,7 +165,7 @@ Steward 收到 Connector 返回的 `RawAuditedWorktree[]` 后，与本地 SQLite
 | **`stale_unmerged`** | 陈旧未合并 | 关联未归档 `idle / broken / lost` 事项，距离最近活动时间 `now - max(lastCommitAt, worker.updatedAt, thread.lastActivityAt) >= staleDays * 86_400_000`（默认 `7` 天），且 `dirty === true \|\| (ahead > 0 && !mergedIntoBase)` | **默认不勾选**（禁用批量一键直删） | 必须在二次确认弹窗核对路径、分支与未提交/未合入计数并勾选风险确认 |
 | **`idle_clean`** | 闲置已净 | 关联未归档 `idle / broken / lost` 事项，满足 `dirty === false && (ahead === 0 \|\| mergedIntoBase)`（代码已合入主干或无任何改动，仅占磁盘空间），或未满 `staleDays` 天但已干净完结 | 支持纳入「安全项」回收空间 | 标准确认即可安全回收（保留 Thread 对话与历史汇报不变） |
 
-### 5.2 Workspace HTTP 接口契约（[`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts)）
+### 5.2 Workspace HTTP 接口契约（[`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts)）
 
 1. **只读机器策略与仓库列表增强**：
    - 在 `GET /app/api/workspace` 的 `machines[]`（或新增字段 `repoPolicies`）中，除保留向后兼容的 `repos: string[]` 外，补充结构化 `repoDetails` 数组：
@@ -194,16 +194,16 @@ Steward 收到 Connector 返回的 `RawAuditedWorktree[]` 后，与本地 SQLite
 3. **受控清理接口 `POST /app/api/machines/:deviceId/worktrees/cleanup`**：
    - **安全校验**：强制要求有效会话 Cookie、`X-CSRF-Token`、同源 `Origin`（加入 `workspace-api.ts` 的 `requireOrigin` 列表）及客户端请求幂等键 `id`（写入 `sh_web_request` `worktree-cleanup:${id}`）。
    - **账本闭环联动**：对清理结果中每一条成功回收的 `workerId`，Steward 在同一事务内将 `sh_worker.worktreeStatus` 更新为 `'cleaned'`，向对应 `sh_thread` 写入时间线记录 `已通过机器巡检清理工作树 <workerId>（分支 <branch>）`，并写入 `sh_channel_log` 审计日志 `web_worktrees_cleaned`。
-   - **路由安全门禁**：将上述两个新端点同步加入 [`apps/steward/test/routes-audit.test.ts`](../../apps/steward/test/routes-audit.test.ts) 的未认证拦截与 CSRF 校验矩阵。
+   - **路由安全门禁**：将上述两个新端点同步加入 [`apps/steward/test/routes-audit.test.ts`](../../../apps/steward/test/routes-audit.test.ts) 的未认证拦截与 CSRF 校验矩阵。
 
 ## 6. Stage 3：Web 控制面「机器与 Worktree 巡检」面板与交互设计
 
 ### 6.1 双入口直达（控制面第 5 标签页 + 机器管理弹窗快捷跳转）
 
 1. **控制面新增一级标签页 `worktrees`（机器与 Worktree）**：
-   - 在 [`apps/steward/ui/control-plane.js`](../../apps/steward/ui/control-plane.js) 顶栏增加第 5 个标签页（与「记忆」「主动调度」「预算与遥测」「仓库技能」并列），独立模块拆分为 `apps/steward/ui/worktree-audit.js`，保持 `control-plane.js` 职责清晰。
+   - 在 [`apps/steward/ui/control-plane.js`](../../../apps/steward/ui/control-plane.js) 顶栏增加第 5 个标签页（与「记忆」「主动调度」「预算与遥测」「仓库技能」并列），独立模块拆分为 `apps/steward/ui/worktree-audit.js`，保持 `control-plane.js` 职责清晰。
 2. **机器管理弹窗联动**：
-   - 在 [`apps/steward/ui/workspace.js`](../../apps/steward/ui/workspace.js) 的「机器」弹窗（`#machines-btn`）每张机器卡片底部增加「仓库策略与 Worktree 巡检 →」按钮，点击后自动关闭机器弹窗、打开控制面 `worktrees` 标签页并预选中该 `deviceId` 立即发起只读扫描。
+   - 在 [`apps/steward/ui/workspace.js`](../../../apps/steward/ui/workspace.js) 的「机器」弹窗（`#machines-btn`）每张机器卡片底部增加「仓库策略与 Worktree 巡检 →」按钮，点击后自动关闭机器弹窗、打开控制面 `worktrees` 标签页并预选中该 `deviceId` 立即发起只读扫描。
 
 ### 6.2 仓库策略展示区与巡检筛选栏
 
@@ -235,7 +235,7 @@ Steward 收到 Connector 返回的 `RawAuditedWorktree[]` 后，与本地 SQLite
 ## 7. 分阶段实施路线与验证门禁（Stage 1 → Stage 3）
 
 ### Stage 1：协议扩展、`048` 迁移与 Connector 巡检/受控清理引擎
-- **改动范围**：[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts)、[`apps/connector/src/worktree-audit.ts`](../../apps/connector/src/worktree-audit.ts)（新增）、[`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)、[`apps/connector/src/client.ts`](../../apps/connector/src/client.ts)、[`apps/connector/src/connector-app.ts`](../../apps/connector/src/connector-app.ts)、[`apps/connector/src/repository.ts`](../../apps/connector/src/repository.ts)、[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)（`048_repo_policy_and_worktree_audit`）、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts)。
+- **改动范围**：[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts)、[`apps/connector/src/worktree-audit.ts`](../../../apps/connector/src/worktree-audit.ts)（新增）、[`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)、[`apps/connector/src/client.ts`](../../../apps/connector/src/client.ts)、[`apps/connector/src/connector-app.ts`](../../../apps/connector/src/connector-app.ts)、[`apps/connector/src/repository.ts`](../../../apps/connector/src/repository.ts)、[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)（`048_repo_policy_and_worktree_audit`）、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts)。
 - **验收门禁**：
   - 新增 `apps/connector/test/worktree-audit.test.ts`：
     1. 验证只读巡检准确识别干净工作树、`dirty`（修改 + 未跟踪文件）、未合入分支（`ahead > 0`）、已合入分支（`mergedIntoBase: true`）、无 `workerId` 的崩溃残留孤儿目录以及 `prunable` 悬空记录，且巡检前后工作区文件与 Git 引用零变化；
@@ -244,16 +244,16 @@ Steward 收到 Connector 返回的 `RawAuditedWorktree[]` 后，与本地 SQLite
     4. 验证目录体积统计在超出条目预算时平稳截断并返回 `diskComplete: false`。
 
 ### Stage 2：Steward 交叉对账分类器与巡检/清理 HTTP 接口
-- **改动范围**：新增 `apps/steward/src/worktree-audit.ts`、[`apps/steward/src/connector-protocol.ts`](../../apps/steward/src/connector-protocol.ts)、[`apps/steward/src/workspace.ts`](../../apps/steward/src/workspace.ts)、[`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts)、[`apps/steward/src/steward.ts`](../../apps/steward/src/steward.ts)。
+- **改动范围**：新增 `apps/steward/src/worktree-audit.ts`、[`apps/steward/src/connector-protocol.ts`](../../../apps/steward/src/connector-protocol.ts)、[`apps/steward/src/workspace.ts`](../../../apps/steward/src/workspace.ts)、[`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts)、[`apps/steward/src/steward.ts`](../../../apps/steward/src/steward.ts)。
 - **验收门禁**：
-  - 新增 `apps/steward/test/worktree-audit.test.ts` 并更新 [`apps/steward/test/routes-audit.test.ts`](../../apps/steward/test/routes-audit.test.ts)：
+  - 新增 `apps/steward/test/worktree-audit.test.ts` 并更新 [`apps/steward/test/routes-audit.test.ts`](../../../apps/steward/test/routes-audit.test.ts)：
     1. 验证 `active` / `orphaned`（含已归档 Thread、不存在的 Thread、无 `workerId` 孤儿目录）/ `stale_unmerged`（按 `staleDays` 阈值判定）/ `idle_clean` / `external_unmanaged` 五类交叉对账准确性；
     2. 验证机器离线时 `GET /app/api/workspace` 依然输出缓存的 `repoPolicies`（`writeIsolation`、`writeConcurrency`、`defaultBranch`），而 `GET /app/api/machines/:deviceId/worktrees/audit` 返回 `409 machine_offline`；
     3. 验证 `POST /app/api/machines/:deviceId/worktrees/cleanup` 的 CSRF / `Origin` 防护、`sh_web_request` 相同请求 ID 幂等重放、清理成功后 `sh_worker.worktreeStatus = 'cleaned'` 状态同步及 Thread 时间线审计写入。
 
 ### Stage 3：Web 控制面「机器与 Worktree 巡检」面板与双语门禁
-- **改动范围**：新增 `apps/steward/ui/worktree-audit.js`、[`apps/steward/ui/control-plane.js`](../../apps/steward/ui/control-plane.js)、[`apps/steward/ui/workspace.js`](../../apps/steward/ui/workspace.js)、[`apps/steward/ui/workspace.css`](../../apps/steward/ui/workspace.css)、[`apps/steward/ui/i18n.js`](../../apps/steward/ui/i18n.js)、[`apps/steward/test/ui-modules.test.ts`](../../apps/steward/test/ui-modules.test.ts)。
+- **改动范围**：新增 `apps/steward/ui/worktree-audit.js`、[`apps/steward/ui/control-plane.js`](../../../apps/steward/ui/control-plane.js)、[`apps/steward/ui/workspace.js`](../../../apps/steward/ui/workspace.js)、[`apps/steward/ui/workspace.css`](../../../apps/steward/ui/workspace.css)、[`apps/steward/ui/i18n.js`](../../../apps/steward/ui/i18n.js)、[`apps/steward/test/ui-modules.test.ts`](../../../apps/steward/test/ui-modules.test.ts)。
 - **验收门禁**：
-  - 将 `worktree-audit.js` 纳入 [`ui-modules.test.ts`](../../apps/steward/test/ui-modules.test.ts) 的 `SCRIPTS` 安全扫描（零 `innerHTML`、零内联 `style=`、单行单引号相对导入、i18n 键名不含数字 `0-9`）及中英双语词条对称测试。
+  - 将 `worktree-audit.js` 纳入 [`ui-modules.test.ts`](../../../apps/steward/test/ui-modules.test.ts) 的 `SCRIPTS` 安全扫描（零 `innerHTML`、零内联 `style=`、单行单引号相对导入、i18n 键名不含数字 `0-9`）及中英双语词条对称测试。
   - 为前端纯函数（安全项过滤逻辑、高危项判定与二次确认门禁解锁条件、字节体积格式化含 `≥` 非完整估算前缀）编写确定性单测。
   - 全仓跑通类型检查、构建与Connector + Steward 全部测试套件。

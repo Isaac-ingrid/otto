@@ -100,6 +100,12 @@ otto doctor
 
 在沙箱里查看截图和 HTML 报告，决策仍由原审批卡处理。符合条件的证据经扫描、脱敏后可生成只读链接，支持到期失效和主动撤销。有效期内，拿到链接的人都能阅读。
 
+### 请同事标注证据
+
+分享截图前，拖出黑框遮住敏感信息，检查预览后再冻结。打码副本会永久覆盖框内像素，私有原图和旧分享不变。普通 `/s/` 链接只读。要收集意见，另建可撤销的 `/f/:token` 评审链接。访客批注默认只进团队标注收件箱，昵称未经核实。只有你能发布批注，或在采纳后确认生成返修草稿。写入仍需授权。
+
+在工作台暂停私有视频，标出问题位置，再按时间戳回看。每段 WebM 或 MP4 最长 15 秒、最大 8 MiB。Node 使用私有目录，Workers 可绑定私有 R2 桶。上传不可用时，报告仍保留已附的带时间戳关键帧。两类公开链接都不含视频。
+
 ### 人工接管与外部委托
 
 1. 写任务结束本轮工作后，点击「接管」，等状态变为「人工处理中」。接管需要受管的 Git 工作树和可用的远端。管家冻结事项的自动施工，连接器保护工作目录。复制路径后，用本机 IDE 或命令行打开。
@@ -150,6 +156,12 @@ otto account login codex work
 otto account list
 ```
 
+### 模型限流与机器压力
+
+管家主脑的备用模型默认关闭。你可以批准一个已验证的备用模型并设每日预算。遇到符合条件的限流或服务故障，只有没用过工具或白名单只读工具全部成功的回合，才可补答一次文本。跨供应商需要另行同意。Worker 的额度接力独立处理，支持原地接力时可按画像的 `fallbackModels` 在同一引擎内降档。
+
+在「机器」按需查看 CPU、内存、磁盘和 Worker 进程树用量。详细快照只留在内存里。自动新派工优先选择压力较低的合格机器，指定机器和原工作树接续优先。
+
 ## 系统架构
 
 <p align="center">
@@ -174,7 +186,9 @@ otto account list
 
 用 `otto notify on` 开启桌面通知。维护时，`otto upgrade --drain --timeout 15m` 先暂停接单，等在途工作结束再升级。等待超时默认中止升级。
 
-对已配置的 VPS，取得所有者授权后才运行 `pnpm deploy:vps`。只读的 `pnpm verify:prod` 检查连接器状态、本地与远端部署包是否一致、远端健康状况、认证边界，以及 **050–089** 的 [SQLite 结构清单](apps/steward/src/prod-verify-manifest.ts)，最新为 `089_external_delegation_and_slack`。
+对已配置的 VPS，取得所有者授权后才运行 `pnpm deploy:vps`。只读的 `pnpm verify:prod` 检查连接器状态、本地与远端部署包是否一致、远端健康状况、认证边界，以及 **050–093** 的 [SQLite 结构清单](apps/steward/src/prod-verify-manifest.ts)，最新为 `093_bounded_media_annotations`。
+
+仓库检查可在根目录运行。用 `pnpm lint` 阻断 Oxlint 警告，用 `pnpm lint:dom` 扫描工作台和展示站脚本的 AST，检查危险 DOM 操作，用 `pnpm lint:hygiene` 核对文档链接、迁移和包边界。
 
 ## 文档
 
@@ -188,7 +202,8 @@ otto account list
 | 证据与运维 | [ADR-0017 证据](docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) · [ADR-0019 分享](docs/adr/0019-redacted-artifact-share-links.md) · [ADR-0021 升级](docs/adr/0021-connector-graceful-drain-upgrade.md) |
 | 已采纳 · 日常操作 | [ADR-0022 接管](docs/adr/0022-owner-takeover.md) · [ADR-0023 本地运行](docs/adr/0023-local-first-onboarding-and-model-optional.md) · [ADR-0024 动态](docs/adr/0024-activity-surface-diff-review-and-decision-economy.md) · [ADR-0025 约束](docs/adr/0025-durable-thread-constraints-and-idle-context.md) |
 | 已采纳 · 协作 | [ADR-0026 会诊](docs/adr/0026-verified-team-council-and-living-playbook.md) · [ADR-0027 巡检](docs/adr/0027-intent-watches-and-look-around-inspection.md) · [ADR-0028 咨询](docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0029 委托](docs/adr/0029-external-delegation-scoped-bots-and-slack-loop.md) |
-| 贡献者 | [架构](docs/design/steward.md) · [规格](docs/spec.md) · [质量门禁](docs/plan/multi-agent-orchestration-and-gates.md) · [监督改进](docs/design/otto-improvement.md) · [路由评测](docs/routing-eval.md) · [记忆评测](docs/memory-eval.md) |
+| 容灾与证据 | [ADR-0030 模型容灾](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 资源压力](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 团队标注](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 时间轴](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) |
+| 贡献者 | [架构](docs/design/steward.md) · [规格](docs/spec.md) · [质量门禁](docs/plan/archive/multi-agent-orchestration-and-gates.md) · [监督改进](docs/design/otto-improvement.md) · [路由评测](docs/routing-eval.md) · [记忆评测](docs/memory-eval.md) |
 
 ## 许可证
 

@@ -1,13 +1,17 @@
 # ADR-0016: Cross-Engine In-Place Handoff and Connector-Local L1 Checkpoint Injection
 
-Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on
+- Decision: Accepted (proposed 2026-12-23, revised 2026-12-24, reconciled 2026-12-28)
+- Implementation: [Implemented](../../apps/connector/src/in-place-handoff.ts)
+- Verification: Local regression coverage in [in-place-handoff](../../apps/steward/test/in-place-handoff.test.ts). Production verification is outside this record.
+
+Builds on
 [ADR-0001](0001-otto-foundation-baseline.md) (direct worker chat),
 [ADR-0007](0007-local-agent-model-selection.md),
 [ADR-0013](0013-bounded-role-fanout.md) (parallel legs),
 [ADR-0014](0014-local-agent-account-slots.md) (`handoffFromWorkerId` and slot-scoped cooldowns),
 [ADR-0015](0015-always-on-governance-and-quiet-routing.md) (`decideContinuation` session rollover), and
-[docs/plan/worker-checkpoint-and-skill-extraction.md](../plan/worker-checkpoint-and-skill-extraction.md) (`worker-checkpoint.ts`).
-Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 1).
+[docs/plan/archive/worker-checkpoint-and-skill-extraction.md](../plan/archive/worker-checkpoint-and-skill-extraction.md) (`worker-checkpoint.ts`).
+Plan and staging: [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md) (Stage 1).
 [ADR-0022](0022-owner-takeover.md) covers manual transfer to the Owner, outside the scope of engine-to-engine handoff.
 
 ## Context
@@ -161,3 +165,7 @@ Input: `{ workerId, targetProfileId?, targetAgent?, targetAccount?, targetModel?
 - A superseded worker cannot be resumed, steered, or relaunched by any path, and its late events cannot reopen questions or trip gates.
 - Cross-engine startup failures from foreign model ids are prevented by construction, and blind review stays heterogeneous across the whole write lineage.
 - Older Connectors keep working with the `ADR-0014` path only; the new cases appear once they upgrade.
+
+## 增补（2026-12-28）
+
+自动接力依次尝试同模型换槽、同引擎显式 fallbackModels、fallbackProfiles 和全局 agentOrder。保留原机与单写者守卫。

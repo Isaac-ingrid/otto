@@ -1,6 +1,6 @@
 # Otto 从 Conductor 0.95.0 采纳的改进方案
 
-状态：已全部实施并通过验证（2026-11-18）；设计决策见 [ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)，阶段 1（方案 C）、阶段 2（方案 B）、阶段 3（方案 A `v1` 同机只读探针）与阶段 4（方案 A `v2` 跨机只读探针 `Needs you` 确认卡闭环）均已落地并通过单测、类型检查与打包门禁。
+状态：已全部实施并通过验证（2026-11-18）；设计决策见 [ADR-0008](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)，阶段 1（方案 C）、阶段 2（方案 B）、阶段 3（方案 A `v1` 同机只读探针）与阶段 4（方案 A `v2` 跨机只读探针 `Needs you` 确认卡闭环）均已落地并通过单测、类型检查与打包门禁。
 
 范围与顺序决定（2026-11-17 已拍板）：按 **方案 C（worker report 结构化标签） → 方案 B（本地批准的 worktree 生命周期钩子） → 方案 A（只读 worker 提案协议：v1 同仓/同机只读、v2 跨机只读确认卡）** 的顺序推进；**砍掉方案 A 原草案中的 v3（写类提案）**，所有写任务一律回到 Steward 主循环派发；**Thread 归档决策留在 Steward**，不由 worker 发起。
 
@@ -29,15 +29,15 @@ Conductor 是 [conductor.build](https://conductor.build)（Melty Labs）的 macO
 
 | 对照文提出的缺口 | Otto 现状 | 位置 |
 | --- | --- | --- |
-| "Connector 直接连目录运行，多 Thread 易脏写" | Git 仓库默认 `isolation=worktree` + `concurrency=parallel`；worktree 在 `~/.otto/worktrees/<repoName>-<pathHash>/<branchSlug>`，分支 `otto/<threadSlug>-<n>`；**不自动删除**，`cleanup_worktree` 仅显式命令触发，默认拒绝有未提交改动或未推送提交的 worktree | [`docs/design/connector-pi.md`](../design/connector-pi.md) §8.2、[`apps/connector/src/worktree.ts`](../../apps/connector/src/worktree.ts) |
-| 仓库级配置应"零仓库污染" | 已是本地设置：`otto repo-config <path> --isolation worktree\|in-place --concurrency parallel\|serial --approve`，持久化在 `connector.sqlite`（`0600`）的 `repo` 表；项目批准与写策略都是本地设置，Steward 模型没有修改本地写策略的工具 | [`apps/connector/src/cli.ts`](../../apps/connector/src/cli.ts)、[`apps/connector/src/store.ts`](../../apps/connector/src/store.ts) |
-| 应细分 worker 状态，避免误判 stall | 已有 `queued / starting / running / recovering / lost / broken / idle`；本地 `StallWatchdog` 按整棵子进程树累积 CPU 增量判活，云端 DO 有 `silentSince` 与 `reapWorker` 兜底；Thread 派生状态为 `running / waiting_you / idle` | [`apps/connector/src/watchdog.ts`](../../apps/connector/src/watchdog.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) |
-| 应确保数组传参、禁用 `shell: true` | 全仓没有 `shell: true`，全部 `spawn(file, args)` / `execFile`；分支名由本地 `slugify` 生成，不是远端 PR 分支名 | [`apps/connector/src/worktree.ts`](../../apps/connector/src/worktree.ts)、[`apps/connector/src/pr.ts`](../../apps/connector/src/pr.ts) |
-| "拓扑严格单向，单 worker 串行会慢" | 并行写任务本来就允许（默认 parallel）；worker→worker 接力也已存在（`parentWorker` relay 关系 + `decideContinuation` / `assembleBrief`） | [`apps/steward/src/handoff.ts`](../../apps/steward/src/handoff.ts)、[`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts) |
-| 应在 Ledger 中绑定 `head_sha` | `sh_pr_watch.head` 已存在并每轮写入；通知 id 为 `pr-watch:<watchId>:<head>:<kind>`，稳定且按 head 去重 | [`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) `sh_pr_watch`、[`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts) |
-| 收尾汇报需结构化 | 收尾报告已有结构：`sh_report` 的 `status / summary / changes / decisions / leftovers / tests / question / next / answer / git`，`status ∈ done\|blocked\|needs_decision`，跨 `pi`、`claude-code`、`codex` 与 ACP v1 统一归一 | [`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) `sh_report`、[`apps/connector/src/pi-adapter.ts`](../../apps/connector/src/pi-adapter.ts) |
+| "Connector 直接连目录运行，多 Thread 易脏写" | Git 仓库默认 `isolation=worktree` + `concurrency=parallel`；worktree 在 `~/.otto/worktrees/<repoName>-<pathHash>/<branchSlug>`，分支 `otto/<threadSlug>-<n>`；**不自动删除**，`cleanup_worktree` 仅显式命令触发，默认拒绝有未提交改动或未推送提交的 worktree | [`docs/design/connector-pi.md`](../../design/connector-pi.md) §8.2、[`apps/connector/src/worktree.ts`](../../../apps/connector/src/worktree.ts) |
+| 仓库级配置应"零仓库污染" | 已是本地设置：`otto repo-config <path> --isolation worktree\|in-place --concurrency parallel\|serial --approve`，持久化在 `connector.sqlite`（`0600`）的 `repo` 表；项目批准与写策略都是本地设置，Steward 模型没有修改本地写策略的工具 | [`apps/connector/src/cli.ts`](../../../apps/connector/src/cli.ts)、[`apps/connector/src/store.ts`](../../../apps/connector/src/store.ts) |
+| 应细分 worker 状态，避免误判 stall | 已有 `queued / starting / running / recovering / lost / broken / idle`；本地 `StallWatchdog` 按整棵子进程树累积 CPU 增量判活，云端 DO 有 `silentSince` 与 `reapWorker` 兜底；Thread 派生状态为 `running / waiting_you / idle` | [`apps/connector/src/watchdog.ts`](../../../apps/connector/src/watchdog.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) |
+| 应确保数组传参、禁用 `shell: true` | 全仓没有 `shell: true`，全部 `spawn(file, args)` / `execFile`；分支名由本地 `slugify` 生成，不是远端 PR 分支名 | [`apps/connector/src/worktree.ts`](../../../apps/connector/src/worktree.ts)、[`apps/connector/src/pr.ts`](../../../apps/connector/src/pr.ts) |
+| "拓扑严格单向，单 worker 串行会慢" | 并行写任务本来就允许（默认 parallel）；worker→worker 接力也已存在（`parentWorker` relay 关系 + `decideContinuation` / `assembleBrief`） | [`apps/steward/src/handoff.ts`](../../../apps/steward/src/handoff.ts)、[`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts) |
+| 应在 Ledger 中绑定 `head_sha` | `sh_pr_watch.head` 已存在并每轮写入；通知 id 为 `pr-watch:<watchId>:<head>:<kind>`，稳定且按 head 去重 | [`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) `sh_pr_watch`、[`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts) |
+| 收尾汇报需结构化 | 收尾报告已有结构：`sh_report` 的 `status / summary / changes / decisions / leftovers / tests / question / next / answer / git`，`status ∈ done\|blocked\|needs_decision`，跨 `pi`、`claude-code`、`codex` 与 ACP v1 统一归一 | [`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) `sh_report`、[`apps/connector/src/pi-adapter.ts`](../../../apps/connector/src/pi-adapter.ts) |
 
-README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance remain separate validation work" 指的是**没有验证过这条路径**，不是功能缺失；[`docs/pr-watches.md`](../pr-watches.md) 同样只承诺只读。
+README 的 [PR follow-up](../../../README.md) 一节里 "changed-head acceptance remain separate validation work" 指的是**没有验证过这条路径**，不是功能缺失；[`docs/pr-watches.md`](../../pr-watches.md) 同样只承诺只读。
 
 ## 3. 本轮范围
 
@@ -62,10 +62,10 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 目标：让 worker 在收尾报告里附带受控分类标签，供确定性卡片、时间线与后续痛点统计（例如统计 `blocked-by-env` 频率）使用；**任何标签都不得直接触发派发、归档或"自动通过"**。
 
 - **三端工具载体与校验对齐**：
-  1. **pi**：[`apps/connector/src/ext/otto-pi.ts`](../../apps/connector/src/ext/otto-pi.ts) 的 `reportParameters` 新增可选 `labels: string[]`。
-  2. **claude-code、codex 与 ACP v1**：[`apps/connector/src/mcp/report-server.mjs`](../../apps/connector/src/mcp/report-server.mjs) 的 `REPORT_TOOL.inputSchema.properties` 同步新增可选 `labels` 数组描述（否则 MCP 模型侧看不到该参数）。
-  3. **统一边界清洗**：在 [`apps/connector/src/pi-adapter.ts`](../../apps/connector/src/pi-adapter.ts) 的 `normalizeReport`（各适配器共用）中与 `leftovers` 同处解析。
-  4. **Steward 存储**：[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) 新增迁移（当前末条为 `038_agent_model_selection`，顺延为 `039_report_labels`），为 `sh_report` 增加 `labels TEXT`（JSON 数组）。
+  1. **pi**：[`apps/connector/src/ext/otto-pi.ts`](../../../apps/connector/src/ext/otto-pi.ts) 的 `reportParameters` 新增可选 `labels: string[]`。
+  2. **claude-code、codex 与 ACP v1**：[`apps/connector/src/mcp/report-server.mjs`](../../../apps/connector/src/mcp/report-server.mjs) 的 `REPORT_TOOL.inputSchema.properties` 同步新增可选 `labels` 数组描述（否则 MCP 模型侧看不到该参数）。
+  3. **统一边界清洗**：在 [`apps/connector/src/pi-adapter.ts`](../../../apps/connector/src/pi-adapter.ts) 的 `normalizeReport`（各适配器共用）中与 `leftovers` 同处解析。
+  4. **Steward 存储**：[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) 新增迁移（当前末条为 `038_agent_model_selection`，顺延为 `039_report_labels`），为 `sh_report` 增加 `labels TEXT`（JSON 数组）。
 - **字段语义**：未提供（`undefined`，落库 `NULL`）与空数组 `[]`（明确声明无标签）严格区分，与 `leftovers` 既有语义一致。
 - **受控词表与上限（已拍板）**：
   - 允许词表：`blocked-by-env`、`needs-human-verify`、`flaky-test`、`needs-migration`、`scope-creep`。
@@ -82,14 +82,14 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 
 ### B1 定义、存储与信任边界（落 `connector.sqlite`）
 
-- **统一存入 `LocalStore`**：Otto 所有仓库级本地配置均存于 [`apps/connector/src/store.ts`](../../apps/connector/src/store.ts) 的 `connector.sqlite`（`0600` 权限）`repo` 表，**不新建 `~/.otto/repos/*.json` 文件体系**，避免双数据源漂移。
+- **统一存入 `LocalStore`**：Otto 所有仓库级本地配置均存于 [`apps/connector/src/store.ts`](../../../apps/connector/src/store.ts) 的 `connector.sqlite`（`0600` 权限）`repo` 表，**不新建 `~/.otto/repos/*.json` 文件体系**，避免双数据源漂移。
 - **表结构演进**：通过 `LocalStore.addColumnIfMissing("repo", ...)` 幂等新增钩子列：`setupHook TEXT`、`archiveHook TEXT`、`hookApprovedSha256 TEXT`、`hookApprovedAt INTEGER`。
 - **仅限本机 CLI 写入与哈希绑定**：
-  - 仅允许通过 [`apps/connector/src/cli.ts`](../../apps/connector/src/cli.ts) 的 `otto repo-config <path> [--setup-hook <script>] [--archive-hook <script>] [--approve-hooks | --clear-hooks]` 设置与批准；远端 `start_worker` 命令若携带任何钩子字段，一律由 `WorkerManager` 的 `rejectLocalOnlyArgs` 直接拒绝（`local_only_setting`）。
+  - 仅允许通过 [`apps/connector/src/cli.ts`](../../../apps/connector/src/cli.ts) 的 `otto repo-config <path> [--setup-hook <script>] [--archive-hook <script>] [--approve-hooks | --clear-hooks]` 设置与批准；远端 `start_worker` 命令若携带任何钩子字段，一律由 `WorkerManager` 的 `rejectLocalOnlyArgs` 直接拒绝（`local_only_setting`）。
   - 脚本文件必须位于本机受控目录 `~/.otto/hooks/` 下（禁止指向仓库内脚本，彻底拒绝 `conductor.json` 式"clone 即代码执行"）。
   - 执行 `--approve-hooks` 时计算 `SHA-256(canonicalHookSpec + "\0" + setupScriptBytes + "\0" + archiveScriptBytes)` 写入 `hookApprovedSha256`。运行时每次执行前重新计算并比对：配置或入口脚本任意字节变化即视为未批准，拒绝执行并提示重新运行 `otto repo-config <path> --approve-hooks`。
   - **显式信任说明**：钩子以 `cwd = worktree` 运行；虽然入口脚本字节受 `~/.otto/hooks/` 与 SHA-256 锁定，但若钩子内部调用 `pnpm install` 等包管理器，仍会读取仓库内的锁文件与声明。Owner 在本机对该仓库执行 `--approve-hooks` 即代表显式接受该仓库的构建输入边界。
-- **向 Steward 上报布尔摘要**：[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts) 的 `RepoSchema` 与 Steward `sh_repo` 表扩展布尔能力摘要（`hasSetupHook`、`hasArchiveHook`、`approved` 及 `capabilityKind`），绝不上报脚本内容或本机私有路径。CLI 修改后沿用 `cli.ts` 的 `noteServiceRestart()` 提示重连刷新 `hello` 快照。
+- **向 Steward 上报布尔摘要**：[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts) 的 `RepoSchema` 与 Steward `sh_repo` 表扩展布尔能力摘要（`hasSetupHook`、`hasArchiveHook`、`approved` 及 `capabilityKind`），绝不上报脚本内容或本机私有路径。CLI 修改后沿用 `cli.ts` 的 `noteServiceRestart()` 提示重连刷新 `hello` 快照。
 
 ### B2 执行规则
 
@@ -102,7 +102,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 
 ### B3 状态与防误判机制（不新增 `preparing` 状态）
 
-- **保持现有状态集不变**：本地 [`apps/connector/src/watchdog.ts`](../../apps/connector/src/watchdog.ts) 只检查已 `adapter.start()` 产生 PID 且处于 `running | recovering` 的进程，跑 `setup` 钩子期间编码 agent 尚未启动，本地 watchdog 天然不会触发；云端 Steward DO 的 `silentSince` 则通过 `COALESCE(lastEventAt, createdAt)` 检查 `starting` 状态（默认 8 分钟阈值）。
+- **保持现有状态集不变**：本地 [`apps/connector/src/watchdog.ts`](../../../apps/connector/src/watchdog.ts) 只检查已 `adapter.start()` 产生 PID 且处于 `running | recovering` 的进程，跑 `setup` 钩子期间编码 agent 尚未启动，本地 watchdog 天然不会触发；云端 Steward DO 的 `silentSince` 则通过 `COALESCE(lastEventAt, createdAt)` 检查 `starting` 状态（默认 8 分钟阈值）。
 - 为避免跨端十几处状态枚举（`ACTIVE_WORKER_STATES`、`reconcileFromSnapshot` 等）因新增状态产生对账裂缝，**不新增 `preparing` worker 状态**：`setup` 期间 worker 保持 `starting`，Connector 在启动 `setup` 钩子前立即发出一条 `{ type: "progress", phase: "setup_hook", target: "setup" }` 事件刷新云端 `sh_worker.lastEventAt`，配合钩子自身 180 秒硬超时即可零侵入消除云端误判 stall。
 
 ### B4 archive 与清理
@@ -121,7 +121,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 ### A1 协议与归约层（`packages/protocol` & `apps/steward`）
 
 - **上行事件**：复用现有 `events` 批次（`WorkerEventSchema` 已是 `type: string` + `catchall(unknown)`，无需升协议大版本），新增 `type: "proposal"`。载荷在边界用 `z.strictObject` 严格校验：`kind: "readonly_probe"`、`targetRepoRef`、`prompt`、`reason`、`proposalKey`（幂等键）。
-- **归约入口（修正位置）**：[`apps/steward/src/connector-protocol.ts`](../../apps/steward/src/connector-protocol.ts) 的 `handleEvents` 仅负责持久化 `event_inbox` 与累计 ACK，不按 `type` 过滤；真正需要在 `switch (type)` 中显式接入 `case "proposal"` 的位置是 [`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) 的 `applyEvent`（此前未知 `type` 落入 `default` 无动作）。
+- **归约入口（修正位置）**：[`apps/steward/src/connector-protocol.ts`](../../../apps/steward/src/connector-protocol.ts) 的 `handleEvents` 仅负责持久化 `event_inbox` 与累计 ACK，不按 `type` 过滤；真正需要在 `switch (type)` 中显式接入 `case "proposal"` 的位置是 [`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) 的 `applyEvent`（此前未知 `type` 落入 `default` 无动作）。
 - **下行命令复用 `start_worker`**：不新增 `run_proposal` 命令类型。提案在 Steward 云端完成确定性裁定后，直接调用现有 `Dispatcher` 向目标机器下发标准 `start_worker`（强制 `mode: "readonly"`），完整复用现有的命令幂等、离线处理与会话管理。
 
 ### A2 Ledger 表结构
@@ -150,7 +150,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 | 目标仓库未注册，或目标机器离线 | 直接拒绝（`repo_not_found` / `machine_offline`） |
 | 目标机器上**不存在 `capabilities.readonly === true` 的可用 agent** | 直接拒绝（`no_readonly_agent`） |
 | 同机器（同仓或同机跨仓）只读探查 | 自动批准，并入预算统计 |
-| 跨机器只读探查 | **默认不自动批准**，转 `pending_owner` 生成 **Needs you** 确认项（10 分钟过期，与 [ADR-0005](../adr/0005-pr-watch-owner-confirmation.md) 同构），防止静默消耗另一台机器的额度 |
+| 跨机器只读探查 | **默认不自动批准**，转 `pending_owner` 生成 **Needs you** 确认项（10 分钟过期，与 [ADR-0005](../../adr/0005-pr-watch-owner-confirmation.md) 同构），防止静默消耗另一台机器的额度 |
 
 **关键能力路由规则**：`WorkerManager.startWorker` 会对 `readonly: false` 的适配器抛 `unsupported_capability`。因此当不支持 `readonly` 的本地预设 worker 发起只读提案时，Steward 裁定器**绝不能盲目继承父 worker 的 `agent`**，必须显式选择目标机器 `hello.agents` 中声明 `readonly: true` 的 agent（如 `pi`、`claude-code`、`codex` 或 `opencode`）。
 
@@ -166,16 +166,16 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 
 不引入任何直写事件日志或内部 IPC 的旁路，严格复用并扩展现有三端工具通道：
 
-1. **pi**：[`apps/connector/src/ext/otto-pi.ts`](../../apps/connector/src/ext/otto-pi.ts) 注册 `propose` 工具，通过 RPC 工具事件由 `PiAdapter` 归一为 `proposal` 事件。
-2. **claude-code / codex**：[`apps/connector/src/mcp/report-server.mjs`](../../apps/connector/src/mcp/report-server.mjs) 新增 `propose` 工具，[`apps/connector/src/claude-adapter.ts`](../../apps/connector/src/claude-adapter.ts) 按 `__propose` 后缀识别工具调用。
-3. **ACP v1 (`opencode` / `agentica`)**：[`apps/connector/src/acp-adapter.ts`](../../apps/connector/src/acp-adapter.ts) 通过 `isAcpProposalTool` 匹配。**带外审计文件分离**：由于真实 ACP 服务端在 `session/update` 中可能省略 MCP `rawInput`（`AcpAdapter` 支持读取 `report-server.mjs` 落盘文件兜底），而单次运行可产生最多 2 次 `propose` 加 1 次 `report`，`report-server.mjs` 不能把 `propose` 写入覆盖式的 `argv[2]`（`reportFile`），必须接收独立的 `argv[3]`（`proposals-${workerId}.jsonl`，追加写入每条通过校验的提案并在回合开始前清理），防止 `propose` 与 `report` 互相覆盖。
+1. **pi**：[`apps/connector/src/ext/otto-pi.ts`](../../../apps/connector/src/ext/otto-pi.ts) 注册 `propose` 工具，通过 RPC 工具事件由 `PiAdapter` 归一为 `proposal` 事件。
+2. **claude-code / codex**：[`apps/connector/src/mcp/report-server.mjs`](../../../apps/connector/src/mcp/report-server.mjs) 新增 `propose` 工具，[`apps/connector/src/claude-adapter.ts`](../../../apps/connector/src/claude-adapter.ts) 按 `__propose` 后缀识别工具调用。
+3. **ACP v1 (`opencode` / `agentica`)**：[`apps/connector/src/acp-adapter.ts`](../../../apps/connector/src/acp-adapter.ts) 通过 `isAcpProposalTool` 匹配。**带外审计文件分离**：由于真实 ACP 服务端在 `session/update` 中可能省略 MCP `rawInput`（`AcpAdapter` 支持读取 `report-server.mjs` 落盘文件兜底），而单次运行可产生最多 2 次 `propose` 加 1 次 `report`，`report-server.mjs` 不能把 `propose` 写入覆盖式的 `argv[2]`（`reportFile`），必须接收独立的 `argv[3]`（`proposals-${workerId}.jsonl`，追加写入每条通过校验的提案并在回合开始前清理），防止 `propose` 与 `report` 互相覆盖。
 
 子进程继续保持零 `OTTO_*` 环境变量、零连接器凭据暴露。
 
 ### A6 验证与形式模型边界
 
 - 实现回归：`ledger.applyEvent` 提案分支、逐项确定性裁定真值表、`dedupeKey` 重放幂等、`proposalDepth = 1` 阻断二阶派生、`claude/agy` 父 worker 自动路由至 `pi` 只读 agent、`sibling` 不污染 `latestOnThread` / `lastMachine` / open questions、跨机确认卡片过期与单次生效、`agy` 省略 `rawInput` 时从 `proposals-*.jsonl` 完整回收多条提案与最终 `report`。
-- 形式模型边界：[`formal/README.md`](../../formal/README.md) 仅覆盖单 worker 的事件持久化、超限隔离、ACK 与至多一次归约；提案经既有 `events` 通道投递时如果改动了 `events.ts`、`connector-protocol.ts` 或 `ledger.ts` 归约骨架，按 `AGENTS.md` 跑 `node scripts/verification/run-tla.mjs`（含两个负控制）确认投递层未退化，但**绝不把 TLC 通过表述为对提案裁定、配额或 `start_worker` 派发路径的验证**。
+- 形式模型边界：[`formal/README.md`](../../../formal/README.md) 仅覆盖单 worker 的事件持久化、超限隔离、ACK 与至多一次归约；提案经既有 `events` 通道投递时如果改动了 `events.ts`、`connector-protocol.ts` 或 `ledger.ts` 归约骨架，按 `AGENTS.md` 跑 `node scripts/verification/run-tla.mjs`（含两个负控制）确认投递层未退化，但**绝不把 TLC 通过表述为对提案裁定、配额或 `start_worker` 派发路径的验证**。
 
 ## 7. 策略决定汇总（全部已定）
 
@@ -183,7 +183,7 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 2. **方案 C 词表与上限**（2026-11-17 已定）。上限 3 个，匹配 `^[a-z0-9-]{1,32}$`；词表固定为 `blocked-by-env`、`needs-human-verify`、`flaky-test`、`needs-migration`、`scope-creep`（不设与 `status = done` 重叠的 `ready-for-review`）。
 3. **方案 B 钩子存储位置与能力上报**（2026-11-17 已定）。纯本机存储在 `connector.sqlite` 的 `repo` 表，入口脚本限定于 `~/.otto/hooks/` 并做配置 + 脚本字节联合 SHA-256 审批绑定；`hello.repos` 仅向 Steward 上报布尔能力摘要（`hasSetupHook`、`hasArchiveHook`、`approved` 及 `capabilityKind`），不上报脚本正文。
 4. **方案 A 范围、配额与跨机策略**（2026-11-17 已定）。收敛为纯只读探针（砍掉 v3 写类提案）；配额定为单 worker ≤ 2 次、单 Thread 在飞 `sibling` ≤ 2、全局在飞自动批准 ≤ 3、强制 `proposalDepth = 1`；跨机只读默认不自动批准（走 **Needs you** 确认按钮）。
-5. **留档方式**（2026-11-17 已定）。不单独新建 `docs/research` 对照文；本文档留存 `docs/plan/conductor-0.95-adoptions.md`，架构决策正式落入 [ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)。
+5. **留档方式**（2026-11-17 已定）。不单独新建 `docs/research` 对照文；本文档留存 `docs/plan/archive/conductor-0.95-adoptions.md`，架构决策正式落入 [ADR-0008](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)。
 
 ## 8. 实施顺序与阶段门禁
 
@@ -201,13 +201,13 @@ README 的 [PR follow-up](../../README.md) 一节里 "changed-head acceptance re
 
 ## 相关文档
 
-- [领域术语与边界](../../CONTEXT.md)
-- [ADR-0008：结构化汇报标签、本地生命周期钩子与只读探针提案](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)
-- [写策略与 worktree 隔离](../design/connector-pi.md#82-write-tasks-write-policy)
-- [Steward 架构](../design/steward.md)
-- [ADR-0003：turn 串行且可取消](../adr/0003-turns-are-serial-and-cancellable.md)
-- [ADR-0005：PR watch 变更需绑定的 owner 确认](../adr/0005-pr-watch-owner-confirmation.md)
-- [ADR-0007：本地 agent 模型默认与能力声明](../adr/0007-local-agent-model-selection.md)
-- [PR follow-up](../pr-watches.md)
-- [事件投递验证试点](../../formal/README.md)
-- [技术验证结论](../spike-conclusions.md)
+- [领域术语与边界](../../../CONTEXT.md)
+- [ADR-0008：结构化汇报标签、本地生命周期钩子与只读探针提案](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)
+- [写策略与 worktree 隔离](../../design/connector-pi.md#82-write-tasks-write-policy)
+- [Steward 架构](../../design/steward.md)
+- [ADR-0003：turn 串行且可取消](../../adr/0003-turns-are-serial-and-cancellable.md)
+- [ADR-0005：PR watch 变更需绑定的 owner 确认](../../adr/0005-pr-watch-owner-confirmation.md)
+- [ADR-0007：本地 agent 模型默认与能力声明](../../adr/0007-local-agent-model-selection.md)
+- [PR follow-up](../../pr-watches.md)
+- [事件投递验证试点](../../../formal/README.md)
+- [技术验证结论](../../spike-conclusions.md)

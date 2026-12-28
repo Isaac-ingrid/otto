@@ -5,7 +5,7 @@ Status: accepted (2026-12-15; Stages 1–3 implemented). Builds on [ADR-0001](00
 [ADR-0009](0009-conversable-thread-subtopics.md), [ADR-0010](0010-resident-roles.md),
 [ADR-0011](0011-projects-and-thread-dependencies.md), [ADR-0013](0013-bounded-role-fanout.md), and
 [ADR-0014](0014-local-agent-account-slots.md).
-Plan and staging: [docs/plan/always-on-governance.md](../plan/always-on-governance.md).
+Plan and staging: [docs/plan/archive/always-on-governance.md](../plan/archive/always-on-governance.md).
 
 ## Context
 

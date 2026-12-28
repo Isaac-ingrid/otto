@@ -49,7 +49,7 @@ const COPY = {
   svgT2Title: ["Local or self-hosted 24/7", "本机或全天自托管"],
   svgT2B1: ["Durable constraints · DAG", "持久约束 · 依赖图"],
   svgT2B2: ["Watches · bounded consults", "意图巡检 · 有界咨询"],
-  svgT2B3: ["SQLite ledger · 050–089", "SQLite 账本 · 050–089"],
+  svgT2B3: ["SQLite ledger · 050–093", "SQLite 账本 · 050–093"],
   svgLink2Top: ["WSS", "WSS"],
   svgLink2Bot: ["Outbound", "出站"],
   svgT3B1: ["Local agents · account slots", "本地 Agent · 账号槽位"],
@@ -81,7 +81,7 @@ const COPY = {
   bound8Body: ["Different account names do not establish diversity. Council checks observed model families and baselines. A separate blind gate evaluates the patch.", "不同账号不能证明模型异构。会诊核对实际模型家族和代码基线，补丁仍需经过独立的盲审门禁。"],
   bound3Tag: ["Sharing", "分享"],
   bound3Title: ["A report needs a second reader", "请别人看一份报告"],
-  bound3Body: ["HTML evidence opens in a sandbox. Redacted links are read-only, expire and can be revoked. Anyone with a valid link can read it.", "HTML 证据在沙箱中打开。脱敏链接只读，可撤销，到期失效。有效期内拿到链接的人都能阅读。"],
+  bound3Body: ["Black out sensitive pixels before freezing a screenshot copy. Earlier shares stay unchanged. Ordinary /s/ links remain read-only and revocable.", "分享前手动框选敏感区域，冻结不可逆打码的截图副本。旧分享不变，普通 /s/ 链接只读、可撤销。"],
   bound4Tag: ["Delegation", "委托"],
   bound4Title: ["A Slack message asks for a write", "Slack 消息要求写入"],
   bound4Body: ["Slack and scoped eb1.* bots cannot approve writes. Keep Owner API tokens private. Use the scoped event feed for trusted automation.", "Slack 和使用 eb1.* 凭据的外部 Bot 无权批准写入。妥善保管 Owner API 令牌，可信自动化可按权限订阅事件。"],
@@ -91,6 +91,18 @@ const COPY = {
   bound6Tag: ["Automation", "自动化"],
   bound6Title: ["An event arrives during a rollout", "发布期间收到新事件"],
   bound6Body: ["Signed inbound adapters route GitHub, GitLab, Linear and generic events. Declarative recipes preserve approval gates. A draining Connector declines new work.", "入站适配器核验 GitHub、GitLab、Linear 或通用来源的签名。声明式配方保留审批门禁，排空中的连接器暂停接单。"],
+  bound9Tag: ["Recovery", "容灾"],
+  bound9Title: ["A model hits a limit", "模型遇到限流"],
+  bound9Body: ["With your approval and a daily budget, one backup can finish a text answer after no tools or only successful approved reads. Workers can step down within the same engine using profile settings.", "经你批准并设定每日预算，管家在未用工具或只完成白名单读取时可用备用模型补答一次。Worker 可按画像在同一引擎内降档。"],
+  bound10Tag: ["Machines", "机器"],
+  bound10Title: ["A machine is low on memory", "一台电脑内存紧张"],
+  bound10Body: ["Request a snapshot of CPU, memory and disk usage. It stays in memory. New automatic dispatches favor eligible machines under less pressure. Explicit choices come first.", "按需查看 CPU、内存和磁盘快照，详情只留在内存。自动新派工优先选择压力较低的合格机器，手动指定优先。"],
+  bound11Tag: ["Feedback", "团队标注"],
+  bound11Title: ["A reviewer spots a problem", "同事在截图上标出了问题"],
+  bound11Body: ["Issue a separate /f/:token link. Comments start in your private inbox. Only you can publish them or confirm a repair draft. A comment grants no write access.", "单独签发 /f/:token 评审链接。批注默认只进你的团队标注收件箱。只有你能发布或确认生成返修草稿，批注不授予写权限。"],
+  bound12Tag: ["Timeline", "时间轴"],
+  bound12Title: ["A bug lasts a fraction of a second", "问题一闪而过"],
+  bound12Body: ["Pause a private clip and mark a timestamp. Each clip is limited to 15 seconds and 8 MiB. If upload fails, supplied keyframes stay in the report. Public links omit video.", "暂停私有视频，在时间轴上定位并标注。每段最长 15 秒、最大 8 MiB。上传失败时保留随附关键帧，公开链接不含视频。"],
   qsKicker: ["Setup", "安装运行"],
   qsTitle: ["Start on one computer", "从一台电脑开始"],
   qsSub: ["Use a matching local release, host your own always-on Steward or pair another computer. Managed Otto Cloud and E2EE Relay are future plans.", "选用配套发行版在本机运行，也可自托管常在线的管家，再配对其他电脑。托管版 Otto Cloud 和端到端加密中继仍在规划中。"],
@@ -99,7 +111,7 @@ const COPY = {
   qsTabConnect: ["Connect computers", "接入电脑"],
   docsKicker: ["Reference", "参考资料"],
   docsTitle: ["Guides and design decisions", "操作指南与架构决策"],
-  docsSub: ["Read the setup guides or follow the design record through ADR-0029.", "查阅运行手册，或按主题阅读截至 ADR-0029 的架构决策。"],
+  docsSub: ["Read the guides and decisions through ADR-0033. Repository checks block Oxlint warnings, scan the AST for unsafe DOM operations and run repo-hygiene on links, migrations and package boundaries.", "查阅指南和截至 ADR-0033 的架构决策。仓库门禁阻断 Oxlint 警告，用 AST 扫描危险 DOM 操作，并用 repo-hygiene 核对链接、迁移和包边界。"],
   footerCopy: ["Otto · MIT License", "Otto · MIT 许可证"]
 };
 
@@ -249,7 +261,7 @@ const SCENARIOS = {
         body: ["Codex CLI and Claude Code keep separate local logins. A draining Connector stops accepting new work.", "Codex CLI 和 Claude Code 可分别保留多个本机登录。排空期间连接器暂停接单。"]
       },
       {
-        title: ["SQLite · 050–089", "SQLite · 050–089"],
+        title: ["SQLite · 050–093", "SQLite · 050–093"],
         body: ["On a configured VPS, pnpm verify:prod checks schema, service health and bundle alignment.", "在已配置的 VPS 上，pnpm verify:prod 检查表结构、服务健康和部署包一致性。"]
       }
     ],
@@ -272,7 +284,7 @@ const QUICKSTARTS = {
     lines: [
       "docker compose -f deploy/docker-compose.yml up -d"
     ],
-    note: ["For a separate Node 24 / systemd VPS deployment, follow the runbook. On a configured target, pnpm deploy:vps needs owner authorization. Then pnpm verify:prod checks the bundle, health, authentication and SQLite schema 050–089.", "单独部署 Node 24 与 systemd 版 VPS 请参照运维手册。在已配置的目标上，经所有者授权才执行 pnpm deploy:vps，再用 pnpm verify:prod 核对部署包、健康状态、认证和 SQLite 结构 050–089。"]
+    note: ["For a separate Node 24 / systemd VPS deployment, follow the runbook. On a configured target, pnpm deploy:vps needs owner authorization. Then pnpm verify:prod checks the bundle, health, authentication and SQLite schema 050–093.", "单独部署 Node 24 与 systemd 版 VPS 请参照运维手册。在已配置的目标上，经所有者授权才执行 pnpm deploy:vps，再用 pnpm verify:prod 核对部署包、健康状态、认证和 SQLite 结构 050–093。"]
   },
   connect: {
     label: "Node.js 22.18+ · Connector",
@@ -367,6 +379,26 @@ const DOCS_ITEMS = [
     path: "docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md",
     title: ["ADR-0028 · Bounded consultation", "ADR-0028 · 有界咨询"],
     desc: ["Limit requests, review rounds, cost and lifetime.", "限制请求数、复核轮次、费用和有效期。"]
+  },
+  {
+    path: "docs/adr/0030-steward-model-resilience-and-safe-recovery.md",
+    title: ["ADR-0030 · Model recovery", "ADR-0030 · 模型容灾"],
+    desc: ["Limit fallback to a single budgeted text reply.", "限定备用模型的补答次数与每日预算。"]
+  },
+  {
+    path: "docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md",
+    title: ["ADR-0031 · Machine pressure", "ADR-0031 · 机器压力"],
+    desc: ["Request a snapshot and rank eligible machines.", "按需查看资源快照，按压力选机。"]
+  },
+  {
+    path: "docs/adr/0032-moderated-external-artifact-feedback.md",
+    title: ["ADR-0032 · Feedback inbox", "ADR-0032 · 团队标注收件箱"],
+    desc: ["Review private comments on frozen evidence.", "审核针对冻结证据的私有批注。"]
+  },
+  {
+    path: "docs/adr/0033-bounded-media-storage-and-temporal-annotations.md",
+    title: ["ADR-0033 · Media timeline", "ADR-0033 · 媒体时间轴"],
+    desc: ["Mark private clips and revisit a timestamp.", "标注私有视频，按时间戳回看。"]
   },
   {
     path: "docs/adr/0014-local-agent-account-slots.md",

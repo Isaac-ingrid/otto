@@ -1,9 +1,9 @@
 # Otto 岗位托管技能（Managed Role Skills）实施计划
 
-状态：已完成并验收（2026-12-12；Stage 1–3 全部落地并通过 workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0012](../adr/0012-managed-role-skills.md)（accepted）。
-前置：[ADR-0010](../adr/0010-resident-roles.md)（迁移 `070`–`071`）、[仓库技能目录](./repo-skill-sync-and-catalog.md)、
-[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
-后续：[ADR-0013 有界岗位扇出](./bounded-role-fanout.md) 依赖本计划 Stage 2 的注入接缝。
+状态：已完成并验收（2026-12-12；Stage 1–3 全部落地并通过 workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0012](../../adr/0012-managed-role-skills.md)（accepted）。
+前置：[ADR-0010](../../adr/0010-resident-roles.md)（迁移 `070`–`071`）、[仓库技能目录](repo-skill-sync-and-catalog.md)、
+[多智能体协同与质量门禁](multi-agent-orchestration-and-gates.md)（`054`–`057`）。
+后续：[ADR-0013 有界岗位扇出](bounded-role-fanout.md) 依赖本计划 Stage 2 的注入接缝。
 
 ## 0. 评审结论落地（2026-12-12 方案审查）
 
@@ -100,11 +100,11 @@ CREATE INDEX IF NOT EXISTS idx_sh_role_skill_role ON sh_role_skill_binding (role
 
 | 调用点 | 路径 | `purpose` | 是否注入 |
 | :--- | :--- | :--- | :--- |
-| [`dispatch.ts`](../../apps/steward/src/dispatch.ts) `startNewSession`（~1334） | 新 Worker / 跨会话接力 | `worker` | 是 |
+| [`dispatch.ts`](../../../apps/steward/src/dispatch.ts) `startNewSession`（~1334） | 新 Worker / 跨会话接力 | `worker` | 是 |
 | `dispatch.ts` `dispatchApprovedProposals`（~1452） | Worker 发起的 readonly proposal / `advisor_consult` | `proposal` / `advisor` | 否（由 Worker 发起，不属 Role 派工） |
 | `dispatch.ts` `spawnCommittee`（~1685） | 会诊成员 | `committee` | 是 |
 | `dispatch.ts` `runBuilderQualityGateInner`（~2146） | 质量门禁异构 `verifier` 盲审 | `gate_verifier` | **否**（保持「合同 + diff」隔离） |
-| [`parallel-groups.ts`](../../apps/steward/src/parallel-groups.ts)（~592） | `split` / `race` 分片 | `leg` | 是 |
+| [`parallel-groups.ts`](../../../apps/steward/src/parallel-groups.ts)（~592） | `split` / `race` 分片 | `leg` | 是 |
 | `parallel-groups.ts`（~842） | pipeline architect | `architect` | 是 |
 
 门禁 `verifier` 虽然经过此接缝（继续拿仓库笔记与仓库技能路径），但 `purpose = 'gate_verifier'` 时跳过岗位技能；PR 盲审（`pr-blind-review.ts`）不经此接缝。新增测试断言两者 Prompt 均不含岗位技能信封。`purpose` 为必填参数，新增调用点不填即编译失败，避免日后漏判。
@@ -144,7 +144,7 @@ CREATE INDEX IF NOT EXISTS idx_sh_role_skill_role ON sh_role_skill_binding (role
 | Stage 2 | 上述 + `STEWARD_TEST_RUNTIME=node` | 6 处接缝逐一断言注入或不注入；盲审 / advisor 不含技能信封；超限拒派不截断；`role_only` 点名被拒；Home 派往 Role Thread 继承 `always_worker`；归档 Role 不注入；resume 不重复注入；时间线记录 `slug@sha`；建议 `skill_changed` |
 | Stage 3 | `node --check apps/steward/ui/*.js`、`test/ui-modules.test.ts`、`test/web-workspace.test.ts`、Playwright | 零 HTML sink、i18n 对称；新建技能 → 绑定 Role → Role 派工 → Connector 实际收到的首轮 Prompt 含技能正文（检查命令内容，不看 toast） |
 
-TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行。
+TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../../formal/README.md) 不运行。
 
 ## 7. 成本实测记录
 

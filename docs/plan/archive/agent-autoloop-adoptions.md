@@ -20,18 +20,18 @@
 
 | 对照维度 | Otto 现状 | 位置 | 本方案处理 |
 | --- | --- | --- | --- |
-| 对话协调与工作区隔离 | Steward 对话主循环 + Git `worktree` 写隔离与脏目录体检（`048`）+ 实时上下文水位线（`047`）+ 三路独立停止 | [`CONTEXT.md`](../../CONTEXT.md)、[`apps/connector/src/worktree-audit.ts`](../../apps/connector/src/worktree-audit.ts) | **保持现状**，不退回静态 `rules.json` 引擎 |
-| 限流与额度耗尽分类 | `classifyError` 将 `usage limit / quota` 归为 `auth`，`WorkerManager` 直接标 `broken (error:auth)`；`429` 归为 `transient`（30s 后盲目重试 2 次即 `broken`） | [`apps/connector/src/adjudication.ts`](../../apps/connector/src/adjudication.ts)、[`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts) | **阶段 1 改造**：拆出 `rate_limited` + `limitedUntil`，Steward 按 `(deviceId, scopeKey)` 冷却挂起、到期恢复 |
-| 崩溃起点判据与漏报回执 | `pi` 已有本地 `sessionFile` 写前标记；但 `claude` 预计算 UUID 无法区分「未接提示词」与「中途崩溃」，且 `pi` / `claude` / `codex` 漏调 `report` 工具直接落 `unreported` | [`apps/connector/src/pi-adapter.ts`](../../apps/connector/src/pi-adapter.ts)、[`apps/connector/src/claude-adapter.ts`](../../apps/connector/src/claude-adapter.ts)、[`apps/connector/src/codex-adapter.ts`](../../apps/connector/src/codex-adapter.ts) | **阶段 1 改造**：补 `promptAccepted` 落盘位；三端遇无错 `unreported` 执行最多 1 次原会话只读补报 |
-| Codex / Claude 边界细节 | `CodexAdapter` 仅过滤 `"Reconnecting"` 前缀错误，其他中途恢复的 `error` 事件会提前 `settle` 判败；`ClaudeAdapter` 硬编码 `readonly: false` 且结算 `usage.tokens.input` 未含缓存读写 Token | [`apps/connector/src/codex-adapter.ts`](../../apps/connector/src/codex-adapter.ts)、[`apps/connector/src/claude-adapter.ts`](../../apps/connector/src/claude-adapter.ts) | **阶段 1 改造**：修齐非致命 `error` 清除、桌面二进制路径、Windows 沙箱单文件 ACL、Claude `plan` 只读模式与缓存 Token 口径 |
-| 高频巡检成本与自治跳数上限 | `RoutineService` 仅有零 LLM 的 `digest` 与每次必唤醒 Steward 的 `instruction`；`proposalDepth` 仅限制同轮只读子探针，未限制跨轮 `followup`/接力自治总跳数 | [`apps/steward/src/routines.ts`](../../apps/steward/src/routines.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) | **阶段 3 改造**：新增零 Token 本地探针 `probe`、跨轮 `autoHops <= 8` 熔断、暂停跳过与 `replay` |
-| PR 跟进与外部通知通道 | `PrWatchService` 已有 `044` CI 日志诊断与 `045` 评审/冲突分诊；`003_channel_feishu` 与 `channel/types.ts` 仅有表结构与接口定义，尚无免公网飞书卡片及本地桌面通知实现 | [`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts)、[`apps/steward/src/channel/types.ts`](../../apps/steward/src/channel/types.ts) | **阶段 4 & 5 改造**：补 CI 10 分钟零检查卡死提醒、裸 Git diff 盲审、飞书 `lark-cli` 长连接卡片与桌面通知 |
+| 对话协调与工作区隔离 | Steward 对话主循环 + Git `worktree` 写隔离与脏目录体检（`048`）+ 实时上下文水位线（`047`）+ 三路独立停止 | [`CONTEXT.md`](../../../CONTEXT.md)、[`apps/connector/src/worktree-audit.ts`](../../../apps/connector/src/worktree-audit.ts) | **保持现状**，不退回静态 `rules.json` 引擎 |
+| 限流与额度耗尽分类 | `classifyError` 将 `usage limit / quota` 归为 `auth`，`WorkerManager` 直接标 `broken (error:auth)`；`429` 归为 `transient`（30s 后盲目重试 2 次即 `broken`） | [`apps/connector/src/adjudication.ts`](../../../apps/connector/src/adjudication.ts)、[`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts) | **阶段 1 改造**：拆出 `rate_limited` + `limitedUntil`，Steward 按 `(deviceId, scopeKey)` 冷却挂起、到期恢复 |
+| 崩溃起点判据与漏报回执 | `pi` 已有本地 `sessionFile` 写前标记；但 `claude` 预计算 UUID 无法区分「未接提示词」与「中途崩溃」，且 `pi` / `claude` / `codex` 漏调 `report` 工具直接落 `unreported` | [`apps/connector/src/pi-adapter.ts`](../../../apps/connector/src/pi-adapter.ts)、[`apps/connector/src/claude-adapter.ts`](../../../apps/connector/src/claude-adapter.ts)、[`apps/connector/src/codex-adapter.ts`](../../../apps/connector/src/codex-adapter.ts) | **阶段 1 改造**：补 `promptAccepted` 落盘位；三端遇无错 `unreported` 执行最多 1 次原会话只读补报 |
+| Codex / Claude 边界细节 | `CodexAdapter` 仅过滤 `"Reconnecting"` 前缀错误，其他中途恢复的 `error` 事件会提前 `settle` 判败；`ClaudeAdapter` 硬编码 `readonly: false` 且结算 `usage.tokens.input` 未含缓存读写 Token | [`apps/connector/src/codex-adapter.ts`](../../../apps/connector/src/codex-adapter.ts)、[`apps/connector/src/claude-adapter.ts`](../../../apps/connector/src/claude-adapter.ts) | **阶段 1 改造**：修齐非致命 `error` 清除、桌面二进制路径、Windows 沙箱单文件 ACL、Claude `plan` 只读模式与缓存 Token 口径 |
+| 高频巡检成本与自治跳数上限 | `RoutineService` 仅有零 LLM 的 `digest` 与每次必唤醒 Steward 的 `instruction`；`proposalDepth` 仅限制同轮只读子探针，未限制跨轮 `followup`/接力自治总跳数 | [`apps/steward/src/routines.ts`](../../../apps/steward/src/routines.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) | **阶段 3 改造**：新增零 Token 本地探针 `probe`、跨轮 `autoHops <= 8` 熔断、暂停跳过与 `replay` |
+| PR 跟进与外部通知通道 | `PrWatchService` 已有 `044` CI 日志诊断与 `045` 评审/冲突分诊；`003_channel_feishu` 与 `channel/types.ts` 仅有表结构与接口定义，尚无免公网飞书卡片及本地桌面通知实现 | [`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts)、[`apps/steward/src/channel/types.ts`](../../../apps/steward/src/channel/types.ts) | **阶段 4 & 5 改造**：补 CI 10 分钟零检查卡死提醒、裸 Git diff 盲审、飞书 `lark-cli` 长连接卡片与桌面通知 |
 
 ## 3. 阶段 1：限流冷却挂起、单次补报重写与 Codex / Claude 细节修补
 
 ### 3.1 `rate_limited` 错误分类与 `limitedUntil` 提取
 
-- **错误分类拆分（[`apps/connector/src/agent.ts`](../../apps/connector/src/agent.ts)、[`apps/connector/src/adjudication.ts`](../../apps/connector/src/adjudication.ts)）**：
+- **错误分类拆分（[`apps/connector/src/agent.ts`](../../../apps/connector/src/agent.ts)、[`apps/connector/src/adjudication.ts`](../../../apps/connector/src/adjudication.ts)）**：
   1. `ErrorClass` 扩展为 `"auth" | "rate_limited" | "transient" | "context" | "stall" | "unknown"`。
   2. 硬性鉴权或账户欠费停机（`401`、`403`、`unauthorized`、`forbidden`、`invalid api key`、`402`、`payment required`、`billing`、`insufficient balance/credits`、`out of credits`、`credit balance`）保持分类为 `"auth"`（不自动恢复，需人工修凭据或充值）。
   3. 订阅窗口或配额速率上限（`usage_limit_reached`、`usage limit`、`quota exceeded`、`exceeded your current quota`、`rate_limit`、`rate limit`、`too many requests`、`429` 且携带窗口重置提示或超过瞬时重试阈值）分类为 `"rate_limited"`。
@@ -40,13 +40,13 @@
      - 其次解析错误文本中的 ISO 时间戳、`retry after <N>s/m/h`、`resets in <N>m/h` 或 `until <HH:mm>`；
      - 若明确命中窗口额度耗尽（如 `usage limit` / `usage_limit_reached` / Coding 套餐窗口耗尽）但未给出具体恢复时刻，默认回退为 `nowMs + 60 * 60_000`（1 小时）；
      - 边界护栏（对齐 [docs/protocol.md](https://github.com/KKKKhazix/agent-autoloop/blob/main/docs/protocol.md)）：`limitedUntil` 必须满足 `limitedUntil > nowMs` 且 `limitedUntil <= nowMs + 8 * 86_400_000`（超过 8 天视为脏解析忽略）。
-- **Connector 结算行为（[`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)）**：
+- **Connector 结算行为（[`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)）**：
   - `settled` 事件新增可选 `limitedUntil?: number`（毫秒时间戳）。
   - 当 `outcome === "error" && errorClass === "rate_limited"` 时，Connector **不将 Worker 标为终态 `broken`**，也不走 30 秒本地盲目 `scheduleAutoResume`，而是将 Worker 置为 `idle`（`lastOutcome = "error:rate_limited"`），保留会话文件与 worktree，释放仓库串行写槽位，将恢复调度权交给 Steward 的冷却表。
 
 ### 3.2 Steward 双粒度冷却表与到期自动恢复（迁移 `050_quota_hold_and_cooldown`）
 
-- **表结构演进（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）**：
+- **表结构演进（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）**：
   - 新增迁移 `050_quota_hold_and_cooldown`，创建 `sh_agent_cooldown`：
     - `deviceId TEXT NOT NULL`
     - `scopeKey TEXT NOT NULL`（对于 `pi` 取 `pi:<provider>`，如 `pi:zai-coding-cn`、`pi:deepseek`，无模型前缀时回退 `pi:default`；对于外围 CLI 取 `agent:<kind>`，如 `agent:claude-code`、`agent:codex`）
@@ -58,7 +58,7 @@
     - `parkedWorkersJson TEXT NOT NULL DEFAULT '[]'`（记录因该冷却窗口暂停待恢复的 `{ workerId, threadId }` 列表）
     - `updatedAt INTEGER NOT NULL`
     - `PRIMARY KEY (deviceId, scopeKey)`
-- **归约与派发联动（[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts)、[`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts)、[`apps/steward/src/steward.ts`](../../apps/steward/src/steward.ts)）**：
+- **归约与派发联动（[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts)、[`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts)、[`apps/steward/src/steward.ts`](../../../apps/steward/src/steward.ts)）**：
   1. **归约写入**：`applyEvent` 的 `case "settled"` 收到 `errorClass === "rate_limited"` 时，将 Worker 置为 `idle`（不置 `broken`），计算 `scopeKey` 并写入/延长 `sh_agent_cooldown`（同一冷却窗口内不重复推送打扰卡片，仅当新的 `limitedUntil` 晚于已记录值超过 60 秒时更新并通知）；若为主线 `relay` Worker，将其加入 `parkedWorkersJson`。
   2. **派发拦截与优雅提示**：`Dispatcher.startWorker` 派发前检查目标 `(deviceId, scopeKey)` 是否处于未过期的冷却窗口。若命中冷却，拒绝盲目下发并给出明确恢复时间（若同机有其他未冷却的可用模型/Agent，提示可切换模型或等待到期自动恢复）。
   3. **手动试跑提前解除**：若某个会话在同一 `(deviceId, scopeKey)` 下成功产出 `started` / `report`（或 `settled:reported`），自动清除对应的 `sh_agent_cooldown` 行。
@@ -66,7 +66,7 @@
 
 ### 3.3 `promptAccepted` 会话起点标记与无错 `unreported` 单次只读补报
 
-- **`promptAccepted` 崩溃对账判据（[`apps/connector/src/store.ts`](../../apps/connector/src/store.ts)、[`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)）**：
+- **`promptAccepted` 崩溃对账判据（[`apps/connector/src/store.ts`](../../../apps/connector/src/store.ts)、[`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)）**：
   - `LocalStore` 的 `worker` 表幂等新增 `promptAccepted INTEGER NOT NULL DEFAULT 0`。
   - 新任务 `launchWorker` 初始化时置 `0`；`PiAdapter` 在 `/otto` 提示词 RPC 返回 `handled` 时、`ClaudeAdapter` 在收到 `system/init` 时、`CodexAdapter` 在收到 `turn.started` 时回调置 `1`。
   - `reconcileWorkerTail` 对无本地 `sessionFile` 的无头适配器（`claude-code`、`codex`）不再仅凭预生成的 `sessionId` 盲目 `--resume`：若 `promptAccepted === 0`，直接判定 `startup_interrupted`（任务从未真正进入会话，避免空会话盲目恢复）；仅当 `promptAccepted === 1` 时才进入 `lost` + 原会话 `--resume`。
@@ -110,6 +110,6 @@
 
 ## 5. 验证与生产验收记录
 
-1. 全量确定性契约单测与集成测试（`autoloop-stage1.test.ts`、`autoloop-stage2.test.ts`、`autoloop-stage3-5-connector.test.ts`、`quota-cooldown.test.ts`、`autoloop-stage3.test.ts`、`autoloop-stage4-5.test.ts`）全部通过；
+1. 全量确定性契约单测与集成测试（`adapter-lifecycle.test.ts`、`acp-command-adapters.test.ts`、`local-probes.test.ts`、`pr-diff.test.ts`、`desktop-notifications.test.ts`、`quota-cooldown.test.ts`、`autoloop-governance.test.ts`、`pr-blind-review.test.ts`、`outbound-webhooks.test.ts`）全部通过；
 2. `corepack pnpm -r typecheck`、`typecheck:node-host` 与 `apps/connector` `npm pack --dry-run`（零运行时外部依赖）全部通过；
 3. `pnpm deploy:vps` 与零密钥生产冒烟脚本 `pnpm verify:prod`（`scripts/verify-prod.mjs`）实测 `0 failures`，确认云端 `050`–`053` 全部落表、本机探针 SHA-256 篡改拦截、脏工作树零检出 PR Diff、系统桌面通知及飞书 V2 单次链接防重放均符合预期。

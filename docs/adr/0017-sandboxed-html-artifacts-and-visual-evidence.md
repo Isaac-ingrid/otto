@@ -1,11 +1,15 @@
 # ADR-0017: Sandboxed HTML Artifacts, Visual Evidence Assets, and Decision Pages on Existing Cards
 
-Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on [ADR-0001](0001-otto-foundation-baseline.md),
+- Decision: Accepted (proposed 2026-12-23, revised 2026-12-24, reconciled 2026-12-28)
+- Implementation: [Implemented](../../apps/steward/src/html-artifacts-store.ts)
+- Verification: Local regression coverage in [html-artifacts](../../apps/steward/test/html-artifacts.test.ts). Production verification is outside this record.
+
+Builds on [ADR-0001](0001-otto-foundation-baseline.md),
 [ADR-0002](0002-dark-instrument-panel-theme.md),
 [ADR-0013](0013-bounded-role-fanout.md) (`sh_artifact`),
 [ADR-0015](0015-always-on-governance-and-quiet-routing.md) (quiet tiers, deferred card actions), and
-[docs/plan/multi-agent-orchestration-and-gates.md](../plan/multi-agent-orchestration-and-gates.md) (`profiles-artifacts.ts`).
-Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 2).
+[docs/plan/archive/multi-agent-orchestration-and-gates.md](../plan/archive/multi-agent-orchestration-and-gates.md) (`profiles-artifacts.ts`).
+Plan and staging: [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md) (Stage 2).
 
 ## Context
 
@@ -84,3 +88,7 @@ Constraints found in the code:
 - Workers spend no tokens on HTML serialization; frame limits and event ordering are untouched; ledger growth is bounded per Thread and pruned after archive.
 - Untrusted HTML runs in an opaque, network-sealed sandbox and can at most pre-select a button on its own card.
 - Owners see fewer decisions: Otto attaches evidence by default and resolves in-authority choices itself.
+
+## 增补（2026-12-28）
+
+已验证光栅证据可在父页面以 SVG 标点、画框、画箭头并撤销。草稿绑定 artifactId、assetSha256、relKey、原图尺寸与归一化坐标，Owner 确认后才可返修。

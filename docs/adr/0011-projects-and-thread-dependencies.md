@@ -5,7 +5,7 @@ Status: accepted (2026-12-09; Stages 1–4 implemented and verified, see the pla
 [ADR-0005](0005-pr-watch-owner-confirmation.md) and [ADR-0002](0002-dark-instrument-panel-theme.md).
 Extends the **Thread**, **Note**, **Needs you** and **Workspace** entries and adds **Project** in
 `CONTEXT.md`. Plan and staging:
-[docs/plan/projects-and-thread-dependencies.md](../plan/projects-and-thread-dependencies.md).
+[docs/plan/archive/projects-and-thread-dependencies.md](../plan/archive/projects-and-thread-dependencies.md).
 
 ## Context
 

@@ -1,11 +1,15 @@
 # ADR-0020: Pluggable Inbound Adapters and Ledger-Backed Declarative Squad Recipes
 
-Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on [ADR-0010](0010-resident-roles.md) (`sh_inbound_route`),
+- Decision: Accepted (proposed 2026-12-23, revised 2026-12-24, reconciled 2026-12-28)
+- Implementation: [Implemented](../../apps/steward/src/inbound-adapters.ts)
+- Verification: Local regression coverage in [inbound-adapters-recipes](../../apps/steward/test/inbound-adapters-recipes.test.ts). Production verification is outside this record.
+
+Builds on [ADR-0010](0010-resident-roles.md) (`sh_inbound_route`),
 [ADR-0011](0011-projects-and-thread-dependencies.md) (`externalRef`, `depSignal`),
 [ADR-0012](0012-managed-role-skills.md),
 [ADR-0013](0013-bounded-role-fanout.md), and
-[docs/plan/multi-agent-orchestration-and-gates.md](../plan/multi-agent-orchestration-and-gates.md) (`SquadRecipe`, `quality-gates.ts`).
-Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 5).
+[docs/plan/archive/multi-agent-orchestration-and-gates.md](../plan/archive/multi-agent-orchestration-and-gates.md) (`SquadRecipe`, `quality-gates.ts`).
+Plan and staging: [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md) (Stage 5).
 
 ## Context
 

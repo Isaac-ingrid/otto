@@ -100,6 +100,12 @@ Open **Review changes** in **Unified** or **Split** view. Select a line in a com
 
 Inspect screenshots and HTML reports in a sandbox. Decisions still go through the original card. Share eligible evidence through scanned, redacted, read-only links that expire and can be revoked. Anyone holding a live link can read it.
 
+### Ask someone to mark up evidence
+
+Draw black rectangles over sensitive areas and check the preview before sharing. The frozen copy permanently replaces those pixels. The private original and earlier shares stay unchanged. Ordinary `/s/` links remain read-only. Create a separate, revocable `/f/:token` review link for comments. Feedback starts in a private inbox with unverified names. Only you can publish comments or confirm a repair draft from accepted feedback. Writing still requires authorization.
+
+Pause a private clip in Workspace, mark the problem and jump back to that timestamp. WebM and MP4 clips are limited to 15 seconds and 8 MiB each. Node uses a private directory. Workers can use a private R2 bucket. If upload is unavailable, the report keeps any supplied timestamped keyframes. Neither public link includes video.
+
 ### Owner Takeover and external delegation
 
 1. In Workspace, choose **Take over** once the write task has settled. This requires a managed Git worktree with a remote. Wait for **Owner in control**. Steward freezes automated work on the Thread and Connector protects the directory. Open the copied path in your local IDE or CLI.
@@ -150,6 +156,12 @@ otto account login codex work
 otto account list
 ```
 
+### Model limits and machine pressure
+
+Steward backup is off by default. Approve one verified model and set a daily budget. On eligible rate limits or outages, it can answer once in text if the turn used no tools or completed only allowlisted reads successfully. Switching providers requires separate consent. Worker quota handoff is independent. Connectors with in-place handoff can step down within the same engine using the profile’s `fallbackModels`.
+
+Open Machines to request CPU, memory, disk and Worker process tree usage. Detailed snapshots stay in memory. New automatic dispatches prefer eligible machines under less pressure. Explicit placement and worktree continuity take priority.
+
 ## Architecture
 
 <p align="center">
@@ -174,7 +186,9 @@ The **10 Control Plane tabs** are Memory, Roles, Projects, Profiles, Recipes, Au
 
 Enable local desktop alerts with `otto notify on`. For maintenance, `otto upgrade --drain --timeout 15m` stops new work and waits for active work to finish. If the wait expires, the upgrade stops by default.
 
-On a configured VPS deployment, use `pnpm deploy:vps` only with owner authorization. The read-only `pnpm verify:prod` checks Connector state, bundle alignment, remote health, auth boundaries and the [SQLite schema manifest](apps/steward/src/prod-verify-manifest.ts) for **050–089**, through `089_external_delegation_and_slack`.
+On a configured VPS deployment, use `pnpm deploy:vps` only with owner authorization. The read-only `pnpm verify:prod` checks Connector state, bundle alignment, remote health, auth boundaries and the [SQLite schema manifest](apps/steward/src/prod-verify-manifest.ts) for **050–093**, through `093_bounded_media_annotations`.
+
+From the repository root, run `pnpm lint` to block Oxlint warnings, `pnpm lint:dom` to scan the Workspace and Site ASTs for unsafe DOM operations, and `pnpm lint:hygiene` to check links, migrations and package boundaries.
 
 ## Documentation
 
@@ -188,7 +202,8 @@ On a configured VPS deployment, use `pnpm deploy:vps` only with owner authorizat
 | Evidence & operations | [ADR-0017 Evidence](docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) · [ADR-0019 Sharing](docs/adr/0019-redacted-artifact-share-links.md) · [ADR-0021 Upgrades](docs/adr/0021-connector-graceful-drain-upgrade.md) |
 | Accepted · owner workflows | [ADR-0022 Takeover](docs/adr/0022-owner-takeover.md) · [ADR-0023 Local-First](docs/adr/0023-local-first-onboarding-and-model-optional.md) · [ADR-0024 Activity](docs/adr/0024-activity-surface-diff-review-and-decision-economy.md) · [ADR-0025 Constraints](docs/adr/0025-durable-thread-constraints-and-idle-context.md) |
 | Accepted · collaboration | [ADR-0026 Council](docs/adr/0026-verified-team-council-and-living-playbook.md) · [ADR-0027 Watches](docs/adr/0027-intent-watches-and-look-around-inspection.md) · [ADR-0028 Consultation](docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0029 Delegation](docs/adr/0029-external-delegation-scoped-bots-and-slack-loop.md) |
-| Contributors | [Architecture](docs/design/steward.md) · [Spec](docs/spec.md) · [Quality gates](docs/plan/multi-agent-orchestration-and-gates.md) · [Supervised improvement](docs/design/otto-improvement.md) · [Routing eval](docs/routing-eval.md) · [Memory eval](docs/memory-eval.md) |
+| Recovery & evidence | [ADR-0030 Recovery](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 Resources](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 Feedback](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 Timeline](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) |
+| Contributors | [Architecture](docs/design/steward.md) · [Spec](docs/spec.md) · [Quality gates](docs/plan/archive/multi-agent-orchestration-and-gates.md) · [Supervised improvement](docs/design/otto-improvement.md) · [Routing eval](docs/routing-eval.md) · [Memory eval](docs/memory-eval.md) |
 
 ## License
 

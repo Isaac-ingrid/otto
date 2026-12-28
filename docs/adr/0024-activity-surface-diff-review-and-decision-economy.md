@@ -2,7 +2,7 @@
 
 Status: Accepted (2026-12-28; Parts A–C implemented and verified across protocol, connector, steward workerd & node, and Chromium Playwright)
 Wave: Part A & B: Wave 1 (P0) · Part C: Wave 2 (P1)
-Prerequisites: [ADR-0002](0002-dark-instrument-panel-theme.md)、[ADR-0009](0009-conversable-thread-subtopics.md)、[ADR-0013](0013-bounded-role-fanout.md)、[ADR-0015](0015-always-on-governance-and-quiet-routing.md)、[ADR-0017](0017-sandboxed-html-artifacts-and-visual-evidence.md)、[worktree-diff-and-archive-cleanup.md](../plan/worktree-diff-and-archive-cleanup.md)
+Prerequisites: [ADR-0002](0002-dark-instrument-panel-theme.md)、[ADR-0009](0009-conversable-thread-subtopics.md)、[ADR-0013](0013-bounded-role-fanout.md)、[ADR-0015](0015-always-on-governance-and-quiet-routing.md)、[ADR-0017](0017-sandboxed-html-artifacts-and-visual-evidence.md)、[worktree-diff-and-archive-cleanup.md](../plan/archive/worktree-diff-and-archive-cleanup.md)
 Related / Supersedes: 扩展 [ADR-0015](0015-always-on-governance-and-quiet-routing.md) 通知分类（普通完成默认安静）；引用 [ADR-0022](0022-owner-takeover.md) 人工接管冻结；与 [ADR-0025](0025-durable-thread-constraints-and-idle-context.md) 分权（0024 管呈现与交互，0025 管长期硬约束保真）；为 [ADR-0027](0027-intent-watches-and-look-around-inspection.md) 提供统一注意力语义
 Planned migration: `084_thread_workflow_facets`（为 `sh_thread` 增量添加工作流展示字段；不新建第二套待办/已读表）
 
@@ -170,3 +170,7 @@ export interface ReviewAnchor {
 
 - 外部用户获得一眼可控的全局态势与双栏代码审阅闭环，移动端审批误触率与通知噪音显著下降。
 - 严格区分呈现层（0024）与长期硬事实层（0025），避免引入两套冲突的任务状态机；代价是 Part C 行级批注在脏工作区变动频繁时可能触发重确认，这是换取“绝不把过时批注发给错版代码”的必要成本。
+
+## 增补（2026-12-28）
+
+Activity 的 Role、项目和状态可组合并写入 URL。岗位归属完整展示，审核与扇出使用内联表单。截图标注先形成待确认草稿。

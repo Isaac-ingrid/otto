@@ -1,9 +1,9 @@
 # Otto 常驻 AI 员工 / 角色（Resident Roles）实施计划
 
-状态：已实施（2026-12-07，Stage 1–4 全部落地并验收；第 2 次评审后第 3 版）。决策记录：[ADR-0010](../adr/0010-resident-roles.md)（accepted）。
-前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
-[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）、
-[记忆与主动控制面](./memory-and-proactive-control-plane.md)。
+状态：已实施（2026-12-07，Stage 1–4 全部落地并验收；第 2 次评审后第 3 版）。决策记录：[ADR-0010](../../adr/0010-resident-roles.md)（accepted）。
+前置：[ADR-0009](../../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
+[多智能体协同与质量门禁](multi-agent-orchestration-and-gates.md)（`054`–`057`）、
+[记忆与主动控制面](memory-and-proactive-control-plane.md)。
 
 ## 0. 第 2 版 → 第 3 版变更（第 2 次对照代码评审）
 
@@ -299,11 +299,11 @@ ALTER TABLE sh_outbound_webhook ADD COLUMN roleFilterJson TEXT;   -- Stage 4 生
 | Stage 3 | `node --check apps/steward/ui/*.js`、`test/ui-modules.test.ts`、`test/web-workspace.test.ts` | 零 HTML sink；i18n 对称；建议卡片批准 / 推迟 / 忽略幂等；`@slug` 路由；`/app/roles/:id` 白名单与消息过滤 |
 | Stage 4 | 上述 + Playwright 冒烟 | 单 Role 日预算只跳过该 Role 的自动唤醒；`roleFilterJson` 分群；Role View 端到端 |
 
-TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行；如果实施中改到这三处，需要重新评估。
+TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../../formal/README.md) 不运行；如果实施中改到这三处，需要重新评估。
 
 ### 7.1 Stage 2 出口成本实测记录（2026-12-07）
 
-通过 [`apps/steward/test/roles-benchmark.test.ts`](../../apps/steward/test/roles-benchmark.test.ts) 在同一真实多仓账本（3 仓库 `core-api`/`web-app`/`infra-ops`、12 条活跃 Thread、5 条 resident 记忆、3 条 `role_pr` 工作记忆、Home 累计 4 轮无关历史对话）上，对比执行同一 PR 初筛请求时发给模型的实际 system sections + 工具 JSON Schema + 对话上下文总字符数与近似输入 token（按 `ceil(chars / 3.2)` 估算）：
+通过 [`apps/steward/test/roles-benchmark.test.ts`](../../../apps/steward/test/roles-benchmark.test.ts) 在同一真实多仓账本（3 仓库 `core-api`/`web-app`/`infra-ops`、12 条活跃 Thread、5 条 resident 记忆、3 条 `role_pr` 工作记忆、Home 累计 4 轮无关历史对话）上，对比执行同一 PR 初筛请求时发给模型的实际 system sections + 工具 JSON Schema + 对话上下文总字符数与近似输入 token（按 `ceil(chars / 3.2)` 估算）：
 
 | 会话模式 | 态势简报 (`otto-situation`) | Charter / Role Notes | 暴露工具数 | 工具 Schema 字符 | 总输入字符 | 估算输入 Token | 相对 Home 变化 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

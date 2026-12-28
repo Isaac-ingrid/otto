@@ -1,11 +1,15 @@
 # ADR-0021: Connector Drain Mode and Low-Interruption Upgrades
 
-Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on [ADR-0004](0004-native-windows-connector.md),
+- Decision: Accepted (proposed 2026-12-23, revised 2026-12-24, reconciled 2026-12-28)
+- Implementation: [Implemented](../../apps/connector/src/drain.ts)
+- Verification: Local regression coverage in [drain-upgrade](../../apps/connector/test/drain-upgrade.test.ts). Production verification is outside this record.
+
+Builds on [ADR-0004](0004-native-windows-connector.md),
 [ADR-0015](0015-always-on-governance-and-quiet-routing.md),
 [ADR-0016](0016-cross-engine-in-place-handoff.md),
 [docs/design/connector-do-protocol.md](../design/connector-do-protocol.md), and
 `apps/connector/src/upgrade.ts` (issue #26).
-Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 6).
+Plan and staging: [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md) (Stage 6).
 
 ## Context
 

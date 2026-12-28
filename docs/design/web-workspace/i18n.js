@@ -1,6 +1,6 @@
 // UI copy is shared by the workspace and logo page. A fresh visit uses English.
 // Only UI and bilingual fixtures are localized; user-entered messages stay as written.
-const i18n = (() => {
+globalThis.i18n = (() => {
   const strings = {
     workspace: ['Workspace', '工作台'],
     workspaceTitle: ['Pip · Workspace', 'Pip · 工作台'],

@@ -78,7 +78,7 @@ bill or independent HTTP-attempt/routing audit. No failed paid attempt was retri
 Only experiment/verification documentation changed. Documentation diff, internal links, staged
 content/secret-pattern checks and unchanged verified runtime inputs are the applicable source
 checks; unrelated runtime suites were not rerun for prose or represented as fresh paid-test results.
-The unrelated untracked `docs/plan/conductor-0.95-adoptions.md` is excluded from this commit.
+The unrelated untracked `docs/plan/archive/conductor-0.95-adoptions.md` is excluded from this commit.
 
 ## Remaining limits
 

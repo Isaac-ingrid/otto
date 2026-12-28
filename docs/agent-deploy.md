@@ -77,7 +77,7 @@ Ask the owner for a model provider API key (default provider DeepSeek: [platform
 
 The owner sends a message ("hi") in the workspace and Otto answers. Do not report success until a model reply is visible. No connector is needed for this check.
 
-Hand over the deployment URL and Worker name. The owner can open that same URL on a phone or second browser and sign in with a password or passkey. Point the owner to the second prompt in the [README](../README.md#2-connect-your-computer), backed by [agent-connect.md](agent-connect.md), to connect a computer. Link to [browser access recovery](deploy.md#recover-browser-access) for password resets.
+Hand over the deployment URL and Worker name. The owner can open that same URL on a phone or second browser and sign in with a password or passkey. Point the owner to the second prompt in the [README](../README.md#connect-computers), backed by [agent-connect.md](agent-connect.md), to connect a computer. Link to [browser access recovery](deploy.md#recover-browser-access) for password resets.
 
 ## Appendix A · Custom domain
 

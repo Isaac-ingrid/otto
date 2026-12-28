@@ -31,7 +31,6 @@ import { createAssembler, describeRecord } from "../../../apps/steward/ui/sessio
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(__dirname, "../../..");
 const FAKE_CODEX_PATH = join(REPO_ROOT, "apps/connector/test/fake-codex.mjs");
-const FAKE_PI_SCENARIO_CONTENT = JSON.stringify({ runs: [] });
 const DEFAULT_EVIDENCE_ROOT = join(REPO_ROOT, ".verification/evidence/codex-adapter-smoke");
 
 // Minimal valid 1x1 transparent PNG (base64) for `-i <file>` attachment verification.

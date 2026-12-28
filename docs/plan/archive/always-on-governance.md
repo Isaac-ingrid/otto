@@ -1,8 +1,8 @@
 # Otto 常驻长程治理与低噪路由（Always-On Governance & Quiet Routing）实施计划
 
 状态：已落地（2026-12-15；Stage 1–3 已实现并通过双运行时与 eval 门禁）。
-决策记录：[ADR-0015](../adr/0015-always-on-governance-and-quiet-routing.md)（accepted）。
-前置：[ADR-0001](../adr/0001-otto-foundation-baseline.md)、[ADR-0003](../adr/0003-turns-are-serial-and-cancellable.md)、[ADR-0005](../adr/0005-pr-watch-owner-confirmation.md)、[ADR-0009](../adr/0009-conversable-thread-subtopics.md)、[ADR-0010](../adr/0010-resident-roles.md)、[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)、[ADR-0013](../adr/0013-bounded-role-fanout.md)、[ADR-0014](../adr/0014-local-agent-account-slots.md)。
+决策记录：[ADR-0015](../../adr/0015-always-on-governance-and-quiet-routing.md)（accepted）。
+前置：[ADR-0001](../../adr/0001-otto-foundation-baseline.md)、[ADR-0003](../../adr/0003-turns-are-serial-and-cancellable.md)、[ADR-0005](../../adr/0005-pr-watch-owner-confirmation.md)、[ADR-0009](../../adr/0009-conversable-thread-subtopics.md)、[ADR-0010](../../adr/0010-resident-roles.md)、[ADR-0011](../../adr/0011-projects-and-thread-dependencies.md)、[ADR-0013](../../adr/0013-bounded-role-fanout.md)、[ADR-0014](../../adr/0014-local-agent-account-slots.md)。
 
 ## 0. 设计收敛记录
 

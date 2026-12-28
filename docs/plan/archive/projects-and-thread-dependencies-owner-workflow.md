@@ -1,6 +1,6 @@
 # ADR-0011 产品补充方案：从依赖解锁到 Owner 确认开工
 
-**状态：已落地（2026-12-10，`f5b1224` 后端、`82b9766` 工作台）。** 补充 [ADR-0011](../adr/0011-projects-and-thread-dependencies.md) 和[原实施计划](projects-and-thread-dependencies.md)。
+**状态：已落地（2026-12-10，`f5b1224` 后端、`82b9766` 工作台）。** 补充 [ADR-0011](../../adr/0011-projects-and-thread-dependencies.md) 和[原实施计划](projects-and-thread-dependencies.md)。
 
 ## 目标与发布顺序
 
@@ -14,7 +14,7 @@ Owner 不翻日志就能回答：**为什么还卡着、我现在能做什么、
 
 ## 1. 确认的是仓库，不只是「启动」
 
-现状：[就绪运行时](../../apps/steward/src/steward-projects-runtime.ts#L115)可取第一个关联仓库、项目仓库，或回退到上游仓库；就绪卡与 Role 建议不一定让 Owner 看见目标。跨仓阶段的上游仓库不是下游写入意图。
+现状：[就绪运行时](../../../apps/steward/src/steward-projects-runtime.ts#L115)可取第一个关联仓库、项目仓库，或回退到上游仓库；就绪卡与 Role 建议不一定让 Owner 看见目标。跨仓阶段的上游仓库不是下游写入意图。
 
 | 下游当前状态 | 建议行为 |
 | --- | --- |
@@ -27,7 +27,7 @@ Owner 不翻日志就能回答：**为什么还卡着、我现在能做什么、
 
 ## 2. PR/MR 依赖解释「谁在观察」
 
-现状：[建边提示](../../apps/steward/ui/projects-pane.js#L175)是一次性 toast；[观察器检查](../../apps/steward/src/ledger-thread-deps-runtime.ts#L248)把平台 webhook 配置纳入判断，不能据此证明目标仓库会送达事件。
+现状：[建边提示](../../../apps/steward/ui/projects-pane.js#L175)是一次性 toast；[观察器检查](../../../apps/steward/src/ledger-thread-deps-runtime.ts#L248)把平台 webhook 配置纳入判断，不能据此证明目标仓库会送达事件。
 
 在 Thread 依赖区和 Projects 控制面为未满足的 `pr_merged` 边常驻展示 PR/MR、观察状态和下一步。多个来源时可同时显示；某一路暂停，不掩盖另一条有效来源。
 
@@ -54,7 +54,7 @@ Owner 不翻日志就能回答：**为什么还卡着、我现在能做什么、
 | GitHub PR 尚无 Watch、后创建精确目标的 `merged` Watch、之后过期；GitLab 只有平台配置 | 刷新后每一步都能分辨观察状态和可用入口；GitLab 不暗示已观测，也不显示启动 Watch 按钮。观察操作不解除依赖。 |
 | Project A 无待办，Project B 和未归属事项各有一张待办；A 有一条依赖已满足但已启动的 Thread | A 显示「本项目无待办」，已启动项不回到待确认，全局待办为 2，点入口能看到两项。 |
 
-交付验证复用 `projects-dep-gate.test.ts`、`projects-dep-delivery.test.ts`、`projects-dep-satisfy.test.ts`、`projects-stage3.test.ts` 和 `projects-dependencies.spec.ts`。浏览器以真实用户动作和可见状态为准，写派发检查实际 Connector 命令而不是 toast。若确认变更引入新的并发决策组合，扩充现有决策表；本提案不改事件投递/Ack 协议，不用 TLC 代替产品验收。
+交付验证复用 `projects-dep-gate.test.ts`、`projects-dep-delivery.test.ts`、`projects-dep-satisfy.test.ts`、`projects-workspace.test.ts` 和 `projects-dependencies.spec.ts`。浏览器以真实用户动作和可见状态为准，写派发检查实际 Connector 命令而不是 toast。若确认变更引入新的并发决策组合，扩充现有决策表；本提案不改事件投递/Ack 协议，不用 TLC 代替产品验收。
 
 ## 待确认的产品决策
 

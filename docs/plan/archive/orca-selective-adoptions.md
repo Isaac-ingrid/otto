@@ -1,15 +1,15 @@
 # Otto 从 Orca 选择性采纳的改进方案（Orca Selective Adoptions）
 
-状态：已立项（2026-12-23；设计决策固化于 ADR-0016 至 ADR-0021，待当前工作区 `077_always_on_governance` 收口后按阶段推进）。
+状态：六个阶段已实现（2026-12-28 核对）。[ADR 索引](../../adr/README.md) 分列决策、实现与验证依据，以下保留原设计与验收要求。
 决策记录：
-- [ADR-0016](../adr/0016-cross-engine-in-place-handoff.md)（跨引擎冷/温原地接力与本机 L1 Checkpoint 自动注入，proposed）
-- [ADR-0017](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md)（零信任沙箱 HTML 决策/验收页、截图证据资产与宿主确认回传，proposed）
-- [ADR-0018](../adr/0018-scoped-owner-api-and-event-stream.md)（分级权限 Owner API Token 与休眠友好型增量状态流，proposed）
-- [ADR-0019](../adr/0019-redacted-artifact-share-links.md)（带时效、可撤销、二次脱敏的 Artifact 只读外链，proposed）
-- [ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md)（Linear / 通用 HMAC 入站源与账本化声明式 `SquadRecipe`，proposed）
-- [ADR-0021](../adr/0021-connector-graceful-drain-upgrade.md)（Connector `--drain` 优雅排空与无中断升级，proposed）
+- [ADR-0016](../../adr/0016-cross-engine-in-place-handoff.md)（跨引擎冷/温原地接力与本机 L1 Checkpoint 自动注入，Accepted / Implemented）
+- [ADR-0017](../../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md)（零信任沙箱 HTML 决策/验收页、截图证据资产与宿主确认回传，Accepted / Implemented）
+- [ADR-0018](../../adr/0018-scoped-owner-api-and-event-stream.md)（分级权限 Owner API Token 与休眠友好型增量状态流，Accepted / Implemented）
+- [ADR-0019](../../adr/0019-redacted-artifact-share-links.md)（带时效、可撤销、二次脱敏的 Artifact 只读外链，Accepted / Implemented）
+- [ADR-0020](../../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md)（Linear / 通用 HMAC 入站源与账本化声明式 `SquadRecipe`，Accepted / Implemented）
+- [ADR-0021](../../adr/0021-connector-graceful-drain-upgrade.md)（Connector `--drain` 优雅排空与无中断升级，Accepted / Implemented）
 
-前置：[ADR-0001](../adr/0001-otto-foundation-baseline.md)、[ADR-0004](../adr/0004-native-windows-connector.md)、[ADR-0007](../adr/0007-local-agent-model-selection.md)、[ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)、[ADR-0010](../adr/0010-resident-roles.md)、[ADR-0013](../adr/0013-bounded-role-fanout.md)、[ADR-0014](../adr/0014-local-agent-account-slots.md)、[ADR-0015](../adr/0015-always-on-governance-and-quiet-routing.md)。
+前置：[ADR-0001](../../adr/0001-otto-foundation-baseline.md)、[ADR-0004](../../adr/0004-native-windows-connector.md)、[ADR-0007](../../adr/0007-local-agent-model-selection.md)、[ADR-0008](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)、[ADR-0010](../../adr/0010-resident-roles.md)、[ADR-0013](../../adr/0013-bounded-role-fanout.md)、[ADR-0014](../../adr/0014-local-agent-account-slots.md)、[ADR-0015](../../adr/0015-always-on-governance-and-quiet-routing.md)。
 
 ---
 
@@ -21,10 +21,10 @@
 
 | 源码核对发现 | 位置 | 本方案架构修正 |
 | :--- | :--- | :--- |
-| Steward 必须同时运行在 Cloudflare Durable Object (`workerd`) 与 Node 24 (`node-host`) 上，无跨环境本地磁盘目录；现有产物统一走 `sh_artifact` SQLite 表并受 `ledger-retention.ts` 裁剪；且 WS 单帧上限为 `512 KiB`（`DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES`），超限事件会被 `events.ts` 隔离为 `broken` | [`apps/steward/src/profiles-artifacts.ts`](../../apps/steward/src/profiles-artifacts.ts)、[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts)、[`apps/connector/src/events.ts`](../../apps/connector/src/events.ts) | **拒绝服务端静态目录落盘与事件流塞大图**：HTML 产物存入 `sh_artifact`（`<= 128 KiB`，自动脱敏）；配套位图截图存入受严格配额约束的 `sh_artifact_asset`（归档 7 天后清理，但跳过被活跃分享链接引用的资产）；Connector 通过独立于 `events` 的单资产 WS RPC 帧（`artifact_upload`）逐个上传，`report` 事件仅携带轻量化 `artifactManifest` |
-| `workspaceShell()` 当前 CSP 为 `default-src 'none'; script-src 'self'; ... frame-ancestors 'none'`，未开放 `frame-src`；`/app/*` 默认经 `web.ts` 验 Cookie；且 `sandbox allow-scripts`（无 `allow-same-origin`）下文档源为不透明 `null`，CSP `img-src 'self'` 会误拦截同域截图 | [`apps/steward/src/index.ts`](../../apps/steward/src/index.ts)、[`apps/steward/src/web.ts`](../../apps/steward/src/web.ts) | 宿主补 `frame-src 'self'`；独立无 Cookie 预览端点迁出 `/app/*` 到 `/artifact-frame/:artifactId?exp=...&sig=...` 与 `/artifact-asset/:artifactId/:relKey?exp=...&sig=...`；服务端动态把 `./assets/<relKey>` 改写为带签名的绝对 URL，并下发显式路径前缀 `img-src <origin>/artifact-asset/<artifactId>/ data:` + `connect-src 'none'` 物理封死外联 |
-| `worker-manager.ts` 的 `handoffFromWorkerId` 已支持停老进程、释放锁并原地接管 `worktree`；但 `cold-handoff.ts` 写死了 `error:rate_limited` + 同 `source.agent` + 透传 `source.requestedModel`，且 `ledger-events.ts` 缺少对 `superseded:*` 终态的乱序事件拦截 | [`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)、[`apps/steward/src/cold-handoff.ts`](../../apps/steward/src/cold-handoff.ts)、[`apps/steward/src/ledger-events.ts`](../../apps/steward/src/ledger-events.ts) | 扩围为通用同机原地接力（支持限流挂起、普通 `idle` 与已就绪 `running` 温切换，排除无 worktree 的 `starting`）；在 `ledger-events.ts` 为 `superseded:*` 增加终态事件护栏；跨引擎清空并重解 `model`；Connector 本地零 RTT 注入 `collectWorkerCheckpoint(prev)` |
-| `ownerAuthorized()` 强依赖环境变量 `env.SERVER_KEY`；浏览器密码/Passkey 部署（`mode = 'generated'`）调 `/api/*` 恒返 `401`；且 `sh_worker`/`sh_agent_cooldown` 为原地更新表，不具备跨表单一单调游标 | [`apps/steward/src/deployment-auth.ts`](../../apps/steward/src/deployment-auth.ts)、[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) | 引入账本级分级 Token 表 `sh_api_token`（强认证签发，兼容 `SERVER_KEY`；edge 校验格式+总限流，DO 内做无效 hash 限流）与统一单调增量表 `sh_api_event`；`/api/v1/events` 支持 `?after=<seq>` 游标拉取（DO 休眠最优）与有界 SSE |
+| Steward 必须同时运行在 Cloudflare Durable Object (`workerd`) 与 Node 24 (`node-host`) 上，无跨环境本地磁盘目录；现有产物统一走 `sh_artifact` SQLite 表并受 `ledger-retention.ts` 裁剪；且 WS 单帧上限为 `512 KiB`（`DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES`），超限事件会被 `events.ts` 隔离为 `broken` | [`apps/steward/src/profiles-artifacts.ts`](../../../apps/steward/src/profiles-artifacts.ts)、[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts)、[`apps/connector/src/events.ts`](../../../apps/connector/src/events.ts) | **拒绝服务端静态目录落盘与事件流塞大图**：HTML 产物存入 `sh_artifact`（`<= 128 KiB`，自动脱敏）；配套位图截图存入受严格配额约束的 `sh_artifact_asset`（归档 7 天后清理，但跳过被活跃分享链接引用的资产）；Connector 通过独立于 `events` 的单资产 WS RPC 帧（`artifact_upload`）逐个上传，`report` 事件仅携带轻量化 `artifactManifest` |
+| `workspaceShell()` 当前 CSP 为 `default-src 'none'; script-src 'self'; ... frame-ancestors 'none'`，未开放 `frame-src`；`/app/*` 默认经 `web.ts` 验 Cookie；且 `sandbox allow-scripts`（无 `allow-same-origin`）下文档源为不透明 `null`，CSP `img-src 'self'` 会误拦截同域截图 | [`apps/steward/src/index.ts`](../../../apps/steward/src/index.ts)、[`apps/steward/src/web.ts`](../../../apps/steward/src/web.ts) | 宿主补 `frame-src 'self'`；独立无 Cookie 预览端点迁出 `/app/*` 到 `/artifact-frame/:artifactId?exp=...&sig=...` 与 `/artifact-asset/:artifactId/:relKey?exp=...&sig=...`；服务端动态把 `./assets/<relKey>` 改写为带签名的绝对 URL，并下发显式路径前缀 `img-src <origin>/artifact-asset/<artifactId>/ data:` + `connect-src 'none'` 物理封死外联 |
+| `worker-manager.ts` 的 `handoffFromWorkerId` 已支持停老进程、释放锁并原地接管 `worktree`；但 `cold-handoff.ts` 写死了 `error:rate_limited` + 同 `source.agent` + 透传 `source.requestedModel`，且 `ledger-events.ts` 缺少对 `superseded:*` 终态的乱序事件拦截 | [`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)、[`apps/steward/src/cold-handoff.ts`](../../../apps/steward/src/cold-handoff.ts)、[`apps/steward/src/ledger-events.ts`](../../../apps/steward/src/ledger-events.ts) | 扩围为通用同机原地接力（支持限流挂起、普通 `idle` 与已就绪 `running` 温切换，排除无 worktree 的 `starting`）；在 `ledger-events.ts` 为 `superseded:*` 增加终态事件护栏；跨引擎清空并重解 `model`；Connector 本地零 RTT 注入 `collectWorkerCheckpoint(prev)` |
+| `ownerAuthorized()` 强依赖环境变量 `env.SERVER_KEY`；浏览器密码/Passkey 部署（`mode = 'generated'`）调 `/api/*` 恒返 `401`；且 `sh_worker`/`sh_agent_cooldown` 为原地更新表，不具备跨表单一单调游标 | [`apps/steward/src/deployment-auth.ts`](../../../apps/steward/src/deployment-auth.ts)、[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) | 引入账本级分级 Token 表 `sh_api_token`（强认证签发，兼容 `SERVER_KEY`；edge 校验格式+总限流，DO 内做无效 hash 限流）与统一单调增量表 `sh_api_event`；`/api/v1/events` 支持 `?after=<seq>` 游标拉取（DO 休眠最优）与有界 SSE |
 
 ---
 
@@ -40,16 +40,16 @@
 
 ## 2. 分阶段交付与 ADR / 迁移矩阵
 
-> 注：当前工作区正在收口 `077_always_on_governance`（`ADR-0015`）。以下迁移号从 `078` 起顺序编排，实施每阶段时同步更新 `apps/steward/src/prod-verify-manifest.ts` 与 `AGENTS.md` 迁移范围。
+> 迁移 `078` 至 `082` 已登记在 [schema.ts](../../../apps/steward/src/schema.ts)，排空升级沿用现有协议存储。
 
-| 阶段 | ADR | 优先级 | 核心交付物 | 预期迁移 |
+| 阶段 | ADR | 优先级 | 核心交付物 | 实际迁移 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Stage 1** | [ADR-0016](../adr/0016-cross-engine-in-place-handoff.md) | **P0** | 同机跨引擎冷/温原地接力（`claude-code` ⇄ `codex` ⇄ `pi` ⇄ ACP）、跨引擎模型安全解析、盲审谱系记录、Connector 本机 L1 Checkpoint 自动注入 | `078_in_place_engine_handoff` |
-| **Stage 2** | [ADR-0017](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) | **P0** | `html_report` / `html_decision` 产物、`sh_artifact_asset` 位图表、先于 `report` 的单资产上传通道、`/artifact-frame` 沙箱、决策页复用现有报告问题卡、UI 改动默认自动附可视化报告 | `079_html_artifacts_and_assets` |
-| **Stage 3** | [ADR-0018](../adr/0018-scoped-owner-api-and-event-stream.md) | **P0.5** | `sh_api_token` 四级权限（含独立 `write:approvals`）、`sh_api_event` 单调事件表、`/api/v1/*`、游标拉取 + 有界 SSE、自动化专用 Token 预设 | `080_scoped_api_tokens` |
-| **Stage 4** | [ADR-0019](../adr/0019-redacted-artifact-share-links.md) | **P1** | `sh_artifact_share` 冻结快照外链 `/s/:token`、发布前扫描、强制 TTL 与一键撤销、可选 `autoShare`（扫描干净时自动分享到 PR / Webhook） | `081_artifact_share_links` |
-| **Stage 5** | [ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md) | **P1** | Linear / 通用签名入站源、非 Git 事件的路由修正（`filterJson` + `repoId` 作为绑定目标）、`issue_closed` 依赖信号、`sh_squad_recipe` 与按 `match` 自动选配方 | `082_inbound_adapters_and_recipes` |
-| **Stage 6** | [ADR-0021](../adr/0021-connector-graceful-drain-upgrade.md) | **P2** | `machine_status` 帧与排空态、`machine_draining` 置 `held` 而非 `broken`、`otto drain` / `otto upgrade --drain`、Connector 本地授权的 `autoUpgrade` | 无 SQLite 迁移（可选协议字段与帧） |
+| **Stage 1** | [ADR-0016](../../adr/0016-cross-engine-in-place-handoff.md) | **P0** | 同机跨引擎冷/温原地接力（`claude-code` ⇄ `codex` ⇄ `pi` ⇄ ACP）、跨引擎模型安全解析、盲审谱系记录、Connector 本机 L1 Checkpoint 自动注入 | `078_in_place_engine_handoff` |
+| **Stage 2** | [ADR-0017](../../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) | **P0** | `html_report` / `html_decision` 产物、`sh_artifact_asset` 位图表、先于 `report` 的单资产上传通道、`/artifact-frame` 沙箱、决策页复用现有报告问题卡、UI 改动默认自动附可视化报告 | `079_html_artifacts_and_assets` |
+| **Stage 3** | [ADR-0018](../../adr/0018-scoped-owner-api-and-event-stream.md) | **P0.5** | `sh_api_token` 四级权限（含独立 `write:approvals`）、`sh_api_event` 单调事件表、`/api/v1/*`、游标拉取 + 有界 SSE、自动化专用 Token 预设 | `080_scoped_api_tokens` |
+| **Stage 4** | [ADR-0019](../../adr/0019-redacted-artifact-share-links.md) | **P1** | `sh_artifact_share` 冻结快照外链 `/s/:token`、发布前扫描、强制 TTL 与一键撤销、可选 `autoShare`（扫描干净时自动分享到 PR / Webhook） | `081_artifact_share_links` |
+| **Stage 5** | [ADR-0020](../../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md) | **P1** | Linear / 通用签名入站源、非 Git 事件的路由修正（`filterJson` + `repoId` 作为绑定目标）、`issue_closed` 依赖信号、`sh_squad_recipe` 与按 `match` 自动选配方 | `082_inbound_adapters_and_recipes` |
+| **Stage 6** | [ADR-0021](../../adr/0021-connector-graceful-drain-upgrade.md) | **P2** | `machine_status` 帧与排空态、`machine_draining` 置 `held` 而非 `broken`、`otto drain` / `otto upgrade --drain`、Connector 本地授权的 `autoUpgrade` | 无 SQLite 迁移（可选协议字段与帧） |
 
 ---
 
@@ -96,9 +96,9 @@
 
 ## 6. Stage 4–6（ADR-0019 ~ ADR-0021）概要
 
-- **Stage 4（[ADR-0019](../adr/0019-redacted-artifact-share-links.md)，只读分享外链）**：`sh_artifact_share` 存冻结的脱敏快照与 `secretbox` 加密的令牌（可再次复制），TTL 必填（默认 7 天、最长 30 天），`patch` 不可分享；发布前扫描结果为 `flagged` 时需 Owner 确认预览并强认证；`/s/:token` 复用 `LOGIN_RATE_LIMITER` 的 `share:<ip>` 桶，未知/吊销/过期一律相同 `404`。可选 `autoShare`（默认关）：扫描干净时 Otto 自动为 `html_report` / `review_verdict` 生成链接并贴到 PR 评论或出站 Webhook，被标记的退回一张卡片，自动分享上限 20 个。
-- **Stage 5（[ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md)，入站源扩展与声明式 Recipe）**：Linear（`Linear-Signature` + 5 分钟时间窗）与通用签名源（签名覆盖时间戳 + 正文）；放开三处 `github | gitlab` 硬编码；**修正非 Git 事件路由**——`sh_inbound_route` 加 `filterJson`，非 Git 源时 `route.repoId` 作为绑定目标而非匹配条件，否则现有 `routeMatchesRepo()` / `resolveRepoIdForEvent()` 会拒掉所有 Linear 事件；Linear 工单完成发出 `issue_closed` 依赖信号；岗位自治沿用 ADR-0013 的 `autoFanout`。`sh_squad_recipe` 固定三段式骨架，`requiresBlindVerifier()` 改读配方字段；配方可声明 `match`，未指定时 Steward 按仓库、标签、`externalRef`、改动路径确定性地自动选择并记入时间线。
-- **Stage 6（[ADR-0021](../adr/0021-connector-graceful-drain-upgrade.md)，排空与升级）**：心跳只有无负载的 `ping`，故新增 `machine_status` 帧（仅当 `welcome` 声明 `features.machineStatus` 时发送）；排空期间新任务避开该机（走 `fallbackProfiles` 或 `held`），重连重放跳过排空机器，`machine_draining` 置 `held` 而非 `markStartFailed()`；`otto upgrade --drain` 按「预检 → 排空 → 等在途归零 → 安装并重启」执行，超时默认取消且未安装任何东西。新增 Connector 本地设置 `autoUpgrade: off | notify | drain`（默认 `notify`，只能在本机修改，Steward 无法远程触发安装）：`drain` 模式下仅同主版本、空闲时、优先在静默时段自动排空升级，超时取消下次再试，主版本升级始终手动。
+- **Stage 4（[ADR-0019](../../adr/0019-redacted-artifact-share-links.md)，只读分享外链）**：`sh_artifact_share` 存冻结的脱敏快照与 `secretbox` 加密的令牌（可再次复制），TTL 必填（默认 7 天、最长 30 天），`patch` 不可分享；发布前扫描结果为 `flagged` 时需 Owner 确认预览并强认证；`/s/:token` 复用 `LOGIN_RATE_LIMITER` 的 `share:<ip>` 桶，未知/吊销/过期一律相同 `404`。可选 `autoShare`（默认关）：扫描干净时 Otto 自动为 `html_report` / `review_verdict` 生成链接并贴到 PR 评论或出站 Webhook，被标记的退回一张卡片，自动分享上限 20 个。
+- **Stage 5（[ADR-0020](../../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md)，入站源扩展与声明式 Recipe）**：Linear（`Linear-Signature` + 5 分钟时间窗）与通用签名源（签名覆盖时间戳 + 正文）；放开三处 `github | gitlab` 硬编码；**修正非 Git 事件路由**——`sh_inbound_route` 加 `filterJson`，非 Git 源时 `route.repoId` 作为绑定目标而非匹配条件，否则现有 `routeMatchesRepo()` / `resolveRepoIdForEvent()` 会拒掉所有 Linear 事件；Linear 工单完成发出 `issue_closed` 依赖信号；岗位自治沿用 ADR-0013 的 `autoFanout`。`sh_squad_recipe` 固定三段式骨架，`requiresBlindVerifier()` 改读配方字段；配方可声明 `match`，未指定时 Steward 按仓库、标签、`externalRef`、改动路径确定性地自动选择并记入时间线。
+- **Stage 6（[ADR-0021](../../adr/0021-connector-graceful-drain-upgrade.md)，排空与升级）**：心跳只有无负载的 `ping`，故新增 `machine_status` 帧（仅当 `welcome` 声明 `features.machineStatus` 时发送）；排空期间新任务避开该机（走 `fallbackProfiles` 或 `held`），重连重放跳过排空机器，`machine_draining` 置 `held` 而非 `markStartFailed()`；`otto upgrade --drain` 按「预检 → 排空 → 等在途归零 → 安装并重启」执行，超时默认取消且未安装任何东西。新增 Connector 本地设置 `autoUpgrade: off | notify | drain`（默认 `notify`，只能在本机修改，Steward 无法远程触发安装）：`drain` 模式下仅同主版本、空闲时、优先在静默时段自动排空升级，超时取消下次再试，主版本升级始终手动。
 
 ---
 

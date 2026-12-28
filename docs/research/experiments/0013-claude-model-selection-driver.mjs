@@ -17,7 +17,7 @@
 //      separation, and optional single-shot invalid-model rejection).
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -355,7 +355,6 @@ async function runIsolatedAcceptance(opts) {
     assertCondition(rowAfterRun1?.requestedModel === opts.model, "requestedModel was not persisted");
     assertCondition(rowAfterRun1?.modelSource === "task-default", "modelSource was not persisted as 'task-default'");
     const launchObs1 = rowAfterRun1?.launchObservedModel ? JSON.parse(rowAfterRun1.launchObservedModel) : null;
-    const lastObs1 = rowAfterRun1?.lastObservedModel ? JSON.parse(rowAfterRun1.lastObservedModel) : null;
     assertCondition(launchObs1?.source === "init" && typeof launchObs1.id === "string", "missing launchObservedModel from system/init");
 
     // --- Step 2: Tear down process + SQLite, rebuild cold (zero in-memory StartSpec!), and send continuation ---

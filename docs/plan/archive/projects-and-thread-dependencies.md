@@ -1,9 +1,9 @@
 # Otto 项目（Projects）与跨事项依赖实施计划
 
-状态：已完成（2026-12-10，Stages 1–4 已全部落地并验收；第 2 版）。决策记录：[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)（accepted）。
-前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
-[ADR-0010](../adr/0010-resident-roles.md)（迁移 `070`–`071`，[实施计划](./resident-roles.md)）、
-[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
+状态：已完成（2026-12-10，Stages 1–4 已全部落地并验收；第 2 版）。决策记录：[ADR-0011](../../adr/0011-projects-and-thread-dependencies.md)（accepted）。
+前置：[ADR-0009](../../adr/0009-conversable-thread-subtopics.md)（迁移 `066`–`069`）、
+[ADR-0010](../../adr/0010-resident-roles.md)（迁移 `070`–`071`，[实施计划](resident-roles.md)）、
+[多智能体协同与质量门禁](multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 
 ## 0. 评审结论落地（ADR-0011 第 1 次评审）
 
@@ -242,7 +242,7 @@ CREATE INDEX IF NOT EXISTS idx_sh_thread_dep_pr ON sh_thread_dep (satisfyRef)
 | Stage 3 | `node --check apps/steward/ui/*.js`、`test/ui-modules.test.ts`、`test/web-workspace.test.ts` | 零 HTML sink；i18n 对称；`?project=` 同步；依赖标签；卡片徽章随 Thread 换项目而变 |
 | Stage 4 | 上述 + Playwright 冒烟 | 建项目 → 两个 Thread 加边 → 上游 done → 下游出现 ready 卡片 → 确认启动 |
 
-TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行。如果 `pr_merged` 的 webhook 路径改动了入站事件的持久化或重放顺序，需要重新评估。
+TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../../formal/README.md) 不运行。如果 `pr_merged` 的 webhook 路径改动了入站事件的持久化或重放顺序，需要重新评估。
 
 ### 7.2 项目花费口径
 
@@ -256,7 +256,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 
 ### 7.4 Stage 2 出口成本实测记录（2026-12-09）
 
-通过 [`apps/steward/test/projects-benchmark.test.ts`](../../apps/steward/test/projects-benchmark.test.ts) 在同一多仓真实工作区账本（3 仓库 `core-api`/`web-app`/`infra-ops`、1 个关联 `blueprint` 产物与 3 条跨仓规范的活跃项目 `#auth-cutover`、项目内上下游依赖边与兄弟 Thread、8 条无关日常 Thread、5 条 `resident` 记忆及跨仓已确认/未确认仓库记忆）上，对比执行同一契约与依赖核对指令时发给模型的实际 system sections + 工具 JSON Schema + 对话上下文总字符数与近似输入 token（按 `ceil(chars / 3.2)` 估算）：
+通过 [`apps/steward/test/projects-benchmark.test.ts`](../../../apps/steward/test/projects-benchmark.test.ts) 在同一多仓真实工作区账本（3 仓库 `core-api`/`web-app`/`infra-ops`、1 个关联 `blueprint` 产物与 3 条跨仓规范的活跃项目 `#auth-cutover`、项目内上下游依赖边与兄弟 Thread、8 条无关日常 Thread、5 条 `resident` 记忆及跨仓已确认/未确认仓库记忆）上，对比执行同一契约与依赖核对指令时发给模型的实际 system sections + 工具 JSON Schema + 对话上下文总字符数与近似输入 token（按 `ceil(chars / 3.2)` 估算）：
 
 | 会话场景 | 态势简报 (`otto-situation`) | 项目规范 (`otto-project-spec`) | 暴露工具数 | 工具 Schema 字符 | 总输入字符 | 估算输入 Token | 相对独立 Thread 基线变化 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -270,7 +270,7 @@ TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README
 结论：
 1. `otto-project-spec` 严格限定在 `active | completed` 项目的子话题会话内渲染（含项目目标、关联仓库、蓝图摘要与共享 spec 共 630 chars，总输入仅增加 **+3.5%**），在连续轮次命中 `(projectId, specUpdatedAt, updatedAt)` 缓存保持字节级恒等，归档后立即卸载归零，Home 与常驻 Role 会话零泄漏、零提示词缓存污染；
 2. 三类动态简报全部严格落在既有预算上限内（Home `1,044 <= 1,200`、Role `328 <= 1,800`、聚焦子话题 `928 <= 2,400`），且跨项目仓库仅扩展已确认（`confirmed === true`）仓库记忆、不注入其他仓库未确认推断；
-3. 配合 [`apps/steward/test/projects-decision-grid.test.ts`](../../apps/steward/test/projects-decision-grid.test.ts) 全组合穷举决策表（2,880 组满足与投递主表 + 240 组 `sendToWorker` 写闸门子表，零抽样双运行时全绿），达到 Stage 2 出口门槛，可进入 Stage 3。
+3. 配合 [`apps/steward/test/projects-decision-grid.test.ts`](../../../apps/steward/test/projects-decision-grid.test.ts) 全组合穷举决策表（2,880 组满足与投递主表 + 240 组 `sendToWorker` 写闸门子表，零抽样双运行时全绿），达到 Stage 2 出口门槛，可进入 Stage 3。
 
 ## 8. 落地后同步
 

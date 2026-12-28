@@ -3,8 +3,8 @@
 Status: accepted (2026-12-12; Stages 1–4 implemented and verified on workerd, node, and Chromium Playwright). Depends on [ADR-0012](0012-managed-role-skills.md) (per-member skills).
 Builds on [ADR-0010](0010-resident-roles.md), [ADR-0011](0011-projects-and-thread-dependencies.md),
 [ADR-0003](0003-turns-are-serial-and-cancellable.md) and the multi-agent orchestration plan
-([docs/plan/multi-agent-orchestration-and-gates.md](../plan/multi-agent-orchestration-and-gates.md),
-migrations `054`–`057`). Plan and staging: [docs/plan/bounded-role-fanout.md](../plan/bounded-role-fanout.md).
+([docs/plan/archive/multi-agent-orchestration-and-gates.md](../plan/archive/multi-agent-orchestration-and-gates.md),
+migrations `054`–`057`). Plan and staging: [docs/plan/archive/bounded-role-fanout.md](../plan/archive/bounded-role-fanout.md).
 
 ## Context
 

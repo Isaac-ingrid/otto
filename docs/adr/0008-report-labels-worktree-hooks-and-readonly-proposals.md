@@ -2,7 +2,7 @@
 
 Status: implemented (2026-11-18 across Stages 1–4: migration `039_report_labels`, connector local hooks + migration `040_repo_hook_capabilities`, and migration `041_readonly_proposals` covering same-machine `v1` auto-approval + cross-machine `v2` owner confirmation cards).
 Staged rollout (`C -> B -> A`) and codebase verification targets are tracked in
-[docs/plan/conductor-0.95-adoptions.md](../plan/conductor-0.95-adoptions.md).
+[docs/plan/archive/conductor-0.95-adoptions.md](../plan/archive/conductor-0.95-adoptions.md).
 
 ## Context
 

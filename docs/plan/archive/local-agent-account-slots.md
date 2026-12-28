@@ -1,8 +1,8 @@
 # Otto 本机多账号槽位（Local Agent Account Slots）实施计划
 
 状态：已完成并验收（2026-12-15，Stage 1–4 已完成并通过 protocol / connector / steward workerd & node / Chromium Playwright 门禁；macOS Claude Code 凭据探测按 §8 暂缓）。
-决策记录：[ADR-0014](../adr/0014-local-agent-account-slots.md)（accepted）。
-前置：[ADR-0007 本地 Agent 模型选择](../adr/0007-local-agent-model-selection.md)、[多智能体编排与门禁](./multi-agent-orchestration-and-gates.md)（`sh_agent_profile`）、[Agent Autoloop 吸收计划](./agent-autoloop-adoptions.md)（`sh_agent_cooldown`）。
+决策记录：[ADR-0014](../../adr/0014-local-agent-account-slots.md)（accepted）。
+前置：[ADR-0007 本地 Agent 模型选择](../../adr/0007-local-agent-model-selection.md)、[多智能体编排与门禁](multi-agent-orchestration-and-gates.md)（`sh_agent_profile`）、[Agent Autoloop 吸收计划](agent-autoloop-adoptions.md)（`sh_agent_cooldown`）。
 
 ## 0. 设计收敛记录
 

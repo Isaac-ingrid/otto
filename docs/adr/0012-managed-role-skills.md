@@ -2,9 +2,9 @@
 
 Status: accepted (2026-12-12; Stages 1–3 implemented and verified on workerd, node, and Chromium Playwright). Builds on [ADR-0010](0010-resident-roles.md),
 [ADR-0008](0008-report-labels-worktree-hooks-and-readonly-proposals.md) and the repository skill
-catalog ([docs/plan/repo-skill-sync-and-catalog.md](../plan/repo-skill-sync-and-catalog.md)).
+catalog ([docs/plan/archive/repo-skill-sync-and-catalog.md](../plan/archive/repo-skill-sync-and-catalog.md)).
 Precedes [ADR-0013](0013-bounded-role-fanout.md), which lets fan-out members carry these skills.
-Plan and staging: [docs/plan/managed-role-skills.md](../plan/managed-role-skills.md).
+Plan and staging: [docs/plan/archive/managed-role-skills.md](../plan/archive/managed-role-skills.md).
 
 ## Context
 

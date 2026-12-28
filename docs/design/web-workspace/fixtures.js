@@ -1,5 +1,5 @@
 // Bilingual sample content for the prototype, separate from interface copy.
-const fixture = (() => {
+globalThis.fixture = (() => {
   const pair = (en, zh) => ({ en, zh });
   return {
     threads: [

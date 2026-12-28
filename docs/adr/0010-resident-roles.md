@@ -6,7 +6,7 @@ Status: accepted (2026-12-07; Stages 1–4 implemented and verified). Amends the
 entries in `CONTEXT.md`. Builds on [ADR-0009](0009-conversable-thread-subtopics.md),
 [ADR-0003](0003-turns-are-serial-and-cancellable.md), [ADR-0005](0005-pr-watch-owner-confirmation.md)
 and [ADR-0002](0002-dark-instrument-panel-theme.md). Plan and staging:
-[docs/plan/resident-roles.md](../plan/resident-roles.md).
+[docs/plan/archive/resident-roles.md](../plan/archive/resident-roles.md).
 
 ## Context
 

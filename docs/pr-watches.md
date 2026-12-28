@@ -178,6 +178,6 @@ existing quiet hours. Delivery and GitHub observation are different states.
 ## Acceptance evidence
 
 The [experiment record](research/experiments/0002-pr-watch.md) and
-[agent-autoloop adoption plan](plan/agent-autoloop-adoptions.md) document the checks and boundaries.
+[agent-autoloop adoption plan](plan/archive/agent-autoloop-adoptions.md) document the checks and boundaries.
 Tests use fake GitHub responses, real dirty git worktrees for zero-checkout diff isolation, and both
 steward runtimes.

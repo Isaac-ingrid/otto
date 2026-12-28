@@ -12,6 +12,9 @@ _Avoid_: Sig, Shepherd or Pip as the current product name.
 Otto’s coordinating role: the agent that owns the conversation, memory and Threads, and directs worker sessions. Every Resident Role also runs as Otto under its role charter — never as a separate bot identity or independent authorization root. The interface calls it Otto.
 _Avoid_: 总管 in interface copy.
 
+**Steward model recovery (主脑模型容灾)**:
+With explicit Owner opt-in, one verified backup can complete a text answer within a daily budget after eligible provider failures. Only turns with no tools or completed, allowlisted reads qualify. Cross-provider use requires separate consent. Worker quota recovery follows its own account and same-engine profile fallback order. See [ADR-0030](docs/adr/0030-steward-model-resilience-and-safe-recovery.md).
+
 **Resident Role (常驻岗位)**:
 A Steward-layer standing responsibility (`sh_resident_role`, [ADR-0010](docs/adr/0010-resident-roles.md)) with its own lazily created `pi` session, charter (`soulText`), repository scope (`all_repos` or `selected_repos`), tool preset (`observer` or `triage_readonly`), `role`-layer working memory, optional managed skill bindings ([ADR-0012](docs/adr/0012-managed-role-skills.md)), optional fan-out brakes (`autoFanout`, default off; `maxConcurrentWorkers`, default unlimited — [ADR-0013](docs/adr/0013-bounded-role-fanout.md)), and owner-reviewed suggestion queue (`sh_role_suggestion`). Owner-configured inbound routes (`sh_inbound_route`) grant narrow read-only standing `route:<routeId>` provenance inside an active Role's repository scope without exposing write dispatch. Pausing skips new automatic triggers while preserving direct owner chat and in-flight worker reports; archiving aborts the Role session and optionally hands off active Threads, routes, and routines to a successor Role.
 _Avoid_: Worker profile (`sh_agent_profile`), multi-bot group chat.
@@ -50,6 +53,9 @@ _Avoid_: Transcript, raw process, log.
 
 **Machine (机器)**:
 One of the owner’s computers, with available agents (and non-intrusive `authStatus` prechecks), locally approved probe names, the directories the owner added, per-repo local write policies, and execution capacity.
+
+**Machine snapshot and pressure (资源快照与压力派工)**:
+A requested snapshot reports available CPU, memory, disk and Worker tree metrics in memory. A separate coarse pressure signal ranks eligible new automatic placements. Stale readings count as unknown. Explicit placement and worktree continuity take priority. See [ADR-0031](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md).
 
 **Connector**:
 Otto’s program on one of the owner’s machines: it holds one outbound connection, receives commands, runs local agent adapters (`pi`, `claude`, `codex`, ACP `opencode`/`agentica`, and allowlisted `CommandAdapter` presets), and handles controlled local relays (worktree diff/audit/cleanup, zero-checkout `git_pr_diff`, SHA-256-approved local `probe` scripts, worker checkpoints, sandboxed repo skills, and optional OS desktop notifications). The complete coding-agent session records stay on that machine.
@@ -108,7 +114,13 @@ A decision awaiting the owner, such as a question, PR-watch confirmation, PR stu
 _Avoid_: A separate inbox.
 
 **Workspace (工作台)**:
-The web view of Otto’s conversation, Resident Role views (`/app/roles/:roleId` with pending suggestions queue, direct Role feed, `/btw`, and Home `@slug` routing), sidebar Project lens filter (`?project=<slug>`), Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 9-tab Control Plane (Memory, Roles, Projects, Profiles, Schedules, Budget & Telemetry, Repo Skills, Worktree Audit, and Ops — storage health, FTS integrity/rebuild, retention dry-run/prune preserving conversation history by default, and `autoHops` circuit-breaker resets), and machines — the owner’s everyday entry. High-risk management actions (passkey enrollment/removal, revoking other browser sessions, mutating Ops actions, and machine account slot mutations/remote sign-in) require strong+recent password/passkey authentication (`403 reauth_required`). It is a view of the same conversation the owner API serves, not a second one.
+The web view of Otto’s conversation, Resident Role views (`/app/roles/:roleId` with pending suggestions queue, direct Role feed, `/btw`, and Home `@slug` routing), sidebar Project lens filter (`?project=<slug>`), Threads, worker sessions, decisions, `Cmd/Ctrl+K` hybrid FTS5 search, 10-tab Control Plane (Memory, Roles, Projects, Profiles, Recipes, Automations, Budget & Telemetry, Skills, Worktrees & Policy, and System & Ops — storage health, FTS integrity/rebuild, retention dry-run/prune preserving conversation history by default, and `autoHops` circuit-breaker resets), and machines — the owner’s everyday entry. High-risk management actions (passkey enrollment/removal, revoking other browser sessions, mutating Ops actions, and machine account slot mutations/remote sign-in) require strong+recent password/passkey authentication (`403 reauth_required`). It is a view of the same conversation the owner API serves, not a second one.
+
+**Team feedback inbox (团队标注收件箱)**:
+An Owner can freeze a screenshot copy with permanently overwritten pixels. The [ordinary share](docs/adr/0019-redacted-artifact-share-links.md) stays GET-only. A separate revocable `/f/:token` invites unverified feedback on the frozen version. Submissions start private. Only the Owner can publish them or request a draft from accepted feedback. See [ADR-0032](docs/adr/0032-moderated-external-artifact-feedback.md).
+
+**Timeline annotation (时间轴标注)**:
+A mark on private video binds geometry and a millisecond offset to the specific media digest. Timestamped keyframes can accompany a report even when video upload is unavailable. SQLite stores metadata and annotations through `093_bounded_media_annotations`. See [ADR-0033](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md).
 
 **Channel**:
 Where the owner and Otto talk. Everything centers on the single local channel: the workspace and the owner API are two faces of it, while optional Web Push, local desktop notifications (`otto notify`), and signed outbound webhooks surface alerts and non-authenticated workspace deep links back into that same channel.

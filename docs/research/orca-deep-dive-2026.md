@@ -6,7 +6,7 @@
 - **核验基线**：
   - **Otto 本地工作区**：`d:\project\otto`（基于提交 `041dc46 feat: implement ADR-0015 governance and ADR-0016 in-place handoff` 及其当前未提交工作区；注意 [ADR-0016](../adr/0016-cross-engine-in-place-handoff.md)、[ADR-0017](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md)、[ADR-0020](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md) 文档头仍标 `proposed`，但相关迁移与大量运行时代码已落地于工作区，下游 Agent 不可仅凭 ADR 状态判断实现进度；[ADR-0022](../adr/0022-owner-takeover.md) 为新起草方案）。
   - **Orca 参照仓**：[`stablyai/orca`](https://github.com/stablyai/orca) `main` 分支真实源码与官方文档（2026-12-27 在线核对），结合用户提供的 Orca `UX Designer` Bot `SOUL.md` 真实截图。
-  - **前置关联**：延续并扩展已立项的 [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md)（ADR-0016 ~ ADR-0021）。
+  - **前置关联**：延续并扩展已立项的 [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md)（ADR-0016 ~ ADR-0021）。
 
 ---
 
@@ -96,7 +96,7 @@
 ### 主题 2：图形化 Diff 审阅、行级批注返修与 `race` / `split` 对比
 
 - **现状核对**：
-  - Otto 已具备按需中继、零 DO 落盘的 Unified Diff 查看器（[`workspace.js:1461–1515, 1915–1978`](../../apps/steward/ui/workspace.js)、[`docs/plan/worktree-diff-and-archive-cleanup.md`](../plan/worktree-diff-and-archive-cleanup.md)），多级预算定义于 `packages/protocol/src/git.ts:34–38`（上限：500 文件、50 commits、128 KiB 内联 patch、192 KiB 序列化 payload、10s 超时、UI 抽屉 1,000 行 / Dialog 2,500 行）。
+  - Otto 已具备按需中继、零 DO 落盘的 Unified Diff 查看器（[`workspace.js:1461–1515, 1915–1978`](../../apps/steward/ui/workspace.js)、[`docs/plan/archive/worktree-diff-and-archive-cleanup.md`](../plan/archive/worktree-diff-and-archive-cleanup.md)），多级预算定义于 `packages/protocol/src/git.ts:34–38`（上限：500 文件、50 commits、128 KiB 内联 patch、192 KiB 序列化 payload、10s 超时、UI 抽屉 1,000 行 / Dialog 2,500 行）。
   - 缺口：入口深藏在 Thread 右栏 Worker 折叠抽屉中；缺双栏 Split 视图；缺代码行级批注→打包返修闭环；缺 `race` / `split` 结构化横向对比。
 - **收敛结论**：
   - **统一 Review Surface**：从 Thread 顶部 `Review changes`、`Activity` 的完成项、`Race` 对比卡和原 Worker 按钮统一进入全宽审阅界面；坚持 **vanilla JS + CSS Grid 实现 Unified / Split 切换**（扩展 `parseDiffLines()` 配对同 hunk 增删行；第一版不上 Monaco、不强求复杂语法高亮，优先稳妥处理 rename / 未跟踪文件 / 截断 / 大文件懒加载）。
@@ -155,7 +155,7 @@
 
 - **用户截图的核心启发（见附录 C 全文转写）**：
   - 截图里 `(Jinjing 2026-11-27: agy neon medium instead of Opus medium; record the realized model; if agy cannot run as a worker, report the exact error, never fall back to Opus silently)` 一句话同时记录了规则制定人、日期、替代旧做法、留证要求与失败处理。
-  - Agent 学习能力四级分类：**L1 事实记忆**、**L2 偏好记忆**（Otto 已强）、**L3 工作法学习**（如每次给 3–4 个并排 HTML 变体 + Mobbin 竞品表）、**L4 组织协作学习**（做完立刻请独立技术审查）。Otto 现有无感闭环（[ambient-memory-and-skill-loop.md](../plan/ambient-memory-and-skill-loop.md)）聚焦的是“从仓库踩坑中学”，缺的是“从 Owner 日常指导中学怎么把岗位做好”。
+  - Agent 学习能力四级分类：**L1 事实记忆**、**L2 偏好记忆**（Otto 已强）、**L3 工作法学习**（如每次给 3–4 个并排 HTML 变体 + Mobbin 竞品表）、**L4 组织协作学习**（做完立刻请独立技术审查）。Otto 现有无感闭环（[ambient-memory-and-skill-loop.md](../plan/archive/ambient-memory-and-skill-loop.md)）聚焦的是“从仓库踩坑中学”，缺的是“从 Owner 日常指导中学怎么把岗位做好”。
 - **Orca `soul-memory` 源码剖析（去伪存真）**：
   - **属于文件系统补丁（Otto SQLite 天然免疫，借鉴价值低）**：Turn 结束时自动补回整文件覆盖误删的行（`bot-memory-record.ts`）。
   - **具有跨架构普适价值（Otto 强烈建议吸收）**：
@@ -248,9 +248,9 @@
 | 路径与行号 | 核验事实 |
 | :--- | :--- |
 | `CONTEXT.md:11-18, 81-84, 106-112` | 单身份 Steward、Resident Role、Fan-out、Needs you、Workspace 术语与反模式边界 |
-| `docs/plan/orca-selective-adoptions.md` | 既有 Orca 选择性采纳计划（ADR-0016 ~ 0021）及 3 项 Non-Goals（无 `node-pty`/无多租户/无内置编辑器与无头浏览器） |
-| `docs/plan/ambient-memory-and-skill-loop.md` | 既有三闭环（派发注入项目记忆+技能索引、收尾记项目观察+`noteconfirm`、高摩擦 `sh_skill_offer`） |
-| `docs/plan/worktree-diff-and-archive-cleanup.md` | `worker_diff` 按需中继设计、零 DO 落盘原则与 5 态归档清理矩阵 |
+| `docs/plan/archive/orca-selective-adoptions.md` | 既有 Orca 选择性采纳计划（ADR-0016 ~ 0021）及 3 项 Non-Goals（无 `node-pty`/无多租户/无内置编辑器与无头浏览器） |
+| `docs/plan/archive/ambient-memory-and-skill-loop.md` | 既有三闭环（派发注入项目记忆+技能索引、收尾记项目观察+`noteconfirm`、高摩擦 `sh_skill_offer`） |
+| `docs/plan/archive/worktree-diff-and-archive-cleanup.md` | `worker_diff` 按需中继设计、零 DO 落盘原则与 5 态归档清理矩阵 |
 | `docs/adr/0010-resident-roles.md` | Resident Role 单写者表、`route:<id>` 只读授权、模型禁改 Charter 红线、延后 Per-Role Steward Model 的原因 |
 | `docs/adr/0012-managed-role-skills.md` | `sh_managed_skill` 托管技能（`role_only`/`always_worker`/`on_demand`、800 字索引、`sha256` 绑定） |
 | `docs/adr/0013-bounded-role-fanout.md` | 异构只读 `spawn_committee`（2–4 成员、4 KiB diagnosis / 6 KiB digest）、`launch_plan` 审批、`draftOnly`、`dailyTokenCap` 不含 Worker |

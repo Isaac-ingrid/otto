@@ -1,7 +1,7 @@
 # Otto 外部推广产品化与演进路线图（External Launch Roadmap）
 
-> **状态**：规划与 ADR 对齐定稿（2026-12-27；已同步 ADR-0022 至 ADR-0029 边界与预留迁移 `083–089`）  
-> **前置依据**：[产品宪章](../product-charter.md) · [Orca 源码深度对照](../research/orca-deep-dive-2026.md) · [Orca 选择性采纳方案](orca-selective-adoptions.md) · [ADR-0022 人工接管](../adr/0022-owner-takeover.md)  
+> **状态**：持续跟踪外部验收（2026-12-28）。Track 0 已落地，ADR-0017 至 0033 已采纳并实现。外部试用指标见第 4 节，不能从本地回归推定。
+> **前置依据**：[产品宪章](../product-charter.md) · [Orca 源码深度对照](../research/orca-deep-dive-2026.md) · [Orca 选择性采纳方案](archive/orca-selective-adoptions.md) · [ADR-0022 人工接管](../adr/0022-owner-takeover.md)
 > **目标受众**：面向外部已熟练使用 Coding Agent（Claude Code、Codex CLI、pi、OpenCode 等）的独立开发者与 Owner-Builder。
 
 ---
@@ -16,17 +16,19 @@ Otto 保持严格单 Owner、单租户信任根。面向外部推广绝不直接
 | **阶段 2（留存验证后）<br>Otto Cloud（托管个人中枢）** | 官方托管云，复用现有 **Cloudflare Durable Objects / 独立 SQLite** 做到**一人一隔离实例** | 极低边际成本（WebSocket 休眠按活跃计费） | 个人订阅费（买 7×24 常驻、手机推送、自动备份与免运维省心，不加价转卖模型 Token） | 承接“合上笔记本也要 7×24 盯 PR / 巡检 / 跨多机同步，但懒得运维服务器”的付费转化 |
 | **阶段 3（远期可选）<br>小团队 / 组织自托管** | 企业内网或独立实例 | 按客户覆盖 | 商业授权 | 仅在个人主线跑硬后再评估（当下明确 Non-Goal） |
 
-> **范围界定**：**无状态 E2EE Relay（手机扫码零 VPS 直连）与 Otto Cloud（托管多实例云）** 涉及独立的云端网络与账号信任边界，**明确延期另立后续 ADR**，不包含在 ADR-0023 至 ADR-0029 的实施范围内。
+> **范围界定**：**无状态 E2EE Relay（手机扫码零 VPS 直连）与 Otto Cloud（托管多实例云）** 涉及独立的云端网络与账号信任边界，**明确延期另立后续 ADR**，不包含在 ADR-0023 至 ADR-0033 的实施范围内。
 
 ---
 
 ## 2. 合并后的四步执行总图
 
-将 [产品宪章](../product-charter.md)、[Orca 源码深度对照](../research/orca-deep-dive-2026.md) 与已对齐的七份后续 ADR（[0023](../adr/0023-local-first-onboarding-and-model-optional.md) ~ [0029](../adr/0029-external-delegation-scoped-bots-and-slack-loop.md)）收敛为以下执行顺序：
+将 [产品宪章](../product-charter.md)、[Orca 源码深度对照](../research/orca-deep-dive-2026.md) 与已对齐的十一份后续 ADR（[0023](../adr/0023-local-first-onboarding-and-model-optional.md) 至 [0033](../adr/0033-bounded-media-storage-and-temporal-annotations.md)）收敛为以下执行顺序：
 
-### Track 0 · 底座扫雷与门面定调（已完成于工作区，待 Code Review）
+已交付的前置能力包括 [ADR-0017 沙箱产物](../adr/0017-sandboxed-html-artifacts-and-visual-evidence.md)、[0018 Owner API 与事件流](../adr/0018-scoped-owner-api-and-event-stream.md)、[0019 脱敏分享](../adr/0019-redacted-artifact-share-links.md)、[0020 入站适配与配方](../adr/0020-pluggable-inbound-adapters-and-declarative-recipes.md) 和 [0021 排空升级](../adr/0021-connector-graceful-drain-upgrade.md)。[决策索引](../adr/README.md) 列出实现和回归依据。
+
+### Track 0 · 底座扫雷与门面定调（已实现，回归入口见下）
 1. **产品宪章与首屏叙事定调**：已落盘 [product-charter.md](../product-charter.md) 与本路线图，同步更新 [README.zh-CN.md](../../README.zh-CN.md)、[README.md](../../README.md)、[site/index.html](../../site/index.html) 与 [site/app.js](../../site/app.js)。
-2. **修复多 Agent 编排层 `AgentProfile.model` 静默丢失**：已打通 [dispatch.ts](../../apps/steward/src/dispatch.ts) 与 [parallel-groups.ts](../../apps/steward/src/parallel-groups.ts) 的模型透传、冷却抢槽与持久化，并补充 [fanout-stage1.test.ts](../../apps/steward/test/fanout-stage1.test.ts) 与 [parallel-premerge.test.ts](../../apps/steward/test/parallel-premerge.test.ts) 双运行时回归。
+2. **修复多 Agent 编排层 `AgentProfile.model` 静默丢失**：已打通 [dispatch.ts](../../apps/steward/src/dispatch.ts) 与 [parallel-groups.ts](../../apps/steward/src/parallel-groups.ts) 的模型透传、冷却抢槽与持久化，并补充 [fanout-committee.test.ts](../../apps/steward/test/fanout-committee.test.ts) 与 [parallel-premerge.test.ts](../../apps/steward/test/parallel-premerge.test.ts) 双运行时回归。
 3. **统一 `Needs you` 顶栏与移动端角标口径**：已修复 [workspace.js](../../apps/steward/ui/workspace.js) 移动端 `#mobile-count` 口径并补 [ui-modules.test.ts](../../apps/steward/test/ui-modules.test.ts) 回归。
 4. **修补记忆防复活与防粘贴污染**：已在 [notes.ts](../../apps/steward/src/notes.ts) 与 [extension.ts](../../apps/steward/src/llm/extension.ts) 落地 `extractOwnerTypedSegments()`、`matchesOwnerVerbatimExcerpt()` 与 14 天防复活护栏，并通过 [notes.test.ts](../../apps/steward/test/notes.test.ts) 与 `eval:memory`（10/10）。
 
@@ -43,34 +45,40 @@ Otto 保持严格单 Owner、单租户信任根。面向外部推广绝不直接
 - **[ADR-0026 Part A](../adr/0026-verified-team-council-and-living-playbook.md)（Verified Team Council · 迁移 `086`）**：保留 `sh_committee_run.status = 'running'` 语义并新增正交 `phase / phaseRevision`，落地受控 `modelFamily` 真异构、`CouncilEvidenceManifest`（含席位实测基线回执）、盲独立 `assumptions / disconfirmingEvidence`、原生 `Council Matrix` 保留少数派预警与可选 V2 单分歧定向质询（注：`086` 首次实施时原子安装 A/B 完整 DDL，功能独立启用验收）。
 - **[ADR-0026 Part B](../adr/0026-verified-team-council-and-living-playbook.md)（Living Playbook · 迁移 `086`，与 Part A 独立启用验收）**：界面统一“活岗位手册”× 底层五层分权、对话内 Diff 修订卡（基准版本 CAS + `vN 已生效·撤销` + 冲突安全 Undo）、已采纳→已加载→已验证三态留证与 Role Bundle 导入导出。
 - **[ADR-0024 Part C](../adr/0024-activity-surface-diff-review-and-decision-economy.md)（版本锚定行级批注返修）**：完整 `ReviewAnchor`（含版本化 `patchDigest`）+ 发送前重拉核验 + Steward/Connector 终审守卫。
+- **ADR-0030 与 ADR-0031** 已落地。管家仅在未使用工具或白名单只读工具全部成功时，才可在预算内使用一个经批准的备用模型补答。Worker 限流时可按画像在同一引擎内降档。机器面板按需读取资源快照，自动新派工用近期压力为合格机器排序。
 
 ### Wave 3 · 消灭日常行政税与生态扩展
 - **[ADR-0027](../adr/0027-intent-watches-and-look-around-inspection.md)（意图巡检与 `Look around` 零 Token 预检 · 迁移 `087`）**：4 大高频直白巡检意图、一次确认具体边界、`Event + Delta + Time` L0 预检与五态 `ObservationState`、独立拒绝优先 `Inspection Turn`、`30d dismissed / 14d accepted+started` 冷却与 Owner 视图跨 Role 去重。
 - **[ADR-0028](../adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md)（有界 Agent 咨询与跨 Role `Consult / Review` · 迁移 `088`）**：产物优先查找、五维根预算原子继承、独立接收方路由（绕开 `roles-routing.ts` 单写者重解析）、`subjectRevision` 绑定、防四条间接污染路径的独立盲审通道与 `Status never wakes`。
 - **[ADR-0029 Part B & C](../adr/0029-external-delegation-scoped-bots-and-slack-loop.md)（Scoped External Bots & 原生 Slack 双向闭环 · 迁移 `089`）**：独立低信任外部 Bot 主体（`submit_request / get_request_status / submit_result`，严禁复用 `ownerAuthorized = 1` 的 Owner API）与原生 Slack 双向闭环（验签快 ACK、独立发送器与出站去重、写授权 100% 收口 Workspace）。
-- **后续独立立项（不在 `0023–0029` 内）**：无状态 E2EE Relay（零 VPS 扫码连手机）与 Otto Cloud（一人一独立 DO/SQLite 托管云）。
+- **ADR-0032 与 ADR-0033** 已落地。Owner 可冻结不可逆打码的截图副本，单独签发 `/f/:token` 收集批注。普通分享保持只读。访客反馈默认私有，采纳后仍需 Owner 确认才可请求返修草稿。私有视频支持时间轴标注，上传不可用时保留随报告提交的关键帧。
+- **后续独立立项（不在 `0023–0033` 内）**：无状态 E2EE Relay（零 VPS 扫码连手机）与 Otto Cloud（一人一独立 DO/SQLite 托管云）。
 
 ---
 
-## 3. 后续 ADR 总索引与跨 ADR 依赖图
+## 3. 已实施 ADR 索引与跨 ADR 依赖图
 
-> 当前 `apps/steward/src/schema.ts` 已落盘至 `089_external_delegation_and_slack`（`083–089` 已同步写入 `schema.ts`、`prod-verify-manifest.ts`、`scripts/verify-prod.mjs` 与 `AGENTS.md`）。遵循 `schema.ts:27–37` 一次性迁移登记约束，任何已发布迁移 ID（含 `086`、`089`）严禁事后追加 DDL——后续演进须分配新迁移 ID。
+> 当前 `apps/steward/src/schema.ts` 已落盘至 `093_bounded_media_annotations`（见 [迁移定义](../../apps/steward/src/schema.ts) 与 [校验清单](../../apps/steward/src/prod-verify-manifest.ts)）。遵循 `schema.ts:27–37` 一次性迁移登记约束，任何已发布迁移 ID（含 `086`、`089`）严禁事后追加 DDL——后续演进须分配新迁移 ID。
 
 | ADR | 文件与链接 | 波次与分部状态 | Steward SQLite 迁移 | 核心职责 |
 | :--- | :--- | :--- | :--- | :--- |
-| **ADR-0022** | [0022-owner-takeover.md](../adr/0022-owner-takeover.md) | Wave 1（Accepted） | `083_owner_takeover` | 人工接管独立 Worktree、双端冻结守卫与远端 SHA 交回验收 |
-| **ADR-0023** | [0023-local-first-onboarding-and-model-optional.md](../adr/0023-local-first-onboarding-and-model-optional.md) | Wave 1（Accepted） | 默认无 | `otto local` 正式形态、无额外 Key 首日只读委托、迁移切换与脱敏诊断包 |
-| **ADR-0024** | [0024-activity-surface-diff-review-and-decision-economy.md](../adr/0024-activity-surface-diff-review-and-decision-economy.md) | Part A/B: Wave 1 · Part C: Wave 2（Accepted） | `084_thread_workflow_facets` | `Activity` 宽屏视图、决策分层与移动端防误触、Split Diff 与版本锚定行级批注 |
-| **ADR-0025** | [0025-durable-thread-constraints-and-idle-context.md](../adr/0025-durable-thread-constraints-and-idle-context.md) | Wave 2（Accepted） | `085_thread_constraints_and_continuation` | 会话外硬约束保真、遗忘防复活、里程碑换窗与两阶段空闲接续准备 |
-| **ADR-0026** | [0026-verified-team-council-and-living-playbook.md](../adr/0026-verified-team-council-and-living-playbook.md) | Wave 2 · 原子 DDL，Part A / B 独立启用（Accepted） | `086_council_and_role_playbook`（A/B 完整 DDL 原子安装） | Part A 多模型 Verified Team Council；Part B 对话即教学 Living Playbook 与 Role Bundle |
-| **ADR-0027** | [0027-intent-watches-and-look-around-inspection.md](../adr/0027-intent-watches-and-look-around-inspection.md) | Wave 3（Accepted） | `087_intent_watches_and_inspection` | 4 类意图巡检、L0 三源零 Token 预检、窄权限 `Inspection Turn` 与变化/跨 Role 去重 |
-| **ADR-0028** | [0028-bounded-inter-agent-consultation-and-cross-role-review.md](../adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) | Wave 3（Accepted） | `088_bounded_consultation_and_review` | 产物优先协作、五维根预算与单请求成本恢复、跨 Role `Consult / Review`、防间接污染盲审与 `Status never wakes` |
-| **ADR-0029** | [0029-external-delegation-scoped-bots-and-slack-loop.md](../adr/0029-external-delegation-scoped-bots-and-slack-loop.md) | Part A: Wave 1 · Part B/C: Wave 3（Accepted） | Part A 无独立迁移；Part B/C `089_external_delegation_and_slack`（B/C 完整 DDL 原子安装） | Part A `/to-otto` 主动交入；Part B 低信任外部 Bot 主体；Part C 原生 Slack 双向闭环 |
+| **ADR-0022** | [0022-owner-takeover.md](../adr/0022-owner-takeover.md) | Wave 1（Accepted / Implemented） | `083_owner_takeover` | 人工接管独立 Worktree、双端冻结守卫与远端 SHA 交回验收 |
+| **ADR-0023** | [0023-local-first-onboarding-and-model-optional.md](../adr/0023-local-first-onboarding-and-model-optional.md) | Wave 1（Accepted / Implemented） | 默认无 | `otto local` 正式形态、无额外 Key 首日只读委托、迁移切换与脱敏诊断包 |
+| **ADR-0024** | [0024-activity-surface-diff-review-and-decision-economy.md](../adr/0024-activity-surface-diff-review-and-decision-economy.md) | Part A/B: Wave 1 · Part C: Wave 2（Accepted / Implemented） | `084_thread_workflow_facets` | `Activity` 宽屏视图、决策分层与移动端防误触、Split Diff 与版本锚定行级批注 |
+| **ADR-0025** | [0025-durable-thread-constraints-and-idle-context.md](../adr/0025-durable-thread-constraints-and-idle-context.md) | Wave 2（Accepted / Implemented） | `085_thread_constraints_and_continuation`、`090_idle_maintenance` | 会话外硬约束保真、遗忘防复活、里程碑换窗与两阶段空闲接续准备 |
+| **ADR-0026** | [0026-verified-team-council-and-living-playbook.md](../adr/0026-verified-team-council-and-living-playbook.md) | Wave 2 · 原子 DDL，Part A / B 独立启用（Accepted / Implemented） | `086_council_and_role_playbook`（A/B 完整 DDL 原子安装） | Part A 多模型 Verified Team Council；Part B 对话即教学 Living Playbook 与 Role Bundle |
+| **ADR-0027** | [0027-intent-watches-and-look-around-inspection.md](../adr/0027-intent-watches-and-look-around-inspection.md) | Wave 3（Accepted / Implemented） | `087_intent_watches_and_inspection` | 4 类意图巡检、L0 三源零 Token 预检、窄权限 `Inspection Turn` 与变化/跨 Role 去重 |
+| **ADR-0028** | [0028-bounded-inter-agent-consultation-and-cross-role-review.md](../adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) | Wave 3（Accepted / Implemented） | `088_bounded_consultation_and_review` | 产物优先协作、五维根预算与单请求成本恢复、跨 Role `Consult / Review`、防间接污染盲审与 `Status never wakes` |
+| **ADR-0029** | [0029-external-delegation-scoped-bots-and-slack-loop.md](../adr/0029-external-delegation-scoped-bots-and-slack-loop.md) | Part A: Wave 1 · Part B/C: Wave 3（Accepted / Implemented） | Part A 无独立迁移；Part B/C `089_external_delegation_and_slack`（B/C 完整 DDL 原子安装） | Part A `/to-otto` 主动交入；Part B 低信任外部 Bot 主体；Part C 原生 Slack 双向闭环 |
+| **ADR-0030** | [Steward 模型容灾](../adr/0030-steward-model-resilience-and-safe-recovery.md) | Wave 2（已实施） | `091_steward_model_resilience` | 单备用、只读恢复与每日预算 |
+| **ADR-0031** | [资源快照与压力派工](../adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) | Wave 2（已实施） | 无 | 按需采样、压力降权与纯通知 |
+| **ADR-0032** | [受控反馈](../adr/0032-moderated-external-artifact-feedback.md) | Wave 3（已实施） | `092_external_artifact_feedback` | 手动截图打码副本、私有收件箱、审核发布、返修草稿 |
+| **ADR-0033** | [有界媒体](../adr/0033-bounded-media-storage-and-temporal-annotations.md) | Wave 3（已实施） | `093_bounded_media_annotations` | HTTP 上传、私有分段播放、关键帧降级与时间轴批注 |
 
 > **依赖图图例**：`──▶` 表示硬前置依赖（必须先落地或同步对齐）；`- - ▶` 表示可选复用（非硬阻塞，独立上线仍可用）；波次按 `Wave 1 → Wave 2 → Wave 3` 推荐交付。
 
 ```text
-现有 082 基线
+实施前的 082 基线
   ├── [Wave 1] ADR-0022  Owner Takeover（硬依赖：被 0023/0024/0025/0026/0027/0028/0029 冻结守卫引用）
   ├── [Wave 1] ADR-0023  Local-First / Model-Optional ──▶ ADR-0029-A（Owner 主动 /to-otto 交入）
   └── [Wave 1/2] ADR-0024  Activity / Decision / Diff Review
@@ -91,11 +99,17 @@ Otto 保持严格单 Owner、单租户信任根。面向外部推广绝不直接
                         ┆
                         ▼
                  [Wave 3] ADR-0029-B/C  Scoped External Bots & Native Slack Loop
+
+  [Wave 2] ADR-0030  Steward 模型容灾（091）    ADR-0031  资源快照与压力派工（内存）
+  ADR-0019 冻结分享 ──▶ [Wave 3] ADR-0032  团队标注收件箱（092）
+  ADR-0017 视觉证据 ──▶ [Wave 3] ADR-0033  私有视频与时间轴（093）
 ```
 
 ---
 
 ## 4. 分阶段外部验收门槛（避免 Wave 3 能力卡住 Wave 1 受邀内测）
+
+真实供应商故障切换、不同主机上的资源指标、生产 R2 和跨公网播放仍需单独实测。团队标注沿用单 Owner 审核，未开放多租户工作台。
 
 保留全部 10 项核心验收要求，并按发布波次分层验收（任何已有功能的安全不变量在任何阶段均不可延期）：
 

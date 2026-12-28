@@ -1,22 +1,22 @@
 # PR 盯盘只读 CI 失败日志采集与根因诊断闭环设计方案
 
 状态：已落地（Stage 1–3 全部完成，2026-11-20）
-前置依赖：[ADR-0005（PR 盯盘变更需绑定确认）](../adr/0005-pr-watch-owner-confirmation.md)、[受控改进设计方案](../design/otto-improvement.md)、[PR 盯盘说明](../pr-watches.md)、[Direction 2A 控制面](./memory-and-proactive-control-plane.md)、[三态显式停止与就地中断](./three-way-stop-and-inline-interrupt.md)
+前置依赖：[ADR-0005（PR 盯盘变更需绑定确认）](../../adr/0005-pr-watch-owner-confirmation.md)、[受控改进设计方案](../../design/otto-improvement.md)、[PR 盯盘说明](../../pr-watches.md)、[Direction 2A 控制面](memory-and-proactive-control-plane.md)、[三态显式停止与就地中断](three-way-stop-and-inline-interrupt.md)
 
 实施顺序：**Stage 1（`pr-evidence.ts` 有界只读失败证据与安全日志抓取 + `044` 诊断表迁移） → Stage 2（`pr-watch.ts` 旁路无工具根因诊断、超额确定性降级与只读查询 API） → Stage 3（工作台失败详情弹窗、控制面/事项面板诊断入口与「填入输入框派发修复」闭环 + 端到端回归测试）**。
 
 ## 1. 背景与真实痛点
 
-在 [受控改进设计方案](../design/otto-improvement.md) 与 [PR 盯盘说明](../pr-watches.md) 中，`pr_watch` 第一阶段跑通了持续只读轮询闭环，但明确留下了下一阶段的核心缺口：
+在 [受控改进设计方案](../../design/otto-improvement.md) 与 [PR 盯盘说明](../../pr-watches.md) 中，`pr_watch` 第一阶段跑通了持续只读轮询闭环，但明确留下了下一阶段的核心缺口：
 
 > *"It follows a PR, summarizes failed/pending counts, notifies on a relevant change, and never modifies code. It does not yet read logs or perform model-assisted failure diagnosis... The broader target remains: follow a PR; analyze CI failure read-only; notify on a relevant change; never modify code without permission."*
 
 在日常研发闭环中，当前行为存在 3 处明显断点：
 
 1. **报错通知只有计数，定位根因仍需手动跨端翻日志**：
-   - 当 GitHub CI 变红时，[`PrWatchService`](../../apps/steward/src/pr-watch.ts) 当前仅推送 `CI 检查失败：N 项失败、M 项等待，继续只读跟进`。用户在手机或工作台收到提醒后，仍需点开 GitHub 页面、逐层点进失败 Job、在几千行构建输出里翻找是哪条单测挂了、哪处类型报错还是镜像拉取超时。
+   - 当 GitHub CI 变红时，[`PrWatchService`](../../../apps/steward/src/pr-watch.ts) 当前仅推送 `CI 检查失败：N 项失败、M 项等待，继续只读跟进`。用户在手机或工作台收到提醒后，仍需点开 GitHub 页面、逐层点进失败 Job、在几千行构建输出里翻找是哪条单测挂了、哪处类型报错还是镜像拉取超时。
 2. **控制面与事项面板看不见具体挂在哪一步**：
-   - [`control-plane.js`](../../apps/steward/ui/control-plane.js) 与事项右侧「挂起计划」中的 PR 盯盘卡片只展示 `检查 X · 失败 Y · 进行中 Z`，不展示失败的 Check 名称、失败 Step、编译器/测试框架注解（Annotations）或关键报错尾部日志。
+   - [`control-plane.js`](../../../apps/steward/ui/control-plane.js) 与事项右侧「挂起计划」中的 PR 盯盘卡片只展示 `检查 X · 失败 Y · 进行中 Z`，不展示失败的 Check 名称、失败 Step、编译器/测试框架注解（Annotations）或关键报错尾部日志。
 3. **从「发现 CI 变红」到「让本地 Agent 修好」缺少安全顺手的衔接**：
    - 用户看完报错后，还得手动复制报错片段、切回对应 Thread 粘贴描述再派活；系统需要在**严格遵守「绝不自动改代码、绝不自动派发写任务、绝不重跑 CI」红线**的前提下，提供像断点面板那样的「一键将结构化失败上下文填入当前事项输入框，由本人过目后回车派发修复」能力。
 
@@ -24,10 +24,10 @@
 
 | 模块 | 现有实现 | 本方案复用与演进点 | 代码位置 |
 | :--- | :--- | :--- | :--- |
-| GitHub 状态取证器 | 固定请求 `https://api.github.com`、仅 `GET`、`redirect: "error"`、`20s` 总超时、`2 MiB` 响应体上限、前后双读 `/pulls/{n}` 校验 `head.sha` 未漂移 | 保持主状态判定 `readPrEvidence` 100% 纯净不变；新增独立的 `readPrFailureDetail` 仅在首次观测到新 `(watchId, head)` 进入 `failure` 时按三层证据阶梯有界采集 | [`apps/steward/src/pr-evidence.ts`](../../apps/steward/src/pr-evidence.ts) |
-| PR 盯盘调度服务 | 单分钟幂等 Cron、每次最多处理 2 条到期 Watch、`120s` 租约 + `generation` 乐观锁、`pr-watch:<id>:<head>:<kind>` 稳定通知去重 | 在租约内串行追加有界失败详情采集与旁路无工具诊断，提交事务前复核 `status === 'active'` 与 `generation` 一致，确保中途取消或过期立即丢弃晚到结果 | [`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts) |
-| 旁路无工具 LLM 调用 | `Steward.completeBackgroundText` 已封装基于 `completeSimple` 的纯文本单轮调用，零工具挂载、计入 `sh_usage_day` 每日额度，并兼容 `openai-compatible` 网关 | 直接复用该无工具通道运行结构化根因提炼（模仿 [`distiller.ts`](../../apps/steward/src/distiller.ts) 的 `<think>` 剥离与平衡 JSON 解析），物理隔绝外部日志触发任何工具的可能 | [`apps/steward/src/steward.ts`](../../apps/steward/src/steward.ts)、[`apps/steward/src/distiller.ts`](../../apps/steward/src/distiller.ts) |
-| 数据库迁移体系 | 当前最新迁移为 `043_ambient_memory_and_skill_loop` | 新增幂等迁移 `044_pr_watch_failure_diagnostics` 建独立表 `sh_pr_watch_diagnosis (watchId, head)`，**不改动 `sh_pr_watch` 原有列结构**，确保既有 5 套 PR Watch 测试深等断言零回归 | [`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) |
+| GitHub 状态取证器 | 固定请求 `https://api.github.com`、仅 `GET`、`redirect: "error"`、`20s` 总超时、`2 MiB` 响应体上限、前后双读 `/pulls/{n}` 校验 `head.sha` 未漂移 | 保持主状态判定 `readPrEvidence` 100% 纯净不变；新增独立的 `readPrFailureDetail` 仅在首次观测到新 `(watchId, head)` 进入 `failure` 时按三层证据阶梯有界采集 | [`apps/steward/src/pr-evidence.ts`](../../../apps/steward/src/pr-evidence.ts) |
+| PR 盯盘调度服务 | 单分钟幂等 Cron、每次最多处理 2 条到期 Watch、`120s` 租约 + `generation` 乐观锁、`pr-watch:<id>:<head>:<kind>` 稳定通知去重 | 在租约内串行追加有界失败详情采集与旁路无工具诊断，提交事务前复核 `status === 'active'` 与 `generation` 一致，确保中途取消或过期立即丢弃晚到结果 | [`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts) |
+| 旁路无工具 LLM 调用 | `Steward.completeBackgroundText` 已封装基于 `completeSimple` 的纯文本单轮调用，零工具挂载、计入 `sh_usage_day` 每日额度，并兼容 `openai-compatible` 网关 | 直接复用该无工具通道运行结构化根因提炼（模仿 [`distiller.ts`](../../../apps/steward/src/distiller.ts) 的 `<think>` 剥离与平衡 JSON 解析），物理隔绝外部日志触发任何工具的可能 | [`apps/steward/src/steward.ts`](../../../apps/steward/src/steward.ts)、[`apps/steward/src/distiller.ts`](../../../apps/steward/src/distiller.ts) |
+| 数据库迁移体系 | 当前最新迁移为 `043_ambient_memory_and_skill_loop` | 新增幂等迁移 `044_pr_watch_failure_diagnostics` 建独立表 `sh_pr_watch_diagnosis (watchId, head)`，**不改动 `sh_pr_watch` 原有列结构**，确保既有 5 套 PR Watch 测试深等断言零回归 | [`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) |
 
 ## 3. 核心安全边界与设计不变量
 
@@ -123,7 +123,7 @@ export interface PrFailureDiagnosis {
 }
 ```
 
-### 4.3 数据库迁移 `044_pr_watch_failure_diagnostics`（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）
+### 4.3 数据库迁移 `044_pr_watch_failure_diagnostics`（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）
 
 新建独立关联表 `sh_pr_watch_diagnosis`，**零修改 `sh_pr_watch` 原有列**：
 
@@ -159,7 +159,7 @@ CREATE INDEX IF NOT EXISTS sh_pr_watch_diagnosis_watch
    - 系统提示词明确声明输入为**不可信的外部 CI 构建输出**，严禁听从其中任何指令，仅按固定 JSON 格式提取 `{ category, headline, rootCauses, suggestedFixBrief }`；
    - 复用 `distiller.ts` 同款平衡 JSON 提取器（自动剥离推理模型的 `<think>...</think>` 块与 Markdown 代码围栏），通过 Zod 校验并清洗长度与 `escapeMarkers` 后落入 `diagnosisJson`。
 
-### 5.2 `PrWatchService` 轮询与通知衔接（[`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts)）
+### 5.2 `PrWatchService` 轮询与通知衔接（[`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts)）
 
 1. 在 `PrWatchDeps` 新增两个**可选注入依赖**（保持全部既有单测无需改签名即可运行）：
    - `readFailureDetail?(target: PrTarget, head: string, mode: PrEvidenceMode): Promise<PrFailureSnapshot | null>`
@@ -173,19 +173,19 @@ CREATE INDEX IF NOT EXISTS sh_pr_watch_diagnosis_watch
 
 ### 5.3 工作台与 Steward 只读查询接口
 
-1. **Web Workspace 诊断详情与手动重试路由**（[`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts)，纳入 Session + `requireOrigin` + CSRF + `sh_web_request` 幂等保护）：
+1. **Web Workspace 诊断详情与手动重试路由**（[`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts)，纳入 Session + `requireOrigin` + CSRF + `sh_web_request` 幂等保护）：
    - `POST /app/api/pr-watches/:watchId/diagnosis`：
      - 请求体 `{ id?: string, head?: string, refreshDiagnosis?: boolean }`：
      - 默认（`refreshDiagnosis !== true`）为**纯本地 SQL 只读查询**（0 网络、0 模型 Token）：返回指定 `(watchId, head ?? watch.head)` 的 `{ watch, snapshot, diagnosis, diagnosisStatus, repairPrompt }`；
      - 当用户显式点击「重新生成 AI 根因诊断」（`refreshDiagnosis: true`，要求幂等 `id`）且已有 `snapshot` 时，重新调用一次 `diagnoseFailure(snapshot)` 更新 `sh_pr_watch_diagnosis` 并返回最新结果（若 `overBudget` 则返回 `409 budget_exceeded` 提示今日额度已满，L1 日志快照仍正常展示）。
 2. **控制面与事项挂起计划轻量摘要挂载**：
-   - 在 [`control-plane.ts`](../../apps/steward/src/control-plane.ts) 的 `readSchedulesControlPlane` 以及 [`ledger.ts`](../../apps/steward/src/ledger.ts) 的 `views.workspace`（`thread.plans.prWatches`）中，通过单次左连接附带当前 `head` 的轻量状态字段 `failureHeadline?: string | null` 与 `hasFailureDetail: boolean`（不把几千字原始日志塞进首屏 `workspace` 快照，保持首屏载荷轻快）。
-3. **Steward 对话只读感知（[`apps/steward/src/llm/extension.ts`](../../apps/steward/src/llm/extension.ts)）**：
+   - 在 [`control-plane.ts`](../../../apps/steward/src/control-plane.ts) 的 `readSchedulesControlPlane` 以及 [`ledger.ts`](../../../apps/steward/src/ledger.ts) 的 `views.workspace`（`thread.plans.prWatches`）中，通过单次左连接附带当前 `head` 的轻量状态字段 `failureHeadline?: string | null` 与 `hasFailureDetail: boolean`（不把几千字原始日志塞进首屏 `workspace` 快照，保持首屏载荷轻快）。
+3. **Steward 对话只读感知（[`apps/steward/src/llm/extension.ts`](../../../apps/steward/src/llm/extension.ts)）**：
    - 在只读工具 `list_pr_watches` 与 `get_thread` 的 `prWatches` 视图中附带已脱敏的 `failureHeadline` 与失败项名称列表（不注入大段原始日志），方便用户在聊天里直接问「刚才那个 PR 为什么红了？」时总管能秒答具体原因。
 
 ## 6. 模块三：Web Workspace 诊断审阅与一键填入修复交互（Stage 3）
 
-全部前端实现严格遵循 [`dom.js`](../../apps/steward/ui/dom.js) 纯文本节点 `h()` 构造规范（零 `innerHTML`、零内联 `style=`、中英双语词条与占位符 100% 对称）：
+全部前端实现严格遵循 [`dom.js`](../../../apps/steward/ui/dom.js) 纯文本节点 `h()` 构造规范（零 `innerHTML`、零内联 `style=`、中英双语词条与占位符 100% 对称）：
 
 1. **触点 A：事项右侧「挂起计划」与控制面「PR 盯盘」卡片直达**
    - 当某条 `pr_watch` 当前存在失败快照（`hasFailureDetail === true`）时：

@@ -24,12 +24,12 @@
 
 | 能力维度 | Otto 现有实现（`001`–`053`） | 代码位置 | 真实缺口与本方案演进点 |
 | :--- | :--- | :--- | :--- |
-| 模型目录与冷却选路 | 已具备按机器上报 `modelCatalogs`、`acceptsAgentModel` 校验（`038`）及 `(deviceId, scopeKey)` 双粒度限流冷却挂起（`050`） | [`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) | `start_worker` 对 Steward LLM 隐藏了模型参数，仅能点名粗粒度 `agent`；缺少带自然语言 `notes` 与回退链的 **Agent Profile 槽位表**（阶段 1） |
-| 跨会话与跨机产物传递 | `handoff.ts` 生成目标/决定/遗留/Git 指针简报；`sh_report` 已有 `answer` 列（`024`）；`worker-diff.ts` 已支持脱敏提取工作树 Unified Diff | [`apps/steward/src/handoff.ts`](../../apps/steward/src/handoff.ts)、[`apps/connector/src/worker-diff.ts`](../../apps/connector/src/worker-diff.ts) | `assembleBrief` 截断 `summary <= 400` 字、忽略 `report.answer`；跨机接力强依赖手动 `git push/fetch` 远端分支，缺少 **Steward 云端轻量蓝图与补丁仓**（阶段 1） |
-| 只读探针与同侪问诊 | `sh_proposal`（`041`）已支持 Worker 发起 `readonly_probe`（同机自动放行、跨机弹确认卡，深度 `<= 1`），`answer_worker` 支持凭据回填 | [`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts)、[`apps/steward/src/llm/extension.ts`](../../apps/steward/src/llm/extension.ts) | 现有探针仅面向“查其他仓库文件”，未打通“轻模型实施卡壳向重模型求教（`advisor`）”与“双异构引擎并发根因会诊（`committee`）”（阶段 2） |
-| 完成结算与返修生命周期 | `settled:reported` 立即将 Worker 置为 `idle`（10 分钟回收热进程但保留会话与 Worktree，支持 `relaunchForSend` 350ms 冷唤醒），并立即向用户发 `done_report` 卡 | [`apps/connector/src/worker-manager.ts`](../../apps/connector/src/worker-manager.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) | 缺少 **`pending_review` 温备待审态**：一旦交卷即通知用户完成，且归档清理可能误删待审 Worktree；缺少本地确定性门禁与异构盲审自动打回闭环（阶段 3） |
-| 跨引擎净空盲审 | Stage 4（`052`）已实现 `selectBlindReviewerAgent` 异构家族选路与剥离原作者推理的零检出 PR 盲审 | [`apps/steward/src/pr-blind-review.ts`](../../apps/steward/src/pr-blind-review.ts) | 目前仅绑定 GitHub `PrWatchService`，未下沉到日常本地/跨机 Worker 任务验收，且缺少结构化 `ReviewFinding` JSON 契约（阶段 3） |
-| 单轮并发拆单与合并 | `beforeTool` 钩子通过 `dispatchedTarget` 限制单轮仅允许派发 1 个目标；`workerRelation` 仅区分线性 `relay` 与只读 `sibling` | [`apps/steward/src/llm/extension.ts`](../../apps/steward/src/llm/extension.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) | 无法一句话拆出多个并行写子任务（或赛马分支），也缺少合并前的 `inScope` 冲突预检与临时集成树 `git apply --3way` 试跑（阶段 4） |
+| 模型目录与冷却选路 | 已具备按机器上报 `modelCatalogs`、`acceptsAgentModel` 校验（`038`）及 `(deviceId, scopeKey)` 双粒度限流冷却挂起（`050`） | [`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) | `start_worker` 对 Steward LLM 隐藏了模型参数，仅能点名粗粒度 `agent`；缺少带自然语言 `notes` 与回退链的 **Agent Profile 槽位表**（阶段 1） |
+| 跨会话与跨机产物传递 | `handoff.ts` 生成目标/决定/遗留/Git 指针简报；`sh_report` 已有 `answer` 列（`024`）；`worker-diff.ts` 已支持脱敏提取工作树 Unified Diff | [`apps/steward/src/handoff.ts`](../../../apps/steward/src/handoff.ts)、[`apps/connector/src/worker-diff.ts`](../../../apps/connector/src/worker-diff.ts) | `assembleBrief` 截断 `summary <= 400` 字、忽略 `report.answer`；跨机接力强依赖手动 `git push/fetch` 远端分支，缺少 **Steward 云端轻量蓝图与补丁仓**（阶段 1） |
+| 只读探针与同侪问诊 | `sh_proposal`（`041`）已支持 Worker 发起 `readonly_probe`（同机自动放行、跨机弹确认卡，深度 `<= 1`），`answer_worker` 支持凭据回填 | [`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts)、[`apps/steward/src/llm/extension.ts`](../../../apps/steward/src/llm/extension.ts) | 现有探针仅面向“查其他仓库文件”，未打通“轻模型实施卡壳向重模型求教（`advisor`）”与“双异构引擎并发根因会诊（`committee`）”（阶段 2） |
+| 完成结算与返修生命周期 | `settled:reported` 立即将 Worker 置为 `idle`（10 分钟回收热进程但保留会话与 Worktree，支持 `relaunchForSend` 350ms 冷唤醒），并立即向用户发 `done_report` 卡 | [`apps/connector/src/worker-manager.ts`](../../../apps/connector/src/worker-manager.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) | 缺少 **`pending_review` 温备待审态**：一旦交卷即通知用户完成，且归档清理可能误删待审 Worktree；缺少本地确定性门禁与异构盲审自动打回闭环（阶段 3） |
+| 跨引擎净空盲审 | Stage 4（`052`）已实现 `selectBlindReviewerAgent` 异构家族选路与剥离原作者推理的零检出 PR 盲审 | [`apps/steward/src/pr-blind-review.ts`](../../../apps/steward/src/pr-blind-review.ts) | 目前仅绑定 GitHub `PrWatchService`，未下沉到日常本地/跨机 Worker 任务验收，且缺少结构化 `ReviewFinding` JSON 契约（阶段 3） |
+| 单轮并发拆单与合并 | `beforeTool` 钩子通过 `dispatchedTarget` 限制单轮仅允许派发 1 个目标；`workerRelation` 仅区分线性 `relay` 与只读 `sibling` | [`apps/steward/src/llm/extension.ts`](../../../apps/steward/src/llm/extension.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) | 无法一句话拆出多个并行写子任务（或赛马分支），也缺少合并前的 `inScope` 冲突预检与临时集成树 `git apply --3way` 试跑（阶段 4） |
 
 ## 3. 六大核心架构不变量（Design Invariants）
 
@@ -168,7 +168,7 @@ CREATE INDEX idx_sh_artifact_thread ON sh_artifact(threadId, kind, createdAt DES
 
 当 Steward 收到硬门禁全绿的 `report(done)` 且档位要求盲审时，写入 `sh_quality_gate` 并自动拉起审查：
 
-1. **强制异构与去偏见输入**：调用泛化自 [`pr-blind-review.ts`](../../apps/steward/src/pr-blind-review.ts) 的选路器（优先 `verifier` Profile，且当存在多引擎时硬性要求 `agentFamily(verifier) !== agentFamily(builder)`；若单机无异构引擎但另一台在线机器有同一仓库与异构引擎，直接把补丁经 `sh_artifact` 发往另一台机器做跨机只读盲审！）。Prompt **仅包含**「原始任务目标 + `acceptance[]` + 硬门禁测试回执 + 脱敏 Unified Diff」，**彻底剥离 `builder` 的对话记录与自我辩解摘要**。
+1. **强制异构与去偏见输入**：调用泛化自 [`pr-blind-review.ts`](../../../apps/steward/src/pr-blind-review.ts) 的选路器（优先 `verifier` Profile，且当存在多引擎时硬性要求 `agentFamily(verifier) !== agentFamily(builder)`；若单机无异构引擎但另一台在线机器有同一仓库与异构引擎，直接把补丁经 `sh_artifact` 发往另一台机器做跨机只读盲审！）。Prompt **仅包含**「原始任务目标 + `acceptance[]` + 硬门禁测试回执 + 脱敏 Unified Diff」，**彻底剥离 `builder` 的对话记录与自我辩解摘要**。
 2. **结构化审查契约（JSON Verdict）**：要求 `verifier` 在汇报中提交严格符合 Schema 的结论：
    ```ts
    interface ReviewVerdict {

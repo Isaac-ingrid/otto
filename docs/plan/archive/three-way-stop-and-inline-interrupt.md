@@ -1,39 +1,39 @@
 # 三态显式停止与就地中断闭环设计方案（Three-Way Stop & Inline Interrupt）
 
 状态：已落地（Stage 1–2 全部完成，2026-11-20）
-前置依赖：[ADR-0001（机械式 Worker 控制）](../adr/0001-otto-foundation-baseline.md)、[ADR-0003（Turn 串行且可取消）](../adr/0003-turns-are-serial-and-cancellable.md)、[Direction 2A 控制面](./memory-and-proactive-control-plane.md)、[Worktree Diff 与归档自动回收](./worktree-diff-and-archive-cleanup.md)
-参考来源：[`docs/research/personal-agent-2026.md`](../research/personal-agent-2026.md) §5.2 *The three-way stop, because "stop" is not one thing*
+前置依赖：[ADR-0001（机械式 Worker 控制）](../../adr/0001-otto-foundation-baseline.md)、[ADR-0003（Turn 串行且可取消）](../../adr/0003-turns-are-serial-and-cancellable.md)、[Direction 2A 控制面](memory-and-proactive-control-plane.md)、[Worktree Diff 与归档自动回收](worktree-diff-and-archive-cleanup.md)
+参考来源：[`docs/research/personal-agent-2026.md`](../../research/personal-agent-2026.md) §5.2 *The three-way stop, because "stop" is not one thing*
 
 ## 1. 背景与真实痛点
 
 在「云端总管（Steward）+ 本地多机执行器（Connector Workers）+ 跨会话定时意图（Follow-ups / PR Watches / Routines）」的三层架构里，用户脑海中的「停一下」其实对应着**三种完全不同生命周期与副作用的执行对象**。对照现有代码库，当前「停止」链路存在 4 处明显断层：
 
 1. **对话流「停止」语义含混，易误以为停掉了后台编码任务**：
-   - 依据 [ADR-0003](../adr/0003-turns-are-serial-and-cancellable.md) 决策 4，对话流底部的「停止」按钮（`POST /app/api/turn/stop`）仅中止 Durable Object 内正在生成或排队的 Steward 回复（`sh_run`），**绝不触碰已经派发出去的本地 Worker**。
+   - 依据 [ADR-0003](../../adr/0003-turns-are-serial-and-cancellable.md) 决策 4，对话流底部的「停止」按钮（`POST /app/api/turn/stop`）仅中止 Durable Object 内正在生成或排队的 Steward 回复（`sh_run`），**绝不触碰已经派发出去的本地 Worker**。
    - 但当前按钮文案仅写着笼统的 `停止`（`Stop`）；当总管刚派完活还在总结、同时本地 Worker 已经跑起来时，用户点完 `停止` 往往要看事后 Toast 才意识到后台 Agent 仍在继续改代码。
 2. **中断本地 Worker 路径过深，离线或启动前状态甚至无处可点**：
-   - 目前 Web 工作台唯一能中断 Worker 的按钮藏在 `Agent 过程` 全量会话流底部（[`apps/steward/ui/session.js`](../../apps/steward/ui/session.js)），且依赖先建立 `history_req` WebSocket 订阅（[`apps/steward/src/history-subscriptions.ts`](../../apps/steward/src/history-subscriptions.ts) 第 380 行要求先 `subscribe` 才放行 `worker_cmd`）。
+   - 目前 Web 工作台唯一能中断 Worker 的按钮藏在 `Agent 过程` 全量会话流底部（[`apps/steward/ui/session.js`](../../../apps/steward/ui/session.js)），且依赖先建立 `history_req` WebSocket 订阅（[`apps/steward/src/history-subscriptions.ts`](../../../apps/steward/src/history-subscriptions.ts) 第 380 行要求先 `subscribe` 才放行 `worker_cmd`）。
    - 这导致两个高频死角：① 右侧事项详情栏明明把「归档」按钮置灰并提示 `请先等待或停止正在运行的 Agent 再归档`，下方的 Worker 卡片与事项头部却**没有任何就地「中断」按钮**；② 当目标机器离线、或 Worker 处于 `starting` / `queued` 尚未落盘本地会话（`sessionId === null`）时，会话流视图进不去，用户无法在页面上直接撤回或叫停它。
 3. **`interruptWorker` 缺少「未出站命令直接撤回」与「终态防穿透」裁决**：
-   - 当前 [`Dispatcher.interruptWorker`](../../apps/steward/src/dispatch.ts)（第 466 行）仅拦截了 `broken` 状态：
+   - 当前 [`Dispatcher.interruptWorker`](../../../apps/steward/src/dispatch.ts)（第 466 行）仅拦截了 `broken` 状态：
      - 若 Worker 处于 `starting` 且其 `start_worker`（或续跑 `send`）命令仍停留在 DO `outbox` 的 `queued` 状态（例如机器离线待投递），盲目追加一条 `interrupt` 命令不仅无法让事项立刻释放回 `idle`，等机器重连后还会先执行 `start_worker` 拉起新 Worktree 和进程、紧接着再执行 `interrupt` 秒杀它；
      - 若 Worker 已经进入 `idle`（刚跑完汇报），重复点击中断仍会向 `outbox` 塞入一条无效 `interrupt` 并在时间线记下误导性的「中断指令（停止运行）」。
 4. **事项绑定的挂起计划（跟进提醒 / PR 盯盘 / 绑定例行）在事项内隐形，归档后仍会诈尸唤醒**：
-   - 当前 [`WorkspaceThread`](../../apps/steward/src/workspace.ts) 快照不包含该事项名下的待触发 `sh_followup`（`status = 'open'`）、活跃 `sh_pr_watch`（`status = 'active'`）或绑定了 `threadId` 的 `sh_routine`。用户在事项详情里完全看不出「今晚 20:00 还有一条自动回看在倒计时」，必须切去全局「记忆与调度」弹窗大海捞针。
-   - 同时，[`archiveThread`](../../apps/steward/src/steward.ts) 归档事项时未自动收口该事项残留的 `open` 跟进提醒与待决跨机探针提案，导致已归档结案的事项到点后仍会触发 SDK 定时器唤醒总管模型。
+   - 当前 [`WorkspaceThread`](../../../apps/steward/src/workspace.ts) 快照不包含该事项名下的待触发 `sh_followup`（`status = 'open'`）、活跃 `sh_pr_watch`（`status = 'active'`）或绑定了 `threadId` 的 `sh_routine`。用户在事项详情里完全看不出「今晚 20:00 还有一条自动回看在倒计时」，必须切去全局「记忆与调度」弹窗大海捞针。
+   - 同时，[`archiveThread`](../../../apps/steward/src/steward.ts) 归档事项时未自动收口该事项残留的 `open` 跟进提醒与待决跨机探针提案，导致已归档结案的事项到点后仍会触发 SDK 定时器唤醒总管模型。
 
 ## 2. 现状盘点（零新增 SQLite 表迁移、零新增连接器协议帧）
 
 本方案所需底层原语在现有代码库中已全部具备，**不需要新增任何 SQLite 表迁移，也不需要修改 Connector 通信协议**：
 
-- **第 1 态（停总管回复 Turn）**：已有 `POST /app/api/turn/stop` 与 [`Steward.stopTurn`](../../apps/steward/src/steward.ts)，支持 `sh_web_request` 幂等重放并将 `sh_run` 置为 `cancelled`。
+- **第 1 态（停总管回复 Turn）**：已有 `POST /app/api/turn/stop` 与 [`Steward.stopTurn`](../../../apps/steward/src/steward.ts)，支持 `sh_web_request` 幂等重放并将 `sh_run` 置为 `cancelled`。
 - **第 2 态（撤回未出站命令 / 中断运行中 Worker）**：
-  - 未出站撤回原语已存在：[`cancelQueuedCommand`](../../apps/steward/src/steward.ts)（原子将 `outbox` 中 `state = 'queued'` 的命令置为 `expired`）、[`ledger.workers.settleWithdrawnStart`](../../apps/steward/src/ledger.ts)（将未启动的 `starting` Worker 静默收口为 `idle / cancelled`）与 [`ledger.workers.markResumeCancelled`](../../apps/steward/src/ledger.ts)（将未送达的续跑回退为 `idle` 且保留原会话）。
-  - 运行中中断原语已存在：Connector [`WorkerManager.interruptWorker`](../../apps/connector/src/worker-manager.ts) 已跨 `pi`、`claude-code`、`codex` 统一实现 `interrupt` 命令（清空待发队列 `clear_queue` ➔ 中止当前运行 ➔ 发出 `settled: aborted` 事件）。
+  - 未出站撤回原语已存在：[`cancelQueuedCommand`](../../../apps/steward/src/steward.ts)（原子将 `outbox` 中 `state = 'queued'` 的命令置为 `expired`）、[`ledger.workers.settleWithdrawnStart`](../../../apps/steward/src/ledger.ts)（将未启动的 `starting` Worker 静默收口为 `idle / cancelled`）与 [`ledger.workers.markResumeCancelled`](../../../apps/steward/src/ledger.ts)（将未送达的续跑回退为 `idle` 且保留原会话）。
+  - 运行中中断原语已存在：Connector [`WorkerManager.interruptWorker`](../../../apps/connector/src/worker-manager.ts) 已跨 `pi`、`claude-code`、`codex` 统一实现 `interrupt` 命令（清空待发队列 `clear_queue` ➔ 中止当前运行 ➔ 发出 `settled: aborted` 事件）。
 - **第 3 态（收口事项级未来计划）**：
-  - [`Steward.cancelSchedule`](../../apps/steward/src/steward.ts) 与 `pauseRoutine` 已封装 SDK Schedule 销毁与 `sh_followup` / `sh_routine` 状态翻转；
-  - [`PrWatches.cancel`](../../apps/steward/src/pr-watch.ts) 已支持原子取消活跃盯盘并清空未投递通知（`sh_pr_watch_notice`）；
-  - [`ledger.proposals.decide`](../../apps/steward/src/ledger.ts) 已支持关闭 `pending_owner` 跨机只读探针确认。
+  - [`Steward.cancelSchedule`](../../../apps/steward/src/steward.ts) 与 `pauseRoutine` 已封装 SDK Schedule 销毁与 `sh_followup` / `sh_routine` 状态翻转；
+  - [`PrWatches.cancel`](../../../apps/steward/src/pr-watch.ts) 已支持原子取消活跃盯盘并清空未投递通知（`sh_pr_watch_notice`）；
+  - [`ledger.proposals.decide`](../../../apps/steward/src/ledger.ts) 已支持关闭 `pending_owner` 跨机只读探针确认。
 
 ## 3. 核心设计不变量与三态边界矩阵
 
@@ -70,7 +70,7 @@
 
 ### 4.1 单 Worker 5 态确定性停止裁决（`POST /app/api/workers/:workerId/stop`）
 
-在 [`apps/steward/src/steward.ts`](../../apps/steward/src/steward.ts) 与 [`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts) 中抽离统一的确定性停止方法 `stopWorkerByOwner({ id, workerId })`，严格按以下真值表在一个事务/幂等闭环内裁决：
+在 [`apps/steward/src/steward.ts`](../../../apps/steward/src/steward.ts) 与 [`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts) 中抽离统一的确定性停止方法 `stopWorkerByOwner({ id, workerId })`，严格按以下真值表在一个事务/幂等闭环内裁决：
 
 | Worker 当前状态 | `worker.cmdId` 在 `outbox` 状态 | 确定性动作 | 返回 `outcome` | 事项状态影响 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -115,11 +115,11 @@
 
 ### 4.3 事项归档（`archiveThread`）防诈尸收口补强
 
-在 [`Steward.archiveThread`](../../apps/steward/src/steward.ts) 确认无活跃 Worker、正式执行归档（`archived: true`）时：
+在 [`Steward.archiveThread`](../../../apps/steward/src/steward.ts) 确认无活跃 Worker、正式执行归档（`archived: true`）时：
 - 自动取消绑定在该 `threadId` 上的残留 `open` `sh_followup`（同步销毁对应 SDK 定时任务）、`active` `sh_pr_watch` 以及未决的 `pending_owner` `sh_proposal`；
 - 绑定在该 `threadId` 上的周期 `sh_routine` **不自动删除**；返回结果附带 `cancelledFollowups` 与 `cancelledPrWatches` 计数，确保归档结案的事项不再半夜诈尸唤醒模型。
 
-### 4.4 `WorkspaceThread` 轻量挂起计划视图扩展（[`apps/steward/src/workspace.ts`](../../apps/steward/src/workspace.ts)）
+### 4.4 `WorkspaceThread` 轻量挂起计划视图扩展（[`apps/steward/src/workspace.ts`](../../../apps/steward/src/workspace.ts)）
 
 在 `buildWorkspace` 组装每个 `WorkspaceThread` 时，直接从内存已读出的账本快照中附带该事项的活跃计划摘要（零额外慢查询、不含任何内部敏感字段）：
 
@@ -133,9 +133,9 @@ export interface WorkspaceThreadPlans {
 
 ## 5. 模块二：Web Workspace 三态显式交互体验（Stage 2）
 
-全部前端改动严格遵守 [`apps/steward/ui/dom.js`](../../apps/steward/ui/dom.js) 纯文本节点 `h()` 构造规范（零 `innerHTML`、零内联 `style=`、中英双语键值完整对称）：
+全部前端改动严格遵守 [`apps/steward/ui/dom.js`](../../../apps/steward/ui/dom.js) 纯文本节点 `h()` 构造规范（零 `innerHTML`、零内联 `style=`、中英双语键值完整对称）：
 
-1. **触点 A：对话流 `.working` 状态行显式区分「停回复」与「停 Agent」**（[`apps/steward/ui/workspace.js`](../../apps/steward/ui/workspace.js)）
+1. **触点 A：对话流 `.working` 状态行显式区分「停回复」与「停 Agent」**（[`apps/steward/ui/workspace.js`](../../../apps/steward/ui/workspace.js)）
    - 将 `.working` 行按钮文案从笼统的 `停止` 升级为明确的 **`停止本轮回复`**（英文 `Stop reply`）；
    - 当当前选中事项同时存在运行中的本地 Worker 时，在状态行旁附带轻量提示文案（`本地 Agent 仍在运行，可在右侧面板单独中断`），彻底消除「点了停止以为后台进程也停了」的错觉。
 2. **触点 B：右侧事项详情栏「就地中断」按钮（单卡级 + 事项头批量级）**

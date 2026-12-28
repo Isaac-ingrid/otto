@@ -1,7 +1,7 @@
 # Web Workspace 全局全文检索与跨维度定位跳转（Command-K）实施方案
 
 状态：已落地（Stage 1–3 全部完成，2026-11-22）
-前置依赖：[ADR-0001（基础架构、Web Workspace 与浏览器认证）](../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../adr/0002-dark-instrument-panel-theme.md)、[2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)、[PR 盯盘 CI 失败诊断闭环](./pr-watch-ci-failure-diagnosis.md)、[PR 盯盘评审与冲突感知闭环](./pr-watch-review-and-conflict-triage.md)
+前置依赖：[ADR-0001（基础架构、Web Workspace 与浏览器认证）](../../adr/0001-otto-foundation-baseline.md)、[ADR-0002（暗色仪表盘视觉体系）](../../adr/0002-dark-instrument-panel-theme.md)、[2A 记忆与主动调度控制面](memory-and-proactive-control-plane.md)、[PR 盯盘 CI 失败诊断闭环](pr-watch-ci-failure-diagnosis.md)、[PR 盯盘评审与冲突感知闭环](pr-watch-review-and-conflict-triage.md)
 
 实施顺序：**Stage 1（`046_workspace_search_fts` 消息与汇报 FTS5 迁移 + `search.ts` 多源聚合检索与短词回退引擎） → Stage 2（`GET /app/api/search` 与历史消息锚点上下文接口 `GET /app/api/messages/around` + 路由安全门禁单测） → Stage 3（`search-palette.js` 全局 `Cmd+K` 检索浮层、跨维度跳转高亮、双语词条与全仓门禁）**。
 
@@ -10,24 +10,24 @@
 随着 Otto 在日常研发中承载越来越多的并行事项（Threads）、多后端 Worker 接力、PR 持续盯盘诊断以及三层长期记忆，历史信息分散在五个彼此隔离的视图里，回查成本显著上升：
 
 1. **现有 `Cmd+K` 仅能过滤左侧未归档事项标题**：
-   - 当前 [`workspace.js`](../../apps/steward/ui/workspace.js) 中的 `Cmd+K` / `Ctrl+K` 仅将光标聚焦到侧边栏 `#thread-search`，在浏览器内存里按标题、仓库名、分支名过滤当前已加载的 Thread 列表（且 [`workspace.html`](../../apps/steward/ui/workspace.html) 将 `⌘ K` 角标误挂在「全部消息」链接上）。
+   - 当前 [`workspace.js`](../../../apps/steward/ui/workspace.js) 中的 `Cmd+K` / `Ctrl+K` 仅将光标聚焦到侧边栏 `#thread-search`，在浏览器内存里按标题、仓库名、分支名过滤当前已加载的 Thread 列表（且 [`workspace.html`](../../../apps/steward/ui/workspace.html) 将 `⌘ K` 角标误挂在「全部消息」链接上）。
    - 用户无法跨事项检索某次具体报错文本、某条历史对话回复、某次 Worker 汇报中的决策/遗留项（`decisions` / `leftovers`），或某个 PR 的评审意见与失败步骤。
 2. **底层检索能力存在断层与分词盲区**：
-   - [`schema.ts`](../../apps/steward/src/schema.ts)（`010_routing`）中的 `sh_thread_fts` 仅索引 `sh_thread.title + goal + summary + 最新一条 sh_report.summary`，**既不包含 `sh_inbound` / `sh_outbound` 聊天消息正文，也不覆盖历史轮次的 `sh_report` 详情与 `sh_timeline` 停机/异常记录**。
+   - [`schema.ts`](../../../apps/steward/src/schema.ts)（`010_routing`）中的 `sh_thread_fts` 仅索引 `sh_thread.title + goal + summary + 最新一条 sh_report.summary`，**既不包含 `sh_inbound` / `sh_outbound` 聊天消息正文，也不覆盖历史轮次的 `sh_report` 详情与 `sh_timeline` 停机/异常记录**。
    - SQLite FTS5 `trigram` 分词器对**少于 3 个字符**的查询词（如高频双字中文词「限流」「死锁」「超时」「回滚」或短英文词 `PR`、`CI`、`db`）执行 `MATCH` 时永远返回空集，必须配套参数化 `LIKE ... ESCAPE '!'` 与二元重合度重排。
-   - L1 断点快照（[`worker-checkpoint.ts`](../../apps/connector/src/worker-checkpoint.ts)）属于向在线 Connector 按需拉取的无状态中继，Steward SQLite 中并无断点快照表；全局检索必须在纯本地 SQLite 内毫秒级闭环，不能扇出唤醒离线或忙碌机器扫描本地 JSONL。
+   - L1 断点快照（[`worker-checkpoint.ts`](../../../apps/connector/src/worker-checkpoint.ts)）属于向在线 Connector 按需拉取的无状态中继，Steward SQLite 中并无断点快照表；全局检索必须在纯本地 SQLite 内毫秒级闭环，不能扇出唤醒离线或忙碌机器扫描本地 JSONL。
 3. **跨窗口历史消息无法直接滚动定位**：
-   - [`ledger.ts`](../../apps/steward/src/ledger.ts) 首屏快照默认截断最近 `WORKSPACE_MESSAGES = 120` 条消息，且默认排除已归档事项（`archived = 0`）。若检索命中第 120 条之前的老消息或已归档事项内的记录，前端直接调用现有 `jumpTo(messageId)` 会因目标节点不在 DOM 中而静默失效。
+   - [`ledger.ts`](../../../apps/steward/src/ledger.ts) 首屏快照默认截断最近 `WORKSPACE_MESSAGES = 120` 条消息，且默认排除已归档事项（`archived = 0`）。若检索命中第 120 条之前的老消息或已归档事项内的记录，前端直接调用现有 `jumpTo(messageId)` 会因目标节点不在 DOM 中而静默失效。
 
 ## 2. 现状盘点（复用既有底座与补齐缺口）
 
 | 检索维度 | 既有底层存储与索引 | 现有缺口 | 本方案演进方式 | 代码位置 |
 | :--- | :--- | :--- | :--- | :--- |
-| **事项概览（`threads`）** | `sh_thread` + `sh_thread_fts`（FTS5 `trigram`，触发器同步标题/目标/摘要/最新汇报摘要）+ [`ledger.ts`](../../apps/steward/src/ledger.ts) `recallScore` | 路由召回函数 `findCandidates` 硬编码过滤 `archived = 0` 且上限 8 条，未返回高亮摘要 | 复用 `sh_thread_fts` + 短词 `LIKE` 兜底，支持检索含已归档在内的全部事项并返回匹配字段片段 | [`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)、[`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) |
-| **对话消息（`messages`）** | 用户输入存于 `sh_inbound`（`ownerAuthorized = 1`），系统回复与卡片存于 `sh_outbound`（含 `payload` JSON） | **无全文索引**；`sh_outbound.payload` 混有 `private: true` 私密消息（配对码/登录链接）与 `/link/wl1.*` 一次性令牌；前端仅加载最近 120 条 | 新增 `046` 迁移建立触发器同步的 `sh_message_fts`（物理排除 `private` 行），读时复用 `workspaceText` 清洗，并新增 `/app/api/messages/around` 支撑任意历史锚点定位 | [`apps/steward/src/workspace.ts`](../../apps/steward/src/workspace.ts)、[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) |
-| **汇报与停机记录（`reports`）** | `sh_report`（全量历史汇报：`summary` / `answer` / `decisions` / `leftovers` / `question`）、`sh_worker.lastOutcome`、`sh_timeline` | `sh_thread_fts` 仅保留最后一棒 `summary`；历史棒次的决策、遗留问题、阻塞提问与中断/失联原因无法跨事项检索 | 在 `046` 迁移建立 `sh_report_fts` 覆盖全量 `sh_report` 文本列，并联查关键异常类 `sh_timeline`（`question` / `stall` / `lost` / `settled`），零跨机扇出覆盖断点与结论回查 | [`apps/steward/src/ledger.ts`](../../apps/steward/src/ledger.ts) |
-| **PR 诊断与评审（`pr`）** | `sh_pr_watch`、`sh_pr_watch_diagnosis`（`044`）、`sh_pr_watch_feedback`（`045`） | 仅能从已知 Thread 右侧栏或控制面列表点开，无法按报错步骤名、文件路径（如 `src/auth.ts`）或评审人检索直达 | 参数化检索已落盘的 PR URL、失败步骤、编译器注解路径/消息、冲突分支与评审摘要，回车直接拉起 `pr-diagnosis.js` 详情弹窗 | [`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts)、[`apps/steward/ui/pr-diagnosis.js`](../../apps/steward/ui/pr-diagnosis.js) |
-| **长期记忆（`memory`）** | `sh_note` + `sh_note_fts`（`012_notes`）+ [`notes.ts`](../../apps/steward/src/notes.ts) `search()`（已实现 FTS5 + `<3` 字符 `LIKE ... ESCAPE '!'` 回退） | 仅能在控制面「记忆」标签页内单独搜索 | 直接复用 `notes` 只读检索逻辑（保持零 `useCount` / `lastUsedAt` 副作用），命中后一键跳转控制面记忆视图并定位目标卡片 | [`apps/steward/src/notes.ts`](../../apps/steward/src/notes.ts)、[`apps/steward/ui/control-plane.js`](../../apps/steward/ui/control-plane.js) |
+| **事项概览（`threads`）** | `sh_thread` + `sh_thread_fts`（FTS5 `trigram`，触发器同步标题/目标/摘要/最新汇报摘要）+ [`ledger.ts`](../../../apps/steward/src/ledger.ts) `recallScore` | 路由召回函数 `findCandidates` 硬编码过滤 `archived = 0` 且上限 8 条，未返回高亮摘要 | 复用 `sh_thread_fts` + 短词 `LIKE` 兜底，支持检索含已归档在内的全部事项并返回匹配字段片段 | [`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)、[`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) |
+| **对话消息（`messages`）** | 用户输入存于 `sh_inbound`（`ownerAuthorized = 1`），系统回复与卡片存于 `sh_outbound`（含 `payload` JSON） | **无全文索引**；`sh_outbound.payload` 混有 `private: true` 私密消息（配对码/登录链接）与 `/link/wl1.*` 一次性令牌；前端仅加载最近 120 条 | 新增 `046` 迁移建立触发器同步的 `sh_message_fts`（物理排除 `private` 行），读时复用 `workspaceText` 清洗，并新增 `/app/api/messages/around` 支撑任意历史锚点定位 | [`apps/steward/src/workspace.ts`](../../../apps/steward/src/workspace.ts)、[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) |
+| **汇报与停机记录（`reports`）** | `sh_report`（全量历史汇报：`summary` / `answer` / `decisions` / `leftovers` / `question`）、`sh_worker.lastOutcome`、`sh_timeline` | `sh_thread_fts` 仅保留最后一棒 `summary`；历史棒次的决策、遗留问题、阻塞提问与中断/失联原因无法跨事项检索 | 在 `046` 迁移建立 `sh_report_fts` 覆盖全量 `sh_report` 文本列，并联查关键异常类 `sh_timeline`（`question` / `stall` / `lost` / `settled`），零跨机扇出覆盖断点与结论回查 | [`apps/steward/src/ledger.ts`](../../../apps/steward/src/ledger.ts) |
+| **PR 诊断与评审（`pr`）** | `sh_pr_watch`、`sh_pr_watch_diagnosis`（`044`）、`sh_pr_watch_feedback`（`045`） | 仅能从已知 Thread 右侧栏或控制面列表点开，无法按报错步骤名、文件路径（如 `src/auth.ts`）或评审人检索直达 | 参数化检索已落盘的 PR URL、失败步骤、编译器注解路径/消息、冲突分支与评审摘要，回车直接拉起 `pr-diagnosis.js` 详情弹窗 | [`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts)、[`apps/steward/ui/pr-diagnosis.js`](../../../apps/steward/ui/pr-diagnosis.js) |
+| **长期记忆（`memory`）** | `sh_note` + `sh_note_fts`（`012_notes`）+ [`notes.ts`](../../../apps/steward/src/notes.ts) `search()`（已实现 FTS5 + `<3` 字符 `LIKE ... ESCAPE '!'` 回退） | 仅能在控制面「记忆」标签页内单独搜索 | 直接复用 `notes` 只读检索逻辑（保持零 `useCount` / `lastUsedAt` 副作用），命中后一键跳转控制面记忆视图并定位目标卡片 | [`apps/steward/src/notes.ts`](../../../apps/steward/src/notes.ts)、[`apps/steward/ui/control-plane.js`](../../../apps/steward/ui/control-plane.js) |
 
 ## 3. 核心设计不变量与安全边界
 
@@ -35,7 +35,7 @@
    - `GET /app/api/search` 与 `GET /app/api/messages/around` 100% 由 Steward Durable Object 读取本地 SQLite 完成，**绝不调用 LLM，绝不向 Connector 发送 WebSocket 指令**。
    - 即使部署处于超出每日预算软上限（`budget.over === true`）、未配置模型密钥或所有机器离线状态，全局检索与历史定位依然毫秒级可用。
 2. **严守私密凭据与内部系统表隔离防线（Zero Credential & Internal Prompt Leak）**：
-   - **私密出站消息物理隔离**：`sh_outbound` 中标记了 `json_extract(payload, '$.private') = 1` 的记录（包含设备配对口令、登录链接等，见 [`steward.ts`](../../apps/steward/src/steward.ts) `enqueueOutbound`）在触发器入库与读时解析**双层拦截**，永不进入检索索引或返回前端。
+   - **私密出站消息物理隔离**：`sh_outbound` 中标记了 `json_extract(payload, '$.private') = 1` 的记录（包含设备配对口令、登录链接等，见 [`steward.ts`](../../../apps/steward/src/steward.ts) `enqueueOutbound`）在触发器入库与读时解析**双层拦截**，永不进入检索索引或返回前端。
    - **一次性令牌与密钥脱敏**：所有消息、汇报与 PR 摘要在生成 `snippet` 前，统一经 `workspaceText()` 剥离 `/link/wl1.\S*` 一次性登录链接，并经密钥脱敏规则（过滤 `sk-*`、`ghp_*`、`ghs_*`、`AKIA*`、`Bearer *` 及 `OTTO_GITHUB_READ_TOKEN`）清洗。
    - **严禁暴露内部调度与墓碑数据**：绝不检索 `sh_run.text`（含系统提示词注记）、`sh_wake`、`sh_channel_log`、`sh_model` / `sh_provider_key`、`outbox` / `event_inbox`，且严格过滤 `sh_note.status = 'removed'` 已删除记忆与 `sh_inbound.ownerAuthorized = 0` 未授权入站记录。
 3. **无副作用检索（Decay-Neutral & Unread-Neutral）**：
@@ -44,7 +44,7 @@
    - 查询串长度限制为 `2..160` 个字符（空白折叠后少于 2 个字符直接返回空数组，避免单字全表匹配），最多提取前 **8 个独立检索词**。
    - FTS5 子查询与短词 `LIKE` 回退子查询在各自分表内均设硬上限（按主键/时间倒序扫描或召回最多 `150` 行），最终聚合返回条数硬上限 `limit <= 50`（默认 `30`），确保在积累数万条消息与汇报后单次查询仍在数毫秒内返回。
 5. **零 HTML 注入与中英双语门禁**：
-   - 严格遵守 [`ui-modules.test.ts`](../../apps/steward/test/ui-modules.test.ts) 安全门禁：命中高亮绝不使用服务端拼装 `<em>` HTML 字符串或前端 `innerHTML`，而是由服务端返回纯文本 `snippet` 与字符偏移区间 `highlights: Array<[number, number]>`，前端通过 [`dom.js`](../../apps/steward/ui/dom.js) 的 `h('mark', ...)` 纯文本节点切片渲染；严禁内联 `style=`；所有新增文案在 [`i18n.js`](../../apps/steward/ui/i18n.js) 的 `STRINGS` 中保持 100% 中英对称。
+   - 严格遵守 [`ui-modules.test.ts`](../../../apps/steward/test/ui-modules.test.ts) 安全门禁：命中高亮绝不使用服务端拼装 `<em>` HTML 字符串或前端 `innerHTML`，而是由服务端返回纯文本 `snippet` 与字符偏移区间 `highlights: Array<[number, number]>`，前端通过 [`dom.js`](../../../apps/steward/ui/dom.js) 的 `h('mark', ...)` 纯文本节点切片渲染；严禁内联 `style=`；所有新增文案在 [`i18n.js`](../../../apps/steward/ui/i18n.js) 的 `STRINGS` 中保持 100% 中英对称。
 
 ### 明确不做（排除项）
 - **不在本轮检索 Connector 本机原始会话 JSONL（Session Viewer 全量工具输出）**：数 MB 级的原始终端输出驻留在各台机器的 `~/.otto` 或 `~/.claude` 目录，跨网实时全文检索既受机器在线状态限制又易阻塞连接；如需查看某次任务的完整原始流，先通过 `reports` / `threads` 命中定位到对应 Worker，再点开「原始会话」即可。
@@ -52,7 +52,7 @@
 
 ## 4. 模块一：SQLite FTS5 增量迁移与混合检索引擎（Stage 1）
 
-### 4.1 数据库迁移 `046_workspace_search_fts`（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）
+### 4.1 数据库迁移 `046_workspace_search_fts`（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）
 
 在不改动任何既有业务表列结构的前提下，新增两张 `trigram` FTS5 虚表及同步触发器，并在迁移时一次性回填存量历史数据：
 
@@ -95,7 +95,7 @@
 
 ### 5.1 全局聚合检索接口 `GET /app/api/search`
 
-在 [`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts) 新增会话保护下的只读 `GET` 路由（非 `GET` 请求一律返回 `405 method_not_allowed`；未登录由 [`web.ts`](../../apps/steward/src/web.ts) 统一拦截返回 `401 auth_required`）：
+在 [`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts) 新增会话保护下的只读 `GET` 路由（非 `GET` 请求一律返回 `405 method_not_allowed`；未登录由 [`web.ts`](../../../apps/steward/src/web.ts) 统一拦截返回 `401 auth_required`）：
 
 - **请求参数**：
   - `q`：必填检索词（空串或空白折叠后少于 2 字符直接返回 `200 { q, items: [], truncated: false }`；超过 160 字符自动截断或返回 `400 bad_request`）。
@@ -149,15 +149,15 @@ export interface WorkspaceSearchResponse {
 - **请求参数**：`GET /app/api/messages/around?messageId=<id>&threadId=<optional>&limit=30`（`limit` 范围 `5..60`，默认 `30`；仅 `GET`）。
 - **查询逻辑**：
   1. 根据 `messageId`（`user:<msgId>` 查 `sh_inbound`，其余查非私密 `sh_outbound`）精确定位目标消息的时间戳 `anchorAt` 与所属 `resolvedThreadId`（若不存在或命中 `private: true` 行则返回 `404 message_not_found`）。
-  2. 以 `(anchorAt, messageId)` 为中心，在选定 `threadId`（若传入）或全局消息流中分别向前取 `floor(limit / 2)` 条、向后取 `ceil(limit / 2)` 条授权可见消息，复用 [`workspace.ts`](../../apps/steward/src/workspace.ts) 完全相同的 `WorkspaceMessage` 转换器输出 `{ anchorId, threadId: resolvedThreadId, messages: WorkspaceMessage[], hasOlder: boolean, hasNewer: boolean }`。
+  2. 以 `(anchorAt, messageId)` 为中心，在选定 `threadId`（若传入）或全局消息流中分别向前取 `floor(limit / 2)` 条、向后取 `ceil(limit / 2)` 条授权可见消息，复用 [`workspace.ts`](../../../apps/steward/src/workspace.ts) 完全相同的 `WorkspaceMessage` 转换器输出 `{ anchorId, threadId: resolvedThreadId, messages: WorkspaceMessage[], hasOlder: boolean, hasNewer: boolean }`。
 - **零首屏负担**：日常打开工作台首屏 `/app/api/workspace` 仍只传最近 120 条消息，仅当用户从 `Cmd+K` 点选了一条不在当前 `state.snapshot.messages` 中的远古消息时才按需拉取一次上下文切片。
 
 ## 6. 模块三：Web Workspace `Cmd+K` 面板与跨维度定位交互（Stage 3）
 
-### 6.1 入口与快捷键重构（[`workspace.html`](../../apps/steward/ui/workspace.html) & [`workspace.js`](../../apps/steward/ui/workspace.js)）
+### 6.1 入口与快捷键重构（[`workspace.html`](../../../apps/steward/ui/workspace.html) & [`workspace.js`](../../../apps/steward/ui/workspace.js)）
 
 1. **修正既有快捷键归属**：
-   - 移除 [`workspace.html`](../../apps/steward/ui/workspace.html) 中「全部消息（All messages）」链接上容易误导的 `<span class="shortcut">⌘ K</span>` 角标。
+   - 移除 [`workspace.html`](../../../apps/steward/ui/workspace.html) 中「全部消息（All messages）」链接上容易误导的 `<span class="shortcut">⌘ K</span>` 角标。
    - 在顶栏右侧状态区（或左侧栏搜索框旁）新增紧凑的全局检索触发按钮 **`搜索 ⌘K / Search ⌘K`**（`data-action="global-search"`，移动端同样显示搜索图标按钮）。
    - 全局 `keydown` 监听升级：按下 `Cmd+K` / `Ctrl+K` 时，无论当前侧边栏是否收起、是否处于某个 Worker Session 视图或已打开其他非忙碌弹窗，均一键唤起（或聚焦/关闭）全局 Command-K 搜索面板；左侧 `#thread-search` 保留作为纯侧栏快速过滤框（可绑定 `/` 或点击使用）。
 2. **独立前端模块 `apps/steward/ui/search-palette.js`（复用 `#dialog.search-dialog`）**：

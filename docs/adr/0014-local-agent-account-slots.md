@@ -1,9 +1,9 @@
 # ADR-0014: Named Local Agent Account Slots — isolated local CLI credentials, slot-scoped cooldowns, and device-code onboarding
 
 Status: accepted (2026-12-15; Stages 1–4 implemented and verified across protocol, connector, steward workerd & node, and Chromium Playwright). Builds on [ADR-0007](0007-local-agent-model-selection.md),
-[docs/plan/multi-agent-orchestration-and-gates.md](../plan/multi-agent-orchestration-and-gates.md) (`sh_agent_profile`),
-and [docs/plan/agent-autoloop-adoptions.md](../plan/agent-autoloop-adoptions.md) (`sh_agent_cooldown`).
-Plan and staging: [docs/plan/local-agent-account-slots.md](../plan/local-agent-account-slots.md).
+[docs/plan/archive/multi-agent-orchestration-and-gates.md](../plan/archive/multi-agent-orchestration-and-gates.md) (`sh_agent_profile`),
+and [docs/plan/archive/agent-autoloop-adoptions.md](../plan/archive/agent-autoloop-adoptions.md) (`sh_agent_cooldown`).
+Plan and staging: [docs/plan/archive/local-agent-account-slots.md](../plan/archive/local-agent-account-slots.md).
 
 ## Context
 
@@ -85,3 +85,7 @@ At the same time, Otto's core security and session boundaries must hold:
 - Delivery is staged so the highest-risk surface lands last: local CLI and adapters first, then slot-scoped cooldowns and scheduling, then read-only Web visibility, and only then Web-initiated sign-in and slot mutation.
 - Single-account machines experience zero migration overhead: existing `~/.codex` / `~/.claude` work as `default` with identical cooldown keys and session paths.
 - Multi-account usage against third-party subscription plans remains subject to each provider's Terms of Service; Otto provides clean local credential isolation and passive cooldown handling, not anti-detection or quota-scraping mechanisms.
+
+## 增补（2026-12-28）
+
+同槽短时间内两个不同模型连续限流时，疑似共享额度池熔断三分钟。明确额度或重置证据才升级正式冷却。到期每域先恢复一个真实任务，成功后逐个释放。

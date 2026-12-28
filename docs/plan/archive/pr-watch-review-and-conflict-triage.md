@@ -1,13 +1,13 @@
 # PR 盯盘只读评审意见与合并冲突感知闭环设计方案（Direction B）
 
 状态：已落地（Stage 1–3 全部完成，2026-11-20）
-前置依赖：[ADR-0005（PR 盯盘变更需绑定确认）](../adr/0005-pr-watch-owner-confirmation.md)、[受控改进设计方案](../design/otto-improvement.md)、[PR 盯盘说明](../pr-watches.md)、[Direction A（PR 盯盘只读 CI 失败日志诊断）](./pr-watch-ci-failure-diagnosis.md)
+前置依赖：[ADR-0005（PR 盯盘变更需绑定确认）](../../adr/0005-pr-watch-owner-confirmation.md)、[受控改进设计方案](../../design/otto-improvement.md)、[PR 盯盘说明](../../pr-watches.md)、[Direction A（PR 盯盘只读 CI 失败日志诊断）](pr-watch-ci-failure-diagnosis.md)
 
 实施顺序：**Stage 1（`pr-evidence.ts` 有界只读合并状态、Review 状态机与行级评论采集 + `045` 迁移） → Stage 2（`pr-watch.ts` 双目标生命周期、游标去重通知、无工具评审提炼与统一诊断接口升级） → Stage 3（工作台统一 PR 阻塞诊断抽屉、评审/冲突卡片徽章与「填入输入框修订/解冲突」闭环 + 全套回归门禁）**。
 
 ## 1. 背景与真实痛点
 
-[Direction A](./pr-watch-ci-failure-diagnosis.md) 打通了「CI 变红 ➔ 只读拉取失败步骤与日志 ➔ 无工具根因提炼 ➔ 一键填入输入框修复」闭环，但在真实 PR 研发生命周期中，除了 CI 红灯外还有两类高频卡点目前处于盲区：
+[Direction A](pr-watch-ci-failure-diagnosis.md) 打通了「CI 变红 ➔ 只读拉取失败步骤与日志 ➔ 无工具根因提炼 ➔ 一键填入输入框修复」闭环，但在真实 PR 研发生命周期中，除了 CI 红灯外还有两类高频卡点目前处于盲区：
 
 1. **合并冲突导致的静默卡死或虚假完成**：
    - 当主干分支（如 `main`）前进导致当前 PR 出现合并冲突（`mergeable === false` / `mergeable_state === "dirty"`）时，GitHub 无法构造合成合并提交 `refs/pull/{n}/merge`，**所有 `on: pull_request` 的 GitHub Actions 工作流根本不会触发**。此时 `checks === 0`，现有 `pr_watch` 会一直静默停留在 `waiting` 直至 24 小时过期，期间完全不会告知用户「PR 已经冲突了」。
@@ -21,10 +21,10 @@
 
 | 模块 | 现有实现 | 本方案复用与演进点 | 代码位置 |
 | :--- | :--- | :--- | :--- |
-| PR 元数据读取 | `readPrEvidence` 前后双读 `GET /repos/{owner}/{repo}/pulls/{n}`，目前仅提取 `head.sha`、`state`、`merged` | **零额外请求**直接从同一 `/pulls/{n}` 响应提取 `base.ref`、`base.sha`、`head.ref`、`mergeable`（`boolean \| null`）与 `mergeable_state` | [`apps/steward/src/pr-evidence.ts`](../../apps/steward/src/pr-evidence.ts) |
-| 只读令牌权限面 | `OTTO_GITHUB_READ_TOKEN` 最小权限已包含 `Pull requests: Read`（连 `statuses-only` 模式也必配该权限） | `GET /pulls/{n}/reviews` 与 `GET /pulls/{n}/comments` 均仅需 **`Pull requests: Read`** 权限（公开仓免令牌可读），无需新增任何 GitHub 写权限或额外令牌配置 | [`docs/pr-watches.md`](../pr-watches.md) |
-| 旁路无工具沙盒 | Direction A 已建立 `Steward.completeBackgroundText` + 平衡 JSON 解析 + 0-Token 确定性兜底 | 复用同一无工具沙盒通道提炼多条行级评审意见的修改要点，物理隔绝 PR 评论中的恶意 Prompt Injection | [`apps/steward/src/pr-failure-diagnoser.ts`](../../apps/steward/src/pr-failure-diagnoser.ts)、[`apps/steward/src/steward.ts`](../../apps/steward/src/steward.ts) |
-| 工作台诊断弹窗 | Direction A 已上线 [`pr-diagnosis.js`](../../apps/steward/ui/pr-diagnosis.js) 与 `POST /app/api/pr-watches/:watchId/diagnosis` | 原地升级为统一的 **PR 阻塞与评审诊断面板**（按需分节展示「合并冲突」「评审意见」「CI 失败日志」），避免拆出第二个碎片化弹窗 | [`apps/steward/ui/pr-diagnosis.js`](../../apps/steward/ui/pr-diagnosis.js)、[`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts) |
+| PR 元数据读取 | `readPrEvidence` 前后双读 `GET /repos/{owner}/{repo}/pulls/{n}`，目前仅提取 `head.sha`、`state`、`merged` | **零额外请求**直接从同一 `/pulls/{n}` 响应提取 `base.ref`、`base.sha`、`head.ref`、`mergeable`（`boolean \| null`）与 `mergeable_state` | [`apps/steward/src/pr-evidence.ts`](../../../apps/steward/src/pr-evidence.ts) |
+| 只读令牌权限面 | `OTTO_GITHUB_READ_TOKEN` 最小权限已包含 `Pull requests: Read`（连 `statuses-only` 模式也必配该权限） | `GET /pulls/{n}/reviews` 与 `GET /pulls/{n}/comments` 均仅需 **`Pull requests: Read`** 权限（公开仓免令牌可读），无需新增任何 GitHub 写权限或额外令牌配置 | [`docs/pr-watches.md`](../../pr-watches.md) |
+| 旁路无工具沙盒 | Direction A 已建立 `Steward.completeBackgroundText` + 平衡 JSON 解析 + 0-Token 确定性兜底 | 复用同一无工具沙盒通道提炼多条行级评审意见的修改要点，物理隔绝 PR 评论中的恶意 Prompt Injection | [`apps/steward/src/pr-failure-diagnoser.ts`](../../../apps/steward/src/pr-failure-diagnoser.ts)、[`apps/steward/src/steward.ts`](../../../apps/steward/src/steward.ts) |
+| 工作台诊断弹窗 | Direction A 已上线 [`pr-diagnosis.js`](../../../apps/steward/ui/pr-diagnosis.js) 与 `POST /app/api/pr-watches/:watchId/diagnosis` | 原地升级为统一的 **PR 阻塞与评审诊断面板**（按需分节展示「合并冲突」「评审意见」「CI 失败日志」），避免拆出第二个碎片化弹窗 | [`apps/steward/ui/pr-diagnosis.js`](../../../apps/steward/ui/pr-diagnosis.js)、[`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts) |
 
 ## 3. 核心安全边界与设计不变量
 
@@ -53,7 +53,7 @@ PR 评审正文与行级评论比 CI 日志暴露面更广——**在公开仓�
 5. **双阶段确认与既有默认契约 100% 兼容（Dual `watchGoal` Mode）**：
    - 引入显式跟进目标枚举 `watchGoal: "ci_pass" | "merged"`，默认值为 **`"ci_pass"`**：
      - **`"ci_pass"`（默认，100% 兼容现有全部单测与路由评测）**：以「当前提交 CI 通过且无现行合并冲突或当前提交上的 `CHANGES_REQUESTED`」为完成条件；一旦满足即置 `completed`，若遇冲突或当前提交被要求修改则保持 `active` 并告警。**不强制改动 `create_pr_watch` 既有必填参数与默认语义**，确保 `routing-eval` 零波动。
-     - **`"merged"`（全周期盯盘，按需显式开启）**：当用户在自然语言中明确要求「盯到合并 / 持续关注 Review 意见或冲突」（或通过 Owner API 显式传 `watchGoal: "merged"`）时启用；遵循 [ADR-0005](../adr/0005-pr-watch-owner-confirmation.md) 在专用确认卡上明确写出 **`结束条件：PR 合并或关闭（CI 通过后继续跟进评审与合并冲突）`**。在此模式下，CI 变绿仅发送一次该 `head` 的绿灯通知，盯盘继续保持 `active` 守候后续到达的 Review 意见或主干冲突，直至 PR `merged` / `closed` / 到期 / 手动取消。
+     - **`"merged"`（全周期盯盘，按需显式开启）**：当用户在自然语言中明确要求「盯到合并 / 持续关注 Review 意见或冲突」（或通过 Owner API 显式传 `watchGoal: "merged"`）时启用；遵循 [ADR-0005](../../adr/0005-pr-watch-owner-confirmation.md) 在专用确认卡上明确写出 **`结束条件：PR 合并或关闭（CI 通过后继续跟进评审与合并冲突）`**。在此模式下，CI 变绿仅发送一次该 `head` 的绿灯通知，盯盘继续保持 `active` 守候后续到达的 Review 意见或主干冲突，直至 PR `merged` / `closed` / 到期 / 手动取消。
 6. **零自动写操作（Explicit Composer Prefill Only）**：
    - 严禁自动 `git rebase` / `git merge`、严禁自动 `git push --force`、严禁自动调用 GitHub API 回复或 Resolve 评论、严禁自动派发写 Worker。所有修订与解冲突一律通过「一键填入事项输入框，由本人过目后回车派发」执行。
 
@@ -64,7 +64,7 @@ PR 评审正文与行级评论比 CI 日志暴露面更广——**在公开仓�
 
 ## 4. 模块一：只读合并状态与评审证据采集层（Stage 1）
 
-### 4.1 `readPrEvidence` 轻量扩展（[`apps/steward/src/pr-evidence.ts`](../../apps/steward/src/pr-evidence.ts)）
+### 4.1 `readPrEvidence` 轻量扩展（[`apps/steward/src/pr-evidence.ts`](../../../apps/steward/src/pr-evidence.ts)）
 
 1. **零额外请求提取合并元数据**：
    - 在 `pullOf` 解析 `/pulls/{n}` 响应时，向后兼容地提取可选字段（测试桩未提供时安全回退默认值，保证既有 12 项 `pr-evidence.test.ts` 与 16 项 `pr-watch.test.ts` 原样通过）：
@@ -83,7 +83,7 @@ PR 评审正文与行级评论比 CI 日志暴露面更广——**在公开仓�
      - 每串提取脱敏后的 `{ rootCommentId, author, authorAssociation, path, line, diffHunkTail, body, replyCount, latestReplyBody, htmlUrl, commitId }`（其中 `diffHunkTail` 仅保留最后 6 行代码上下文，单串正文上限 `400` 字符，整份快照硬上限 **`16 KiB`**）；
      - 计算单调递增的确定性游标 `reviewCursor = "${maxChangesRequestedReviewId}:${maxTrustedLiveCommentId}"` 供通知去重与缓存复用。
 
-### 4.2 数据结构与 `045_pr_watch_review_and_conflict` 迁移（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）
+### 4.2 数据结构与 `045_pr_watch_review_and_conflict` 迁移（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）
 
 ```sql
 ALTER TABLE sh_pr_watch ADD COLUMN watchGoal TEXT NOT NULL DEFAULT 'ci_pass';
@@ -111,7 +111,7 @@ CREATE TABLE IF NOT EXISTS sh_pr_watch_feedback (
 
 ## 5. 模块二：双目标状态机、游标去重通知与统一诊断 API（Stage 2）
 
-### 5.1 `PrWatchService` 状态机与轮询节流策略（[`apps/steward/src/pr-watch.ts`](../../apps/steward/src/pr-watch.ts)）
+### 5.1 `PrWatchService` 状态机与轮询节流策略（[`apps/steward/src/pr-watch.ts`](../../../apps/steward/src/pr-watch.ts)）
 
 1. **何时拉取评审详情（避免无意义消耗 GitHub API 配额）**：
    - 合并状态 `mergeState` 随每次常规轮询的 `/pulls/{n}` 免费获得（0 额外请求）；
@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS sh_pr_watch_feedback (
 | `success` | 非冲突 | 当前 `head` 有 `changes_requested` | **`active`（阻断提前完成）**：按 `reviewCursor` 发送评审要求修改通知 | `active`（同左） |
 | `success` | 非冲突 | 无当前 `head` 的 `changes_requested` | **`completed`**（发 CI 通过通知；若有旧 `head` 待复审审阅人则附一行提示） | **`active`（保持跟进）**：按 `head` 去重发一次 CI 通过通知，继续守候后续评审或主干冲突 |
 
-3. **旁路无工具评审提炼与修复提示词拼装（[`pr-failure-diagnoser.ts`](../../apps/steward/src/pr-failure-diagnoser.ts) 扩展）**：
+3. **旁路无工具评审提炼与修复提示词拼装（[`pr-failure-diagnoser.ts`](../../../apps/steward/src/pr-failure-diagnoser.ts) 扩展）**：
    - 当 `reviewCursor` 较上次落库值前进且存在有效评审意见（`CHANGES_REQUESTED` 或受信任行级评论）时，调用一次零工具 `diagnosePrFeedbackWithLlm` 生成结构化摘要 `{ headline, actionItems: string[], suggestedRevisionBrief }`（同 `reviewCursor` 后续轮询直接复用缓存，0 重复 Token）；
    - 新增统一提示词构造器 `buildPrActionPrompt({ url, head, ciFailure, feedback })`：
      - **仅合并冲突**：生成拉取 `origin/<baseRef>`、在本地隔离工作树合并/变基解冲突、跑通本地测试并汇报冲突文件处理方案（严禁未经确认 `git push` 或 `--force`）的指令；
@@ -140,10 +140,10 @@ CREATE TABLE IF NOT EXISTS sh_pr_watch_feedback (
 
 ### 5.2 接口与工具层轻量投影
 
-1. **升级 `POST /app/api/pr-watches/:watchId/diagnosis`**（[`apps/steward/src/workspace-api.ts`](../../apps/steward/src/workspace-api.ts)）：
+1. **升级 `POST /app/api/pr-watches/:watchId/diagnosis`**（[`apps/steward/src/workspace-api.ts`](../../../apps/steward/src/workspace-api.ts)）：
    - 在保持原有返回字段（`snapshot`、`diagnosis`、`effectiveDiagnosis`、`repairPrompt`）100% 向后兼容的基础上，新增返回 `feedback: { mergeState, baseRef, baseSha, headRef, reviewDecision, snapshot, effectiveTriage } | null` 与合成后的统一 `actionPrompt: string | null`（当无 CI 失败但有冲突/评审意见时，`repairPrompt` 同步回填 `actionPrompt`）。
 2. **挂起计划、控制面与 Steward 只读工具感知**：
-   - 在 [`ledger.ts`](../../apps/steward/src/ledger.ts) `views.workspace()`、[`control-plane.ts`](../../apps/steward/src/control-plane.ts) `readSchedulesControlPlane` 与 [`llm/extension.ts`](../../apps/steward/src/llm/extension.ts)（`get_thread` / `list_pr_watches`）中，除现有 `hasFailureDetail` / `failureHeadline` 外，左连接 `sh_pr_watch_feedback` 附带轻量字段：
+   - 在 [`ledger.ts`](../../../apps/steward/src/ledger.ts) `views.workspace()`、[`control-plane.ts`](../../../apps/steward/src/control-plane.ts) `readSchedulesControlPlane` 与 [`llm/extension.ts`](../../../apps/steward/src/llm/extension.ts)（`get_thread` / `list_pr_watches`）中，除现有 `hasFailureDetail` / `failureHeadline` 外，左连接 `sh_pr_watch_feedback` 附带轻量字段：
      - `watchGoal: "ci_pass" | "merged"`
      - `mergeState: "mergeable" | "conflicted" | "unknown"`
      - `reviewDecision: "changes_requested" | "approved" | "commented" | "none"`
@@ -153,14 +153,14 @@ CREATE TABLE IF NOT EXISTS sh_pr_watch_feedback (
 
 ## 6. 模块三：Web Workspace 统一阻塞诊断面板与一键预填交互（Stage 3）
 
-继续严格遵守 [`dom.js`](../../apps/steward/ui/dom.js) 纯文本节点 `h()` 规范（零 `innerHTML`、零内联 `style=`、中英双语词条与占位符 100% 对称）：
+继续严格遵守 [`dom.js`](../../../apps/steward/ui/dom.js) 纯文本节点 `h()` 规范（零 `innerHTML`、零内联 `style=`、中英双语词条与占位符 100% 对称）：
 
-1. **卡片状态徽章与操作文案自适应（[`workspace.js`](../../apps/steward/ui/workspace.js) & [`control-plane.js`](../../apps/steward/ui/control-plane.js)）**：
+1. **卡片状态徽章与操作文案自适应（[`workspace.js`](../../../apps/steward/ui/workspace.js) & [`control-plane.js`](../../../apps/steward/ui/control-plane.js)）**：
    - 在事项右侧「挂起计划」与控制面「PR 盯盘」卡片上：
      - 若 `watchGoal === "merged"`，显示 `盯至合并` 徽章；
      - 若 `mergeState === "conflicted"`，显示醒目琥珀红 `合并冲突` 徽章；若 `reviewDecision === "changes_requested"`，显示 `要求修改` 徽章；若 `reviewDecision === "approved"`，显示绿色 `已批准` 徽章；
      - 当 `hasActionableFeedback === true`（即使 CI 全绿，但存在合并冲突或评审意见）时，展示摘要横幅并开放 **`查看阻塞详情`**（纯 CI 失败时仍显示 `查看失败日志`）与 **`填入输入框处理`** 快捷按钮。
-2. **统一诊断弹窗分节渲染（[`apps/steward/ui/pr-diagnosis.js`](../../apps/steward/ui/pr-diagnosis.js)）**：
+2. **统一诊断弹窗分节渲染（[`apps/steward/ui/pr-diagnosis.js`](../../../apps/steward/ui/pr-diagnosis.js)）**：
    - **分节一：合并冲突警示卡（当 `mergeState === "conflicted"` 时置顶展示）**：
      - 展示 `<headRef> ➔ <baseRef>` 分支冲突说明与解冲突安全边界提示（不在云端猜测冲突文件名，交由本地隔离工作树精确检出）。
    - **分节二：代码评审意见区（当存在受信任 Review 或有效行级讨论串时展示）**：

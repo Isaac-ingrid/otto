@@ -1,11 +1,15 @@
 # ADR-0018: Scoped Owner API Tokens and Hibernation-Friendly Event Feed (`/api/v1/*`)
 
-Status: proposed (2026-12-23; revised 2026-12-24 after source review). Builds on [ADR-0001](0001-otto-foundation-baseline.md),
+- Decision: Accepted (proposed 2026-12-23, revised 2026-12-24, reconciled 2026-12-28)
+- Implementation: [Implemented](../../apps/steward/src/api-v1.ts)
+- Verification: Local regression coverage in [api-v1](../../apps/steward/test/api-v1.test.ts). Production verification is outside this record.
+
+Builds on [ADR-0001](0001-otto-foundation-baseline.md),
 [ADR-0005](0005-pr-watch-owner-confirmation.md),
 [ADR-0014](0014-local-agent-account-slots.md),
 [ADR-0015](0015-always-on-governance-and-quiet-routing.md), and
 [ADR-0016](0016-cross-engine-in-place-handoff.md).
-Plan and staging: [docs/plan/orca-selective-adoptions.md](../plan/orca-selective-adoptions.md) (Stage 3).
+Plan and staging: [docs/plan/archive/orca-selective-adoptions.md](../plan/archive/orca-selective-adoptions.md) (Stage 3).
 
 ## Context
 

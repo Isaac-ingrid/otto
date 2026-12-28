@@ -8,7 +8,7 @@ After CI for `2558b60` passed, the owner authorized one small real-pi recovery e
 synthetic data and limited provider usage. The test used installed pi 1.5.0, Node 24.19.0 and
 `ctaigw/deepseek-v4.1-flash`. It did not install an agent, change keys/configuration, access a
 real project, deploy, commit or push. The unrelated untracked
-`docs/plan/conductor-0.95-adoptions.md` was left untouched.
+`docs/plan/archive/conductor-0.95-adoptions.md` was left untouched.
 
 Real implementation: ConnectorApp, ConnectorClient, CommandLog, EventLog, WorkerManager,
 LocalStore/SQLite, PiAdapter/PiProcess, installed pi and its configured provider. Two separate

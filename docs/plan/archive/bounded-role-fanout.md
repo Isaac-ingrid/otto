@@ -1,8 +1,8 @@
 # Otto 有界岗位扇出（Bounded Role Fan-out，蜂群式多子 Agent 派工）实施计划
 
-状态：已完成并验收（2026-12-12；Stage 1–4 全部落地并通过 360 格守卫穷举、3,120 格 ADR-0011 扩展决策表、workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0013](../adr/0013-bounded-role-fanout.md)（accepted）。
-前置：[ADR-0012 岗位托管技能](./managed-role-skills.md)（至少完成其 Stage 2 注入接缝）、
-[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)、[多智能体协同与质量门禁](./multi-agent-orchestration-and-gates.md)（`054`–`057`）。
+状态：已完成并验收（2026-12-12；Stage 1–4 全部落地并通过 360 格守卫穷举、3,120 格 ADR-0011 扩展决策表、workerd / node 双运行时及 Playwright 浏览器端到端验证）。决策记录：[ADR-0013](../../adr/0013-bounded-role-fanout.md)（accepted）。
+前置：[ADR-0012 岗位托管技能](managed-role-skills.md)（至少完成其 Stage 2 注入接缝）、
+[ADR-0011](../../adr/0011-projects-and-thread-dependencies.md)、[多智能体协同与质量门禁](multi-agent-orchestration-and-gates.md)（`054`–`057`）。
 
 ## 0. 评审与 Owner 决定落地
 
@@ -81,7 +81,7 @@ members?: Array<{
 
 ### 3.4 sibling 计数调整（方案 A）
 
-现状：会诊成员是 `sibling` Worker，计入 `MAX_IN_FLIGHT_SIBLINGS_PER_THREAD = 2`（[`proposal.ts`](../../packages/protocol/src/proposal.ts)）。该上限同时限制同一 Thread 的 advisor 二诊与 readonly proposal，计数点在 [`committee.ts`](../../apps/steward/src/committee.ts)（~383）、`ledger-events.ts`（~1059）、`ledger.ts`（~1539）。所以 3 人会诊运行时，同一 Thread 上的二诊会被拒。
+现状：会诊成员是 `sibling` Worker，计入 `MAX_IN_FLIGHT_SIBLINGS_PER_THREAD = 2`（[`proposal.ts`](../../../packages/protocol/src/proposal.ts)）。该上限同时限制同一 Thread 的 advisor 二诊与 readonly proposal，计数点在 [`committee.ts`](../../../apps/steward/src/committee.ts)（~383）、`ledger-events.ts`（~1059）、`ledger.ts`（~1539）。所以 3 人会诊运行时，同一 Thread 上的二诊会被拒。
 
 改法：
 
@@ -148,7 +148,7 @@ GROUP BY t.ownerRoleId
 ### 5.2 `launch_plan` 建议
 
 - `ProposedRoleActionSchema` 新增 `ProposedLaunchPlanActionSchema`：`{ kind: "launch_plan", topology, repoRef, threadId?, newTitle?, goal?, architectPrompt?, architectProfile?, architectSkillSlugs?, legs[], verifyCommands?, keepBranchName?, sourceCommitteeId? }`（`legs[]` 可带 `addressesFindings?`，见 §5.4），复用 `dispatch_plan` 的校验（`inScope` 规范化、`detectInScopeOverlaps`、`isSafeOttoBranchName`）。
-- 落库时解析并记录：每个分片的精确 `repoId`、候选机器、画像、模式、`inScope` / `doNotEdit`、技能 `{slug, sha256}`；生成 `planTargetToken`（对上述内容与 Thread 当前 `pinnedRepoId` 做 hash，沿用 [`dep-ready-target.ts`](../../apps/steward/src/dep-ready-target.ts) 的 token 思路）。
+- 落库时解析并记录：每个分片的精确 `repoId`、候选机器、画像、模式、`inScope` / `doNotEdit`、技能 `{slug, sha256}`；生成 `planTargetToken`（对上述内容与 Thread 当前 `pinnedRepoId` 做 hash，沿用 [`dep-ready-target.ts`](../../../apps/steward/src/dep-ready-target.ts) 的 token 思路）。
 - 批准（`role-suggestions-api.ts`）：客户端回传 token；服务端重算并逐项复验 Role 状态与作用域、Thread 未归档、`checkThreadWriteBlocked`、`inScope` 不重叠、机器在线与容量、技能 hash、§4.3 并发上限。任一失败 → 整体拒绝（`plan_target_changed` / `blocked_by_dependencies` / `skill_changed` / `capacity_exceeded` …），**不部分派发、不离线排队**。成功后以 `user:web:<reqId>` 调 `dispatchPlan`，幂等键为建议 ID。
 - `formatRoleSuggestionSummary` 渲染完整编队清单。
 
@@ -193,7 +193,7 @@ GROUP BY t.ownerRoleId
 | Stage 3 | 上述 | `launch_plan`：批准前加阻塞边、换 `pinnedRepoId`、机器下线、技能被改、`inScope` 重叠、并发超限各自整体拒绝且零命令入队；重复批准不重复派发；ADR-0011 决策表补「只读会诊 done」「plan premerge 通过」「race 选胜」事件；`route:` 回合直接调 `dispatch_plan` 仍被拒；**快捷入口**：`committee_ready` 回合 Role 起草带 `sourceCommitteeId` 的建议成功；未完成会诊、跨 Thread、越出成员仓库集合被拒；同会诊第二条待审被去重；`addressesFindings` 悬空引用被拒；`draftOnly` 回合三类写派发工具被拒；Home 会诊不出按钮；`route:` 来源建议带外部内容标记 |
 | Stage 4 | `node --check apps/steward/ui/*.js`、`test/ui-modules.test.ts`、`test/web-workspace.test.ts`、Playwright | Role 触发异构会诊 → 指挥卡显示成员与发现 → 点「起草施工方案」→ 出现 `launch_plan` 建议且没有任何写命令入队；另一会诊中途停止；Role 提 `launch_plan` → 审批卡核对编队 → 批准后 Connector 实际收到 N 条写启动命令（检查命令，不看 toast） |
 
-TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../formal/README.md) 不运行。若后续改动 report 投递或重放顺序，重新评估。
+TLC：不涉及 `event_inbox` / `worker_ack` / `event_gap`，按 [`formal/README.md`](../../../formal/README.md) 不运行。若后续改动 report 投递或重放顺序，重新评估。
 
 ## 8. 落地后同步
 

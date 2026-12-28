@@ -1,7 +1,7 @@
 # Otto Thread 升级为可对话子话题方案（v2）
 
 状态：已实施 v2（2026-12-04，已完成 Stage 1–4 实施与审查闭环）。决策记录见
-[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（accepted）。
+[ADR-0009](../../adr/0009-conversable-thread-subtopics.md)（accepted）。
 
 参照对象：[`stablyai/orca`](https://github.com/stablyai/orca) 的 Bot 会话树（Home Chat + 子对话 +
 Worker 挂接，`src/shared/bots/bot-chat-tree.ts`）与事项路由（`src/main/bots/bot-items-*`）。

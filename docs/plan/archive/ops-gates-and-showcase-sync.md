@@ -1,8 +1,8 @@
 # Otto 运维门禁加固与文档/Showcase 同步实施计划
 
 状态：已完成并验收（2026-12-14；Batch 1 运维/数据留存/CI 双运行时门禁与 Batch 2 双语文档/Showcase 同步全部落地并通过验证）。
-前置：[ADR-0009](../adr/0009-conversable-thread-subtopics.md)（`066`–`069`）、[ADR-0010](../adr/0010-resident-roles.md)（`070`–`071`）、[ADR-0011](../adr/0011-projects-and-thread-dependencies.md)（`072`）、[ADR-0012](../adr/0012-managed-role-skills.md)（`073`）、[ADR-0013](../adr/0013-bounded-role-fanout.md)（`074`）。
-相关文档：[生产自托管设计](../design/node-host.md)、[岗位托管技能计划](./managed-role-skills.md)、[有界岗位扇出计划](./bounded-role-fanout.md)。
+前置：[ADR-0009](../../adr/0009-conversable-thread-subtopics.md)（`066`–`069`）、[ADR-0010](../../adr/0010-resident-roles.md)（`070`–`071`）、[ADR-0011](../../adr/0011-projects-and-thread-dependencies.md)（`072`）、[ADR-0012](../../adr/0012-managed-role-skills.md)（`073`）、[ADR-0013](../../adr/0013-bounded-role-fanout.md)（`074`）。
+相关文档：[生产自托管设计](../../design/node-host.md)、[岗位托管技能计划](managed-role-skills.md)、[有界岗位扇出计划](bounded-role-fanout.md)。
 
 ## 0. 评审结论落地（2026-12-14 源码核对）
 

@@ -1,6 +1,6 @@
 # 记忆与技能无感闭环设计方案（派发自动注入 + 收尾顺路记记忆 + 高摩擦任务推卡一键存 Skill）
 
-状态：已落地（Stage 1–3 全部完成，2026-11-19）。关联前序决策：[ADR-0001](../adr/0001-otto-foundation-baseline.md)（Web Workspace）、[ADR-0002](../adr/0002-dark-instrument-panel-theme.md)（暗色仪表台设计规范）、[ADR-0008](../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)（本地信任红线与受控边界），以及已落地的 [2A 记忆与主动调度控制面](./memory-and-proactive-control-plane.md)、[中断任务断点快照与 Skill 提炼方案](./worker-checkpoint-and-skill-extraction.md)、[2B 仓库技能受控落盘与工作台目录管理](./repo-skill-sync-and-catalog.md)，对照研究基线 [Personal Agent 2026](../research/personal-agent-2026.md) 与 [RSI 2026](../research/rsi-2026.md)。
+状态：已落地（Stage 1–3 全部完成，2026-11-19）。关联前序决策：[ADR-0001](../../adr/0001-otto-foundation-baseline.md)（Web Workspace）、[ADR-0002](../../adr/0002-dark-instrument-panel-theme.md)（暗色仪表台设计规范）、[ADR-0008](../../adr/0008-report-labels-worktree-hooks-and-readonly-proposals.md)（本地信任红线与受控边界），以及已落地的 [2A 记忆与主动调度控制面](memory-and-proactive-control-plane.md)、[中断任务断点快照与 Skill 提炼方案](worker-checkpoint-and-skill-extraction.md)、[2B 仓库技能受控落盘与工作台目录管理](repo-skill-sync-and-catalog.md)，对照研究基线 [Personal Agent 2026](../../research/personal-agent-2026.md) 与 [RSI 2026](../../research/rsi-2026.md)。
 
 实施顺序：**Stage 1（派发端自动注入：`hello.repos` 轻量技能索引同步 + `043` 账本迁移 + `Dispatcher.startNewSession` 确定性注入项目记忆与按需读技能指引） → Stage 2（收尾顺路记记忆与一键转正：`eventWakeText` 踩坑事实提取准则 + `noteconfirm` 聊天流内一键确认/删除） → Stage 3（高摩擦任务推卡一键存 Skill：L0 确定性门槛 + L1 旁路严格否决器 + `sh_skill_offer` 卡片确定性落盘与冷却熔断）**。
 
@@ -8,16 +8,16 @@
 
 在 2A（三层记忆控制面）与 2B（仓库技能受控落盘与目录管理）相继完工后，工作台的底层存储、安全边界与可视化面板均已就绪，但真实日常使用中暴露出一个核心体验断层：**控制面打开仍是 `0 / 2400 字`，技能目录也需要人工点进「断点与提炼」主动触发才会生长**。
 
-这正是 [Personal Agent 2026](../research/personal-agent-2026.md) 所警示的 **「Today 陷阱」**：如果把记忆整理与技能沉淀变成需要 Owner 手工去二级弹窗里填写、维护的管理作业，绝大多数时候它就会一直空着；真正有生命力的个人助手应当在日常派活与收尾的主干流里**自己把经验攒下来、下次派活自己用起来**，而控制面只承担「平时不用开，偶尔看一眼、删错纠偏」的兜底职责。
+这正是 [Personal Agent 2026](../../research/personal-agent-2026.md) 所警示的 **「Today 陷阱」**：如果把记忆整理与技能沉淀变成需要 Owner 手工去二级弹窗里填写、维护的管理作业，绝大多数时候它就会一直空着；真正有生命力的个人助手应当在日常派活与收尾的主干流里**自己把经验攒下来、下次派活自己用起来**，而控制面只承担「平时不用开，偶尔看一眼、删错纠偏」的兜底职责。
 
 结合代码链路逐段排查，当前阻碍「越用越懂项目」的三处精确断头如下：
 
 1. **派发端断头（新开任务时，项目记忆与仓库技能均未传给 Worker）**：
-   - 在 [`apps/steward/src/llm/extension.ts`](../../apps/steward/src/llm/extension.ts) 中，`ledger.notes.forRepos([repoId])` 仅挂载在 `get_thread(threadId)` 的返回值里；当用户新开一个事项并直接调用 `start_worker`（传入 `newTitle`）时，Steward 根本不会调用 `get_thread`，而 [`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts) 的 `startNewSession` 只拼装了前序交接简报 `renderHandoffBrief(brief)`，**从未把该仓库沉淀的 `project` 记忆注入给编码 Worker**。
-   - 同时，根据 [`pi-integration.md`](../research/pi-integration.md) 实测结论，`pi` 在默认 `--no-approve` 沙盒下会忽略仓库内的 `.agents/skills/*/SKILL.md`；由于派发提示词里也没有附上该仓现有技能的轻量索引，Worker 既不知道有哪些现成 `SKILL.md` 可按需 `Read`，还会重复踩前人已经固化过的流程坑。
+   - 在 [`apps/steward/src/llm/extension.ts`](../../../apps/steward/src/llm/extension.ts) 中，`ledger.notes.forRepos([repoId])` 仅挂载在 `get_thread(threadId)` 的返回值里；当用户新开一个事项并直接调用 `start_worker`（传入 `newTitle`）时，Steward 根本不会调用 `get_thread`，而 [`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts) 的 `startNewSession` 只拼装了前序交接简报 `renderHandoffBrief(brief)`，**从未把该仓库沉淀的 `project` 记忆注入给编码 Worker**。
+   - 同时，根据 [`pi-integration.md`](../../research/pi-integration.md) 实测结论，`pi` 在默认 `--no-approve` 沙盒下会忽略仓库内的 `.agents/skills/*/SKILL.md`；由于派发提示词里也没有附上该仓现有技能的轻量索引，Worker 既不知道有哪些现成 `SKILL.md` 可按需 `Read`，还会重复踩前人已经固化过的流程坑。
 2. **收尾端断头（Worker 跑完汇报时，Steward 只更新摘要、不顺手记经验）**：
-   - 在 [`apps/steward/src/wake-text.ts`](../../apps/steward/src/wake-text.ts) 的 `eventWakeText` 中，当 `report.status === "done"` 时，系统提示仅要求 Steward 调用 `update_thread` 更新一句话摘要并尽快 `no_action` 收尾，没有任何指令引导它从 `report.decisions`、`report.tests.note` 或 `blocked-by-env` / `flaky-test` / `needs-migration` 标签中把「下次派单还会踩的构建/环境/规范事实」顺手记入 `project` 层。
-   - 另一边，[`apps/steward/src/distiller.ts`](../../apps/steward/src/distiller.ts) 仅绑定在手动接口 `POST /app/api/workers/:workerId/distill` 上，即使某个任务经历了十几轮工具排障才打通套路，只要用户没想起来点开右侧抽屉的「断点与提炼」，这段高价值套路就会随会话归档被遗忘。
+   - 在 [`apps/steward/src/wake-text.ts`](../../../apps/steward/src/wake-text.ts) 的 `eventWakeText` 中，当 `report.status === "done"` 时，系统提示仅要求 Steward 调用 `update_thread` 更新一句话摘要并尽快 `no_action` 收尾，没有任何指令引导它从 `report.decisions`、`report.tests.note` 或 `blocked-by-env` / `flaky-test` / `needs-migration` 标签中把「下次派单还会踩的构建/环境/规范事实」顺手记入 `project` 层。
+   - 另一边，[`apps/steward/src/distiller.ts`](../../../apps/steward/src/distiller.ts) 仅绑定在手动接口 `POST /app/api/workers/:workerId/distill` 上，即使某个任务经历了十几轮工具排障才打通套路，只要用户没想起来点开右侧抽屉的「断点与提炼」，这段高价值套路就会随会话归档被遗忘。
 3. **确认端断头（缺少聊天流内「顺手点一下」的低摩擦确认闭环）**：
    - 按信任模型，`source: "worker_reported"` 的记忆落库时默认 `confirmed = 0`；目前它仅在汇报末尾附一行纯文本提示，用户若想转正或删掉错误观察，必须打开顶栏控制面弹窗翻找对应条目。
    - 同样，对于值得固化进仓库的 `SKILL.md`，目前只有完整编辑器弹窗一条重路径，缺少类似主动调度 `sh_routine_offer`（`offer:<id>`）那样在对话流里展示 3 行摘要、点一下「写入仓库技能」即可受控落盘的轻量提议卡。
@@ -26,11 +26,11 @@
 
 | 模块 | 既有能力 | 本方案复用与升级点 | 关键代码位置 |
 | --- | --- | --- | --- |
-| 三层记忆账本 | 已支持 `resident` / `project` / `episodic` 分层、`forRepos` 预算读取（单仓 `1500` 字上限）、`confirmed` 信任位与 `stale`（30 天未确认）标记 | 复用 `forRepos` 在派发端按信任等级拆分渲染；新增聊天卡片动作直调 `notes.confirm` / `notes.remove` | [`apps/steward/src/notes.ts`](../../apps/steward/src/notes.ts) |
-| 派发前置简报 | `handoff.ts` 已为换棒新会话生成有界、经 `redactText` + `escapeMarkers` 脱敏的前置说明块 | 同构新增 `renderRepoContextBrief`，仅在新启动 Worker 会话时拼入有界项目记忆与按需读技能索引 | [`apps/steward/src/handoff.ts`](../../apps/steward/src/handoff.ts)、[`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts) |
-| 收尾记账唤醒 | `eventWakeText` 已在每次 `worker_report(done)` 时唤醒 Steward 执行 `update_thread` | 零新增唤醒轮次：直接在同一轮 `done` 唤醒文案中加入克制的项目踩坑事实沉淀准则 | [`apps/steward/src/wake-text.ts`](../../apps/steward/src/wake-text.ts) |
-| 轨迹提炼与受控写技能 | `distiller.ts` 已具备 `worker_checkpoint` 采样与 `SKILL.md` 生成；2B 已实现三槽位白名单、软链阻断、凭据拦截与 CAS 原子落盘 | 在 `distiller.ts` 前置 L0 确定性高摩擦过滤与 L1 `worthSaving` 严格否决器；卡片确认后直调 2B 的 `repoSkillOp(write)` | [`apps/steward/src/distiller.ts`](../../apps/steward/src/distiller.ts)、[`apps/connector/src/repo-skills.ts`](../../apps/connector/src/repo-skills.ts) |
-| 待决卡片状态机 | `workspace.ts` 与 `sh_outbound` 已统一承载 `offer:<id>`、`proposalapproval:<id>`、`prwatchapproval:<id>` 等幂等决策卡 | 同构接入 `noteconfirm:<noteId>` 与 `skilloffer:<offerId>`，天然复用 Web 工作台与外部聊天渠道的按钮交互 | [`apps/steward/src/workspace.ts`](../../apps/steward/src/workspace.ts)、[`apps/steward/src/report-template.ts`](../../apps/steward/src/report-template.ts) |
+| 三层记忆账本 | 已支持 `resident` / `project` / `episodic` 分层、`forRepos` 预算读取（单仓 `1500` 字上限）、`confirmed` 信任位与 `stale`（30 天未确认）标记 | 复用 `forRepos` 在派发端按信任等级拆分渲染；新增聊天卡片动作直调 `notes.confirm` / `notes.remove` | [`apps/steward/src/notes.ts`](../../../apps/steward/src/notes.ts) |
+| 派发前置简报 | `handoff.ts` 已为换棒新会话生成有界、经 `redactText` + `escapeMarkers` 脱敏的前置说明块 | 同构新增 `renderRepoContextBrief`，仅在新启动 Worker 会话时拼入有界项目记忆与按需读技能索引 | [`apps/steward/src/handoff.ts`](../../../apps/steward/src/handoff.ts)、[`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts) |
+| 收尾记账唤醒 | `eventWakeText` 已在每次 `worker_report(done)` 时唤醒 Steward 执行 `update_thread` | 零新增唤醒轮次：直接在同一轮 `done` 唤醒文案中加入克制的项目踩坑事实沉淀准则 | [`apps/steward/src/wake-text.ts`](../../../apps/steward/src/wake-text.ts) |
+| 轨迹提炼与受控写技能 | `distiller.ts` 已具备 `worker_checkpoint` 采样与 `SKILL.md` 生成；2B 已实现三槽位白名单、软链阻断、凭据拦截与 CAS 原子落盘 | 在 `distiller.ts` 前置 L0 确定性高摩擦过滤与 L1 `worthSaving` 严格否决器；卡片确认后直调 2B 的 `repoSkillOp(write)` | [`apps/steward/src/distiller.ts`](../../../apps/steward/src/distiller.ts)、[`apps/connector/src/repo-skills.ts`](../../../apps/connector/src/repo-skills.ts) |
+| 待决卡片状态机 | `workspace.ts` 与 `sh_outbound` 已统一承载 `offer:<id>`、`proposalapproval:<id>`、`prwatchapproval:<id>` 等幂等决策卡 | 同构接入 `noteconfirm:<noteId>` 与 `skilloffer:<offerId>`，天然复用 Web 工作台与外部聊天渠道的按钮交互 | [`apps/steward/src/workspace.ts`](../../../apps/steward/src/workspace.ts)、[`apps/steward/src/report-template.ts`](../../../apps/steward/src/report-template.ts) |
 
 ## 3. 核心安全边界与防噪音红线（6 条硬约束）
 
@@ -54,7 +54,7 @@
      - 当日 LLM 预算超限（`ledger.runs.budget().over === true`）时，旁路提炼直接短路跳过，零额外 Token 消耗。
 5. **恪守 `pi --no-approve` 本地信任不变量**：
    - 派发注入仅在提示词中告知编码 Worker「仓库内存在以下技能文件相对路径，需要时可用 `Read` 工具按需查阅纯文本说明」，**绝不自动修改 `connector.sqlite` 中的 `repo.approved`**，不会自动开启 `pi --approve`，也不会触发任何项目级 Hook、MCP Server 或可执行扩展。
-6. **隔离核心路由与记忆评测面（守住 [RSI 2026](../research/rsi-2026.md) 门禁）**：
+6. **隔离核心路由与记忆评测面（守住 [RSI 2026](../../research/rsi-2026.md) 门禁）**：
    - 派发注入收拢在确定性代码 `dispatch.ts`，收尾顺路记账收拢在 `wake-text.ts`，高摩擦 Skill 甄别收拢在主链落定后的独立异步任务 `distiller.ts`；**完全不修改 `findCandidates` 路由候选召回算法**，确保路由评测（`wrong-route < 2%`）与记忆零泄露评测（`eval:memory` 10/10）零退化。
 
 ### 明确不做（排除项）
@@ -68,17 +68,17 @@
 #### 4.1.1 `HelloMessage.repos` 轻量技能目录同步与账本缓存
 为让 `Dispatcher.startNewSession` 在同步拼装提示词时无需每次阻塞等待一次跨网 WS 查询，在 Connector 握手与技能变更时维护一份极轻量的元数据快照：
 
-1. **协议扩展（[`packages/protocol/src/messages.ts`](../../packages/protocol/src/messages.ts)）**：
+1. **协议扩展（[`packages/protocol/src/messages.ts`](../../../packages/protocol/src/messages.ts)）**：
    - 在 `RepoSchema` 新增两个可选向后兼容字段：
      - `projectApproved: z.boolean().optional()`：映射 `LocalStore.getRepo(repoId).approved`（即 `pi` 是否以 `--approve` 运行，与 `RepoSchema.approved` 所代表的 ADR-0008 Worktree Hook 授权位严格解耦）；
      - `skills: z.array(RepoSkillBriefSchema).max(25).optional()`：单条仅含 `{ target, slug, relativePath, name, description }`，其中 `name` 截断至 `80` 字符、`description` 截断至 `160` 字符，经脱敏清洗且**不含任何 Markdown 正文**（25 条上限总荷载不足 `5 KiB`）。
-   - Connector 在构造 `hello.repos`（启动握手与 `otto repo-config` 刷新）时直接复用 [`apps/connector/src/repo-skills.ts`](../../apps/connector/src/repo-skills.ts) 的本地扫描结果填充；同时，每当 Steward 侧成功执行 `repo_skill_op` 的 `write` / `delete` 或 `list` 时，顺带用最新摘要刷新 Steward 本地缓存，做到写入即刻对下一棒 Worker 生效。
-2. **账本迁移 `043_ambient_memory_and_skill_loop`（[`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts)）**：
+   - Connector 在构造 `hello.repos`（启动握手与 `otto repo-config` 刷新）时直接复用 [`apps/connector/src/repo-skills.ts`](../../../apps/connector/src/repo-skills.ts) 的本地扫描结果填充；同时，每当 Steward 侧成功执行 `repo_skill_op` 的 `write` / `delete` 或 `list` 时，顺带用最新摘要刷新 Steward 本地缓存，做到写入即刻对下一棒 Worker 生效。
+2. **账本迁移 `043_ambient_memory_and_skill_loop`（[`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts)）**：
    - 为 `sh_repo` 新增 `projectApproved INTEGER NOT NULL DEFAULT 0` 与 `skillIndexJson TEXT NOT NULL DEFAULT '[]'`；
    - 在 `ledger.repos` 新增专用只读查询 `contextFor(repoId)` 返回 `{ projectApproved, skills }`，**保持既有 `ledger.repos.list()` 返回字段不变**，确保全仓既有账本单测零破坏。
 
 #### 4.1.2 `renderRepoContextBrief` 注入条件与字符预算
-在 [`apps/steward/src/handoff.ts`](../../apps/steward/src/handoff.ts) 新增纯函数 `renderRepoContextBrief(input)`，由 [`apps/steward/src/dispatch.ts`](../../apps/steward/src/dispatch.ts) 的 `startNewSession` 在拼装 `fullPrompt` 时置于 `renderHandoffBrief(brief)` 之前、用户任务 `prompt` 之前：
+在 [`apps/steward/src/handoff.ts`](../../../apps/steward/src/handoff.ts) 新增纯函数 `renderRepoContextBrief(input)`，由 [`apps/steward/src/dispatch.ts`](../../../apps/steward/src/dispatch.ts) 的 `startNewSession` 在拼装 `fullPrompt` 时置于 `renderHandoffBrief(brief)` 之前、用户任务 `prompt` 之前：
 
 - **精确注入范围**：
   - **触发**：所有调用 `startNewSession` 且绑定了 `repoId` 的新启动 Worker 会话（含全新 Thread 的首棒 `start_worker`、前棒结束后的换棒新会话、以及同仓只读 `sibling` 探针）；
@@ -90,12 +90,12 @@
      > 以上为本仓库已沉淀的操作技能文件（只读背景索引）。仅当本轮任务命中对应场景时，先用文件读取工具按需阅读对应相对路径获取详细步骤；无关场景无需读取。
   - 这一设计同时解决了两个关键问题：既避免把几十份完整 `SKILL.md` 全量塞爆首轮上下文，又让默认处于 `--no-approve` 下的 `pi`（以及跨目录槽位的 `codex` / `claude-code`）都能按需精准读取 `.agents/skills/<slug>/SKILL.md`。
 - **Steward 主模型态势同步**：
-  - 在 [`apps/steward/src/llm/extension.ts`](../../apps/steward/src/llm/extension.ts) 的 `buildBrief` 仓库列表行末尾，当某仓存在项目记忆或技能时，追加极简标签（如 `notes:3, skills:2`），让 Steward 在新开单还未调用 `get_thread` 时也能直观感知该仓已有沉淀。
+  - 在 [`apps/steward/src/llm/extension.ts`](../../../apps/steward/src/llm/extension.ts) 的 `buildBrief` 仓库列表行末尾，当某仓存在项目记忆或技能时，追加极简标签（如 `notes:3, skills:2`），让 Steward 在新开单还未调用 `get_thread` 时也能直观感知该仓已有沉淀。
 
 ### 4.2 闭环二：收尾唤醒顺路沉淀项目记忆 + 聊天内一键转正（Stage 2）
 
 #### 4.2.1 `eventWakeText` 搭顺风车提取规则（零新增唤醒轮次）
-修改 [`apps/steward/src/wake-text.ts`](../../apps/steward/src/wake-text.ts) 中 `ev.type === "worker_report"` 且 `r.status === "done"`（含主链与 `sibling` 只读探针）的记账指引，将原本单一的「更新摘要后收尾」升级为带严格准入阈值的两步收尾：
+修改 [`apps/steward/src/wake-text.ts`](../../../apps/steward/src/wake-text.ts) 中 `ev.type === "worker_report"` 且 `r.status === "done"`（含主链与 `sibling` 只读探针）的记账指引，将原本单一的「更新摘要后收尾」升级为带严格准入阈值的两步收尾：
 
 - **准入条件（满足任一才调用 `notes_propose` + `notes_commit`）**：
   1. 汇报中揭示了该仓库**非显而易见的构建、测试、校验或迁移命令/约束**（如 `tests.note` 提到的特殊环境变量、测试启动前置条件、禁止直接运行的命令）；
@@ -130,7 +130,7 @@ Skill 与单句项目记忆的本质区别在于：**记忆是「一句话事实
 | **L2 待决卡片与一键入仓** | `sh_skill_offer` + `workspace.ts` 卡片动作（**点击确认时 0 Token**） | 写入 `sh_skill_offer(status = 'offered')`，向原事项投递一张 `skilloffer:<offerId>` 静默提议卡（`urgency: "quiet"`）。 | 等待 Owner 决定：`写入仓库技能` / `预览与编辑` / `忽略`。 |
 
 #### 4.3.2 `sh_skill_offer` 数据表与状态流转（纳入 `043` 迁移）
-在 [`apps/steward/src/schema.ts`](../../apps/steward/src/schema.ts) 的 `043_ambient_memory_and_skill_loop` 迁移中创建 `sh_skill_offer`：
+在 [`apps/steward/src/schema.ts`](../../../apps/steward/src/schema.ts) 的 `043_ambient_memory_and_skill_loop` 迁移中创建 `sh_skill_offer`：
 
 - **核心字段**：
   - `id TEXT PRIMARY KEY`（`so_<ulid>`）
