@@ -1,12 +1,14 @@
 // PR failure/feedback diagnosis, zero-checkout blind review, ambient repo skill triage,
 // and worktree audit/cleanup helpers extracted from steward.ts.
 import { ulid, type WorktreeCleanupArgs } from "@isaac2ingrid/protocol";
+import { writeLineage } from "./review-independence.ts";
+import { validTaskModel } from "./dispatch-model.ts";
 import { toPersistedAccount } from "./account-slots.ts";
 import type { BudgetState } from "./budget.ts";
 import type { ConnectorProtocol } from "./connector-protocol.ts";
 import { triageRepoSkillCandidate } from "./distiller.ts";
 import { ACTIVE_WORKER_STATES, type Ledger, type LedgerSql } from "./ledger.ts";
-import { prepareZeroCheckoutBlindReview, type PrepareBlindReviewOutcome } from "./pr-blind-review.ts";
+import { dispatchedReviewer, recordBlindDispatch, prepareZeroCheckoutBlindReview, type PrepareBlindReviewOutcome, type PrBlindReviewRow } from "./pr-blind-review.ts";
 import { parsePrUrl, type PrFailureSnapshot, type PrFeedbackSnapshot } from "./pr-evidence.ts";
 import { diagnosePrFailureWithLlm, diagnosePrFeedbackWithLlm } from "./pr-failure-diagnoser.ts";
 import type { PrWatchService } from "./pr-watch.ts";
@@ -28,6 +30,7 @@ export interface StewardPrIntelligenceDeps {
   ledger: Ledger;
   connectorProto: ConnectorProtocol;
   prWatches: PrWatchService;
+  agentModelDefault?: (deviceId: string, agent:string) => string | null;
   budgetState: () => BudgetState;
   syncUsageQuietly: (reason?: string, attribution?: SpendAttribution) => Promise<void>;
   completeBackgroundText: (input: {
@@ -65,7 +68,7 @@ export class StewardPrIntelligenceService {
 
   async waitSkillTriageIdleForTest(): Promise<void> {
     while (this.skillTriageInFlight.size > 0) {
-      await Promise.allSettled([...this.skillTriageInFlight.values()]);
+      await Promise.allSettled(this.skillTriageInFlight.values());
     }
   }
 
@@ -351,7 +354,7 @@ export class StewardPrIntelligenceService {
     if (!devRow || devRow.revoked) throw new WorkspaceError("not_found", 404);
     const audit = await this.deps.connectorProto.auditMachineWorktrees(
       input.deviceId,
-      { ...(input.repoId !== undefined ? { repoId: input.repoId } : {}) },
+      input.repoId !== undefined ? { repoId: input.repoId } : {},
       signal,
     );
     const machine = this.deps.ledger.machines.get(input.deviceId);
@@ -423,7 +426,13 @@ export class StewardPrIntelligenceService {
       return { ok: false, code: "git_failed", message: `未找到 PR 跟进记录 ${watchId}` };
     }
     const target = parsePrUrl(watch.url);
-    const latestWorker = this.deps.ledger.workers.latestOnThread(watch.threadId);
+    // Include all branches, superseded relays and other threads watching this PR.
+    const writers = () => this.deps.sql<{threadId:string}>`
+      SELECT DISTINCT threadId FROM sh_pr_watch WHERE url=${watch.url} OR threadId=${watch.threadId}`
+      .flatMap(t => this.deps.ledger.workers.listByThread(t.threadId)).filter(w => w.mode === "write");
+    const allWriters = writers();
+    const authors = writeLineage(allWriters);
+    const latestWorker = allWriters.filter(w => w.threadId === watch.threadId && w.repoId).at(-1);
     const threadRepos = this.deps.sql<{ repoId: string; deviceId: string }>`
       SELECT tr.repoId, r.deviceId
       FROM sh_thread_repo tr
@@ -451,18 +460,19 @@ export class StewardPrIntelligenceService {
     }
     const targetDraining = this.deps.connectorProto.isDeviceDraining(deviceId);
     const machine = this.deps.ledger.machines.get(deviceId);
-    const allAvailableAgents = machine?.agents ?? [];
+    const allAvailableAgents = (machine?.agents ?? []).filter(a =>
+      machine?.agentCapabilities?.[a]?.readonly ?? a !== "command");
+    const models = new Map(allAvailableAgents.map(a => [a, validTaskModel(machine!,a,this.deps.agentModelDefault)]));
     const activeCooldown = machine ? this.deps.ledger.cooldowns.activeLookup(deviceId) : undefined;
     const usableAgents = machine
       ? allAvailableAgents.filter(
-          (ag) => this.deps.ledger.cooldowns.hasAvailableSlotOnMachine(machine, ag, { activeCooldown }).ok,
+          (ag) => this.deps.ledger.cooldowns.hasAvailableSlotOnMachine(machine, ag, { model:models.get(ag), activeCooldown }).ok,
         )
       : [];
     const availableAgents = usableAgents.length > 0 ? usableAgents : allAvailableAgents;
     const fb = this.deps.prWatches.getFeedback(watchId);
 
     const prepared = await prepareZeroCheckoutBlindReview({
-      sql: this.deps.sql.bind(this),
       watchId,
       prUrl: watch.url,
       ...(target ? { prNumber: target.number } : {}),
@@ -471,18 +481,26 @@ export class StewardPrIntelligenceService {
       deviceId,
       repoId,
       authorAgent: latestWorker?.agent ?? null,
+      authors, models,
       availableAgents,
       readGitPrDiff: (dev, args) => this.deps.connectorProto.readGitPrDiff(dev, args),
     });
     if (!prepared.ok) return prepared;
+    if (JSON.stringify(writeLineage(writers())) !== JSON.stringify(authors))
+      return {ok:false,code:"git_failed",message:"write_lineage_changed"};
 
     if (opts?.dispatchReadonlyWorker && this.deps.ledger.isThreadTakenOver(watch.threadId))
       return {ok:false,code:"git_failed",message:"owner_takeover"};
     if (opts?.dispatchReadonlyWorker && opts.provenanceMsgId) {
       const cmdId = `blindreview:${watchId}:${prepared.diff.headSha.slice(0, 12)}`;
+      const dispatchRecord = () => this.deps.sql<PrBlindReviewRow>
+        `SELECT * FROM sh_pr_blind_review WHERE watchId=${watchId} AND head=${prepared.diff.headSha}`[0];
       const existingWorker = this.deps.ledger.workers.byCommand(cmdId);
-      if (existingWorker) {
-        return { ...prepared, dispatchedWorkerId: existingWorker.workerId };
+      const frozen = dispatchRecord();
+      if (existingWorker || frozen?.status === "dispatched") {
+        if (!frozen) return {ok:false, code:"git_failed", message:"缺少该提交的盲审派发记录，未重复派发。"};
+        return { ...prepared, record:frozen, reviewer:dispatchedReviewer(frozen, existingWorker),
+          ...(existingWorker ? {dispatchedWorkerId:existingWorker.workerId} : {}) };
       }
       const spawnedWorkerId = `w_${ulid()}`;
       const holdForDrain = targetDraining || this.deps.connectorProto.isDeviceDraining(deviceId);
@@ -494,11 +512,14 @@ export class StewardPrIntelligenceService {
         }
         const slotPick = this.deps.ledger.cooldowns.pickSlot(freshMachine, {
           agent: prepared.reviewer.agent,
+          model: prepared.reviewer.model,
           requestedAccount: "auto",
         });
         if (!slotPick.ok) {
           return { ok: false as const, reason: slotPick.reason };
         }
+        if (!recordBlindDispatch(this.deps.sql.bind(this), prepared.record))
+          return {ok:false as const,reason:"review_already_recorded"};
         const chosenAccount = toPersistedAccount(slotPick.slot);
         this.deps.ledger.workers.register({
           workerId: spawnedWorkerId,
@@ -506,6 +527,8 @@ export class StewardPrIntelligenceService {
           deviceId,
           repoId,
           agent: prepared.reviewer.agent,
+          requestedModel: prepared.reviewer.model,
+          modelSource: prepared.reviewer.model ? "task-default" : "agent-default",
           account: chosenAccount,
           mode: "readonly",
           hasWorktree: false,
@@ -529,6 +552,7 @@ export class StewardPrIntelligenceService {
           repoId,
           mode: "readonly",
           prompt: prepared.prompt,
+          ...(prepared.reviewer.model ? {model:prepared.reviewer.model} : {}),
           ...(prepared.reviewer.agent !== "pi" ? { agent: prepared.reviewer.agent } : {}),
           ...(regTx.chosenAccount ? { account: regTx.chosenAccount } : {}),
         },
@@ -543,7 +567,7 @@ export class StewardPrIntelligenceService {
         "dispatch",
         holdForDrain
           ? `机器「${machine?.name ?? deviceId}」正在排水维护中，零检出 PR 盲审只读探针 ${spawnedWorkerId} 已暂挂排队，待维护完成后自动启动`
-          : `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.crossEngine ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`} @ ${regTx.chosenSlot}）`,
+          : `已派发零检出 PR 盲审只读探针 ${spawnedWorkerId}（${prepared.reviewer.independence.outsideWriteLineage ? `跨引擎 ${prepared.reviewer.agent}` : `净空会话 ${prepared.reviewer.agent}`} @ ${regTx.chosenSlot}）`,
         {
           workerId: spawnedWorkerId,
           cmdId,
@@ -554,12 +578,7 @@ export class StewardPrIntelligenceService {
           blindReview: true,
         },
       );
-      this.deps.sql`
-        UPDATE sh_pr_blind_review SET status = 'dispatched', updatedAt = ${Date.now()}
-        WHERE watchId = ${watchId} AND head = ${prepared.diff.headSha}
-      `;
-      this.deps.sql`UPDATE sh_pr_watch SET blindReviewStatus = 'dispatched' WHERE id = ${watchId}`;
-      return { ...prepared, dispatchedWorkerId: spawnedWorkerId };
+      return { ...prepared, record:dispatchRecord()!, dispatchedWorkerId: spawnedWorkerId };
     }
     return prepared;
   }

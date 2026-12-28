@@ -418,7 +418,7 @@ export function buildStewardModels(config: StewardModelConfig, apiKey: string | 
       fauxProvider({ models: [{ id: config.modelId, name: "Faux" }], ...(tokensPerSecond === undefined ? {} : { tokensPerSecond }) });
     const steps: AssistantMessage[] = [];
     const requests: FauxRequestRecord[] = [];
-    const factory = async (context: TranscriptContext, options?: unknown): Promise<AssistantMessage> => {
+    const factory = async (context: TranscriptContext, _options?: unknown): Promise<AssistantMessage> => {
       const messages = [...context.messages];
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
       const lastToolResult = [...messages].reverse().find((m) => m.role === "toolResult");

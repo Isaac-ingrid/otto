@@ -4,7 +4,7 @@
 // switch, or cancel (protocol §7.3, spec §9, ADR-0001 decision 6). The card resolves to one
 // command, never the Thread's latest worker.
 import { beforeEach, describe, expect, it } from "vitest";
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import {
   configureAndBind,
   ownerStub,

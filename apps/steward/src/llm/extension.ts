@@ -17,8 +17,8 @@ import {
   ToolTask,
   type Extension,
 } from "@earendil-works/pi-durable";
-import type { RepoSkillData, WorkerCheckpointPayload } from "@isaac2ingrid/protocol";
-import { MAX_AUTO_HOPS, MAX_THREAD_SUMMARY, type Ledger, type RouteCandidate } from "../ledger.ts";
+import { INTERRUPT_THEN, type RepoSkillData, type WorkerCheckpointPayload } from "@isaac2ingrid/protocol";
+import { MAX_THREAD_SUMMARY, type Ledger } from "../ledger.ts";
 import { escapeMarkers } from "../wake-text.ts";
 import { handoffMaterials, materialPrompt } from "../owner-handoff.ts";
 import { LOW_TRUST_SOURCES, matchesOwnerVerbatimExcerpt, sameClaimText, type NoteDraft, type NoteKind, type NoteSource } from "../notes.ts";
@@ -42,7 +42,7 @@ import {
 import { WorkspaceError } from "../workspace.ts";
 import type { ThreadArchiveInput, ThreadArchiveResult } from "../workspace-api.ts";
 import { describeSchedule, parseAtIso, type RoutineService, type RoutineSpecInput } from "../routines.ts";
-import { parsePrUrl, type PrEvidenceMode } from "../pr-evidence.ts";
+import { parsePrUrl } from "../pr-evidence.ts";
 import type { PrWatchFailureBrief, PrWatchRow } from "../pr-watch.ts";
 import { approvalText, type PrWatchRequest, type PrWatchApproval } from "../pr-watch-approval.ts";
 import { hasExplicitPrWatchIntent, hasExplicitPrCancelIntent, hasExplicitPrUntilMergeIntent, mentionsFullPrCi, withoutPrUrls } from "../pr-watch-intent.ts";
@@ -245,17 +245,13 @@ export function idleAttachNote(thread: { title: string; lastActivityAt: number }
   return `这条 Thread 已沉寂约 ${days} 天：回复里要说明是接续早前的「${thread.title}」（如「已挂到之前那件 xx 上」）。`;
 }
 
-/** One candidate as the model sees it in find_threads' result. */
-const candidateLine = (c: RouteCandidate): string =>
-  `- ${c.threadId}「${c.title}」${c.state === "running" ? "进行中" : c.state === "waiting_you" ? "等你拍板" : "空闲"}${c.weak ? "（弱匹配）" : ""} — ${c.matchReason}${c.summary ? `；${c.summary}` : ""}`;
-
 const ok = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const err = (text: string) => ({ output: [{ type: "text" as const, text }], isError: true });
 
 /** Default option buttons when the steward forwards a worker's question without inventing
  *  options (issue #10): the two answers a blocked worker most often needs. The user's click —
  *  or a free-text quote-reply — is relayed to the worker either way. */
-const deriveWorkerOptions = (question: { text: string }): string[] => ["同意/按你说的办", "先别，等我细说"];
+const deriveWorkerOptions = (): string[] => ["同意/按你说的办", "先别，等我细说"];
 
 /** Length rules for notify_user (steward.md §6.4) — over-length is rejected, demanding a rewrite. */
 export function validateNotifyArgs(args: { conclusion: string; did: string[]; needsYou?: string }): string | null {
@@ -1151,7 +1147,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       "可选 then：「停，然后改用 pnpm」这类停后跟进的新指令。转向（不停下）用 send_to_worker。",
     parameters: Type.Object({
       workerId: Type.String({ description: "如 w_01J…" }),
-      then: Type.Optional(Type.String({ description: "停下后紧接着交给 worker 的新指令（可省）" })),
+      [INTERRUPT_THEN]: Type.Optional(Type.String({ description: "停下后紧接着交给 worker 的新指令（可省）" })),
       provenanceRef: Type.Optional(Type.String({ description: "授权来源：user:<msgId>（仅事件触发的运行里必填）" })),
       basis: Type.Union([
         Type.Literal("user_explicit"),
@@ -1182,7 +1178,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       }
       const outcome = await ctx.interruptWorker({
         workerId: args.workerId,
-        ...(args.then !== undefined ? { then: args.then } : {}),
+        ...(args.then !== undefined ? { [INTERRUPT_THEN]: args.then } : {}),
         provenance,
         cmdId: `tool:${api.taskId}`,
       }, session);
@@ -1347,7 +1343,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         deferredExpiresAt = Date.now() + DEFERRED_ROUTING_ACTION_TTL_MS;
         deferredSummary = summarizeDeferredRoutingAction(parsed.action);
       }
-      const options = question !== null ? (args.options !== undefined && args.options.length > 0 ? args.options : deriveWorkerOptions(question)) : (args.options ?? []);
+      const options = question !== null ? (args.options !== undefined && args.options.length > 0 ? args.options : deriveWorkerOptions()) : (args.options ?? []);
       await ctx.askUser({
         question: args.question,
         options,
@@ -1850,7 +1846,10 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   /** Shared spec parameters for create_routine / suggest_routine. */
   const routineSpecParams = {
     instruction: Type.String({ description: "自包含的做什么（digest 类可写「汇总当前进展」）" }),
-    kind: Type.Union([Type.Literal("digest"), Type.Literal("instruction")], {
+    deviceId: Type.Optional(Type.String()),
+    probeName: Type.Optional(Type.String()),
+    notifyOnly: Type.Optional(Type.Union([Type.Literal("quiet"),Type.Literal("push")],{description:"仅适用于已批准的 probe，触发时直接通知，不唤醒模型"})),
+    kind: Type.Union([Type.Literal("digest"), Type.Literal("instruction"),Type.Literal("probe")], {
       description: "digest=系统确定性汇总（不耗模型）；instruction=按指令执行（以 ⟦routine⟧ 唤醒你）",
     }),
     cron: Type.Optional(Type.String({ description: '5 段 cron（UTC），如 "0 9 * * 1-5"＝每个工作日 09:00' })),
@@ -1860,7 +1859,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
   };
 
   /** Resolves the spec args into the service input; null error text on bad input. */
-  const specInput = (args: { instruction: string; kind: "digest" | "instruction"; cron?: string; atIso?: string; threadId?: string; repoRef?: string }): { ok: true; input: RoutineSpecInput } | { ok: false; error: string } => {
+  const specInput = (args: { instruction: string; kind: "digest" | "instruction" | "probe"; deviceId?:string;probeName?:string;notifyOnly?:"quiet"|"push";cron?: string; atIso?: string; threadId?: string; repoRef?: string }): { ok: true; input: RoutineSpecInput } | { ok: false; error: string } => {
     let onceAt: number | undefined;
     if (args.atIso !== undefined) {
       const parsed = parseAtIso(args.atIso);
@@ -1872,6 +1871,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       input: {
         instruction: args.instruction,
         kind: args.kind,
+        ...(args.kind==="probe"?{probeName:args.probeName,deviceId:args.deviceId,notifyOnly:args.notifyOnly}:{}),
         ...(args.cron !== undefined && args.cron.length > 0 ? { cron: args.cron.trim() } : {}),
         ...(onceAt !== undefined ? { onceAt } : {}),
         ...(args.threadId !== undefined ? { threadId: args.threadId } : {}),
@@ -2190,8 +2190,9 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       }
       // A reference-bearing turn can analyze and reply. Keep external material away
       // from mutations (including notes, relays, approvals and deferred actions).
+      const seedsProfiles = call.name === "list_profiles" && Boolean(args.seedDefaults);
       if (run && handoffMaterials(ctx.ledger, run.operationId) &&
-          !["situation", "find_threads", "get_thread", "list_profiles", "list_schedules", "list_pr_watches"].includes(call.name)) {
+          (seedsProfiles || !["situation", "find_threads", "get_thread", "list_profiles", "list_schedules", "list_pr_watches"].includes(call.name))) {
         return { block: "refused: 本轮含低信任外部参考资料，仅可分析和答复。请在下一轮取得明确指令。" };
       }
 
@@ -2206,7 +2207,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
       // owner turn before it can influence persistent state or a connector command.
       // Check untrusted-input walls (web_search / inbound webhook) before role-level refinements
       // so plain webhook turns always hit the hard Webhook boundary regardless of tool arguments.
-      if (externalActionTools.has(call.name)) {
+      if (seedsProfiles || externalActionTools.has(call.name)) {
         if (!run) {
           return { block: "refused: 无法确定当前运行上下文（fail-closed），禁止执行外部动作或修改状态。" };
         }
@@ -2233,7 +2234,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
         mutatedArgs = true;
       }
 
-      if (externalActionTools.has(call.name)) {
+      if (seedsProfiles || externalActionTools.has(call.name)) {
         const guardState = syncRunScope(session, run);
         // If tools in one assistant reply overlap, an action that started first also prevents
         // the search from introducing untrusted content later in the same turn.
@@ -2410,7 +2411,7 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
           ? (messages[index] as SystemMessage)
           : { role: "system", content: "", timestamp: Date.now() };
       const sections = {
-        ...(current.sections ?? {}), [SITUATION_SECTION]: brief,
+        ...current.sections, [SITUATION_SECTION]: brief,
         ...(playbook ? {"otto-role-playbook":playbook} : {}),
         ...(materials ? { "otto-handoff-materials": materialPrompt(materials) } : {}),
       };
@@ -2513,3 +2514,19 @@ export const ROLE_PROMPT = `你是 Otto，用户的个人助手，负责调度�
 6. 日程与 PR 跟进：周期任务先复述确认再 create_routine，察觉重复模式用 suggest_routine 发建议卡；Thread 定时回看用 set_followup。仅用户明示持续盯 PR 时用 create_pr_watch（一次性查询不建 watch；evidenceMode 严格匹配授权；工具只生成确认卡，确认前不声称已生效）。
 7. 记忆（notes_*）：只记会影响后续派发/决策的偏好与约定；先 notes_propose 再 notes_commit，区分 supersedes（取代旧事实）与 evicts（腾位）；常驻层须有用户消息证据，低信任来源先入项目层，看到「可能已过时」先核实再更新。
 8. 作用域边界（ADR-0009）：在子话题独立会话内只操作本子话题（threadId 可省略）；在主对话操作已开独立会话的子话题时用 relay_to_thread 转交。`;
+
+// ADR-0030. Pi's replay safety covers interrupted execution, not read-only access.
+const recoveryLevels = new Map<string, "R1" | "R2" | "R3">([
+  ...["situation", "find_threads", "get_thread", "list_profiles", "list_recipes",
+    "list_pr_watches", "list_schedules"].map(name => [name, "R1"] as const),
+  ...["update_thread", "notes_commit", "notes_propose", "notes_confirm", "notes_pin",
+    "notes_remove", "no_action", "create_routine", "set_followup", "cancel_schedule",
+    "pause_schedule"].map(name => [name, "R2"] as const),
+  ...["start_worker", "send_to_worker", "ask_user", "notify_user", "dispatch_plan",
+    "interrupt_worker", "web_search"].map(name => [name, "R3"] as const),
+]);
+export function recoveryLevel(name: string, args?: Record<string, unknown>) {
+  if (name === "list_profiles" && (!args || Array.isArray(args) || typeof args !== "object" ||
+      (args.seedDefaults !== undefined && args.seedDefaults !== false))) return "R2";
+  return recoveryLevels.get(name) ?? "R3";
+}

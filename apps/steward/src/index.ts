@@ -2,6 +2,7 @@ import { getAgentByName, routeAgentRequest } from "agents";
 import { parseToken } from "@isaac2ingrid/protocol";
 import { extractBearerToken, isWellFormedApiToken } from "./api-tokens.ts";
 import { isKnownApiV1Path, matchApiV1Route } from "./api-v1-routes.ts";
+import { feedbackPath } from "./external-feedback.ts";
 import { buildShareNotFoundResponse, parsePublicSharePath } from "./artifact-share-render.ts";
 import { GENERIC_WEBHOOK_MAX_BYTES, externalRoute, parseInboundWebhookPath, readBoundedBytes } from "./inbound-adapters.ts";
 import { bearer, resolveServerKeys } from "./auth.ts";
@@ -61,6 +62,7 @@ async function workspaceShell(env: Env, url: URL): Promise<Response> {
         "script-src 'self'",
         "style-src 'self'",
         "img-src 'self' data:",
+        "media-src 'self'",
         "manifest-src 'self'",
         `connect-src 'self' ${socket}`,
         "frame-src 'self'",
@@ -118,10 +120,10 @@ async function edgePreviewBudget(env: Env, ip: string): Promise<boolean> {
   }
 }
 
-async function edgeShareAssetBudget(env: Env, ip: string): Promise<boolean> {
+async function edgeShareAssetBudget(env: Env, ip: string, scope="share-asset"): Promise<boolean> {
   if (!env.WEBHOOK_RATE_LIMITER) return true;
   try {
-    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `share-asset:${ip}` })).success;
+    return (await env.WEBHOOK_RATE_LIMITER.limit({ key: `${scope}:${ip}` })).success;
   } catch {
     return false;
   }
@@ -167,7 +169,7 @@ export default {
     const url = new URL(request.url);
 
     if ((request.method === "GET" || request.method === "HEAD") &&
-        (url.pathname === LOGO_PATH || url.pathname === AVATAR_PATH || url.pathname === LOGIN_SCRIPT_PATH)) {
+        (url.pathname === LOGO_PATH || url.pathname === AVATAR_PATH || url.pathname === "/i18n.js" || url.pathname === "/feedback.js" || url.pathname === "/feedback.css" || url.pathname === LOGIN_SCRIPT_PATH)) {
       const asset = await env.ASSETS.fetch(request);
       const headers = new Headers(asset.headers);
       headers.set("cache-control", "public, max-age=0, must-revalidate");
@@ -300,6 +302,29 @@ export default {
       return stub.fetch(request);
     }
 
+    if(url.pathname==="/media-upload" || url.pathname.startsWith("/media/")) {
+      const upload=url.pathname==="/media-upload";
+      if(request.method!==(upload?"POST":"GET")) return buildShareNotFoundResponse();
+      if(upload && !await edgeAuthBudget(env,"media-upload",request.headers.get("CF-Connecting-IP")??"unknown")) return rateLimited();
+      const headers=new Headers(request.headers);
+      headers.delete("cookie");
+      if(!upload) headers.delete("authorization");
+      const stub=await getAgentByName(env.Steward,"owner");
+      return stub.fetch(new Request(request,{headers}));
+    }
+    if (url.pathname.startsWith("/f/")) {
+      const path=feedbackPath(request);
+      if (!path) return buildShareNotFoundResponse();
+      const ip=request.headers.get("CF-Connecting-IP") ?? "unknown";
+      const allowed=path.key ? await edgeShareAssetBudget(env,ip,"feedback-asset")
+        : await edgeAuthBudget(env,path.submit?"feedback-submit":"feedback-read",ip);
+      if (!allowed) return rateLimited();
+      const headers=new Headers(request.headers);
+      headers.delete("cookie");
+      headers.delete("authorization");
+      const stub=await getAgentByName(env.Steward,"owner");
+      return stub.fetch(new Request(request,{headers}));
+    }
     // ADR-0019 Decision 3: Public read-only artifact share routes (`/s/:token` and `/s/:token/assets/:relKey`).
     // Malformed tokens get generic 404 at the edge without waking the DO. Main pages share
     // `LOGIN_RATE_LIMITER` (`share:<ip>`, 10/60s), while image assets use the existing

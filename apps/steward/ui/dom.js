@@ -3,7 +3,28 @@
 // card text, thread titles and repository names come from agents and repositories, so none of
 // it may ever be parsed as HTML.
 
+const UNSAFE_URL = /^(?:(?:javascript|vbscript):|data:(?:text\/html|image\/svg\+xml))/i;
 const SVG_NS = 'http://www.w3.org/2000/svg';
+
+// Both HTML and SVG builders accept dynamic attribute maps. Validate the exact
+// string passed to the browser, including URL-parser whitespace normalization.
+function setProp(element, name, value) {
+  const key = name.trim().toLowerCase();
+  if (key.startsWith('on')) {
+    if (typeof value !== 'function') throw new TypeError('Expected an event listener');
+    element.addEventListener(key.slice(2), value);
+    return;
+  }
+  const text = value === true ? '' : String(value);
+  if (key.toUpperCase() === 'SRCDOC' || key === 'style') throw new TypeError('Unsafe attribute');
+  if (/^(?:(?:xlink:)?href|src|srcset|action|formaction|data|poster|background|cite|ping|codebase|manifest)$/.test(key)) {
+    const urls = key === 'srcset' ? text.split(',') : [text];
+    if (urls.some(url => UNSAFE_URL.test(url.replace(/[^\x21-\uffff]/g, '')))) {
+      throw new TypeError('Unsafe URL');
+    }
+  }
+  element.setAttribute(name, text);
+}
 
 /**
  * h('div', { class: 'x', dataset: { id: 1 }, onclick: fn, style: { width: '4px' } }, child, [children])
@@ -16,9 +37,7 @@ export function h(tag, props, ...children) {
     if (name === 'class') element.className = value;
     else if (name === 'dataset') Object.assign(element.dataset, value);
     else if (name === 'style') for (const [property, entry] of Object.entries(value)) element.style.setProperty(property, entry);
-    else if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
-    else if (value === true) element.setAttribute(name, '');
-    else element.setAttribute(name, String(value));
+    else setProp(element, name, value);
   }
   append(element, children);
   return element;
@@ -38,9 +57,7 @@ export function svg(tag, props, ...children) {
   for (const [name, value] of Object.entries(props ?? {})) {
     if (value === undefined || value === null || value === false) continue;
     if (name === 'dataset') Object.assign(element.dataset, value);
-    else if (name.startsWith('on')) element.addEventListener(name.slice(2), value);
-    else if (value === true) element.setAttribute(name, '');
-    else element.setAttribute(name, String(value));
+    else setProp(element, name, value);
   }
   append(element, children);
   return element;

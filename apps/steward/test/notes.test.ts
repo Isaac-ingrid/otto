@@ -1566,7 +1566,6 @@ describe("notes daily maintenance: the alarm, the ask, the reports (issue #19)",
       if (pred(rows)) return;
       if (Date.now() > deadline) {
         const dump = await runInDurableObject(ownerStub(), (instance: Steward) => {
-          const ledger = (instance as unknown as { ledger: Ledger }).ledger;
           const raw = (instance as unknown as { sql: <T = Record<string, unknown>>(s: TemplateStringsArray, ...v: unknown[]) => T[] }).sql.bind(instance);
           return {
             notes: raw`SELECT noteId, layer, lastUsedAt, pinned, status FROM sh_note`,

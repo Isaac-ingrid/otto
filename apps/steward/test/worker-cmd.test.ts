@@ -2,11 +2,10 @@
 // may `send`/`interrupt` it directly — dispatched through the same Dispatcher path a steward
 // tool call uses, with the real cmd_ack/cmd_result relayed back (never a fabricated optimistic
 // one), and the target server-verified by `subscribe` state rather than trusted from the message.
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
 import {
-  FakeConnector,
   configureAndBind,
   connectWeb,
   ownerStub,
@@ -16,7 +15,7 @@ import {
   webLogin,
 } from "./helpers.ts";
 
-async function dispatchOneWorker(fake: FakeConnector): Promise<{ threadId: string; workerId: string }> {
+async function dispatchOneWorker(): Promise<{ threadId: string; workerId: string }> {
   await ownerStub().dispatchForTest({ prompt: "修复登录 bug", repoRef: "repo-a", newTitle: "修复登录 bug" });
   return waitForWorkerState("idle");
 }
@@ -59,7 +58,7 @@ describe("§6.8: direct worker chat from an open session view", () => {
   it("dispatches a subscribed send, relays the real cmd_ack and cmd_result, and clears the relay row", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
     const { ws, reader } = await connectWeb(cookie);
 
@@ -114,7 +113,7 @@ describe("§6.8: direct worker chat from an open session view", () => {
   it("refuses a bare interrupt on an already-idle worker directly without queueing an outbox row or leaking relay state", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
     const { ws, reader } = await connectWeb(cookie);
 
@@ -133,7 +132,7 @@ describe("§6.8: direct worker chat from an open session view", () => {
   it("refuses worker_cmd for a workerId the connection never subscribed to", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
     const { ws, reader } = await connectWeb(cookie);
 
@@ -167,7 +166,7 @@ describe("§6.8: direct worker chat from an open session view", () => {
   it("drops a pending relay when the browser disconnects before the result arrives", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
     const { ws } = await connectWeb(cookie);
 

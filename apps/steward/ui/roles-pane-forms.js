@@ -1,6 +1,6 @@
 // Pure form renderers and draft validators for Resident Roles Control Plane tab (ADR-0010 / ADR-0002).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
-import { h, icon } from './dom.js';
+import { h } from './dom.js';
 import { t, tOr } from './i18n.js';
 import { MANAGED_SKILL_INDEX_BUDGET, estimateRoleSkillIndexChars } from './managed-skills-pane.js';
 import { formatCompactTokens } from './telemetry.js';

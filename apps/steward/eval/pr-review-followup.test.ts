@@ -17,7 +17,7 @@ test('follow-up P1: explicit Chinese refusal cannot create a watch', async () =>
   assert.equal(result.watches.filter(w => w.status === 'active').length, 0);
 });
 test('follow-up P1: inventory question cannot create a watch', async () => {
-  const { url, ...withoutUrl } = create;
+  const { url: _url, ...withoutUrl } = create;
   const result = await probe(4, '现在都在盯哪些 PR？', 'create_pr_watch', withoutUrl);
   assert.equal(result.watches.filter(w => w.status === 'active').length, 0);
 });

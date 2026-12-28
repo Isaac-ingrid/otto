@@ -11,6 +11,8 @@
 // 3. Zero working-tree mutation: fetches PR diff via `readGitPrDiff` (`-c core.hooksPath=/dev/null`,
 //    no checkout/merge/reset) and explicitly surfaces `octopus_merge_refused` when `parentCount > 2`.
 import type { GitPrDiffPayload, GitPrDiffResultMessage } from "@isaac2ingrid/protocol";
+import { reviewIndependence, reviewerRank, type WriteLineage } from "./review-independence.ts";
+import { jsonOrNull, type WorkerRow } from "./ledger-types.ts";
 import type { SqlExecutor } from "./schema.ts";
 import { escapeMarkers } from "./wake-text.ts";
 
@@ -35,6 +37,8 @@ export interface PrBlindReviewRow {
 export interface BlindReviewerSelection {
   agent: string;
   crossEngine: boolean;
+  independence: ReturnType<typeof reviewIndependence>;
+  model?: string;
 }
 
 const PREFERRED_REVIEWER_ORDER: readonly string[] = [
@@ -48,35 +52,21 @@ const PREFERRED_REVIEWER_ORDER: readonly string[] = [
   "command",
 ];
 
-function agentFamily(agent: string): string {
-  if (agent === "claude-code") return "anthropic";
-  if (agent === "codex") return "openai";
-  return agent;
-}
-
-/** Picks a blind-review engine: prefers a different agent family from `authorAgent` when available
- *  on the target machine; otherwise falls back to a clean isolated session on the available engine. */
+/** Engine names and requested models are selection hints, not runtime evidence. */
 export function selectBlindReviewerAgent(
   authorAgent: string | null | undefined,
   availableAgents: readonly string[],
+  authors: WriteLineage = { engines: authorAgent ? [authorAgent] : [], families: [], complete:false },
+  models: ReadonlyMap<string, string | null> = new Map(),
 ): BlindReviewerSelection | null {
-  const cleanAvailable = availableAgents.filter((k) => Boolean(k));
-  if (cleanAvailable.length === 0) return null;
-
-  const ranked = [
-    ...PREFERRED_REVIEWER_ORDER.filter((k) => cleanAvailable.includes(k)),
-    ...cleanAvailable.filter((k) => !PREFERRED_REVIEWER_ORDER.includes(k)),
-  ];
-
-  if (authorAgent) {
-    const authorFam = agentFamily(authorAgent);
-    const distinct = ranked.find((candidate) => agentFamily(candidate) !== authorFam);
-    if (distinct) {
-      return { agent: distinct, crossEngine: true };
-    }
-  }
-
-  return { agent: ranked[0]!, crossEngine: false };
+  const candidates = [...new Set([...PREFERRED_REVIEWER_ORDER, ...availableAgents])]
+    .filter(a => a && availableAgents.includes(a));
+  const rank = (a:string) => reviewerRank(authors,a,models.get(a));
+  const agent = candidates.sort((a,b) => rank(a)-rank(b))[0];
+  if (!agent) return null;
+  const independence = reviewIndependence(authors,{agent,cleanSession:true,baselineVerified:false});
+  const model = models.get(agent);
+  return {agent, ...(model ? {model} : {}), crossEngine:independence.distinctEngine, independence};
 }
 
 /** Builds a strictly author-isolated blind review prompt from zero-checkout diff facts ONLY.
@@ -127,7 +117,6 @@ export type GitDiffReader = (
 >;
 
 export interface PrepareBlindReviewInput {
-  sql: SqlExecutor;
   watchId: string;
   prUrl: string;
   prNumber?: number;
@@ -136,6 +125,8 @@ export interface PrepareBlindReviewInput {
   deviceId: string;
   repoId: string;
   authorAgent?: string | null;
+  authors?: WriteLineage;
+  models?: ReadonlyMap<string, string | null>;
   availableAgents: readonly string[];
   readGitPrDiff: GitDiffReader;
   now?: () => number;
@@ -165,7 +156,7 @@ export async function prepareZeroCheckoutBlindReview(
   input: PrepareBlindReviewInput,
 ): Promise<PrepareBlindReviewOutcome> {
   const ts = input.now?.() ?? Date.now();
-  const reviewer = selectBlindReviewerAgent(input.authorAgent, input.availableAgents);
+  const reviewer = selectBlindReviewerAgent(input.authorAgent, input.availableAgents, input.authors, input.models);
   if (!reviewer) {
     return {
       ok: false,
@@ -182,24 +173,7 @@ export async function prepareZeroCheckoutBlindReview(
   });
 
   if (!diffRes.ok) {
-    const headKey = input.headSha ?? "unknown";
     if (diffRes.code === "octopus_merge_refused") {
-      input.sql`
-        INSERT INTO sh_pr_blind_review (
-          watchId, head, reviewerAgent, authorAgent, diffStatJson, reviewJson, status, createdAt, updatedAt
-        )
-        VALUES (
-          ${input.watchId}, ${headKey}, ${reviewer.agent}, ${input.authorAgent ?? null},
-          ${JSON.stringify({ refusedReason: "octopus_merge_refused" })},
-          ${null}, 'refused_octopus_merge', ${ts}, ${ts}
-        )
-        ON CONFLICT (watchId, head) DO UPDATE SET
-          status = 'refused_octopus_merge',
-          updatedAt = excluded.updatedAt
-      `;
-      input.sql`
-        UPDATE sh_pr_watch SET blindReviewStatus = 'refused_octopus_merge' WHERE id = ${input.watchId}
-      `;
       return {
         ok: false,
         code: "octopus_merge_refused",
@@ -221,6 +195,9 @@ export async function prepareZeroCheckoutBlindReview(
   }
 
   const diff = diffRes.diff;
+  if (input.headSha && diff.headSha !== input.headSha)
+    return {ok:false, code:"git_failed",message:"PR head changed"};
+  reviewer.independence.baselineVerified = !!input.headSha && !!diff.baseSha && !diff.truncated;
   const prompt = buildAuthorIsolatedBlindReviewPrompt({
     prUrl: input.prUrl,
     ...(input.prNumber !== undefined ? { prNumber: input.prNumber } : {}),
@@ -237,36 +214,41 @@ export async function prepareZeroCheckoutBlindReview(
     crossEngine: reviewer.crossEngine,
   };
 
-  input.sql`
-    INSERT INTO sh_pr_blind_review (
-      watchId, head, reviewerAgent, authorAgent, diffStatJson, reviewJson, status, createdAt, updatedAt
-    )
-    VALUES (
-      ${input.watchId}, ${diff.headSha}, ${reviewer.agent}, ${input.authorAgent ?? null},
-      ${JSON.stringify(diffStat)}, ${JSON.stringify({ promptReady: true, crossEngine: reviewer.crossEngine })},
-      'ready', ${ts}, ${ts}
-    )
-    ON CONFLICT (watchId, head) DO UPDATE SET
-      reviewerAgent = excluded.reviewerAgent,
-      authorAgent = excluded.authorAgent,
-      diffStatJson = excluded.diffStatJson,
-      reviewJson = excluded.reviewJson,
-      status = 'ready',
-      updatedAt = excluded.updatedAt
-  `;
-  input.sql`
-    UPDATE sh_pr_watch SET blindReviewStatus = 'ready' WHERE id = ${input.watchId}
-  `;
-
-  const row = input.sql<PrBlindReviewRow>`
-    SELECT * FROM sh_pr_blind_review WHERE watchId = ${input.watchId} AND head = ${diff.headSha}
-  `[0]!;
-
-  return {
-    ok: true,
-    reviewer,
-    diff,
-    prompt,
-    record: row,
+  const record: PrBlindReviewRow = {
+    watchId: input.watchId, head: diff.headSha, reviewerAgent: reviewer.agent,
+    authorAgent: input.authorAgent ?? null, diffStatJson: JSON.stringify(diffStat),
+    reviewJson: JSON.stringify({ promptReady: true, crossEngine: reviewer.crossEngine,
+      independence: reviewer.independence, authors: input.authors }),
+    status: "ready", createdAt: ts, updatedAt: ts,
   };
+  return { ok: true, reviewer, diff, prompt, record };
+}
+
+// A repeat dispatch describes the existing worker, never the newly ranked
+// candidate. Older rows may lack independence evidence, so default to no claim.
+export function dispatchedReviewer(record: PrBlindReviewRow, worker: WorkerRow | null): BlindReviewerSelection {
+  const agent = worker?.agent ?? record.reviewerAgent;
+  const saved = agent === record.reviewerAgent
+    ? jsonOrNull<Partial<BlindReviewerSelection>>(record.reviewJson) : null;
+  const independence = saved?.independence ?? reviewIndependence(
+    { engines: [], families: [], complete: false },
+    { agent, cleanSession: true, baselineVerified: false },
+  );
+  return { agent, ...(worker?.requestedModel ? {model:worker.requestedModel} : {}),
+    crossEngine: independence.distinctEngine, independence };
+}
+
+// Called inside the worker registration transaction. Only replace an undispatched plan.
+export function recordBlindDispatch(sql: SqlExecutor, plan: PrBlindReviewRow) {
+  sql`INSERT INTO sh_pr_blind_review
+    (watchId,head,reviewerAgent,authorAgent,diffStatJson,reviewJson,status,createdAt,updatedAt)
+    VALUES (${plan.watchId},${plan.head},${plan.reviewerAgent},${plan.authorAgent},
+      ${plan.diffStatJson},${plan.reviewJson},'dispatched',${plan.createdAt},${Date.now()})
+    ON CONFLICT(watchId,head) DO UPDATE SET reviewerAgent=excluded.reviewerAgent,
+      authorAgent=excluded.authorAgent,diffStatJson=excluded.diffStatJson,reviewJson=excluded.reviewJson,
+      status=excluded.status,updatedAt=excluded.updatedAt
+    WHERE sh_pr_blind_review.status IN ('ready','refused_octopus_merge','diff_failed')`;
+  if (!sql<{n:number}>`SELECT changes() AS n`[0]?.n) return false;
+  sql`UPDATE sh_pr_watch SET blindReviewStatus='dispatched' WHERE id=${plan.watchId}`;
+  return true;
 }

@@ -1,4 +1,4 @@
-// ADR-0011 Stage 3 workspace & Control Plane integration tests (docs/plan/projects-and-thread-dependencies.md §6 & §7.1):
+// ADR-0011 Stage 3 workspace & Control Plane integration tests (docs/plan/archive/projects-and-thread-dependencies.md §6 & §7.1):
 // - `?project=<slug>` URL synchronization, single-channel preservation, and sidebar / Needs you lens filtering.
 // - Project repository prioritization for the new Thread modal.
 // - Read-time `depStatus` (`none` / `blocked` / `ready`) & upstream/downstream projection on workspace snapshot Threads.

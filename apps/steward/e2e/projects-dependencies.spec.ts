@@ -328,7 +328,14 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await readyMsg.locator('select[data-focus^="depready-repo:"]').selectOption("repo-z-web");
       await expect(startNowBtn).toHaveText("Start in z-web");
       await expect(startNowBtn).toBeEnabled();
+      // A write dispatch requires the native confirmation in addition to repository selection.
+      const confirmation = page.waitForEvent("dialog").then(async dialog => {
+        const prompt = { type: dialog.type(), message: dialog.message() };
+        await dialog.accept();
+        return prompt;
+      });
       await startNowBtn.click();
+      expect(await confirmation).toMatchObject({ type: "confirm", message: expect.stringContaining("Start in z-web") });
       const downstreamCmd = await connector.waitForCmdCount(2);
       expect(downstreamCmd.args).toMatchObject({ threadId: stageBId, repoId: "repo-z-web", mode: "write" });
       expect(downstreamCmd.args.prompt).toContain("Published Ed25519 token signer and JWKS route");

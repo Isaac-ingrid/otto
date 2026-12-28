@@ -3,7 +3,6 @@
 import { createHash } from "node:crypto";
 import {
   containsManagedSkillSecret,
-  MANAGED_SKILL_MAX_BYTES,
   ManagedSkillRemoveSchema,
   ManagedSkillUpsertSchema,
   MAX_SKILLS_PER_ROLE,

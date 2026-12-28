@@ -247,7 +247,7 @@ export function createWorktreeAuditPane(deps) {
         wt.data = data;
         wt.status = 'ready';
         const validKeys = new Set(data.items.filter((i) => i.selectable).map((i) => i.itemKey));
-        for (const key of [...wt.selected]) {
+        for (const key of wt.selected) {
           if (!validKeys.has(key)) wt.selected.delete(key);
         }
         if (wt.repoId && !data.repos.some((r) => r.repoId === wt.repoId)) {

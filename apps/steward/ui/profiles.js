@@ -118,6 +118,7 @@ export function normalizeProfileDraft(draft) {
     model,
     reasoningEffort,
     defaultMode,
+    ...(draft.modelFallbackText?.trim() ? { fallbackModels: draft.modelFallbackText.split(/[\s,，]+/).filter(Boolean) } : {}),
     fallbackProfiles,
     enabled: draft.enabled !== false,
   };
@@ -155,6 +156,7 @@ function draftFromProfile(p) {
     model: p.model ?? '',
     reasoningEffort: p.reasoningEffort ?? '',
     defaultMode: isReadonlyLockedRole(p.roleKind) ? 'readonly' : p.defaultMode,
+    modelFallbackText: (p.fallbackModels ?? []).join(", "),
     fallbackText: Array.isArray(p.fallbackProfiles) ? p.fallbackProfiles.join(', ') : '',
     enabled: p.enabled !== false,
     errorText: null,
@@ -439,6 +441,9 @@ export function createProfilesPane(deps) {
         value: ed.fallbackText,
         oninput: (e) => { ed.fallbackText = e.target.value; },
       }),
+      h('input', { class:'cp-input', disabled:busy, value:ed.modelFallbackText ?? '',
+        placeholder:t('profileFallbackHint'), 'aria-label':t('profileFallbackModels'),
+        oninput:e=>{ ed.modelFallbackText=e.target.value; } }),
       h('textarea', {
         class: 'cp-textarea',
         rows: 3,

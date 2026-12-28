@@ -236,7 +236,7 @@ export class StewardApiV1Service {
       return await this.dispatchRoute(request, url, match, principal);
     } catch (error) {
       if (error instanceof WorkspaceError) {
-        return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        return json({ error: error.code, ...error.details }, error.status);
       }
       throw error;
     }

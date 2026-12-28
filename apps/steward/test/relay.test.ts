@@ -7,7 +7,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   configureAndBind,
-  messageEvent,
   ownerStub,
   pairFakeConnector,
   postEvent,
@@ -316,7 +315,7 @@ describe("the resume send failing reverts the worker and tells the user", () => 
   it("a rejected resume send → idle again, a red failure card, no ghost starting", async () => {
     const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false });
     await fake.connect();
-    const { threadId, workerId } = await runLeg1(fake);
+    const { threadId } = await runLeg1(fake);
     const outcome = await ownerStub().dispatchForTest({ prompt: "第二棒", repoRef: "repo-a", threadId });
     expect(outcome).toMatchObject({ continuation: { action: "resume" } });
     const [, cmd2] = await fake.waitForCmds(2);

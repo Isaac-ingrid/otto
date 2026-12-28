@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`089`) shared between
+// Zero-dependency production verification manifest (`050`–`093`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -23,9 +23,10 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–089",
-  latestMigration: "089_external_delegation_and_slack",
+  migrationRange: "050–093",
+  latestMigration: "093_bounded_media_annotations",
   tables: [
+    "sh_model_backup", "sh_model_recovery",
     "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox",
     "sh_consult_root", "sh_consult_request",
     "sh_watch_observation", "sh_intent_watch",
@@ -62,14 +63,26 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "sh_api_token",
     "sh_api_event",
     // 081 (ADR-0019)
-    "sh_artifact_share",
+    "sh_artifact_share", "sh_artifact_share_copy", "sh_artifact_feedback_link", "sh_artifact_feedback_item", "sh_artifact_media",
     "sh_auto_share_policy",
     // 082 (ADR-0020)
     "sh_squad_recipe",
-    "sh_thread_constraint", "sh_continuation_brief", "sh_context_policy", "sh_context_state",
+    "sh_idle_maintenance", "sh_thread_constraint", "sh_continuation_brief", "sh_context_policy", "sh_context_state",
     "sh_owner_takeover", "sh_takeover_phase", "sh_takeover_review", "sh_takeover_reminder",
   ],
   columns: [
+    { table:"sh_artifact_asset",column:"timestampMs" },
+    ...["shareId", "relKey", "data"].map(column => ({table:"sh_artifact_share_copy",column})),
+    ...["linkId", "shareId", "artifactId", "snapshotSha256", "tokenSha256", "tokenEnc", "passwordHash", "createdAt", "expiresAt", "revokedAt"].map(column => ({table:"sh_artifact_feedback_link",column})),
+    ...["itemId", "linkId", "note", "nickname", "markJson", "createdAt", "reviewStatus", "visibility", "repairStatus", "publicSummary", "mergedInto"].map(column => ({table:"sh_artifact_feedback_item",column})),
+    ...["mediaId", "artifactId", "threadId", "workerId", "sha256", "mimeType", "byteLength", "durationMs", "createdAt", "expiresAt", "state", "annotationsJson", "deleteAttempt"].map(column => ({table:"sh_artifact_media",column})),
+    ...["id","configJson"].map(column => ({table:"sh_model_backup",column})),
+    ...["operationId","budgetDay","reservedMicros","provider","modelId"].map(column => ({table:"sh_model_recovery",column})),
+    { table:"sh_routine",column:"notifyOnly" },
+    { table:"sh_agent_profile", column:"fallbackModelsJson" },
+    ...["probeWorkerId","limitedModel"].map(column => ({table:"sh_agent_cooldown",column})),
+    ...["id","budgetDay","reservedMicros","homeResetAt","prepared","consumed","expired","discarded"].map(column => ({ table: "sh_idle_maintenance", column })),
+    { table:"sh_continuation_brief", column:"consumed" },
     ...["botId","label","credentialVerifier","scopeJson","quotaPolicyJson","enabled","revision","createdAt","revokedAt"].map(column => ({ table: "sh_external_bot", column })),
     ...["botId","requestId","requestDigest","threadId","subjectRevision","botRevision","resultSubmissionAllowed","status","resultDigest","resultReceivedAt","scopedResultRef","createdAt","expiresAt","requestJson","responseJson"].map(column => ({ table: "sh_external_request", column })),
     ...["installationId","teamId","appId","botUserId","sealedBotToken","sealedSigningSecret","channelId","routeId","repoId","roleId","workspaceOrigin","enabled","revision","createdAt","revokedAt"].map(column => ({ table: "sh_slack_installation", column })),
@@ -170,6 +183,7 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_worker", column: "recipeSpecJson" },
   ],
   indexes: [
+    "idx_model_recovery_day",
     "idx_slack_team", "idx_slack_thread", "idx_slack_due", "idx_external_quota",
     "idx_role_suggestion_owner_dedup", "idx_intent_watch_due", "idx_consult_request_root",
     "idx_role_playbook_active", "idx_council_worker",
@@ -202,6 +216,7 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_api_event_ts",
     "idx_sh_timeline_kind_ts",
     // 081: ADR-0019 artifact share indexes
+    "idx_feedback_share", "idx_feedback_inbox", "idx_media_expiry", "idx_media_artifact",
     "idx_sh_artifact_share_artifact",
     "idx_sh_artifact_share_active_origin",
     // 082: ADR-0020 declarative squad recipe index
@@ -246,6 +261,11 @@ export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
   { method: "GET", path: "/app/api/artifacts/shares", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "POST", path: "/app/api/workers/w_probe/handoff", expectedStatus: 401, gateDescription: "registered & session-gated" },
   { method: "GET", path: "/app/api/artifacts/art_probe/frame-url", expectedStatus: 401, gateDescription: "registered & session-gated" },
+  { method:"POST", path:"/app/api/artifacts/feedback", expectedStatus:401, gateDescription:"owner-only feedback management" },
+  { method:"POST", path:"/app/api/artifacts/evidence-review", expectedStatus:401, gateDescription:"owner-only evidence review" },
+  { method:"GET", path:"/f/malformed-token", expectedStatus:404, gateDescription:"invalid feedback token rejected at edge" },
+  { method:"POST", path:"/s/sh1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", expectedStatus:404, gateDescription:"share stays GET-only" },
+  { method:"GET", path:"/media/invalid", expectedStatus:404, gateDescription:"unsigned media is private" },
   { method: "GET", path: "/s/malformed-token", expectedStatus: 404, gateDescription: "malformed share token rejected at edge with generic 404" },
   { method: "GET", path: "/s/sh1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", expectedStatus: 404, gateDescription: "unknown well-formed share token returns generic 404" },
   { method: "GET", path: "/artifact-frame/art_probe", expectedStatus: 403, gateDescription: "cookie-blind & HMAC-gated" },

@@ -206,7 +206,7 @@ export class DeploymentAuth {
         }
         // A new verifier starts with a clean admission state, including first-time setup after
         // a temporary screening outage that anonymous requests may have exercised.
-        this.#sql`DELETE FROM sh_auth_limit`;
+        this.#sql`DELETE FROM sh_auth_limit WHERE bucket GLOB 'password:*' OR bucket GLOB 'passkey:*'`;
         // First-time password provisioning must not invalidate links/sessions opened before
         // the password existed. Only an actual password replacement or removal revokes them.
         if (previous) {
@@ -229,14 +229,15 @@ export class DeploymentAuth {
     const normalized = password.normalize("NFC");
     const salt = randomBytes(16).toString("hex");
     const row = { salt, digest: await passwordDigest(normalized, salt), revision: crypto.randomUUID() };
-    const previous = this.#sql<PasswordRow>`SELECT salt, digest, revision FROM sh_auth_password WHERE id = 0`[0];
+    const sql = this.#sql;
+    const previous = sql<PasswordRow>`SELECT salt, digest, revision FROM sh_auth_password WHERE id = 0`[0];
     this.#transaction(() => {
-      this.#sql`DELETE FROM sh_auth_password`;
-      this.#sql`INSERT INTO sh_auth_password (id, salt, digest, revision)
+      sql`DELETE FROM sh_auth_password`;
+      sql`INSERT INTO sh_auth_password (id, salt, digest, revision)
         VALUES (0, ${row.salt}, ${row.digest}, ${row.revision})`;
-      this.#sql`DELETE FROM sh_web_session`;
-      this.#sql`DELETE FROM sh_web_link`;
-      this.#sql`DELETE FROM sh_auth_limit`;
+      sql`DELETE FROM sh_web_session`;
+      sql`DELETE FROM sh_web_link`;
+      sql`DELETE FROM sh_auth_limit WHERE bucket GLOB 'password:*' OR bucket GLOB 'passkey:*'`;
     });
     this.#configuredOverride = normalized;
     this.#availability = "ready";

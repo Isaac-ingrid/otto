@@ -24,7 +24,6 @@ import {
 import type { BriefDecision, HandoffBrief } from "./handoff.ts";
 import type { MachineReliability } from "./machine-status.ts";
 import type { StartWorkerInput } from "./dispatch.ts";
-import type { QuietSection } from "./report-template.ts";
 import { toPersistedAccount } from "./account-slots.ts";
 import { normalizeLineageEngines } from "./auto-handoff-policy.ts";
 import { escapeMarkers } from "./wake-text.ts";
@@ -590,6 +589,7 @@ export interface RoutineRow {
   cron: string | null;
   onceAt: number | null;
   instruction: string;
+  notifyOnly?: "quiet"|"push";
   probeName: string | null;
   deviceId: string | null;
   pausedUntil: number | null;
@@ -636,6 +636,7 @@ export interface RoutineOfferRow {
 export interface RoutineSpecStored {
   instruction: string;
   kind: RoutineKind;
+  notifyOnly?: boolean|"quiet"|"push";
   probeName?: string;
   deviceId?: string;
   cron?: string;
@@ -931,6 +932,7 @@ export const viewRoutine = (r: Record<string, unknown>): RoutineRow => ({
   cron: (r.cron as string | null) ?? null,
   onceAt: (r.onceAt as number | null) ?? null,
   instruction: r.instruction as string,
+  ...(r.notifyOnly==="quiet" || r.notifyOnly==="push" ? {notifyOnly:r.notifyOnly}:{}),
   probeName: (r.probeName as string | null) ?? null,
   deviceId: (r.deviceId as string | null) ?? null,
   pausedUntil: typeof r.pausedUntil === "number" ? r.pausedUntil : null,

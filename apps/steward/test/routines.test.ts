@@ -854,3 +854,27 @@ describe("ADR-0015 follow-up guardrails: bounds, dedup, caps, routine provenance
     expect(fu!.createdBy).toBe("steward");
   }, 20_000);
 });
+
+it("delivers triggered notifyOnly probes without submitting any model input",async()=>{
+  const connector=await pairFakeConnector("local",{repos:[]});
+  connector.localProbes=true;
+  connector.approvedProbes=["watch"];
+  connector.probeResponder=()=>({ok:true,probeName:"watch",output:{triggered:true,summary:"disk low"},durationMs:5});
+  await connector.connect();
+  await scriptModel(fauxAssistantMessage([fauxText("ready")]));
+  await dm("watch","probe-source");
+  await waitRunsSettled();
+  const before=(await modelRequests()).length;
+  const {runInDurableObject}=await import("cloudflare:test");
+  await runInDurableObject(ownerStub(),async(raw:Steward)=>{
+    const svc=(raw as unknown as {routineService:import("../src/routines.ts").RoutineService}).routineService;
+    const result=await svc.create({routineId:"r_notify",kind:"probe",deviceId:connector.deviceId,probeName:"watch",
+      notifyOnly:true,instruction:"notify",onceAt:Date.now()+3600000,createdFromMsg:"probe-source"});
+    expect(result.ok).toBe(true);
+    await svc.fire("r_notify",{time:1002});
+  });
+  await waitWhileOutboundPending();
+  expect((await sentTexts()).some(t=>t.includes("disk low"))).toBe(true);
+  expect((await modelRequests()).length).toBe(before);
+  connector.close();
+});

@@ -1,6 +1,7 @@
 // ADR-0014 Stage 2 verification: migration 075 idempotency, slot-scoped cooldowns & precise
 // clear, `auto` sticky-fill + parallel spread, account pinning + `account_missing` fail-closed,
 // same-family blind-review invariance, and single-writer atomic cold handoff.
+import { INTERRUPT_THEN } from "@isaac2ingrid/protocol";
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { Dispatcher } from "../src/dispatch.ts";
@@ -397,7 +398,7 @@ describe("ADR-0014 Stage 2 — local agent account slots, cooldowns, scheduling 
       expect(s.ledger.workers.get(wTarget)?.lastOutcome).toBe("superseded:account_handoff");
       expect(s.ledger.workers.get(wTarget)?.worktreeStatus).toBe("none");
       expect((await s.dispatcher.sendToWorker({ workerId: wTarget, text: "hi", intent: "auto", provenance: "test", cmdId: "old:send" })).kind).toBe("refused");
-      expect((await s.dispatcher.interruptWorker({ workerId: wTarget, then: "hi", provenance: "test", cmdId: "old:int" })).kind).toBe("refused");
+      expect((await s.dispatcher.interruptWorker({ workerId: wTarget, [INTERRUPT_THEN]: "hi", provenance: "test", cmdId: "old:int" })).kind).toBe("refused");
     });
 
     const handoffCmd = await reader.nextWhere((m) => m.t === "cmd" && m.id === "handoff:target");

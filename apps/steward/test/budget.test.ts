@@ -19,12 +19,11 @@ import {
   postEvent,
   resetLedgerState,
   scriptModel,
-  waitForWorkerState,
   waitRunsSettled,
   waitWhileOutboundPending,
   type FakeConnector,
 } from "./helpers.ts";
-import { budgetDay, createBudget, formatUsd, renderSpendStatus, resolveBudgetConfig, sumUsage, type BudgetState } from "../src/budget.ts";
+import { budgetDay, formatUsd, renderSpendStatus, resolveBudgetConfig, sumUsage, type BudgetState } from "../src/budget.ts";
 import type { Steward } from "../src/steward.ts";
 import type { Ledger } from "../src/ledger.ts";
 
@@ -318,7 +317,7 @@ describe("over budget: wakes skipped, templates still send (steward.md §12)", (
   }, 30_000);
 
   it("digest routines never touch the budget — they are deterministic", async () => {
-    const { fake, workerId } = await dispatchOne();
+    const { fake } = await dispatchOne();
     const created = await ownerStub().createRoutineForTest({ instruction: "汇总当前进展", kind: "digest", cron: "0 9 * * *" });
     expect(created.ok).toBe(true);
     const routineId = created.ok ? created.routineId : "";
@@ -334,7 +333,7 @@ describe("over budget: wakes skipped, templates still send (steward.md §12)", (
   }, 30_000);
 
   it("the §5.3 fallback still forwards a blocked question over budget (window expiry, no LLM)", async () => {
-    const { fake, workerId, threadId } = await dispatchOne();
+    const { fake, workerId } = await dispatchOne();
     await ownerStub().setBudgetForTest(0.5);
     await ownerStub().spendForTest(0.5);
     await fake.emit("report", workerId, { type: "report", status: "needs_decision", summary: "卡住了", question: "回滚还是升级？" });

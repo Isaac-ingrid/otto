@@ -131,7 +131,29 @@ export function createRetentionStore(deps: RetentionStoreDeps) {
     return Number(sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0);
   };
 
+  // First attempts precede retries, even after hibernation. Persisting
+  // `deleteAttempt` rotates the retry queue across restarts so a full batch of
+  // persistent failures cannot starve later rows.
   const retention = {
+    async pruneMedia(store:import("./media-store.ts").MediaStore|null,ts=now(),onError?: (err:unknown)=>void) {
+      if (!store || !hasTable("sh_artifact_media")) return 0;
+      let count=0;
+      const expired=sql<{mediaId:string}>`SELECT mediaId FROM sh_artifact_media WHERE expiresAt<=${ts}
+        ORDER BY deleteAttempt ASC, state='deleting', mediaId ASC LIMIT 32`;
+      for(const {mediaId} of expired) {
+        try {
+          if (!sql`SELECT 1 FROM sh_artifact_media WHERE mediaId=${mediaId} AND expiresAt<=${ts}`.length) continue;
+          sql`UPDATE sh_artifact_media SET state='deleting', deleteAttempt=deleteAttempt+1 WHERE mediaId=${mediaId}`;
+          await store.delete(mediaId);
+          sql`DELETE FROM sh_artifact_media WHERE mediaId=${mediaId} AND state='deleting'`;
+          count++;
+        } catch (err) {
+          // The row remains private and eligible for the next maintenance pass.
+          onError?.(err);
+        }
+      }
+      return count;
+    },
     /**
      * Watermark-safe periodic cleanup for high-churn operational tables (Feature F3 / N1).
      * Never removes unprocessed inbox events, in-flight outbox commands, open questions, or active runs.

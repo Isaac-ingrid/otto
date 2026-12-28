@@ -73,7 +73,7 @@ export function createMachineStatus({ sql, tx, now = Date.now, timelineAdd }: Ma
         const affected = affectedWorkers(deviceId);
         if (affected.length === 0) return; // notices exist only when in-flight work is hit
 
-        for (const threadId of [...new Set(affected.map((w) => w.threadId))]) {
+        for (const threadId of new Set(affected.map((w) => w.threadId))) {
           timelineAdd(
             threadId,
             "machine_status",

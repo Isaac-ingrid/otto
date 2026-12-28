@@ -132,6 +132,31 @@ it("rechecks the server patch and awaits actual guarded execution, including rej
   } finally { connector.close(); }
 });
 
+it.each([true, false])("resolves a timed-out review from the same outbox command (success=%s)", async (ok) => {
+  const { post, connector, url, request, reply } = await setup();
+  try {
+    const pending = post(url, request);
+    await reply(1);
+    const [cmd] = await connector.waitForCmds(1);
+    connector.send({t:"cmd_ack", re:cmd!.id, status:"accepted"});
+    // End the wait without changing the accepted outbox row, just like its timer.
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      const waiters = (s as unknown as {reviewWaiters: Map<string, () => void>}).reviewWaiters;
+      expect(waiters.has(String(cmd!.id))).toBe(true);
+      waiters.get(String(cmd!.id))!();
+    });
+    expect(await pending).toMatchObject({status:409,data:{error:"review_unconfirmed"}});
+    expect(await ledger(l => l.webRequests.get("review:" + request.requestId)?.status)).toBe("pending");
+    expect(await post(url, {...request, route:"otto"})).toMatchObject({status:409,data:{error:"id_conflict"}});
+    connector.send({t:"cmd_result",re:cmd!.id,ok,...(ok ? {} : {error:{code:"review_drift"}})});
+    const final = await post(url, request);
+    expect(final).toMatchObject(ok ? {status:200} : {status:409,data:{error:"review_drift"}});
+    expect(await post(url, request)).toEqual(final);
+    expect(connector.cmds).toHaveLength(1);
+    expect(connector.workerDiffRequests).toHaveLength(1);
+  } finally { connector.close(); }
+});
+
 it("routes readonly feedback to a visible Otto proposal without accepting injected write authority", async () => {
   const { post, connector, url, request, reply } = await setup();
   try {

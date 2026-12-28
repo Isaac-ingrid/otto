@@ -32,7 +32,7 @@ describe('GitHub PR evidence: never trust text or an old head', () => {
       expect(new URL(call.url).origin).toBe('https://api.github.com');
       expect(call.init?.method).toBe('GET');
       expect(call.init?.redirect).toBe('error');
-      expect((call.init?.headers as Record<string, string>).authorization).toBe('Bearer private-token');
+      expect((call.init?.headers as Record<string, string> | undefined)?.authorization).toBe('Bearer private-token');
     }
     expect(calls[1]!.url).toContain(`/commits/${HEAD}/check-runs`);
     expect(calls[2]!.url).toContain(`/commits/${HEAD}/status`);

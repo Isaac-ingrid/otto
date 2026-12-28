@@ -147,7 +147,7 @@ describe("the Settings page's model switch (HTTP level, ADR-0001)", () => {
   });
 
   it("GET /app/api/settings reports the merged selection, the provider catalog, and which providers have keys (issue #74)", async () => {
-    const { settings, post } = await browser();
+    const { settings } = await browser();
     const res = await settings();
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
@@ -178,7 +178,7 @@ describe("the Settings page's model switch (HTTP level, ADR-0001)", () => {
   });
 
   it("carries baseUrl through when given", async () => {
-    const { post, settings } = await browser();
+    const { settings } = await browser();
     await seed({ provider: "openai", modelId: "gpt-x", apiKey: "sk-openai-web", baseUrl: "https://proxy.example/v1" });
     const after = (await (await settings()).json()) as { model: { baseUrl: string | null } };
     expect(after.model.baseUrl).toBe("https://proxy.example/v1");
@@ -282,7 +282,7 @@ describe("the Settings page's model switch (HTTP level, ADR-0001)", () => {
   });
 
   it("lists only verified saved models and invalidates verification when the key changes", async () => {
-    const { post, settings } = await browser();
+    const { settings } = await browser();
     await seed({ provider: "openai-compatible", modelId: "gateway-a", apiKey: "key-a", baseUrl: "https://gateway.example/v1" });
     const before = (await (await settings()).json()) as { verifiedModels: unknown[] };
     expect(before.verifiedModels).toEqual([]);
@@ -334,7 +334,7 @@ describe("the Settings page's model switch (HTTP level, ADR-0001)", () => {
   });
 
   it("a switch without apiKey keeps the provider's sealed key (issue #74)", async () => {
-    const { post, settings } = await browser();
+    const { settings } = await browser();
     await seed({ provider: "anthropic", modelId: "claude-sonnet-x", apiKey: "sk-ant-web" });
     await seed({ provider: "openai", modelId: "gpt-o", apiKey: "sk-openai-web" });
 

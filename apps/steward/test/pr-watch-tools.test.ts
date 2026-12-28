@@ -65,7 +65,7 @@ describe('owner-controlled PR watch tools', () => {
   });
 
   it('reuses the unique PR of an explicitly named Thread without a URL', async () => {
-    const { url, ...withoutUrl } = args;
+    const { url: _url, ...withoutUrl } = args;
     await call('create_pr_watch', withoutUrl, '盯住测试事项甲乙的这个 PR，仅看 commit statuses。');
     await confirmLatest();
     expect(await active()).toHaveLength(1);
@@ -98,7 +98,7 @@ describe('owner-controlled PR watch tools', () => {
   it('duplicate Thread titles do not authorize choosing one by name', async () => {
     await inside(ledger => { ledger.threads.create({ threadId: 't_same_title', title: '测试事项甲乙', goal: 'Different matter with same title' }); });
     await history('same-title-history', URL, 't_same_title');
-    const { url, ...withoutUrl } = args;
+    const { url: _url, ...withoutUrl } = args;
     await call('create_pr_watch', withoutUrl, '盯住测试事项甲乙的 PR，仅看 commit statuses。');
     expect(await active()).toHaveLength(0);
   });

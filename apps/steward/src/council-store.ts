@@ -1,3 +1,4 @@
+import { reviewIndependence } from "./review-independence.ts";
 import type { CommitteeMemberMeta, CommitteeRunRow, createCommitteesAndAdvisor } from "./committee.ts";
 import {
   councilDigest,
@@ -69,6 +70,14 @@ export function createCouncilStore(deps: Dependencies, get: (id: string) => Comm
         ...s,
         ...meta,
         modelFamily: modelFamily(meta.identity?.observedModel),
+        independence: reviewIndependence({
+          engines: meta.identity?.writeLineage ?? [],
+          families: meta.identity?.writeFamilies ?? [],
+          complete: meta.identity?.lineageComplete === true,
+        }, {
+          agent:meta.agent, observedModel:meta.identity?.fallback ? null : meta.identity?.observedModel,
+          cleanSession:s.round === 1, baselineVerified:s.status === "returned",
+        }),
         diagnosis: d,
         incomplete: !!d && (d.incomplete || packDiagnosis(d, s.workerId + "#" + r!.seq) !== JSON.stringify(d)),
       };
@@ -109,6 +118,8 @@ export function createCouncilStore(deps: Dependencies, get: (id: string) => Comm
     );
     return {
       rows,
+      seatDiversityVerified: verified,
+      outsideWriteLineage: first.length > 0 && first.every(s => s.independence.outsideWriteLineage),
       verdict,
       eligible: verdict === "rejected" || c.status === "cancelled" ? [] : eligible.map((s) => s.seatId),
     };
@@ -191,7 +202,7 @@ export function createCouncilStore(deps: Dependencies, get: (id: string) => Comm
         if (!changed()) return false;
         revision++;
       }
-      const { rows, verdict, eligible } = matrix(c);
+      const { rows, verdict, eligible, seatDiversityVerified, outsideWriteLineage } = matrix(c);
       if (c.preset!.strict && verdict !== "verified") {
         cancel(id, revision);
         return false;
@@ -203,6 +214,7 @@ export function createCouncilStore(deps: Dependencies, get: (id: string) => Comm
         summary: "Council · " + verdict,
         content: JSON.stringify({
           schemaVersion: 2,
+          seatDiversityVerified, outsideWriteLineage,
           verdict,
           eligible,
           findings: [],
@@ -211,6 +223,7 @@ export function createCouncilStore(deps: Dependencies, get: (id: string) => Comm
             round: s.round,
             status: s.status,
             ref: s.resultArtifactId,
+            independence: s.independence,
             incomplete: s.incomplete,
           })),
         }),

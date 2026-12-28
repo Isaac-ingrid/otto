@@ -1,3 +1,4 @@
+import { reviewIndependence } from "../src/review-independence.ts";
 import { runInDurableObject, SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -368,6 +369,12 @@ describe("ADR-0026 Council", () => {
       }));
       expect(items.map((s) => modelFamily(s.observedModel))).toEqual(["claude", "claude", "claude"]);
       expect(diverse(items, true)).toBe(false);
+      const authors={engines:["codex","claude-code"],families:["gpt","claude"],complete:true};
+      const seat={agent:"pi",observedModel:"sonnet",cleanSession:true,baselineVerified:true};
+      expect(reviewIndependence(authors,seat)).toEqual({
+        cleanSession:true,distinctEngine:true,distinctModelFamily:false,outsideWriteLineage:false,baselineVerified:true,
+      });
+      expect(reviewIndependence(authors,{...seat,observedModel:"gemini-2.5-pro"}).outsideWriteLineage).toBe(true);
       expect(modelFamily("fake/claude-opus-4-6")).toBe("unknown");
       const thread = setup(l);
       for (const strict of [true, false]) {
@@ -451,7 +458,7 @@ describe("ADR-0026 Council", () => {
           }).ok,
         ).toBe(true);
         sql`INSERT INTO sh_report(workerId,seq,threadId,status,summary,receivedAt) VALUES('author',1,${threadId},'done','AUTHOR_PRIVATE',1)`;
-        sql`INSERT INTO sh_continuation_brief VALUES('thread',${threadId},1,'cursor',0,'{}','hash','source','policy','{"text":"BRIEF_PRIVATE"}',1,9999999999999)`;
+        sql`INSERT INTO sh_continuation_brief VALUES('thread',${threadId},1,'cursor',0,'{}','hash','source','policy','{"text":"BRIEF_PRIVATE"}',1,9999999999999,0)`;
         const p: CouncilPreset = { ...preset, strict: true, rounds: 2 };
         const input = {
           topic,
@@ -620,7 +627,9 @@ describe("ADR-0026 Council", () => {
       );
       expect(after.applyPendingEvents().applied).toBe(0);
       expect(after.committees.get(id)).toMatchObject({ phase: "completed", phaseRevision: 3 });
-      expect(after.committees.council.matrix(after.committees.get(id)!).verdict).toBe("verified");
+      expect(after.committees.council.matrix(after.committees.get(id)!)).toMatchObject({
+        verdict:"verified",seatDiversityVerified:true,outsideWriteLineage:false,
+      });
       expect(sql`SELECT * FROM sh_wake WHERE dedupeKey=${"committee:" + id}`).toHaveLength(1);
       expect(sql`SELECT * FROM sh_artifact WHERE kind='diagnosis'`).toHaveLength(3);
     }));

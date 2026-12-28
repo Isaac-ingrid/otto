@@ -8,7 +8,6 @@ import {
   ARTIFACT_DECISION_OPTIONS_MIN,
   ARTIFACT_HTML_MAX_BYTES,
   ARTIFACT_MAX_ASSETS,
-  ARTIFACT_STAGING_TTL_MS,
   ARTIFACT_THREAD_ASSETS_MAX_BYTES,
   detectRasterImageMime,
   ulid,
@@ -22,6 +21,7 @@ import type { SqlExecutor } from "./schema.ts";
 import type { StoreArtifactInput, StoredArtifact } from "./profiles-artifacts.ts";
 
 export interface ArtifactAssetMeta {
+  timestampMs?:number;
   assetId: string;
   artifactId: string;
   threadId: string;
@@ -175,6 +175,7 @@ export function createHtmlArtifactsStore(deps: {
         caption: typeof row.caption === "string" ? row.caption : null,
         byteLength: Number(row.byteLength ?? bytes.byteLength),
         sha256: String(row.sha256 ?? ""),
+        ...(typeof row.timestampMs==="number"?{timestampMs:row.timestampMs}:{}),
         bytes,
         createdAt: Number(row.createdAt ?? 0),
       };
@@ -182,7 +183,7 @@ export function createHtmlArtifactsStore(deps: {
 
     listAssets(artifactId: string): ArtifactAssetMeta[] {
       return sql<Record<string, unknown>>`
-        SELECT assetId, artifactId, threadId, relKey, mimeType, caption, byteLength, sha256, createdAt
+        SELECT assetId, artifactId, threadId, relKey, mimeType, caption, byteLength, sha256, timestampMs, createdAt
         FROM sh_artifact_asset
         WHERE artifactId = ${artifactId}
         ORDER BY relKey ASC
@@ -195,6 +196,7 @@ export function createHtmlArtifactsStore(deps: {
         caption: typeof row.caption === "string" ? row.caption : null,
         byteLength: Number(row.byteLength ?? 0),
         sha256: String(row.sha256 ?? ""),
+        ...(typeof row.timestampMs==="number"?{timestampMs:row.timestampMs}:{}),
         createdAt: Number(row.createdAt ?? 0),
       }));
     },
@@ -515,6 +517,9 @@ export function createHtmlArtifactsStore(deps: {
             ${bytes.byteLength}, ${assetSha}, ${toArrayBufferSlice(bytes)}, ${ts}
           )
         `;
+        const timestamp=manifest.keyframes?.[relKey];
+        if(timestamp!==undefined) sql`UPDATE sh_artifact_asset SET timestampMs=${timestamp}
+          WHERE artifactId=${manifest.artifactId} AND relKey=${relKey} AND threadId=${threadId} AND sha256=${assetSha}`;
         boundRelKeys.push(relKey);
         if (cleanCaption) boundCaptions[relKey] = cleanCaption;
       }
@@ -529,6 +534,17 @@ export function createHtmlArtifactsStore(deps: {
         ...(missing.length > 0 ? { missing } : {}),
       };
 
+      const video=manifest.video;
+      if(video) {
+        const staged=sql`SELECT 1 FROM sh_artifact_media WHERE mediaId=${video.mediaId} AND state='staged'
+          AND expiresAt>${ts} AND artifactId=${manifest.artifactId} AND workerId=${workerId} AND threadId=${threadId}
+          AND sha256=${video.sha256} AND mimeType=${video.mimeType} AND durationMs=${video.durationMs} AND byteLength=${video.byteLength}`;
+        if(staged.length) sql`UPDATE sh_artifact_media SET state='bound',expiresAt=${ts+7*86400000} WHERE mediaId=${video.mediaId}`;
+        else {
+          delete finalManifest.video;
+          if(omitted.length<32) omitted.push({path:"<video>",reason:"upload_failed",detail:"media unavailable"});
+        }
+      }
       const stored = storeArtifact({
         artifactId: manifest.artifactId,
         threadId,

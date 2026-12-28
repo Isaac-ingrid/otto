@@ -7,7 +7,7 @@
 //
 // Files are assigned greedily (longest measured cost into the lightest group) from the
 // COST table below, so the slowest group bounds wall time. Unknown files default to
-// DEFAULT_COST — add measurements for new slow files (vitest run --reporter=json) as they grow.
+// DEFAULT_COST until the next successful full refresh (pnpm test:node --update-cost).
 //
 // - `node scripts/test-groups.mjs`                 → balanced parallel groups
 // - `node scripts/test-groups.mjs <vitest args…>`  → one plain serial `vitest run` (single
@@ -17,7 +17,7 @@
 // - STEWARD_TEST_RUNTIME=node / --runtime=node      → run the same suite against the Node host
 //   (vitest.node.config.ts + node-host/testing/) instead of workerd (cross-platform on Windows & macOS/Linux).
 import { spawn } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import os from "node:os";
@@ -28,69 +28,171 @@ const testDir = path.join(root, "test");
 // Spawn the JS entry with Node: Windows cannot exec pnpm's extensionless .bin shim.
 const vitestBin = path.join(root, "node_modules", "vitest", "vitest.mjs");
 
-// Per-file wall seconds (test time + per-file workerd import overhead), from a
-// `vitest run --reporter=json` pass. Refresh when the mix changes materially.
+// Seconds per main file from Vitest JSON (endTime - startTime, rounded to ms).
+// Measured on Node 24 (6 groups, minimum 1 ms). Fresh-deploy runs separately.
 const COST = {
-  "routing.test.ts": 45,
-  "worker-questions.test.ts": 55,
-  "relay.test.ts": 26,
-  "budget.test.ts": 25,
-  "intervention.test.ts": 24,
-  "review-regressions.test.ts": 21,
-  "e2e-loop.test.ts": 19,
-  "llm-reply.test.ts": 19,
-  "web-workspace.test.ts": 20,
-  "web-workspace-cards.test.ts": 18,
-  "routines.test.ts": 14,
-  "notes.test.ts": 11,
-  "offline-dispatch.test.ts": 10,
-  "history-relay.test.ts": 18,
-  "machine-status.test.ts": 7,
-  "ledger.test.ts": 5,
-  "handoff.test.ts": 4,
-  "raw-process-page.test.ts": 4,
-  "dispatch.test.ts": 4,
-  "alarm.test.ts": 4,
-  "web-auth.test.ts": 4,
-  "web-pages.test.ts": 4,
-  "ui-session.test.ts": 4,
-  "ui-modules.test.ts": 4,
-  "workspace-stream.test.ts": 12,
-  "verify-sweep-grid.test.ts": 7,
-  "ambient-loop.test.ts": 14,
-  "autoloop-stage3.test.ts": 5,
-  "thread-subtopics-api.test.ts": 5,
-  "thread-conversations.test.ts": 12,
-  "roles-ledger.test.ts": 3,
-  "roles-api.test.ts": 4,
-  "roles-messages.test.ts": 3,
-  "roles-runtime.test.ts": 12,
-  "roles-routing.test.ts": 12,
-  "roles-security-regressions.test.ts": 10,
-  "roles-stage3-4.test.ts": 10,
-  "roles-benchmark.test.ts": 8,
-  "projects-ledger.test.ts": 3,
-  "projects-api.test.ts": 4,
-  "projects-dep-gate.test.ts": 8,
-  "projects-dep-satisfy.test.ts": 8,
-  "projects-dep-delivery.test.ts": 8,
-  "projects-tools.test.ts": 10,
-  "projects-brief.test.ts": 8,
-  "projects-decision-grid.test.ts": 10,
-  "projects-benchmark.test.ts": 8,
-  "projects-stage3.test.ts": 8,
-  "role-skills-stage1.test.ts": 10,
-  "role-skills-stage2.test.ts": 12,
-  "role-skills-benchmark.test.ts": 8,
-  "fanout-stage1.test.ts": 12,
-  "fanout-stage2-grid.test.ts": 10,
-  "fanout-stage3.test.ts": 14,
-  "accounts-stage2.test.ts": 10,
-  "accounts-stage3.test.ts": 8,
-  "accounts-stage4.test.ts": 10,
-  "ops-gates-manifest.test.ts": 8,
-  "ui-account-slots.test.ts": 4,
-  "in-place-handoff.test.ts": 12,
+  "account-ops.test.ts": 3.504,
+  "account-slots.test.ts": 1.253,
+  "account-views.test.ts": 1.769,
+  "activity-review.test.ts": 0.837,
+  "advisor-committee.test.ts": 0.854,
+  "agent-model.test.ts": 4.765,
+  "alarm.test.ts": 2.164,
+  "ambient-loop.test.ts": 15.234,
+  "api-v1.test.ts": 11.438,
+  "artifact-sandbox.test.ts": 0.011,
+  "artifact-shares.test.ts": 5.698,
+  "autoloop-governance.test.ts": 1.062,
+  "bounded-media.test.ts": 0.291,
+  "budget.test.ts": 24.442,
+  "card-actions-deferred.test.ts": 9.717,
+  "card-snapshots.test.ts": 0.005,
+  "composer-model.test.ts": 1.262,
+  "consultations.test.ts": 3.787,
+  "continuation.test.ts": 1.469,
+  "continuous-hardening.test.ts": 1.111,
+  "control-plane.test.ts": 2.663,
+  "council-playbook.test.ts": 2.098,
+  "crash-window.test.ts": 4.919,
+  "deployment-auth.test.ts": 1.113,
+  "directory-browse.test.ts": 2.593,
+  "directory-registration.test.ts": 4.263,
+  "dispatch.test.ts": 3.322,
+  "e2e-loop.test.ts": 18.967,
+  "event-ack-contract.test.ts": 0.338,
+  "event-inbox-recovery.test.ts": 1.729,
+  "events.test.ts": 1.079,
+  "external-artifact-feedback.test.ts": 3.266,
+  "external-bots.test.ts": 4.12,
+  "fanout-committee.test.ts": 1.997,
+  "fanout-guards-grid.test.ts": 1.23,
+  "fanout-plan-approval.test.ts": 5.787,
+  "handoff.test.ts": 0.006,
+  "handshake.test.ts": 0.853,
+  "heartbeat.test.ts": 0.32,
+  "history-relay.test.ts": 15.629,
+  "html-artifacts.test.ts": 1.453,
+  "in-place-handoff-regressions.test.ts": 8.269,
+  "in-place-handoff.test.ts": 4.244,
+  "inbound-adapters-recipes.test.ts": 4.226,
+  "intent-watches.test.ts": 1.499,
+  "intervention.test.ts": 25.024,
+  "ledger.test.ts": 4.156,
+  "llm-reply.test.ts": 18.938,
+  "local-first-delegation.test.ts": 4.608,
+  "machine-drain.test.ts": 3.406,
+  "machine-resources.test.ts": 0.603,
+  "machine-status.test.ts": 2.35,
+  "model-connection.test.ts": 0.539,
+  "model-draft.test.ts": 1.314,
+  "model-import.test.ts": 0.023,
+  "model-key.test.ts": 0.208,
+  "model-switch.test.ts": 6.257,
+  "node-host-client-ip.test.ts": 0.002,
+  "notes.test.ts": 26.435,
+  "offline-dispatch.test.ts": 6.661,
+  "ops-gates-manifest.test.ts": 12.77,
+  "ops-storage-health.test.ts": 0.923,
+  "orchestration-watchdog.test.ts": 2.098,
+  "outbound-webhooks.test.ts": 6.999,
+  "outbox.test.ts": 1.725,
+  "owner-api-boundaries.test.ts": 2.416,
+  "owner-handoff.test.ts": 3.385,
+  "owner-notices.test.ts": 0.003,
+  "owner-takeover.test.ts": 3.858,
+  "pairing.test.ts": 6.395,
+  "parallel-premerge.test.ts": 2.302,
+  "pr-blind-review.test.ts": 0.703,
+  "pr-consent.test.ts": 70.686,
+  "pr-evidence.test.ts": 0.025,
+  "pr-failure-detail.test.ts": 0.021,
+  "pr-review-conflict.test.ts": 0.018,
+  "pr-watch-api.test.ts": 1.401,
+  "pr-watch-approval.test.ts": 1.763,
+  "pr-watch-diagnosis.test.ts": 1.393,
+  "pr-watch-feedback.test.ts": 1.402,
+  "pr-watch-intent.test.ts": 0.005,
+  "pr-watch-tools.test.ts": 9.687,
+  "pr-watch.test.ts": 1.071,
+  "profiles-artifacts.test.ts": 0.853,
+  "projects-api.test.ts": 3.046,
+  "projects-benchmark.test.ts": 1.699,
+  "projects-brief.test.ts": 2.142,
+  "projects-confirm-grid.test.ts": 1.038,
+  "projects-decision-grid.test.ts": 6.793,
+  "projects-dep-delivery.test.ts": 1.552,
+  "projects-dep-gate.test.ts": 1.517,
+  "projects-dep-satisfy.test.ts": 1.509,
+  "projects-ledger.test.ts": 0.417,
+  "projects-owner-workflow.test.ts": 1.824,
+  "projects-tools.test.ts": 5.316,
+  "projects-workspace.test.ts": 1.604,
+  "proposals.test.ts": 4.466,
+  "push-relay.test.ts": 0.017,
+  "push.test.ts": 1.124,
+  "quality-gates.test.ts": 0.878,
+  "quiet-policy.test.ts": 1.215,
+  "quota-cooldown.test.ts": 0.61,
+  "race-and-verifier-reuse.test.ts": 1.617,
+  "raw-process-page.test.ts": 1.012,
+  "reconcile.test.ts": 1.956,
+  "relay.test.ts": 4.625,
+  "repo-skills.test.ts": 1.793,
+  "report-merge.test.ts": 18.673,
+  "report-template.test.ts": 0.006,
+  "review-followup-local.test.ts": 0.515,
+  "review-regressions.test.ts": 19.296,
+  "review-repair.test.ts": 5.359,
+  "role-skills-benchmark.test.ts": 1.614,
+  "role-skills-injection.test.ts": 1.559,
+  "role-skills-ledger.test.ts": 2.288,
+  "roles-api.test.ts": 1.889,
+  "roles-benchmark.test.ts": 1.897,
+  "roles-ledger.test.ts": 0.351,
+  "roles-messages.test.ts": 3.939,
+  "roles-routing.test.ts": 9.315,
+  "roles-runtime.test.ts": 3.707,
+  "roles-security-regressions.test.ts": 15.326,
+  "roles-workspace-and-limits.test.ts": 2.213,
+  "rotation.test.ts": 0.577,
+  "routes-audit.test.ts": 20.425,
+  "routines.test.ts": 12.394,
+  "routing.test.ts": 46.813,
+  "schema.test.ts": 2.093,
+  "search.test.ts": 3.245,
+  "session-revocation.test.ts": 1.308,
+  "slack-loop.test.ts": 4.009,
+  "stall-reap.test.ts": 10.889,
+  "steward-model-resilience.test.ts": 1.285,
+  "telemetry.test.ts": 1.719,
+  "thread-archive-cleanup.test.ts": 7.278,
+  "thread-conversations.test.ts": 26.486,
+  "thread-subscription.test.ts": 2.966,
+  "thread-subtopics-api.test.ts": 4.658,
+  "three-way-stop.test.ts": 3.163,
+  "turn-stop.test.ts": 4.002,
+  "ui-account-slots.test.ts": 0.203,
+  "ui-modules.test.ts": 0.322,
+  "ui-session.test.ts": 0.008,
+  "verify-sweep-grid.test.ts": 4.024,
+  "wake-lease.test.ts": 1.012,
+  "watchdog-llm.test.ts": 2.765,
+  "web-auth.test.ts": 2.128,
+  "web-pages.test.ts": 2.589,
+  "web-search.test.ts": 0.031,
+  "web-webauthn.test.ts": 4.407,
+  "web-workspace-cards.test.ts": 13.975,
+  "web-workspace.test.ts": 15.368,
+  "webauthn.test.ts": 0.018,
+  "webhook-security.test.ts": 1.666,
+  "worker-checkpoint.test.ts": 1.204,
+  "worker-cmd.test.ts": 2.042,
+  "worker-diff.test.ts": 1.495,
+  "worker-questions.test.ts": 52.469,
+  "worker-reconciliation.test.ts": 1.001,
+  "workspace-orchestration.test.ts": 0.811,
+  "workspace-stream.test.ts": 1.321,
+  "worktree-audit.test.ts": 0.943
 };
 const DEFAULT_COST = 3;
 
@@ -110,6 +212,12 @@ function pipe(tag, stream, out) {
 }
 
 const rawArgs = process.argv.slice(2);
+const refresh = rawArgs.indexOf("--update-cost");
+const timingDir = refresh === -1 ? null : mkdtempSync(path.join(os.tmpdir(), "otto-cost-"));
+if (timingDir) {
+  rawArgs.splice(refresh, 1);
+  console.log("Vitest timing reports in", timingDir);
+}
 const passthrough = [];
 let cliRuntime;
 let sawSeparator = false;
@@ -172,6 +280,7 @@ function runVitest(args, tag, env = {}) {
   });
 }
 
+if (timingDir && (runtime !== "node" || passthrough.length)) throw new Error("Refresh requires the entire Node suite");
 if (passthrough.length > 0) {
   // Single serial run — one process, one workerd, exactly the pre-group-runner behavior.
   const { code } = await runVitest(["run", ...passthrough]);
@@ -222,7 +331,8 @@ const generatedAuthRun = generatedAuthFiles.length === 0
 const results = await Promise.all([
   ...groups.map((g, i) => {
     if (g.files.length === 0) return Promise.resolve({ code: 0, seconds: 0 });
-    return runVitest(["run", ...g.files.map((f) => path.join("test", f))], label(i, g.files));
+    const report = timingDir ? ["--reporter=json", "--outputFile", path.join(timingDir, i + ".json")] : [];
+    return runVitest(["run", ...report, ...g.files.map((f) => path.join("test", f))], label(i, g.files));
   }),
   generatedAuthRun,
 ]);
@@ -238,5 +348,22 @@ for (const [i, r] of results.slice(0, groups.length).entries()) {
   const mark = r.code === 0 ? "✓" : "✗";
   console.log(`${mark} group ${i + 1}: ${groups[i].files.length} files in ${r.seconds.toFixed(1)}s`);
   if (r.code !== 0) failed = true;
+}
+if (timingDir && !failed) {
+  const seconds = new Map();
+  for (const [i, group] of groups.entries()) {
+    const report = JSON.parse(readFileSync(path.join(timingDir, i + ".json"), "utf8"));
+    for (const { name, startTime, endTime } of report.testResults) {
+      const file = path.basename(name);
+      const ms = endTime - startTime;
+      if (!group.files.includes(file) || seconds.has(file) || !Number.isFinite(ms) || ms < 0) throw new Error(name);
+      seconds.set(file, Math.max(0.001, Math.round(ms) / 1000));
+    }
+  }
+  if (seconds.size !== files.length) throw new Error("Incomplete timing data");
+  const self = fileURLToPath(import.meta.url);
+  const table = Object.fromEntries(files.map(file => [file, seconds.get(file)]));
+  const source = readFileSync(self, "utf8");
+  writeFileSync(self, source.replace(/const COST = \{[^}]*\};/, "const COST = " + JSON.stringify(table, null, 2) + ";"));
 }
 process.exit(failed ? 1 : 0);

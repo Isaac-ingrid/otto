@@ -5,7 +5,6 @@
 import { SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
-  FakeConnector,
   configureAndBind,
   ownerStub,
   pairFakeConnector,
@@ -19,7 +18,7 @@ beforeEach(async () => {
   await configureAndBind("ou_owner");
 });
 
-async function dispatchOneWorker(fake: FakeConnector): Promise<{ threadId: string; workerId: string }> {
+async function dispatchOneWorker(): Promise<{ threadId: string; workerId: string }> {
   // Post-#6 the owner's natural language goes through the steward LLM; its start_worker tool
   // drives the deterministic dispatch path, entered directly here (same as web-pages tests).
   await ownerStub().dispatchForTest({ prompt: "修复登录 bug", repoRef: "repo-a", newTitle: "修复登录 bug" });
@@ -35,7 +34,7 @@ describe("the workspace links to the raw process", () => {
   it("each worker in the snapshot names the ids the page links /app/threads/:t/workers/:w with", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { threadId, workerId } = await dispatchOneWorker(fake);
+    const { threadId, workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const snapshot = await page("/app/api/workspace", cookie);
@@ -54,7 +53,7 @@ describe("the raw process page", () => {
   it("opens the workspace shell, online or offline — the viewer decides availability", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { threadId, workerId } = await dispatchOneWorker(fake);
+    const { threadId, workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const online = await page(`/app/threads/${threadId}/workers/${workerId}`, cookie);

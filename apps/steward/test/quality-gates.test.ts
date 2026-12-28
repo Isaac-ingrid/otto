@@ -277,6 +277,9 @@ describe("Stage 3 (056): Pending Review Warm-Hold, Blind Verifier & Auto-Repair 
 
       const verdicts = instance.ledger.artifacts.listByThread(threadId, "review_verdict");
       expect(verdicts).toHaveLength(2);
+      expect(instance.ledger.artifacts.get(verdicts[1]!.artifactId)?.metadata).toMatchObject({
+        independence: {cleanSession:true, outsideWriteLineage:false, baselineVerified:false},
+      });
     });
 
     win.close();

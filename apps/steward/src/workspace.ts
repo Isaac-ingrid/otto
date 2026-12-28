@@ -640,7 +640,7 @@ function formatWorkspaceMessages(
         at: row.at,
         threadId: row.threadId,
         ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
-        ...(projAttr ?? {}),
+        ...projAttr,
         surfaceScope: (row.surfaceScope === "role" ? "role" : row.surfaceScope === "thread" ? "thread" : "both") as "both" | "thread" | "role",
         text: row.text,
       };
@@ -660,7 +660,7 @@ function formatWorkspaceMessages(
           at: Number(row.createdAt),
           threadId,
           ...(typeof row.roleId === "string" && row.roleId ? { roleId: row.roleId } : {}),
-          ...(projAttr ?? {}),
+          ...projAttr,
           surfaceScope,
           ...(payload.sideAsk ? { sideAsk: true } : {}),
           status: String(row.status),
@@ -854,7 +854,7 @@ export function workspaceSnapshot(input: {
   now: number;
   includeArchived?: boolean;
   isDeviceOnline?: (deviceId: string) => boolean;
-  getMachineDrainState?: (deviceId: string) => { draining: boolean; drainingSince: number | null };
+  getMachineDrainState?: (deviceId: string) => { pressure?:string; draining: boolean; drainingSince: number | null };
   canTakeOver?: (deviceId:string) => boolean;
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
   accountLogins?: (deviceId: string) => AccountLoginChallengeView[];
@@ -1007,7 +1007,7 @@ export function workspaceSnapshot(input: {
         questionId: row.questionId,
         ...(roleId ? { roleId } : {}),
         ...(roleRow ? { roleSlug: roleRow.slug, roleName: roleRow.name } : {}),
-        ...(projAttr ?? {}),
+        ...projAttr,
         at: Number(row.createdAt),
         ...(skillOffer ? { skillOffer } : {}),
         ...(depReady ? { depReady } : {}),
@@ -1521,6 +1521,7 @@ export function workspaceSnapshot(input: {
         id: device.deviceId,
         name: machine?.name ?? device.name,
         online,
+        pressure:drainState?.pressure ?? "unknown",
         draining: Boolean(online && drainState?.draining),
         drainingSince: online && drainState?.draining ? (drainState.drainingSince ?? null) : null,
         inPlaceHandoff: !device.revoked && Boolean(input.hasInPlaceHandoffCapability?.(device.deviceId)),
@@ -1542,7 +1543,7 @@ export function workspaceSnapshot(input: {
       threadId: fold.threadId,
       count: Number(fold.count),
       lastAt: Number(fold.lastAt),
-      ...(projectAttrFor(fold.threadId) ?? {}),
+      ...projectAttrFor(fold.threadId),
     })),
     attention,
     depReadySuggestions,
@@ -1552,7 +1553,7 @@ export function workspaceSnapshot(input: {
       at: entry.ts,
       kind: entry.kind,
       text: entry.text,
-      ...(projectAttrFor(entry.threadId) ?? {}),
+      ...projectAttrFor(entry.threadId),
     })),
     continuationPolicy: ledger.continuation.policy(),
     autoHandoffPolicy,

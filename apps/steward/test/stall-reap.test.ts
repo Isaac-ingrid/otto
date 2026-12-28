@@ -11,7 +11,6 @@ import type { Steward } from "../src/steward.ts";
 import {
   FakeConnector,
   configureAndBind,
-  messageEvent,
   ownerStub,
   pairDevice,
   postEvent,
@@ -330,7 +329,7 @@ describe("the reap sweep (running + offline 10 min, or online-but-silent 45 min 
     const { fake, workerId } = await dispatchRunningWorker("跑完的任务");
     await fake.emit("report", workerId, { status: "done", summary: "完成了" });
     await fake.emit("settled", workerId, { outcome: "reported" });
-    const settled = await waitForWorkerState(workerId, "idle");
+    await waitForWorkerState(workerId, "idle");
 
     await backdate(workerId, 120);
     expect(await sweep()).toEqual({ stalled: 0, reaped: 0 });

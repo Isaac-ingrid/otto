@@ -1,3 +1,4 @@
+import { EvidenceReviewSchema,type EvidenceReview,ScreenshotReviewSchema,type ScreenshotReview } from "@isaac2ingrid/protocol";
 import { reviewBlock, reviewRevision } from "./review-repair.ts";
 import { ReviewRepairSchema, type ReviewRepair, TakeoverAction } from "@isaac2ingrid/protocol";
 import { type OwnerTakeovers } from "./owner-takeover.ts";
@@ -45,6 +46,7 @@ import type {
 } from "./dispatch.ts";
 import { readRecipesControlPlane, mutateRecipesControlPlane } from "./recipes-api.ts";
 import type { InboundWebhookSource } from "./inbound-sources.ts";
+import { hasEmbeddedImages } from "./artifact-share-scan.ts";
 import { checkReplay, saveReplay } from "./control-plane-replay.ts";
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
@@ -291,6 +293,8 @@ export interface WorkspaceApiDeps {
    *  optional baseUrl), with `apiKey` optional once the provider has a sealed key: switching
    * to a previously keyed provider needs no re-entry, while giving a key reseals it (the
    * "fix a rejected key" flow stays the same single form). */
+  machineStats?(deviceId:string,signal:AbortSignal): Promise<unknown>;
+  saveBackup?(config: unknown): Promise<unknown>;
   saveModel?(input: ModelSwitchInput): Promise<ModelSaveResult>;
   saveAgentModel?(deviceId: string, agent: string, model: string | null): void;
   refreshAgentModels?(input: { deviceId: string; agent: string }, signal: AbortSignal): Promise<{ ok: boolean; code?: string }>;
@@ -302,6 +306,7 @@ export interface WorkspaceApiDeps {
   revoke?(deviceId: string): void;
   addDirectory?(input: MachineDirectoryInput): Promise<MachineDirectoryResult>;
   browseDirectory?(input: MachineDirectoryBrowseInput, signal: AbortSignal): Promise<DirectoryListing>;
+  submitScreenshot?(input:ScreenshotReview|EvidenceReview,signal:AbortSignal):Promise<void>;
   submitReview?(input: ReviewRepair, signal: AbortSignal): Promise<void>;
   reviewCapable?(deviceId: string): boolean;
   diffWorker?(input: WorkerDiffRequestInput, signal: AbortSignal): Promise<WorkerDiffPayload>;
@@ -356,11 +361,15 @@ export interface WorkspaceApiDeps {
     replay(opts?: { source?: InboundWebhookSource; limit?: number }): Promise<{ replayed: number; eventKeys: string[] }>;
   };
   artifactShares?: {
+    media?(artifactId:string):Promise<unknown[]>;
+    feedback?(body:unknown,origin:string):Promise<unknown>;
     createOwnerShare(args: {
       artifactId: string;
       ttl?: unknown;
       titleOverride?: unknown;
       includeAssets?: unknown;
+      excludedRelKeys?: unknown;
+      copies?: unknown;
       confirmHighRiskRedaction?: unknown;
       recentAuth: boolean;
       requestOrigin: string;
@@ -566,15 +575,24 @@ async function runIdempotentFanoutRequest(
     return json(res.body, res.status);
   }
   const replay = checkReplay<{ status: number; body: Record<string, unknown> }>(deps.ledger, reqKey, fingerprint);
-  if (replay) return json(replay.body, replay.status);
+  // Preserve the fingerprint while delivery is unknown. Also recover entries
+  // written as done by older builds, without accepting a different payload.
+  const unresolved = (res: { status: number; body: Record<string, unknown> }) =>
+    res.status === 409 && typeof res.body.error === "string" && res.body.error.endsWith("_unconfirmed");
+  if (replay && !unresolved(replay)) return json(replay.body, replay.status);
 
   deps.ledger.webRequests.start(reqKey, JSON.stringify({ req: fingerprint }));
   const work = (async () => {
     try {
       const res = await execute();
-      saveReplay(deps.ledger, reqKey, fingerprint, res);
+      if (!unresolved(res)) saveReplay(deps.ledger, reqKey, fingerprint, res);
       return res;
     } catch (err) {
+      if (reqKey.startsWith("review:") && err instanceof WorkspaceError && err.status === 409) {
+        const res = {status:409, body:{ok:false, error:err.code, ...err.details}};
+        if (!unresolved(res)) saveReplay(deps.ledger, reqKey, fingerprint, res);
+        return res;
+      }
       deps.ledger.webRequests.abandon(reqKey);
       throw err;
     } finally {
@@ -710,7 +728,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readWorkspaceSearch(deps.ledger, url.searchParams, deps.githubToken?.()));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -719,7 +737,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readWorkspaceTelemetry(deps.ledger, deps.budget(), url.searchParams, deps.now()));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -728,7 +746,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readWorkspaceMessagesAround(deps.ledger, url.searchParams));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -737,7 +755,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readWorkspaceMessagesPage(deps.ledger, url.searchParams, null, parseBoundedIntParam));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -747,7 +765,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readWorkspaceMessagesPage(deps.ledger, url.searchParams, threadMessagesMatch[1]!, parseBoundedIntParam));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -799,7 +817,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       try {
         return json(readMemoryControlPlane(deps.ledger, url.searchParams));
       } catch (error) {
-        if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
         throw error;
       }
     }
@@ -833,7 +851,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readRoleMessagesPage(deps.ledger, roleMessagesMatch[1]!, url.searchParams, parseBoundedIntParam));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -852,7 +870,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     try {
       return json(readRoleSkillDetailControlPlane(deps.ledger, roleSkillDetailMatch[1]!));
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -882,7 +900,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       try {
         return json(readProjectsControlPlane(deps.ledger, url.searchParams, deps.now()));
       } catch (error) {
-        if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
         throw error;
       }
     }
@@ -896,7 +914,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       try {
         return json(readThreadDepsControlPlane(deps.ledger, url.searchParams));
       } catch (error) {
-        if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+        if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
         throw error;
       }
     }
@@ -908,6 +926,12 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       return json(readOpsControlPlane(deps.ledger, limit));
     }
     if (request.method !== "POST") return json({ error: "method_not_allowed" }, 405);
+  }
+  if (url.pathname === "/app/api/machine-stats" && deps.machineStats) {
+    const id=url.searchParams.get("deviceId");
+    if (!id || id.length>128) return json({error:"bad_request"},400);
+    const result=await deps.machineStats(id,request.signal);
+    return result ? json(result) : json({error:"unavailable"},503);
   }
   if (url.pathname === "/app/api/runs") {
     if (request.method !== "GET") return json({ error: "method_not_allowed" }, 405);
@@ -921,8 +945,16 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     if (artifactId) {
       const artifact = deps.ledger.artifacts.get(artifactId);
       if (!artifact) return json({ error: "not_found" }, 404);
+      const key=url.searchParams.get("relKey");
+      if (key) {
+        const asset=deps.ledger.artifacts.getAsset(artifactId,key);
+        if (!asset || asset.sha256!==url.searchParams.get("sha256") || !["image/jpeg","image/png","image/webp"].includes(asset.mimeType))
+          return json({error:"not_found"},404);
+        return new Response(new Uint8Array(asset.bytes),{headers:{"content-type":asset.mimeType,
+          "cache-control":"private, no-store","x-content-type-options":"nosniff","content-security-policy":"default-src 'none'; sandbox"}});
+      }
       const assets = deps.ledger.artifacts.listAssets(artifactId);
-      return json({ artifact, assets });
+      return json({ artifact, assets, media:await deps.artifactShares?.media?.(artifactId)??[] });
     }
     const threadId = url.searchParams.get("threadId")?.trim();
     if (!threadId) return json({ error: "bad_request" }, 400);
@@ -937,7 +969,13 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       ...(threadId ? { threadId } : {}),
       requestOrigin: url.origin,
     });
-    return json({ ok: true, ...result });
+    const artifact = artifactId ? deps.ledger.artifacts.get(artifactId) : null;
+    return json({ ok: true, ...result, ...(artifact ? {
+      images: deps.ledger.artifacts.listAssets(artifact.artifactId).map(({relKey, caption, byteLength, sha256}) =>
+        ({relKey, caption, byteLength, sha256})),
+      embeddedImages: hasEmbeddedImages(artifact.content),
+      pixelsRedacted: false,
+    } : {}) });
   }
   const frameUrlMatch = /^\/app\/api\/artifacts\/([A-Za-z0-9_-]{1,128})\/frame-url$/.exec(url.pathname);
   if (frameUrlMatch && deps.mintArtifactFrameUrl) {
@@ -980,7 +1018,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         ),
       );
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -997,7 +1035,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       );
       return json({ ...view, logins: view.revoked ? [] : (deps.accountLogins?.(view.deviceId) ?? []) });
     } catch (error) {
-      if (error instanceof WorkspaceError) return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      if (error instanceof WorkspaceError) return json({ error: error.code, ...error.details }, error.status);
       throw error;
     }
   }
@@ -1186,6 +1224,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const pair = await deps.pairing(id);
       return json({ ...pair, command: `npx @isaac2ingrid/otto connect ${url.origin} ${pair.code}` });
     }
+    if (url.pathname === "/app/api/settings/model/backup" && deps.saveBackup) {
+      return json(await deps.saveBackup((await readJson(request)).config));
+    }
     if (url.pathname === "/app/api/settings/model/selection" && deps.selectModel) {
       const rawBody = await readJson(request);
       const input = parseModelSwitch(rawBody);
@@ -1325,14 +1366,19 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         throw err;
       }
     }
+    if(url.pathname==="/app/api/artifacts/feedback" && request.method==="POST" && deps.artifactShares?.feedback) {
+      return json(await deps.artifactShares.feedback(await readJson(request),url.origin));
+    }
     const shareCreateMatch = /^\/app\/api\/artifacts\/([A-Za-z0-9_-]{1,128})\/share$/.exec(url.pathname);
     if (shareCreateMatch && deps.artifactShares) {
-      const body = await readJson(request);
+      const body = await readJson(request, 2200000);
       const outcome = await deps.artifactShares.createOwnerShare({
         artifactId: shareCreateMatch[1]!,
         ttl: body.ttl,
         titleOverride: body.titleOverride,
         includeAssets: body.includeAssets,
+        excludedRelKeys: body.excludedRelKeys,
+        copies: body.copies,
         confirmHighRiskRedaction: body.confirmHighRiskRedaction,
         recentAuth: session.recent,
         requestOrigin: url.origin,
@@ -1441,6 +1487,16 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const cookie = ["otto_session=", "Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=0", ...(secure ? ["Secure"] : [])].join("; ");
       return json({ ok: true }, 200, { "set-cookie": cookie });
     }
+    if (["/app/api/screenshot-review","/app/api/artifacts/evidence-review"].includes(url.pathname) && request.method==="POST" && deps.submitScreenshot) {
+      const schema=url.pathname==="/app/api/screenshot-review"?ScreenshotReviewSchema:EvidenceReviewSchema;
+      const parsed=schema.safeParse(await readJson(request,schema===EvidenceReviewSchema?220000:MAX_BODY_BYTES));
+      if (!parsed.success) throw new WorkspaceError("invalid_review");
+      const input=parsed.data;
+      return await runIdempotentFanoutRequest(deps,"review:"+input.requestId,JSON.stringify(input),async()=>{
+        await deps.submitScreenshot!(input,request.signal);
+        return {status:200,body:{ok:true,route:"otto"}};
+      });
+    }
     const reviewMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/review$/.exec(url.pathname);
     if (reviewMatch && request.method === "POST" && deps.submitReview) {
       const parsed = ReviewRepairSchema.safeParse(await readJson(request));
@@ -1448,14 +1504,8 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         throw new WorkspaceError("invalid_review");
       const input = parsed.data;
       return await runIdempotentFanoutRequest(deps, "review:" + input.requestId, JSON.stringify(input), async () => {
-        try {
-          await deps.submitReview!(input, request.signal);
-          return { status: 200, body: { ok: true, route: input.route } };
-        } catch (error) {
-          if (error instanceof WorkspaceError && error.status === 409)
-            return { status: 409, body: { ok: false, error: error.code, ...error.details } };
-          throw error;
-        }
+        await deps.submitReview!(input, request.signal);
+        return { status: 200, body: { ok: true, route: input.route } };
       });
     }
     const workerDiffMatch = /^\/app\/api\/workers\/([\w.-]{1,128})\/diff$/.exec(url.pathname);
@@ -1936,7 +1986,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       budget: deps.budget,
       ...(deps.controlPlane?.onChanged ? { onChanged: deps.controlPlane.onChanged } : {}),
       audit: deps.audit,
-      ...(deps.rolesApi ?? {}),
+      ...deps.rolesApi,
     });
     if (url.pathname === "/app/api/roles") {
       const body = await readJson(request);
@@ -2191,7 +2241,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     return json({ error: "not_found" }, 404);
   } catch (error) {
     if (error instanceof WorkspaceError) {
-      return json({ error: error.code, ...(error.details ?? {}) }, error.status);
+      return json({ error: error.code, ...error.details }, error.status);
     }
     // The mutation did not complete; the client retries with the same request id.
     deps.audit("web_api_failed", `${url.pathname} ${error instanceof Error ? error.message : String(error)}`);

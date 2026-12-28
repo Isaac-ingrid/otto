@@ -4,8 +4,9 @@ import { canInspectWorkerDiff, isActiveWorker, WORKTREE_STATUS_KEYS } from './mo
 
 const filters = { needs: 'needsYou', running: 'running', waiting: 'activityWaiting', review: 'activityReview', all: 'spScope_all' };
 export const activityFilter = value => Object.hasOwn(filters, value) ? value : 'needs';
-export function activityHref(filter, project) {
+export function activityHref(filter, project, roleId) {
   const params = new URLSearchParams({ view: 'activity', filter: activityFilter(filter) });
+  if (roleId) params.set('roleId',roleId);
   if (project) params.set('project', project);
   return '/app?' + params;
 }
@@ -74,8 +75,13 @@ export function readyWorkers(thread, now) {
     ['passed', 'none'].includes(w.gateStatus) && !['cleaning', 'cleaned'].includes(w.worktreeStatus));
 }
 
-export function activityRows(snapshot, filter, projectId) {
-  const visible = row => !projectId || row.projectId === projectId;
+export function activityRows(snapshot, filter, projectId, roleId) {
+  const threads=new Map(snapshot.threads.map(th=>[th.id,th]));
+  const visible = row => {
+    const thread=threads.get(row.threadId);
+    return (!projectId || (row.projectId ?? thread?.projectId) === projectId) &&
+      (!roleId || (row.ownerRoleId ?? row.roleId ?? thread?.ownerRoleId) === roleId);
+  };
   const cards = snapshot.attention.filter(visible);
   const pinned = cards.filter(isBlocking);
   const ordinary = ['needs', 'all'].includes(filter) ? cards.filter(c => !isBlocking(c)) : [];
@@ -194,8 +200,8 @@ export function reviewButton(thread, worker, group) {
   } }, t('reviewChanges'));
 }
 
-export function renderActivity(root, { snapshot, filter, project, visit, navigate, refresh, cardNode, edit }) {
-  const { pinned, rows } = activityRows(snapshot, filter, project?.projectId);
+export function renderActivity(root, { snapshot, filter, project, roleId, focusRole, visit, navigate, refresh, cardNode, edit }) {
+  const { pinned, rows } = activityRows(snapshot, filter, project?.projectId, roleId);
   const result = mergeVisit(visit.order, rows);
   visit.order = result.order;
   const rail = root.querySelector('.activity-pinned');
@@ -203,7 +209,9 @@ export function renderActivity(root, { snapshot, filter, project, visit, navigat
   const bar = root.querySelector('.activity-filters');
   bar.replaceChildren(...Object.entries(filters).map(([id, key]) => h('button', {
     'aria-pressed': String(id === filter), dataset: { filter: id }, onclick: () => navigate(id),
-  }, t(key))), project ? h('strong', null, project.name ?? project.slug) : '');
+  }, t(key))), h('select',{'aria-label':'聚焦岗位',onchange:e=>focusRole(e.target.value || null)},
+    h('option',{value:''},'全部岗位'),(snapshot.roles ?? []).map(role=>
+      h('option',{value:role.roleId,selected:role.roleId===roleId},role.name))),project ? h('strong', null, project.name ?? project.slug) : '');
   const banner = root.querySelector('.activity-new');
   banner.disabled = result.count === 0;
   banner.textContent = result.count ? t(result.count === 1 ? 'activityOne' : 'activityNew', { count: result.count }) : t('activityLocked');

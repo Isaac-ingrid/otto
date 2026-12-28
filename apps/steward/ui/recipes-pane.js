@@ -228,7 +228,7 @@ export function createRecipesPane(deps) {
     const prevBlueprint = prev.blueprintStage && typeof prev.blueprintStage === 'object' ? prev.blueprintStage : null;
     const blueprintStage = ed.blueprintEnabled
       ? {
-          ...(prevBlueprint ?? {}),
+          ...prevBlueprint,
           enabled: true,
         }
       : undefined;

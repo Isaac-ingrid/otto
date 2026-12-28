@@ -699,6 +699,10 @@ a.button { text-decoration: none; }
 .provider-variant:disabled { opacity: .6; cursor: wait; }
 .provider-endpoint { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 14px; margin: 10px 0; font-size: 12px; color: var(--muted); }
 .provider-endpoint code { overflow-wrap: anywhere; color: var(--ink); user-select: all; }
+.backup-settings { margin-block: 14px; }
+.backup-settings summary { cursor: pointer; font-weight: 600; }
+.backup-settings label, .backup-settings select { display: block; max-width: 100%; margin-block: 10px; }
+.backup-settings input { margin-inline: 6px; max-width: 100%; }
 .connection-test { display: flex; align-items: center; gap: 12px; margin-top: 14px; }
 .connection-test .button { flex-shrink: 0; }
 .connection-test .dialog-hint { margin: 0; }
@@ -1831,3 +1835,20 @@ mark.search-mark { background: rgba(245, 180, 85, 0.22); color: #ffd591; border-
 .iw-card label { display: grid; gap: 4px; }
 .iw-card input, .iw-card select { min-width: 0; padding: 8px; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; }
 .iw-card .button { margin: 4px 6px 0 0; }
+
+.shot-panel { padding: 8px; min-width: 0; }
+.shot-panel fieldset { min-width: 0; border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.shot-panel textarea { width: 100%; min-height: 4em; }
+.shot-canvas { position: relative; margin-block: 8px; }
+.shot-canvas img { display: block; width: 100%; }
+.shot-canvas svg { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+.shot-panel fieldset:disabled svg { pointer-events: none; }
+.shot-draft { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 14em; overflow: auto; }
+
+.mask-preview { display:block; max-width:100%; width:340px; cursor:crosshair; touch-action:none; }
+.feedback-inbox { padding:12px; overflow-wrap:anywhere; }
+.feedback-inbox article { padding-block:12px; border-top:1px solid var(--line); }
+.feedback-inbox textarea,.feedback-inbox pre { display:block; width:100%; white-space:pre-wrap; margin-block:8px; }
+.feedback-inbox summary { cursor:pointer; font-weight:600; }
+.shot-canvas video { display:block; width:100%; }
+.shot-canvas video + svg[hidden] { display:none; }

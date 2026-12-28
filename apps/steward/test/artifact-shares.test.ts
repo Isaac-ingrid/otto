@@ -501,7 +501,7 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
       }).artifactId;
 
       const reportHtml = new TextEncoder().encode(
-        '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example"></head><body><h1>Visual QA</h1><img src="./assets/shot-1.png" alt="shot"></body></html>',
+        '<!doctype html><html><head><meta http-equiv="refresh" content="0;url=https://evil.example"></head><body><h1>Visual QA</h1><img src="./assets/shot-1.png" alt="shot"><img src="./assets/private.png"></body></html>',
       );
       const reportSha = await sha256Hex(reportHtml);
       expect(
@@ -530,6 +530,11 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
           contentBase64: PNG_1X1_B64,
         }).ok,
       ).toBe(true);
+      expect(ledger.artifacts.stageUpload({
+        workerId:"w_share_1", artifactId:htmlReportId, threadId, itemKind:"asset",
+        relKey:"private.png", mimeType:"image/png", byteLength:pngBytes.byteLength,
+        sha256:pngSha, contentBase64:PNG_1X1_B64,
+      }).ok).toBe(true);
       const boundRep = ledger.artifacts.bindStagedReportArtifact({
         workerId: "w_share_1",
         threadId,
@@ -539,7 +544,7 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
           artifactId: htmlReportId,
           kind: "html_report",
           sha256: reportSha,
-          relKeys: ["shot-1.png"],
+          relKeys: ["shot-1.png","private.png"],
           captions: { "shot-1.png": "Dashboard screenshot" },
           omitted: [],
         },
@@ -596,7 +601,17 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
     };
 
     const textShare = await createShare(verdictId, { ttl: "7d" });
-    const htmlWithAssets = await createShare(htmlReportId, { ttl: "7d", includeAssets: true });
+    const preview = await SELF.fetch(BASE + "/app/api/artifacts/shares?artifactId=" + htmlReportId, {headers:{cookie}});
+    expect(await preview.json()).toMatchObject({pixelsRedacted:false,images:expect.arrayContaining([
+      expect.objectContaining({relKey:"private.png"}), expect.objectContaining({relKey:"shot-1.png"}),
+    ])});
+    const htmlWithAssets = await createShare(htmlReportId, { ttl: "7d", includeAssets: true, excludedRelKeys:["private.png"] });
+    expect((await SELF.fetch(htmlWithAssets.share.url + "/assets/private.png")).status).toBe(404);
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      const rows=sqlOf(instance)`SELECT frozenSnapshotJson FROM sh_artifact_share WHERE shareId=${htmlWithAssets.share.shareId}`;
+      expect(rows).toHaveLength(1);
+      expect(JSON.stringify(rows)).not.toContain("private.png");
+    });
     const htmlNoAssets = await createShare(htmlReportId, { ttl: "7d", includeAssets: false });
     const decShare = await createShare(htmlDecisionId, { ttl: "7d" });
 
@@ -615,7 +630,8 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
     const textCsp = textRes.headers.get("content-security-policy")!;
     expect(textCsp).toContain("default-src 'none'");
     expect(textCsp).toContain("style-src 'unsafe-inline'");
-    expect(textCsp).toContain(`img-src ${BASE}/s/${textToken}/assets/ data:`);
+    expect(textCsp).toContain(`img-src ${BASE}/s/${textToken}/assets/;`);
+    expect(textCsp).not.toContain("data:");
     expect(textCsp).toContain("frame-ancestors 'none'");
     expect(textCsp).not.toContain("script-src");
     const textHtml = await textRes.text();
@@ -631,7 +647,8 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
     const htmlCsp = htmlRes.headers.get("content-security-policy")!;
     expect(htmlCsp).toContain("sandbox allow-scripts");
     expect(htmlCsp).toContain("default-src 'none'");
-    expect(htmlCsp).toContain(`img-src ${BASE}/s/${htmlToken}/assets/ data:`);
+    expect(htmlCsp).toContain(`img-src ${BASE}/s/${htmlToken}/assets/;`);
+    expect(htmlCsp).not.toContain("data:");
     expect(htmlCsp).toContain("frame-ancestors 'none'");
     const htmlBody = await htmlRes.text();
     expect(htmlBody).toContain("__otto_ro_share_banner");
@@ -656,6 +673,7 @@ describe("ADR-0019: owner share API, flagged reauth gate, public delivery, immut
     const noAssetHtml = await (
       await SELF.fetch(htmlNoAssets.share.url, { headers: { "CF-Connecting-IP": nextIp() } })
     ).text();
+    expect(noAssetHtml).not.toContain("shot-1.png");
     expect(noAssetHtml).not.toContain(`/s/${noAssetToken}/assets/shot-1.png`);
     const deniedAsset = await SELF.fetch(`${BASE}/s/${noAssetToken}/assets/shot-1.png`, {
       headers: { "CF-Connecting-IP": nextIp() },
@@ -1517,7 +1535,7 @@ describe("ADR-0019 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
       expect(flagRes.action === "flagged_card" || flagRes.action === "already_shared").toBe(true);
       expect(ledger.threads.get(threadId)?.unread).toBe(true);
 
-      // End-to-end `html_report` via `bindStagedReportArtifact` auto-shares with `shot-1.png` intact!
+      // Auto-share must not expose screenshots even if staged successfully.
       ledger.workers.register({
         workerId: "w_auto_html",
         threadId,
@@ -1580,7 +1598,7 @@ describe("ADR-0019 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
       expect(localCard?.payload).not.toContain(secretVal);
     });
 
-    // Auto-shared `html_report` has its `shot-1.png` asset accessible over `/s/:token/assets/shot-1.png`!
+    // The automatic snapshot excludes attached screenshots.
     const sharesRes = await SELF.fetch(`${BASE}/app/api/artifacts/shares?artifactId=${htmlReportId}`, {
       headers: { cookie },
     });
@@ -1591,8 +1609,10 @@ describe("ADR-0019 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
     const autoAssetRes = await SELF.fetch(`${BASE}/s/${autoTok}/assets/shot-1.png`, {
       headers: { "CF-Connecting-IP": nextIp() },
     });
-    expect(autoAssetRes.status).toBe(200);
-    expect(new Uint8Array(await autoAssetRes.arrayBuffer())).toEqual(pngBytes);
+    expect(autoAssetRes.status).toBe(404);
+    const page = await SELF.fetch(BASE + "/s/" + autoTok);
+    expect(page.headers.get("content-security-policy")).toContain("img-src 'none'");
+    expect(await page.text()).not.toContain("shot-1.png");
   });
 
   it("enforces ADR-0019 review fixes (M1 anchored placeholder, M2 HTML attr stripping, M3 auto-share reauth, S11/S12/S13/S14)", async () => {
@@ -1739,6 +1759,17 @@ describe("ADR-0019 hardening regressions (M1–M8, S1–S12, U1–U2)", () => {
     const redosHost = "a.".repeat(1_500) + "notinternal";
     const redosData = "data:image/svg+xml;" + "a;".repeat(2_000) + "nocomma";
     const t0 = Date.now();
+    for (const kind of ["html_report","html_decision"] as const) {
+      const scan = scanAndFreezeArtifactForShare({ includeAssets:false, artifact:{
+        artifactId:"inline",threadId:"t",workerId:null,kind,summary:"Safe",
+        content:'<img src="data:image/png;base64,cGl4ZWxz">',baseSha:null,headSha:null,files:[],
+        byteLength:50,sha256:"a".repeat(64),createdAt:now,
+      }});
+      expect(scan.status).toBe("flagged");
+      expect(scan.previewText).toContain("截图像素未自动脱敏");
+      expect(scan.findings).toContainEqual({category:"embedded_image",count:1});
+      expect(scan.snapshot.content).not.toContain("cGl4ZWxz");
+    }
     const perfScan = scanAndFreezeArtifactForShare({
       artifact: {
         artifactId: "art_mf9_perf",

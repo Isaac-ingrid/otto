@@ -1,4 +1,4 @@
-// Stage 2 Exit Token Cost Benchmark (docs/plan/resident-roles.md §7):
+// Stage 2 Exit Token Cost Benchmark (docs/plan/archive/resident-roles.md §7):
 // Compares Steward prompt + tool-schema + transcript footprint on the same realistic multi-repo
 // workspace across Home single-session vs isolated Resident Role (`triage_readonly` / `observer`).
 import { SELF, runInDurableObject } from "cloudflare:test";

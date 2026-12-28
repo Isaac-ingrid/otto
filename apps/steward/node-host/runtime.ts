@@ -52,8 +52,10 @@ export class HostRuntime<H extends DurableObjectHost> {
 
   async stop(): Promise<void> {
     this.#closed = true;
+    this.#state.__stop();
     if (this.#timer) clearInterval(this.#timer);
     this.#timer = undefined;
+    await this.#messages;
     await this.#state.__drain().catch(() => {});
   }
 
@@ -79,6 +81,7 @@ export class HostRuntime<H extends DurableObjectHost> {
 
   /** A frame arrived from the network on the accepted end of a pair. */
   deliverMessage(socket: HostSocket, data: SocketData): void {
+    if (this.#closed) return;
     this.#messages = this.#messages
       .then(async () => {
         await this.#state.__drain();
@@ -90,6 +93,7 @@ export class HostRuntime<H extends DurableObjectHost> {
   }
 
   deliverClose(socket: HostSocket, code: number, reason: string, wasClean: boolean): void {
+    if (this.#closed) return;
     this.#messages = this.#messages
       .then(async () => {
         await this.#state.__drain();

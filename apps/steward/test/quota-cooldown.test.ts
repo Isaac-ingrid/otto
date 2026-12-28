@@ -201,11 +201,11 @@ describe("050_quota_hold_and_cooldown — dual-granularity quota hold & auto-res
     });
     expect(String((resumeCmd.args as Record<string, unknown>).text)).toContain("额度冷却窗口已恢复");
 
-    // Cooldown row is now cleared!
+    // The final send retains its lease until a report confirms acceptance.
     const remainingCooldowns = await runInDurableObject(ownerStub(), (instance: Steward) =>
       (instance as unknown as { ledger: Steward["ledger"] }).ledger.cooldowns.listActive(deviceId),
     );
-    expect(remainingCooldowns).toHaveLength(0);
+    expect(remainingCooldowns).toHaveLength(1);
     ws.close();
   });
 
@@ -241,5 +241,52 @@ describe("050_quota_hold_and_cooldown — dual-granularity quota hold & auto-res
     );
     expect(snap.threads[0]!.workers[0]!.lastOutcome).toBe("error:unknown");
     ws.close();
+  });
+});
+
+it("holds a suspected shared pool for three minutes and releases parked tasks one success at a time",async()=>{
+  await runInDurableObject(ownerStub(),(instance:Steward)=>{
+    const {ledger,sql:exec}=instance as unknown as {ledger:import("../src/ledger.ts").Ledger;sql:import("../src/schema.ts").SqlExecutor};
+    const sql=exec.bind(instance);
+    const {threadId}=ledger.threads.create({title:"pool",goal:"recover"});
+    const cd=ledger.cooldowns;
+    const scope="agent:codex";
+    const now=Date.now();
+    for (const limitedModel of ["a", "b"]) {
+      cd.record({deviceId:"empty", agent:"codex", limitedUntil:now+180000, limitedModel});
+    }
+    const breaker = cd.activeFor("empty", scope)!;
+    cd.started("empty",scope);
+    cd.reported("empty",scope,"unrelated");
+    expect(cd.activeFor("empty",scope)?.limitedUntil).toBe(breaker.limitedUntil);
+    expect(cd.modelAllowed("empty",scope,"z")).toBe(false);
+    cd.clear("empty",scope);
+    for (const model of ["a","b","c"]) {
+      const workerId="w_"+model;
+      ledger.workers.register({workerId,threadId,deviceId:"dev",repoId:"repo",agent:"codex",mode:"readonly",workerRelation:"sibling"});
+      sql`UPDATE sh_worker SET state='idle',lastOutcome='error:rate_limited',sessionId=${workerId} WHERE workerId=${workerId}`;
+      cd.record({deviceId:"dev",agent:"codex",limitedUntil:now+180000,limitedModel:model,workerId});
+      expect(cd.modelAllowed("dev",scope,"z")).toBe(model==="a");
+    }
+    cd.reported("dev", scope, "unrelated");
+    expect(cd.sweepExpired(now+170000)).toEqual([]);
+    expect(cd.activeFor("dev",scope)!.limitedUntil-now).toBeLessThan(300000);
+    expect(cd.sweepExpired(now+181000)[0]?.resumableWorkerIds).toEqual(["w_a"]);
+    expect(cd.sweepExpired(now+181001)).toEqual([]);
+    ledger.workers.markResumePending("w_a","resume-a");
+    expect(cd.sweepExpired(now+400000)).toEqual([]);
+    cd.reported("dev",scope,"w_b");
+    expect(cd.sweepExpired(now+181002)).toEqual([]);
+    cd.reported("dev",scope,"w_a");
+    expect(cd.sweepExpired(now+181003)[0]?.resumableWorkerIds).toEqual(["w_b"]);
+    cd.reported("dev",scope,"w_b");
+    expect(cd.sweepExpired(now+181004)[0]?.resumableWorkerIds).toEqual(["w_c"]);
+    expect(cd.nextProbeDue()).toBe(now+361004);
+    ledger.workers.markResumePending("w_c","cooldown_resume:c");
+    ledger.workers.markResumeFailed("w_c","cooldown_resume:c","offline");
+    expect(cd.sweepExpired(now+181005)).toEqual([]);
+    expect(cd.sweepExpired(now+370000)[0]?.resumableWorkerIds).toEqual(["w_c"]);
+    cd.reported("dev",scope,"w_c");
+    expect(cd.activeFor("dev",scope)).toBeNull();
   });
 });

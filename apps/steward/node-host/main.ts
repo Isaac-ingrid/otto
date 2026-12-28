@@ -16,6 +16,7 @@ import { mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+import { LocalMediaStore } from "./local-media-store.ts";
 import { migrationGate } from "./migration.ts";
 import { installGlobals } from "./globals.ts";
 import { createAssets, createRateLimiter, loadVars, parsePublicOrigin } from "./env.ts";
@@ -70,6 +71,7 @@ const uiDir = existsSync(resolve(import.meta.dirname, "../ui/workspace.html"))
 
 const env: Record<string, unknown> = {
   ...vars,
+  MEDIA_STORE: new LocalMediaStore(dbPath+".media"),
   ASSETS: createAssets(uiDir),
   LOGIN_RATE_LIMITER: createRateLimiter(),
   WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),

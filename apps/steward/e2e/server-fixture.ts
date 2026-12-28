@@ -92,6 +92,7 @@ async function createBrowserTestServer(network: ReturnType<typeof installLoopbac
   const loginSecret = Array.from({ length: 4 }, (_, i) => `segment${i + 10}`).join("-");
   const env: Record<string, unknown> = {
     ...(!modelOptional ? { STEWARD_MODEL: JSON.stringify({ provider: "faux", modelId: "faux-1" }) } : {}),
+    MEDIA_STORE: new (await import("../node-host/local-media-store.ts")).LocalMediaStore(dbPath+".media"),
     ASSETS: createAssets(resolve(appDir, "ui")),
     LOGIN_RATE_LIMITER: createRateLimiter(),
     WEBHOOK_RATE_LIMITER: createRateLimiter({ limit: 120, periodMs: 60_000 }),

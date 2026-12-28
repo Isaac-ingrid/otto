@@ -276,6 +276,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       limitedUntil: number;
       scopeKey: string;
       scopeLabel: string;
+      bare429: boolean;
       reason: string | null;
     }>;
   } {
@@ -297,6 +298,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
         limitedUntil: number;
         scopeKey: string;
         scopeLabel: string;
+        bare429: boolean;
         reason: string | null;
       }
     >();
@@ -525,16 +527,20 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
       observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
       account: worker.account,
     });
+    const model = worker.lastObservedModel?.id ?? worker.launchObservedModel?.id ?? worker.requestedModel;
+    const bare429 = !event.limitedUntil && /\b429\b/.test(String(event.errorMessage ?? "")) &&
+      !/quota|usage.limit|reset|额度/i.test(String(event.errorMessage));
     const recorded = cooldowns.record({
+      limitedModel: bare429 ? model : null,
       deviceId: worker.deviceId,
       agent: worker.agent,
       provider: scope.provider,
       scopeKey: scope.scopeKey,
-      limitedUntil,
+      limitedUntil: bare429 ? now()+180_000 : limitedUntil,
       reason: str(event.errorMessage) ?? str(event.lastText),
       ...(parkWorkerId ? { workerId: parkWorkerId } : {}),
     });
-    return { scope, ...recorded };
+    return { scope, bare429, ...recorded };
   };
 
   /** One event, already committed to the inbox. Deterministic; no LLM anywhere in here. */
@@ -554,6 +560,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           limitedUntil: number;
           scopeKey: string;
           scopeLabel: string;
+          bare429: boolean;
           reason: string | null;
         };
       }
@@ -819,10 +826,9 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           observedModelId: refreshedStarted.lastObservedModel?.id ?? refreshedStarted.launchObservedModel?.id,
           account: refreshedStarted.account,
         });
-        cooldowns.clear(refreshedStarted.deviceId, startedScope.scopeKey);
-        if (refreshedStarted.agent === "pi" && startedScope.provider !== "default") {
-          cooldowns.clear(refreshedStarted.deviceId, "pi:default");
-        }
+        cooldowns.started(refreshedStarted.deviceId,startedScope.scopeKey);
+        if (refreshedStarted.agent==="pi" && startedScope.provider!=="default")
+          cooldowns.started(refreshedStarted.deviceId,"pi:default");
         const startedSlotLabel = refreshedStarted.account
           ? `（${refreshedStarted.agent} @ ${refreshedStarted.account}）`
           : "";
@@ -1137,6 +1143,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               limitedUntil: number;
               scopeKey: string;
               scopeLabel: string;
+              bare429: boolean;
               reason: string | null;
             }
           | null = null;
@@ -1149,7 +1156,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
               observedModelId: worker.lastObservedModel?.id ?? worker.launchObservedModel?.id,
               account: worker.account,
             });
-            cooldowns.clear(worker.deviceId, repScope.scopeKey);
+            if (worker.lastOutcome?.startsWith("reported:")) cooldowns.reported(worker.deviceId, repScope.scopeKey, workerId);
           }
           const nextOutcome = worker.lastOutcome ?? `settled:${outcome}`;
           sql`
@@ -1169,7 +1176,7 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           // the Thread's point of view — state stays, nothing is sent.
           timeline.add(worker.threadId, "settled", "瞬时错误，连接器将自动重试", { workerId, seq, errorClass });
         } else if (validCooldownUntil !== null) {
-          const { scope, row: cdRow, shouldNotify } = recordWorkerRateLimitCooldown(
+          const { scope, bare429, row: cdRow, shouldNotify } = recordWorkerRateLimitCooldown(
             worker,
             event,
             validCooldownUntil,
@@ -1238,9 +1245,9 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
             },
           );
           parkedRateLimitInfo = {
-            workerId,
+            bare429, workerId,
             deviceId: worker.deviceId,
-            limitedUntil: cdRow.limitedUntil,
+            limitedUntil: bare429 ? cdRow.limitedUntil : validCooldownUntil,
             scopeKey: scope.scopeKey,
             scopeLabel: scope.label,
             reason: str(event.errorMessage) ?? str(event.lastText),

@@ -434,7 +434,7 @@ export class StewardProjectsRuntime {
           throw new WorkspaceError(
             check.code === "ready_signal_stale" ? "already_handled" : check.code,
             check.status,
-            { reason: check.reasonText, ...(check.details ?? {}) },
+            { reason: check.reasonText, ...check.details },
           );
         }
         await reply(check.reasonText, threadId!);

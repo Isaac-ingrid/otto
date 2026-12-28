@@ -2,7 +2,6 @@
 import { createHash } from "node:crypto";
 import { AgentProfileSchema, ARTIFACT_KINDS, isValidInboundSource, ROLE_ID_RE, ulid, type ArtifactKind, type ServerKey, type SurfaceScope } from "@isaac2ingrid/protocol";
 import type { OutboundWebhookKind, OutboundWebhookStore } from "./channel/webhooks.ts";
-import { ownerAuthorized } from "./deployment-auth.ts";
 import { externalHandoffDraft } from "./owner-handoff.ts";
 import { parseOwnerCommand, type Dispatcher } from "./dispatch.ts";
 import {
@@ -229,7 +228,7 @@ export class StewardOwnerApiService {
       surfaceScope = resolved.surfaceScope;
     } catch (error) {
       if (error instanceof WorkspaceError) {
-        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status, headers: noStore });
+        return Response.json({ error: error.code, ...error.details }, { status: error.status, headers: noStore });
       }
       throw error;
     }
@@ -454,7 +453,7 @@ export class StewardOwnerApiService {
       });
     } catch (error) {
       if (error instanceof WorkspaceError) {
-        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+        return Response.json({ error: error.code, ...error.details }, { status: error.status });
       }
       throw error;
     }
@@ -476,7 +475,7 @@ export class StewardOwnerApiService {
       });
     } catch (error) {
       if (error instanceof WorkspaceError) {
-        return Response.json({ error: error.code, ...(error.details ?? {}) }, { status: error.status });
+        return Response.json({ error: error.code, ...error.details }, { status: error.status });
       }
       throw error;
     }

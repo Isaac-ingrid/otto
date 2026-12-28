@@ -408,7 +408,6 @@ describe("ADR-0012 Stage 2: Worker skill injection, gate/advisor isolation, limi
     // 5. Isolation: advisor_consult and gate_verifier NEVER receive Role skills!
     const beforeIso = mac.cmds.length;
     let builderId = "";
-    let gateThreadId = "";
     await runInDurableObject(ownerStub(), async (instance: Steward) => {
       const dispatcher = (instance as unknown as { dispatcher: Steward["dispatcher"] }).dispatcher;
       const writeOut = await dispatcher.startWorker({
@@ -426,7 +425,6 @@ describe("ADR-0012 Stage 2: Worker skill injection, gate/advisor isolation, limi
       expect(writeOut.kind).toBe("dispatched");
       if (writeOut.kind === "dispatched") {
         builderId = writeOut.workerId;
-        gateThreadId = writeOut.threadId;
       }
     });
     await mac.waitForCmds(beforeIso + 1);

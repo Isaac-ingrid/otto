@@ -6,6 +6,7 @@ import type { SqlExecutor } from "./schema.ts";
 import {
   AUTO_SHARE_MAX_ACTIVE,
   DEFAULT_AUTO_SHARE_POLICY,
+  unsafeFrozenContent,
   isShareableArtifactKind,
   isShareTtlKey,
   isWellFormedShareToken,
@@ -72,7 +73,7 @@ function toShareRow(raw: Record<string, unknown>): ArtifactShareRow {
   };
 }
 
-function parseSnapshot(rawJson: string): FrozenArtifactShareSnapshot | null {
+export function parseSnapshot(rawJson: string): FrozenArtifactShareSnapshot | null {
   try {
     const parsed = JSON.parse(rawJson) as Partial<FrozenArtifactShareSnapshot>;
     if (
@@ -81,7 +82,7 @@ function parseSnapshot(rawJson: string): FrozenArtifactShareSnapshot | null {
       parsed.version !== 1 ||
       typeof parsed.artifactId !== "string" ||
       !isShareableArtifactKind(parsed.kind) ||
-      typeof parsed.content !== "string"
+      typeof parsed.content !== "string" || unsafeFrozenContent(parsed.content)
     ) {
       return null;
     }
@@ -167,7 +168,11 @@ export function createArtifactShareStore(deps: {
   };
 
   return {
+    copy(shareId:string,relKey:string) {
+      return sql<{data:string}>`SELECT data FROM sh_artifact_share_copy WHERE shareId=${shareId} AND relKey=${relKey}`[0]?.data;
+    },
     create(input: {
+      copies?: {relKey:string;data:string}[];
       artifactId: string;
       threadId: string;
       rawToken: string;
@@ -184,6 +189,8 @@ export function createArtifactShareStore(deps: {
         if (input.origin === "auto" && countActiveAuto(tsNow) >= AUTO_SHARE_MAX_ACTIVE) {
           throw new ArtifactShareCapError();
         }
+        const frozen = JSON.stringify(input.snapshot);
+        if (!parseSnapshot(frozen)) throw new Error("invalid_frozen_snapshot");
         const shareId = `shr_${ulid()}`;
         const tokenSha256 = sha256ShareTokenHex(input.rawToken);
         const titleOverride =
@@ -202,7 +209,7 @@ export function createArtifactShareStore(deps: {
             ${tokenSha256},
             ${input.tokenEnc},
             ${titleOverride},
-            ${JSON.stringify(input.snapshot)},
+            ${frozen},
             ${input.includeAssets ? 1 : 0},
             ${input.origin},
             ${Math.trunc(input.expiresAt)},
@@ -212,6 +219,9 @@ export function createArtifactShareStore(deps: {
             ${tsNow}
           )
         `;
+        for (const c of input.copies ?? []) {
+          sql`INSERT INTO sh_artifact_share_copy(shareId,relKey,data) VALUES (${shareId},${c.relKey},${c.data})`;
+        }
         return toShareRow(
           sql<Record<string, unknown>>`SELECT * FROM sh_artifact_share WHERE shareId = ${shareId}`[0]!,
         );

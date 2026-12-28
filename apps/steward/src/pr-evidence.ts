@@ -223,10 +223,13 @@ export async function readPrEvidence(target: PrTarget, options: { token?: string
 
 // ---- Stage 1: Bounded Read-Only CI Failure Evidence & Log Reader --------------------------------
 
-const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
-const ANSI_SINGLE_RE = /\x1b[@-_]/g;
-const CTRL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+const ESC = "\x1b";
+const BEL = "\x07";
+const ANSI_CSI_RE = new RegExp(String.raw`${ESC}\[[0-9;?]*[ -/]*[@-~]`, "g");
+const ANSI_OSC_RE = new RegExp(String.raw`${ESC}\][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\)`, "g");
+const ANSI_SINGLE_RE = new RegExp(`${ESC}[@-_]`, "g");
+// Keep tabs, line breaks and all non-ASCII code units. Strip other C0 characters and DEL.
+const CTRL_CHARS_RE = /[^\t\n\r\x20-\x7e\x80-\uffff]/g;
 const ACTIONS_TS_PREFIX_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z[ \t]+/gm;
 
 const ERROR_ANCHOR_RE =

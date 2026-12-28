@@ -174,7 +174,10 @@ export function startServer(options: HostServerOptions): Promise<Server> {
     outgoing.once("close", onEarlyClose);
     void (async () => {
       try {
-        const response = await options.handler(await toRequest(incoming, maxBodyBytes, ac.signal));
+        const path = incoming.url?.split("?")[0] ?? "";
+        const limit = options.maxBodyBytes ?? (path === "/media-upload" ? 8*1024*1024 :
+          /^\/app\/api\/artifacts\/[\w-]+\/share$/.test(path) ? 2200000 : maxBodyBytes);
+        const response = await options.handler(await toRequest(incoming, limit, ac.signal));
         await writeResponse(response, outgoing);
       } catch (error) {
         if (error instanceof BodyTooLargeError) {

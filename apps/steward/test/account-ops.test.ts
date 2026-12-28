@@ -24,7 +24,6 @@ import {
 
 const ORIGIN = "https://example.com";
 const PASSWORD = "strong-pass-123456";
-type Json = Record<string, unknown>;
 
 beforeEach(async () => {
   await resetLedgerState();

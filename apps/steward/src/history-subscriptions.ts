@@ -13,12 +13,12 @@
 import type { Connection } from "agents";
 import {
   HISTORY_MAX_BYTES,
+  INTERRUPT_THEN,
   HistoryAckMessageSchema,
   HistoryChunkMessageSchema,
   HistoryOpenMessageSchema,
   SubscribeMessageSchema,
   SubscribeThreadMessageSchema,
-  UnsubscribeMessageSchema,
   UnsubscribeThreadMessageSchema,
   WorkerCmdMessageSchema,
   ulid,
@@ -49,6 +49,9 @@ export interface ConnState {
   workerCheckpoint?: boolean;
   repoSkills?: boolean;
   worktreeAudit?: boolean;
+  machineStats?: boolean;
+  pressure?: import("@isaac2ingrid/protocol").Pressure;
+  pressureAt?: number;
   localProbes?: boolean;
   gitPrDiff?: boolean;
   patchRelay?: boolean;
@@ -423,7 +426,7 @@ export class HistorySubscriptions {
           })
         : await this.deps.interruptWorker({
             workerId: cmd.workerId,
-            ...(cmd.args?.then !== undefined ? { then: cmd.args.then } : {}),
+            ...(cmd.args?.then !== undefined ? { [INTERRUPT_THEN]: cmd.args.then } : {}),
             provenance: "web_direct",
             cmdId: cmd.id,
           });

@@ -49,6 +49,9 @@ export class NodeDurableObjectState {
   readonly #tags = new WeakMap<HostSocket, string[]>();
   #pending = new Set<Promise<unknown>>();
   #aborted = false;
+  readonly #shutdown = new AbortController();
+  get __shutdownSignal(): AbortSignal { return this.#shutdown.signal; }
+  __stop(): void { this.#shutdown.abort(); }
 
   constructor(id: NodeDurableObjectId, storage: NodeDurableObjectStorage, props?: unknown) {
     this.id = id;
@@ -100,7 +103,7 @@ export class NodeDurableObjectState {
   /** Wait for every in-flight `blockConcurrencyWhile` callback (workerd's input gate). */
   async __drain(): Promise<void> {
     while (this.#pending.size > 0) {
-      await Promise.allSettled([...this.#pending]);
+      await Promise.allSettled(this.#pending);
     }
     if (this.#aborted) throw new Error("Durable Object aborted");
   }

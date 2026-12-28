@@ -261,7 +261,7 @@ export async function mutateRolesControlPlane(deps: RolesApiDeps, body: Record<s
           if (withRoute !== undefined && typeof withRoute !== "boolean") {
             throw new WorkspaceError("bad_request", 400);
           }
-          const seeded = deps.ledger.roles.seedTemplate(templateId, { ...(withRoute !== undefined ? { withRoute } : {}) });
+          const seeded = deps.ledger.roles.seedTemplate(templateId, withRoute !== undefined ? { withRoute } : {});
           const out = { ok: true, id, ...seeded };
           saveReplay(deps.ledger, key, reqSig, out);
           return out;

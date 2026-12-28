@@ -1,3 +1,5 @@
+import { backupPanel } from './model-resilience-view.js';
+import { resourcePanel } from './machine-resources-view.js';
 // The Otto web workspace: one continuous conversation, the threads behind it, and the decisions
 // waiting for the owner. This file is the view and the wiring; what to show is decided by the
 // pure helpers in model.js, format.js and thread-frames.js. Data comes from /app/api/workspace;
@@ -81,7 +83,7 @@ let detailsOverlay = null;
 
 const state = {
   snapshot: null,
-  activity: null,
+  activity: null, activityRole:null,
   visit: {},
   review: null,
   csrf: '',
@@ -295,6 +297,7 @@ function drawActivity() {
   const root = $('#activity-view');
   preservingFocus(root, () => renderActivity(root, {
     snapshot: state.snapshot, filter: state.activity, project: activeProjectLens(), visit: state.visit,
+    roleId:state.activityRole,focusRole:activityRole=>go({activity:state.activity,activityRole}),
     navigate: activity => go({ activity }),
     refresh: () => {
       state.visit = {};
@@ -610,7 +613,7 @@ function renderSidebar() {
   $('.brand')?.setAttribute('href', homeHref);
   const isHomeActive = !state.selected && !state.selectedRole && !state.activity;
   const activityLink = $('.activity-link');
-  activityLink.href = activityHref(state.activity, state.projectSlug);
+  activityLink.href = activityHref(state.activity, state.projectSlug, state.activityRole);
   activityLink.classList.toggle('active', !!state.activity);
   activityLink.setAttribute('aria-current', state.activity ? 'page' : 'false');
   $('.all-conversation').classList.toggle('active', isHomeActive);
@@ -708,7 +711,7 @@ function threadContextBadge(thread) {
   return h('span', { class: `state-badge context-pill level-${ctx.level}` }, label);
 }
 
-const { getScopePage, ensureScopePage, loadOlderMessages, markScopeStale, markAllScopesStale } = createScopePager({
+const { getScopePage, ensureScopePage, loadOlderMessages, markAllScopesStale } = createScopePager({
   state,
   request: (path, body, method) => request(path, body, method),
   renderFeed: (stick) => renderFeed(stick),
@@ -751,7 +754,7 @@ function setProjectFilter(nextSlug, { push = true } = {}) {
   state.projectSlug = resolved;
   state.visit = {};
   if (state.activity) renderPane();
-  if (push) history.pushState(null, '', state.activity ? activityHref(state.activity, resolved) : urlFor(state.selected, state.session, state.selectedRole, resolved));
+  if (push) history.pushState(null, '', state.activity ? activityHref(state.activity, resolved, state.activityRole) : urlFor(state.selected, state.session, state.selectedRole, resolved));
   if (state.snapshot) {
     renderSidebar();
     renderFeed(false);
@@ -2740,6 +2743,7 @@ function machineCard(machine) {
   return h('section', { class: `machine-card${machine.revoked ? ' revoked' : ''}` },
     h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }), status)),
     detail ? h('p', null, detail) : null,
+    machine.online && !machine.revoked ? resourcePanel(machine, request) : null,
     machine.online && machine.draining && !machine.revoked
       ? [
           h('p', { class: 'machine-drain-note' }, machine.drainingSince ? t('drainingSince', { time: ago(machine.drainingSince) }) : t('draining')),
@@ -2963,6 +2967,7 @@ function modelSection() {
     working() && (state.settings.modelDrafts ?? []).some(draft => draft.status === 'verified')
       ? h('p', { class: 'dialog-hint', role: 'status' }, t('modelDraftReplyBusy')) : null,
     providerGrid(),
+    backupPanel(state.settings, request),
     (state.settings.modelDrafts ?? []).filter(draft => draft.status !== 'activated').map(draft => h('div', { class: 'connection-test' },
       h('p', { role: 'status' }, `${draft.provider} / ${draft.modelId} · ${t(`modelDraft_${draft.status}`)}${draft.testError ? ` · ${t(modelRejectionKey(draft.testError))}` : ''}`),
       h('button', { type: 'button', class: 'button quiet', disabled: state.changingModel, dataset: { action: 'model-draft', id: draft.id, revision: String(draft.revision), operation: 'verify' } }, t('modelDraftRetry')),
@@ -3580,6 +3585,8 @@ function dialogContent() {
     return {
       title: t('artifactShareDialogTitle'),
       body: renderArtifactShareDialog({
+        request,
+        inboxes: state.artifactShareModal.inboxes ??= new Map(),
         artifact: state.artifactShareModal.artifact,
         shares: state.artifactShareModal.shares,
         loading: Boolean(state.artifactShareModal.loading),
@@ -3592,6 +3599,9 @@ function dialogContent() {
         onDraftChange: (patch) => {
           if (!state.artifactShareModal) return;
           state.artifactShareModal.draft = { ...state.artifactShareModal.draft, ...patch };
+          const flagged = state.artifactShareModal.flagged;
+          state.artifactShareModal.flagged = null;
+          if (flagged || 'includeAssets' in patch || 'excludedRelKeys' in patch) bumpDialog();
         },
         formatAgo: ago,
         formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
@@ -4302,7 +4312,7 @@ function accept(data) {
   if (state.projectSlug && !resolveActiveProjectLens(data.projects, state.projectSlug)) {
     state.projectSlug = null;
     state.visit = {};
-    history.replaceState(null, '', state.activity ? activityHref(state.activity) : urlFor(state.selected, state.session, state.selectedRole, null));
+    history.replaceState(null, '', state.activity ? activityHref(state.activity, null, state.activityRole) : urlFor(state.selected, state.session, state.selectedRole, null));
   }
   if (state.selectedRole && !roleById(state.selectedRole)) {
     state.selectedRole = null;
@@ -5726,7 +5736,7 @@ async function openArtifactShareDialog(artifactId, restored = null) {
     loading: true,
     loadError: false,
     showAllShares: false,
-    draft: restored?.draft ? { ttl: '7d', titleOverride: '', includeAssets: true, ...restored.draft } : { ttl: '7d', titleOverride: '', includeAssets: true },
+    draft: restored?.draft ? { ttl: '7d', titleOverride: '', includeAssets: false, excludedRelKeys: [], ...restored.draft } : { ttl: '7d', titleOverride: '', includeAssets: false, excludedRelKeys: [] },
     flagged: restored?.flagged ?? null,
   };
   state.dialog = { type: 'artifact-share', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
@@ -5748,6 +5758,8 @@ async function loadSharesForModal(artifactId, { silent = false } = {}) {
     if (seq !== state.shareModalFetchSeq || state.artifactShareModal?.artifact?.id !== artifactId) return;
     if (status === 200 && Array.isArray(data?.shares)) {
       state.artifactShareModal.shares = data.shares;
+      state.artifactShareModal.artifact = { ...state.artifactShareModal.artifact,
+        images: data.images ?? [], embeddedImages: data.embeddedImages };
       state.artifactShareModal.loadError = false;
     } else if (status !== 401) {
       state.artifactShareModal.loadError = true;
@@ -5774,7 +5786,9 @@ async function createArtifactShare({ confirmHighRiskRedaction = false } = {}) {
     const { status, data } = await request(`/app/api/artifacts/${encodeURIComponent(modal.artifact.id)}/share`, {
       ttl,
       ...(titleOverride?.trim() ? { titleOverride: titleOverride.trim() } : {}),
-      includeAssets: includeAssets !== false,
+      includeAssets: includeAssets === true,
+      excludedRelKeys: modal.draft.excludedRelKeys ?? [],
+      copies: includeAssets ? Object.values(modal.draft.copies ?? {}).filter(c=>!modal.draft.excludedRelKeys.includes(c.relKey)) : [],
       ...(confirmHighRiskRedaction ? { confirmHighRiskRedaction: true } : {}),
     });
     if (status === 403 && data?.error === 'reauth_required') {
@@ -5904,14 +5918,14 @@ const scopeKey = () => (state.selectedRole ? `role:${state.selectedRole}` : (sta
 const routeFromLocation = () => {
   const project = parseProjectQuerySlug(location.search);
   const query = new URLSearchParams(location.search);
-  if (query.get('view') === 'activity') return { activity: activityFilter(query.get('filter')), project };
+  if (query.get('view') === 'activity') return { activity: activityFilter(query.get('filter')), activityRole:query.get('roleId'), project };
   const roleMatch = /^\/app\/roles\/([\w-]+)\/?$/.exec(location.pathname);
   if (roleMatch) return { thread: null, worker: null, role: roleMatch[1], project };
   const match = /^\/app\/threads\/([\w-]+)(?:\/workers\/([\w.-]+))?\/?$/.exec(location.pathname);
   return { thread: match?.[1] ?? null, worker: match?.[2] ?? null, role: null, project };
 };
 
-function go({ thread = null, worker = null, role = null, project = undefined, activity = null } = {}, { push = true } = {}) {
+function go({ thread = null, worker = null, role = null, project = undefined, activity = null, activityRole = activity ? state.activityRole : null } = {}, { push = true } = {}) {
   const nextRole = !thread && role && roleById(role) ? role : null;
   const next = !nextRole && thread && threadById(thread) ? thread : null;
   const nextWorker = next && worker && threadById(next).workers.some((entry) => entry.id === worker) ? worker : null;
@@ -5924,10 +5938,11 @@ function go({ thread = null, worker = null, role = null, project = undefined, ac
       : null);
   const input = $('#message-input');
   state.drafts.set(scopeKey(), input.value);
-  const changed = activity !== state.activity || next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
+  const changed = activityRole !== state.activityRole || activity !== state.activity || next !== state.selected || nextWorker !== state.session || nextRole !== state.selectedRole;
   const projectChanged = nextProject !== state.projectSlug;
   state.review = null;
   drawn.delete('review');
+  state.activityRole=activityRole;
   state.activity = activity;
   if (changed || projectChanged) {
     state.visit = {};
@@ -5945,7 +5960,7 @@ function go({ thread = null, worker = null, role = null, project = undefined, ac
   input.value = state.drafts.get(scopeKey()) ?? '';
   const sideLocked = isSideAskInput(input.value) && state.sideAskingScopes.has(activeScopeId());
   $('#send-button').disabled = state.changingModel || sideLocked || !canSubmitComposerText(input.value);
-  if (push && (changed || projectChanged)) history.pushState(null, '', activity ? activityHref(activity, nextProject) : urlFor(next, nextWorker, nextRole, nextProject));
+  if (push && (changed || projectChanged)) history.pushState(null, '', activity ? activityHref(activity, nextProject, state.activityRole) : urlFor(next, nextWorker, nextRole, nextProject));
   setMobile(activity ? 'activity' : 'chat');
   releaseDetailsOverlay({ restoreFocus: false });
   resizeInput();
@@ -6701,6 +6716,7 @@ try {
 } catch { /* Storage may be unavailable. */ }
 {
   const route = routeFromLocation();
+  state.activityRole=route.activityRole ?? null;
   state.activity = route.activity ?? null;
   if (state.activity) setMobile('activity');
   state.selected = route.thread ?? null;

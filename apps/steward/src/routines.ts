@@ -65,6 +65,7 @@ export interface RoutineServiceDeps {
 export interface RoutineSpecInput {
   instruction: string;
   kind: RoutineKind;
+  notifyOnly?: boolean|"quiet"|"push";
   probeName?: string;
   deviceId?: string;
   cron?: string;
@@ -169,6 +170,7 @@ export class RoutineService {
       cron: input.cron ?? null,
       onceAt: input.onceAt ?? null,
       instruction: input.instruction.trim(),
+      ...(input.notifyOnly ? {notifyOnly:input.notifyOnly===true ? "push" : input.notifyOnly}:{}),
       probeName: input.probeName ?? null,
       deviceId: input.deviceId ?? null,
       threadId: input.threadId ?? null,
@@ -200,6 +202,7 @@ export class RoutineService {
     const spec: RoutineSpecStored = {
       instruction: input.instruction.trim(),
       kind: input.kind,
+      ...(input.notifyOnly ? {notifyOnly:input.notifyOnly}:{}),
       ...(input.probeName !== undefined ? { probeName: input.probeName } : {}),
       ...(input.deviceId !== undefined ? { deviceId: input.deviceId } : {}),
       ...(input.cron !== undefined ? { cron: input.cron } : {}),
@@ -534,6 +537,15 @@ export class RoutineService {
     const thread = routine.threadId ? this.ledger.threads.get(routine.threadId) : null;
     const nextHops = (thread?.autoHops ?? 0) + 1;
     const safeSummary = escapeMarkers((res.output.summary ?? "").slice(0, 500));
+    if (routine.notifyOnly) {
+      const to=this.#deps.ownerOpenId();
+      if (to) await this.#deps.enqueueOutbound({
+        id:"probe:"+operationId,kind:"text",to,threadId:routine.threadId,urgency:routine.notifyOnly,
+        text:`探针「${routine.probeName}」触发${safeSummary ? " · "+safeSummary : ""}`,
+      });
+      this.ledger.routines.recordOutcome(routine.routineId,to?"notified:probe":"probe_error:no_owner");
+      return;
+    }
     const safePayload =
       res.output.data !== undefined
         ? escapeMarkers(JSON.stringify(res.output.data).slice(0, 4_000))

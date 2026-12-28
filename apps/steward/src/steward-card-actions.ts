@@ -1,6 +1,5 @@
 // Interactive card action handlers extracted from steward.ts (notes, skills, PR consent/watches, proposals, asks).
 import type { ConnectorProtocol } from "./connector-protocol.ts";
-import { ownerAuthorized } from "./deployment-auth.ts";
 import type { Dispatcher } from "./dispatch.ts";
 import type { Ledger, LedgerSql, QuestionRow } from "./ledger.ts";
 import type { PrepareBlindReviewOutcome } from "./pr-blind-review.ts";
@@ -175,12 +174,14 @@ export class StewardCardActionsService {
       await this.deps.dispatcher.replyToCard(cardMsgId, `未能启动零检出探针诊断：${res.message}`, threadId);
       return;
     }
-    const engineNote = res.reviewer.crossEngine ? `跨引擎 ${res.reviewer.agent}` : `净空会话 ${res.reviewer.agent}`;
+    const engineNote = res.reviewer.independence.outsideWriteLineage ? `跨引擎 ${res.reviewer.agent}` : `净空会话 ${res.reviewer.agent}`;
     await this.deps.dispatcher.replyToCard(
       cardMsgId,
       res.dispatchedWorkerId
         ? `已派发零检出只读探针（${engineNote}，worker ${res.dispatchedWorkerId}），完成后向你汇报；未改动本地工作树或远端 PR。`
-        : `已完成零检出 PR Diff 提取（${engineNote}，共 ${res.diff.filesChanged} 个文件），盲审提示词已就绪。`,
+        : res.record.status === "dispatched"
+          ? `该提交已有零检出盲审派发记录（${engineNote}），未重复派发。`
+          : `已完成零检出 PR Diff 提取（${engineNote}，共 ${res.diff.filesChanged} 个文件），盲审提示词已就绪。`,
       threadId,
     );
   }

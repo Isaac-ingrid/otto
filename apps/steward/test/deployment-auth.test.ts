@@ -135,8 +135,13 @@ describe("deployment password availability", () => {
       env.LOGIN_PASSWORD = "a unique deployment password 97!";
       expect(await auth.verifyPassword("a unique deployment password 97!", "original")).toBe("valid");
 
+      const blockedUntil = Date.now() + 60_000;
+      input.sql`INSERT INTO sh_auth_limit VALUES ('feedback:locked', ${Date.now()}, 0, 5, ${blockedUntil}, ${blockedUntil})`;
+      expect(auth.admit("passkey","old")).toEqual({allowed:true});
       env.LOGIN_PASSWORD = "a unique deployment password 98!";
       expect(await auth.verifyPassword("a unique deployment password 98!", "replacement")).toBe("valid");
+      expect(input.sql`SELECT blockedUntil FROM sh_auth_limit WHERE bucket='feedback:locked'`).toEqual([{blockedUntil}]);
+      expect(input.sql`SELECT bucket FROM sh_auth_limit WHERE bucket IN ('password:ip:original','passkey:ip:old')`).toEqual([]);
       expect(await auth.verifyPassword("a unique deployment password 97!", "replacement-old")).toBe("invalid");
 
       env.LOGIN_PASSWORD = "12345";

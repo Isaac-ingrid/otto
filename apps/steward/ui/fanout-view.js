@@ -128,7 +128,7 @@ export function reconcileDraftRequestedCommittees(
   const byId = new Map((Array.isArray(committees) ? committees : []).map((c) => [c.committeeId, c]));
   let changed = false;
   let nextDelayMs = null;
-  for (const [committeeId, req] of [...draftRequested.entries()]) {
+  for (const [committeeId, req] of draftRequested.entries()) {
     const c = byId.get(committeeId);
     const roleId = req?.roleId ?? c?.pendingPlanRoleId ?? null;
     const roleBusy = Boolean(roleId && (busySet.has(roleId) || busySet.has(`role:${roleId}`)));
@@ -300,6 +300,7 @@ function renderCouncilMatrix(cmt, submit) {
     .map(f => h('p',{class:'council-warning'},h('strong',null,s.seatId,' · ',f.severity,' · ',f.title),' ',f.detail,' ',
       [...(f.evidenceRefs || []),...s.diagnosis.evidenceRefs].join(' · '))));
   return h('section',{class:'council-matrix'},
+    h('p',{class:'cp-meta'}, cmt.council.outsideWriteLineage ? t('cIndependent') : t('cUnproven')),
     h('h3',null,t('cTitle'),' · ',councilStatus(phase),' · ',councilStatus(verdict)),
     line('cEligible',eligible.join(' · ')),
     h('details',null,h('summary',null,t('cScope')),h('code',null,JSON.stringify(manifest))),
@@ -315,10 +316,12 @@ function renderCouncilMatrix(cmt, submit) {
           line('cAssume',d.assumptions.join(' · ')),line('cAgainst',d.disconfirmingEvidence.join(' · ')),
           line('cEvidence',d.evidenceRefs.join(' · '))] : null,
         h('details',null,h('summary',null,t('cScope')),h('code',null,s.observedBaselineJson || '—')),
-        waiting && cmt.council.rounds===2 ? h('button',{type:'button',class:'cp-mini-btn',onclick:()=>{
-          const question = window.prompt(t('cChallenge'));
+        waiting && cmt.council.rounds===2 ? h('form',{onsubmit:event=>{
+          event.preventDefault();
+          const question=new FormData(event.currentTarget).get('question').trim();
           if (question) submit({...target,action:'challenge',seatId:s.seatId,question});
-        }},t('cChallenge')) : null);
+        }},h('input',{name:'question',required:true,'aria-label':t('cChallenge')}),
+          h('button',{type:'submit',class:'cp-mini-btn'},t('cChallenge'))) : null);
     })),
     waiting ? h('button',{type:'button',class:'cp-primary-btn',onclick:()=>submit({...target,action:'finalize'})},t('cFinish')) : null);
 }

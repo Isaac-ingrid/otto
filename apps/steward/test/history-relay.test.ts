@@ -9,7 +9,6 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
 import { sessionCookieValue } from "../src/web.ts";
 import {
-  FakeConnector,
   configureAndBind,
   connectWeb,
   nextClose,
@@ -34,7 +33,7 @@ function scriptedHistory(): Array<Record<string, unknown>> {
 
 /** Dispatches one worker through the deterministic path (post-#6: the model's start_worker
  * tool drives this same code) and waits for the scripted fake run to settle. */
-async function dispatchOneWorker(fake: FakeConnector): Promise<{ threadId: string; workerId: string }> {
+async function dispatchOneWorker(): Promise<{ threadId: string; workerId: string }> {
   await ownerStub().dispatchForTest({ prompt: "修复登录 bug", repoRef: "repo-a", newTitle: "修复登录 bug" });
   return waitForWorkerState("idle");
 }
@@ -94,7 +93,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     const fake = await pairFakeConnector("mac-studio");
     fake.historyEntries = scriptedHistory();
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);
@@ -125,7 +124,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
   it("answers machine_offline when the machine is not connected", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     fake.close(); // the machine went offline
 
     const cookie = await webLogin();
@@ -142,7 +141,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     fake.historyEntries = scriptedHistory();
     fake.historyCloseAfterChunks = 1; // the connector dies after chunk 0
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);
@@ -160,7 +159,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     const fake = await pairFakeConnector("mac-studio");
     fake.historyError = { code: "no_history", message: "worker has no session file" };
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);
@@ -175,7 +174,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     const fake = await pairFakeConnector("mac-studio");
     fake.historyEntries = scriptedHistory();
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);
@@ -196,7 +195,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     const machineA = await pairFakeConnector("mac-a");
     machineA.historySilent = true; // A gets the request but never answers
     await machineA.connect();
-    const { workerId } = await dispatchOneWorker(machineA);
+    const { workerId } = await dispatchOneWorker();
     const machineB = await pairFakeConnector("mac-b");
     await machineB.connect();
 
@@ -237,7 +236,7 @@ describe("the §6.6 relay: browser ↔ DO ↔ connector", () => {
     const fake = await pairFakeConnector("mac-studio");
     fake.historySilent = true; // the machine never answers
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);
@@ -270,7 +269,7 @@ describe("role fence (protocol §5.3)", () => {
   it("refuses connector-type messages from a web connection and browser-type from a connector", async () => {
     const fake = await pairFakeConnector("mac-studio");
     await fake.connect();
-    const { workerId } = await dispatchOneWorker(fake);
+    const { workerId } = await dispatchOneWorker();
     const cookie = await webLogin();
 
     const { ws, reader } = await connectWeb(cookie);

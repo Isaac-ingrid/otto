@@ -21,7 +21,7 @@ import { parseEvalArgs } from "../../../scripts/improvement/eval-args.mjs";
 import { createModels, createProvider, type MutableModels, type Provider } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { Harness, createRegistry, MemoryStorage, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { Harness, createRegistry, MemoryStorage } from "@earendil-works/pi-durable";
 import { buildStewardExtension } from "../src/llm/extension.ts";
 import { buildStewardModels, resolveCatalogModel, resolveModelThinking, type StewardModelConfig } from "../src/llm/models.ts";
 import {
@@ -131,6 +131,7 @@ async function runCase(c: Case): Promise<{ outcome: Outcome; reply: string; disp
   registry.install(buildStewardExtension(buildEvalContext(ledger, c.id, observation)));
   sharedModels ??= await buildProvider();
   const harness = await Harness.open(new MemoryStorage(), { models: sharedModels, registry }, BACKGROUND_CONTEXT);
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const conversation = await harness.root(BACKGROUND_CONTEXT, { agent: {
       model: { provider: PROVIDER_ID, modelId: MODEL_ID },
@@ -139,8 +140,11 @@ async function runCase(c: Case): Promise<{ outcome: Outcome; reply: string; disp
       ...(THINKING !== undefined ? { thinkingLevel: THINKING === "auto" ? "off" : THINKING } : {}),
     } });
     const settled = await Promise.race([
-      (await conversation.submit({ type: "input", content: c.text, whenBusy: "followUp" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("case timeout")), 150_000)),
+      conversation.submit({ type: "input", content: c.text, whenBusy: "followUp" }, BACKGROUND_CONTEXT)
+        .then(turn => turn.wait(BACKGROUND_CONTEXT)),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("case timeout")), 150_000);
+      }),
     ]);
     if (settled.status !== "done" || settled.type !== "input") {
       return {
@@ -161,6 +165,7 @@ async function runCase(c: Case): Promise<{ outcome: Outcome; reply: string; disp
       asksWithCandidates: observation.asks.filter((a) => a.candidates.length > 0).length,
     };
   } finally {
+    clearTimeout(timer);
     await harness.close(BACKGROUND_CONTEXT).catch(() => {});
   }
 }

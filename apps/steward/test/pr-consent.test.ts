@@ -384,7 +384,7 @@ describe("review round 1 findings", () => {
   });
 
   it("#2 (wedge variant): a pending consent row whose command never existed is retried, not stuck", async () => {
-    const { fake, workerId, card } = await doneReport();
+    const { fake, card } = await doneReport();
     // A crash between prConsent.record and enqueue leaves exactly this debris: an approved
     // row with a cmdId that has no outbox row. Inject it through the ledger, inside the DO.
     await runInDurableObject(ownerStub(), (instance: unknown) => {

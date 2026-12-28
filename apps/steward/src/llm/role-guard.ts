@@ -119,7 +119,7 @@ export function isToolPermittedInRouteTurn(callName: string, args: Record<string
     callName === "inspect_worker_checkpoint" ||
     callName === "list_repo_skills" ||
     callName === "read_role_skill" ||
-    callName === "list_profiles" ||
+    (callName === "list_profiles" && !args.seedDefaults) ||
     callName === "list_schedules" ||
     callName === "list_pr_watches" ||
     callName === "notes_list" ||
@@ -162,7 +162,7 @@ export function isToolPermittedInDraftOnlyTurn(callName: string, args: Record<st
     callName === "inspect_worker_checkpoint" ||
     callName === "list_repo_skills" ||
     callName === "read_role_skill" ||
-    callName === "list_profiles" ||
+    (callName === "list_profiles" && !args.seedDefaults) ||
     callName === "list_schedules" ||
     callName === "list_pr_watches" ||
     callName === "notes_list" ||
@@ -193,6 +193,9 @@ export function enforceRoleToolBoundary(
   if (slackRestricted(run)) return { block: SLACK_BOUNDARY };
   if (run?.provenance.startsWith("consult:") || run?.operationId.startsWith("consult:"))
     return {block:"consultation_has_no_tools"};
+  if (callName === "list_profiles" && rawArgs.seedDefaults &&
+      (run?.kind !== "user" || !run.provenance.startsWith("user:") || boundRole?.allowedToolPreset === "observer"))
+    return {block:"profile_initialization_requires_owner"};
   if (callName==="consult_role" && (run?.kind!=="user" || !run.provenance.startsWith("user:") ||
       run.draftOnly || (boundRole && boundRole.allowedToolPreset==="observer")))
     return {block:"consultation_requires_owner_turn"};

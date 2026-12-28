@@ -5,7 +5,6 @@ import { buildRoleSituationBrief } from "./llm/role-brief.ts";
 import { MAX_AUTO_HOPS, type Ledger, type RunRow, type ThreadRow } from "./ledger.ts";
 import type { SpendAttribution } from "./telemetry.ts";
 import type { SqlExecutor } from "./schema.ts";
-import type { EnqueueOutboundInput } from "./steward-types.ts";
 import { escapeMarkers } from "./wake-text.ts";
 import { WorkspaceError, workspaceMessagesPage } from "./workspace.ts";
 

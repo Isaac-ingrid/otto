@@ -1,6 +1,7 @@
 // ADR-0019 Decisions 1–3: Artifact share management (owner create/preview/list/revoke with
 // secretbox token sealing) and cookie-blind public `/s/:token` & `/s/:token/assets/:relKey` delivery.
 // Decision 4 automatic sharing lives in `artifact-auto-share.ts`.
+import { freezeCopies, frozenAsset } from "./share-raster.ts";
 import type { ServerKey } from "@isaac2ingrid/protocol";
 import {
   ArtifactAutoShareCoordinator,
@@ -21,7 +22,7 @@ import {
   generateShareToken,
   isShareableArtifactKind,
   isShareTtlKey,
-  scanAndFreezeArtifactForShare,
+  unsafeFrozenContent, scanAndFreezeArtifactForShare,
   SHARE_ID_RE,
   SHARE_TTL_MS,
   type ShareScanFinding,
@@ -181,7 +182,7 @@ export class ArtifactShareService {
       const active = this.deps.ledger.artifactShares.findActiveByToken(parsed.token, now);
       if (!active || !active.row.includeAssets) return buildShareNotFoundResponse();
       if (!active.snapshot.assets.some((a) => a.relKey === parsed.relKey)) return buildShareNotFoundResponse();
-      const asset = this.deps.ledger.artifacts.getAsset(active.row.artifactId, parsed.relKey);
+      const asset = frozenAsset(this.deps.ledger,active.row,active.snapshot,parsed.relKey);
       if (!asset) return buildShareNotFoundResponse();
       const body = new Uint8Array(asset.bytes.byteLength);
       body.set(asset.bytes);
@@ -222,6 +223,8 @@ export class ArtifactShareService {
     ttl?: unknown;
     titleOverride?: unknown;
     includeAssets?: unknown;
+    excludedRelKeys?: unknown;
+    copies?: unknown;
     confirmHighRiskRedaction?: unknown;
     recentAuth: boolean;
     requestOrigin: string;
@@ -248,13 +251,18 @@ export class ArtifactShareService {
     if (args.includeAssets !== undefined && typeof args.includeAssets !== "boolean") {
       throw new WorkspaceError("bad_request", 400);
     }
-    const includeAssets = args.includeAssets !== false;
+    const includeAssets = args.includeAssets === true;
     const confirmHighRisk = args.confirmHighRiskRedaction === true;
 
     const now = this.nowMs();
     const machines = this.deps.ledger.machines.list();
     const assetMetas = this.deps.ledger.artifacts.listAssets(artifact.artifactId);
+    const excluded = args.excludedRelKeys === undefined ? [] : args.excludedRelKeys;
+    if (!Array.isArray(excluded) || excluded.length > assetMetas.length ||
+        excluded.some(key => typeof key !== "string" || !assetMetas.some(a => a.relKey === key)))
+      throw new WorkspaceError("bad_request", 400);
     const scan = scanAndFreezeArtifactForShare({
+      excludedRelKeys: excluded,
       artifact,
       titleOverride: rawTitleOverride,
       includeAssets,
@@ -264,6 +272,8 @@ export class ArtifactShareService {
       nowMs: now,
     });
 
+    if (scan.ambiguousMedia || unsafeFrozenContent(scan.snapshot.content)) throw new WorkspaceError("embedded_media",400);
+    const copies=freezeCopies(this.deps.ledger,scan.snapshot,args.copies ?? []);
     if (scan.status === "flagged") {
       if (!confirmHighRisk) {
         return {
@@ -294,6 +304,7 @@ export class ArtifactShareService {
       tokenEnc,
       titleOverride: rawTitleOverride ? scan.snapshot.title : null,
       snapshot: scan.snapshot,
+      copies,
       includeAssets,
       origin: "owner",
       expiresAt: now + SHARE_TTL_MS[ttl],

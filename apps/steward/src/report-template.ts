@@ -8,7 +8,7 @@
 // /api/actions); Thread identity always resolves server-side from the message id, never from
 // data stuffed into a button (§3.1).
 import type { ReportLabel } from "@isaac2ingrid/protocol";
-import type { GitFacts, ReportRow, WorkerRow } from "./ledger.ts";
+import type { ReportRow, WorkerRow } from "./ledger.ts";
 
 /** Lengths from spec §7.5 / steward.md §6.4. */
 export const MAX_CONCLUSION = 80;

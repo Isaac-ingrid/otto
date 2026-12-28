@@ -35,13 +35,14 @@ export class SlackLoop {
   }
 
   view() {
+    const sql = this.sql;
     return {
-      installations: this.sql`SELECT installationId,teamId,appId,botUserId,channelId,roleId,repoId,routeId,enabled,revokedAt
+      installations: sql`SELECT installationId,teamId,appId,botUserId,channelId,roleId,repoId,routeId,enabled,revokedAt
         FROM sh_slack_installation ORDER BY createdAt DESC`,
-      bindings: this.sql`SELECT * FROM sh_slack_reply_binding ORDER BY createdAt DESC`,
-      deliveries: this.sql`SELECT bindingId,replyKind,status,lastError,updatedAt FROM sh_slack_reply_outbox
+      bindings: sql`SELECT * FROM sh_slack_reply_binding ORDER BY createdAt DESC`,
+      deliveries: sql`SELECT bindingId,replyKind,status,lastError,updatedAt FROM sh_slack_reply_outbox
         WHERE status IN ('uncertain','failed','cancelled') ORDER BY updatedAt DESC LIMIT 50`,
-      inbox: this.sql`SELECT threadId,text,receivedAt FROM sh_inbound WHERE channel='slack' AND text IS NOT NULL ORDER BY receivedAt DESC LIMIT 50`,
+      inbox: sql`SELECT threadId,text,receivedAt FROM sh_inbound WHERE channel='slack' AND text IS NOT NULL ORDER BY receivedAt DESC LIMIT 50`,
       roles: this.ledger.roles.list().filter(r => r.status === "active").map(r => ({ id: r.roleId, name: r.name })),
       repos: [...new Set(this.ledger.repos.list().map(r => r.repoId))],
     };

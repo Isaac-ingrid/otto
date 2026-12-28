@@ -532,7 +532,7 @@ export function mergeRecipeIntoContract(
   const localVerifyEnabled = spec.verifyStage?.localVerify !== false;
   if (!def && requireVisual === undefined) return explicitContract;
 
-  const merged: WorkerContract = { ...(explicitContract ?? {}) };
+  const merged: WorkerContract = { ...explicitContract };
   if (localVerifyEnabled && !merged.verifyCommands && def?.verifyCommands && def.verifyCommands.length > 0) {
     merged.verifyCommands = [...def.verifyCommands];
   }

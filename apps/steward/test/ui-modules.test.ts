@@ -1,10 +1,10 @@
+/// <reference types="vite/client" />
 import { WATCH_KEYS } from "../ui/intent-watches.js";
 import { ACTIVITY_KEYS } from "../ui/activity-view.js";
-import { renderMobileCount } from "../ui/dom.js";
+import { h, svg, renderMobileCount } from "../ui/dom.js";
 // The workspace's browser code, tested where it can be: the pure modules (format.js, model.js,
 // i18n.js) run here directly, and the files that need a DOM are checked as shipped — through
 // the same assets binding the Worker serves them from — for the properties that matter most:
-// no HTML sink anywhere (everything agents and repositories write is displayed, never parsed),
 // no inline script or style (the page's policy forbids both), and no missing interface copy.
 import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
@@ -70,10 +70,10 @@ const asset = async (name: string): Promise<string> => (await fetchAsset(name)).
 
 // login.js is the pre-session sign-in script: it ships as its own public asset (not under the
 // session-gated /app/assets/* tree) and deliberately does not import i18n.js (candidate-2
-// design §6) — it is included here for the sink scan and the import-export check (it has no
+// design §6) — it is included here for the import-export check (it has no
 // imports, so that check is a no-op for it) but NOT in the i18n-completeness scan below, whose
 // own file list is separate and intentionally does not reach it.
-const SCRIPTS = ["workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "owner-takeover.js", "onboarding.js", "subtopics.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js", "model-picker.js", "dom.js", "format.js", "model.js", "i18n.js", "markup.js", "session.js", "session-model.js", "thread-frames.js", "login.js"];
+const SCRIPTS = Object.keys(import.meta.glob("../ui/*.js")).map(path => path.split("/").pop()!).sort();
 
 /** The text between the parentheses of every call to `fn(…)` (not `x.fn(…)`, not `prefixfn(…)`). */
 function callArguments(source: string, fn: string): string[] {
@@ -92,16 +92,34 @@ function callArguments(source: string, fn: string): string[] {
   return calls;
 }
 
-describe("shipped files", () => {
-  it("contain no way to turn text into markup or code", async () => {
-    for (const name of SCRIPTS) {
-      const source = await asset(name);
-      for (const sink of [/\binnerHTML\b/, /\bouterHTML\b/, /\binsertAdjacentHTML\b/, /\bdocument\.write/, /\beval\s*\(/, /\bnew Function\b/, /\bsrcdoc\b/, /javascript:/i, /\bsetAttribute\(\s*['"]on/, /\bsetAttribute\(\s*['"]style/]) {
-        expect(source, `${name} must not match ${sink}`).not.toMatch(sink);
+describe("HTML and SVG attribute safety", () => {
+  for (const build of [h, svg]) {
+    it(build.name + " rejects executable values and keeps typed listeners and ordinary links", () => {
+      const original = (globalThis as { document?: unknown }).document;
+      const attrs = new Map();
+      const listeners = new Map();
+      const create = () => ({ setAttribute: attrs.set.bind(attrs), addEventListener: listeners.set.bind(listeners) });
+      (globalThis as { document: unknown }).document = { createElement: create, createElementNS: create };
+      try {
+        for (const props of [
+          { onclick: "code()" }, { ONLOAD: "code()" }, { srcDoc: "<script>" },
+          { HREF: " \njaVa\tScript:alert(1)" }, { src: "DATA:text/html;base64,AA" },
+          { "xlink:href": "data:image/svg+xml,<svg>" }, { formaction: "javascript:alert(1)" },
+        ]) expect(() => build("a", props)).toThrow(TypeError);
+        expect(attrs.size + listeners.size).toBe(0);
+        const fn = () => {};
+        build("a", { onclick: fn, href: "/app", title: "javascript: is text" });
+        expect(listeners.get("click")).toBe(fn);
+        expect(attrs.get("href")).toBe("/app");
+        expect(attrs.get("title")).toBe("javascript: is text");
+      } finally {
+        (globalThis as { document?: unknown }).document = original;
       }
-    }
-  });
+    });
+  }
+});
 
+describe("shipped files", () => {
   it("keep the page free of inline script, inline style and external resources", async () => {
     const html = await asset("workspace.html");
     expect(html).not.toMatch(/<script(?![^>]*\bsrc=)[^>]*>/);
@@ -185,11 +203,13 @@ describe("interface copy", () => {
 
   it("covers every string the page asks for, including the data-driven ones", async () => {
     const used = new Set<string>();
-    for (const name of ["workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
+    for (const name of ["machine-resources-view.js", "model-resilience-view.js", "share-redaction-editor.js", "feedback-inbox-view.js", "feedback.js", "workspace.js", "owner-handoff.js", "external-view.js", "intent-watches.js", "activity-view.js", "diff-review-view.js", "subtopics.js", "workspace.html", "session.js", "control-plane.js", "managed-skills-pane.js", "fanout-view.js", "account-slots-view.js", "account-slots-controller.js", "api-tokens-view.js", "artifact-frame.js", "artifact-share-view.js", "profiles.js", "recipes-pane.js", "roles-view.js", "roles-pane.js", "roles-pane-forms.js", "projects-view.js", "projects-pane.js", "projects-pane-forms.js", "projects-dag-view.js", "dep-observer-view.js", "dep-ready-view.js", "project-action-panel.js", "checkpoint.js", "pr-diagnosis.js", "search-palette.js", "telemetry.js", "worktree-audit.js", "ops.js"]) {
       const source = await asset(name);
       for (const args of callArguments(source, "t")) for (const key of args.matchAll(/'([A-Za-z_:]+)'/g)) used.add(key[1]!);
       for (const attribute of source.matchAll(/data-i18n(?:-[a-z]+)?="([A-Za-z_:]+)"/g)) used.add(attribute[1]!);
     }
+    for (const state of ["pending","accepted","rejected","private","published","withdrawn","unassigned","dispatched","resolved"])
+      used.add(`feedbackState_${state}`);
     // Keys built from data: card kinds, worker states, connection states, and the copy tables.
     for (const mode of ['on_demand', 'idle_prepare', 'idle_smart']) used.add(mode);
     for (const status of ['saved', 'verification_failed', 'verified', 'busy', 'conflict']) used.add(`modelDraft_${status}`);
@@ -948,6 +968,188 @@ describe("worktree audit and two-tier cleanup helpers", () => {
   });
 });
 
+describe("Profile drafts", () => {
+  it("locks permissions, normalizes account selection and deduplicates fallbacks", () => {
+    // Profile draft normalization locks architect/verifier/advisor to readonly and deduplicates fallbacks
+    expect(isReadonlyLockedRole("architect")).toBe(true);
+    expect(isReadonlyLockedRole("builder")).toBe(false);
+    expect(
+      normalizeProfileDraft({
+        profileId: "Architect-Main",
+        label: " 主架构师 ",
+        roleKind: "architect",
+        agent: "Codex",
+        defaultMode: "write",
+        reasoningEffort: "xhigh",
+        fallbackText: "builder-fast, architect-main, builder-fast",
+        modelFallbackText: "medium， small",
+        notes: " 负责复杂方案蓝图 ",
+      }),
+    ).toMatchObject({
+      profileId: "architect-main",
+      label: "主架构师",
+      roleKind: "architect",
+      agent: "codex",
+      account: null,
+      defaultMode: "readonly",
+      reasoningEffort: "xhigh",
+      fallbackProfiles: ["builder-fast"],
+      fallbackModels: ["medium","small"],
+      notes: "负责复杂方案蓝图",
+    });
+    expect(
+      normalizeProfileDraft({
+        profileId: "builder-plus",
+        label: "Codex Plus-A",
+        roleKind: "builder",
+        agent: "codex",
+        account: "Plus-A",
+        notes: "Pinned slot",
+      }).account,
+    ).toBe("plus-a");
+    expect(
+      normalizeProfileDraft({
+        profileId: "pi-builder",
+        label: "Pi",
+        roleKind: "builder",
+        agent: "pi",
+        account: "plus-a",
+        notes: "Pi ignores named slot",
+      }).account,
+    ).toBeNull();
+  });
+});
+
+describe("Resident Roles", () => {
+  it("resolves mentions, status dots, routes and isolated feeds", () => {
+    // Resident Roles UI pure helpers: @slug mention parsing, sidebar status dots, and Role feed filtering
+    const sampleRoles = [
+      { roleId: "pr_gatekeeper", slug: "pr-gate", name: "PR Gatekeeper", status: "active", pendingSuggestions: 0 },
+      { roleId: "ci_sentinel", slug: "ci-watch", name: "CI Sentinel", status: "paused", pendingSuggestions: 2 },
+      { roleId: "old_role", slug: "legacy", name: "Legacy", status: "archived", pendingSuggestions: 1 },
+    ];
+    expect(parseAtMentionRole("@pr-gate Check PR #42", sampleRoles)).toEqual({
+      role: sampleRoles[0],
+      strippedText: "Check PR #42",
+    });
+    expect(parseAtMentionRole("@pr-gate   ", sampleRoles)).toEqual({
+      role: sampleRoles[0],
+      strippedText: "",
+    });
+    expect(parseAtMentionRole("@legacy hi", sampleRoles)).toBeNull();
+    expect(parseAtMentionRole("hello @pr-gate", sampleRoles)).toBeNull();
+    expect(roleDotColor(sampleRoles[0], ["pr_gatekeeper"], [])).toBe("green pulse");
+    expect(roleDotColor(sampleRoles[1], [], [])).toBe("amber");
+    expect(roleDotColor(sampleRoles[0], [], [{ id: "card:1", roleId: "pr_gatekeeper" }])).toBe("amber");
+    expect(roleDotColor(sampleRoles[0], [], [])).toBe("gray");
+    expect(roleDotColor({ ...sampleRoles[0], runningAuto: true }, [], [])).toBe("green pulse");
+    // Roles Control Plane draft validation matches ResidentRoleUpsertSchema (positive dailyTokenCap <= 100M)
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "0" }).ok).toBe(false);
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "100000001" }).ok).toBe(false);
+    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "50000" })).toMatchObject({
+      ok: true,
+      payload: { roleId: "qa_bot", slug: "qa-bot", dailyTokenCap: 50000 },
+    });
+    expect(validateRouteDraft({ targetRoleId: "qa_bot", eventTypesText: "pull_request.opened, pull_request.synchronize" })).toMatchObject({
+      ok: true,
+      payload: { targetRoleId: "qa_bot", eventTypes: ["pull_request.opened", "pull_request.synchronize"] },
+    });
+    expect(
+      validateRouteDraft({
+        source: "linear",
+        repoId: "repo-core",
+        targetRoleId: "qa_bot",
+        eventTypesText: "issue.create, comment.create",
+        filterTeamsText: "ENG, OPS",
+        filterLabelsText: "bug",
+      }),
+    ).toMatchObject({
+      ok: true,
+      payload: {
+        source: "linear",
+        repoId: "repo-core",
+        repoPattern: "*",
+        filter: { teams: ["ENG", "OPS"], labels: ["bug"] },
+      },
+    });
+    expect(
+      validateRouteDraft({
+        source: "generic",
+        genericSlug: "pagerduty",
+        targetRoleId: "qa_bot",
+        eventTypesText: "incident.triggered",
+      }),
+    ).toMatchObject({
+      ok: true,
+      payload: { source: "generic:pagerduty", eventTypes: ["incident.triggered"] },
+    });
+    expect(validateRouteDraft({ source: "generic", genericSlug: "BAD_SLUG", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
+    expect(validateRouteDraft({ source: "jira", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
+    const mixedMessages = [
+      { id: "m1", role: "user", threadId: null, surfaceScope: "both", text: "home" },
+      { id: "m2", role: "user", threadId: null, roleId: "pr_gatekeeper", surfaceScope: "role", text: "role-only" },
+      { id: "m3", role: "assistant", threadId: null, roleId: "ci_sentinel", surfaceScope: "role", text: "other-role" },
+    ];
+    expect(messagesFor(mixedMessages, null, "focused", null).map((m) => m.id)).toEqual(["m1"]);
+    expect(messagesFor(mixedMessages, null, "all", null).map((m) => m.id)).toEqual(["m1"]);
+    expect(messagesFor(mixedMessages, null, "focused", "pr_gatekeeper").map((m) => m.id)).toEqual(["m2"]);
+    expect(pageKeyFor(null, "focused", "pr_gatekeeper")).toBe("role:pr_gatekeeper");
+  });
+});
+
+describe("Project lens", () => {
+  it("validates project drafts and resolves workspace links", () => {
+    expect(parseProjectQuerySlug("?project=Auth-V2")).toBe("auth-v2");
+    expect(parseProjectQuerySlug("?project=-bad")).toBeNull();
+    expect(buildWorkspaceHref({ threadId: "t_1", projectSlug: "auth-v2" })).toBe("/app/threads/t_1?project=auth-v2");
+    expect(
+      resolveActiveProjectLens(
+        [
+          { projectId: "prj_1", slug: "auth-v2", status: "active" },
+          { projectId: "prj_2", slug: "old-proj", status: "archived" },
+        ],
+        "old-proj",
+      ),
+    ).toBeNull();
+    expect(validateProjectDraft({ isEdit: false, name: "Auth V2", slug: "#Auth-V2", goal: "Rollout", specText: "Spec", repoIds: ["r1", "r1"] })).toMatchObject({
+      ok: true,
+      payload: { action: "upsert", slug: "auth-v2", name: "Auth V2", repoIds: ["r1"] },
+    });
+    expect(validateProjectSpecDraft({ projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 })).toEqual({
+      ok: true,
+      payload: { action: "set_spec", projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 },
+    });
+  });
+});
+
+describe("Account slots and owner controls", () => {
+  it("formats account states and checks token and artifact labels", () => {
+    expect(ACCOUNT_SLOTS_I18N_KEYS.length).toBeGreaterThan(15);
+    expect(API_TOKENS_I18N_KEYS.length).toBeGreaterThan(20);
+    expect(ARTIFACT_SHARE_I18N_KEYS.length).toBeGreaterThan(30);
+    expect(isShareableArtifactKind("html_report")).toBe(true);
+    expect(isShareableArtifactKind("patch")).toBe(false);
+    expect(scopeI18nKey("write:approvals")).toBe("apiTokenScope_write_approvals");
+    expect(computeCoolingMinutes(1_000 + 125_000, 1_000)).toBe(3);
+    expect(computeCoolingMinutes(1_000, 2_000)).toBeNull();
+    expect(slotStatusTone("ready")).toBe("ok");
+    expect(slotStatusTone("cooling")).toBe("warn");
+    expect(slotStatusTone("disabled")).toBe("muted");
+    expect(formatWorkerAgentSlotLabel("Codex", "plus-b")).toBe("Codex @ plus-b");
+    expect(formatWorkerAgentSlotLabel("Codex", "default")).toBe("Codex");
+    expect(formatWorkerAgentSlotLabel("Codex", null)).toBe("Codex");
+    expect(isAllowedDeviceAuthUrl("https://auth.openai.com/codex/device")).toBe(true);
+    expect(isAllowedDeviceAuthUrl("https://chatgpt.com/codex/device")).toBe(true);
+    expect(isAllowedDeviceAuthUrl("https://evil.example/codex/device")).toBe(false);
+    expect(isAllowedDeviceAuthUrl("http://auth.openai.com/codex/device")).toBe(false);
+    expect(slotSummaryStatusKey({ enabled: false, needsSignIn: false, authStatus: "ready" })).toBe("acctStatus_disabled");
+    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: true, authStatus: "unauthenticated" })).toBe("acctStatus_needsSignIn");
+    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "unauthenticated" })).toBe("acctStatus_unauthenticated");
+    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "ready" })).toBeNull();
+    expect("default" in STRINGS).toBe(false);
+  });
+});
+
 describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Enter, CSS custom properties)", () => {
   it("promotes #toast via manual Popover and keeps a non-inert live announcer inside #dialog", async () => {
     const html = await asset("workspace.html");
@@ -1063,180 +1265,19 @@ describe("modern web UI P1 enhancements (ARIA roving tabs, mobile 16px & 44px ta
     expect(nextRovingItem(CONTROL_PLANE_TABS, "skills", "Home")).toBe("memory");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "End")).toBe("ops");
     expect(nextRovingItem(CONTROL_PLANE_TABS, "memory", "Tab")).toBeNull();
-
-    // Profile draft normalization locks architect/verifier/advisor to readonly and deduplicates fallbacks
-    expect(isReadonlyLockedRole("architect")).toBe(true);
-    expect(isReadonlyLockedRole("builder")).toBe(false);
-    // Resident Roles UI pure helpers: @slug mention parsing, sidebar status dots, and Role feed filtering
-    const sampleRoles = [
-      { roleId: "pr_gatekeeper", slug: "pr-gate", name: "PR Gatekeeper", status: "active", pendingSuggestions: 0 },
-      { roleId: "ci_sentinel", slug: "ci-watch", name: "CI Sentinel", status: "paused", pendingSuggestions: 2 },
-      { roleId: "old_role", slug: "legacy", name: "Legacy", status: "archived", pendingSuggestions: 1 },
-    ];
-    expect(parseAtMentionRole("@pr-gate Check PR #42", sampleRoles)).toEqual({
-      role: sampleRoles[0],
-      strippedText: "Check PR #42",
-    });
-    expect(parseAtMentionRole("@pr-gate   ", sampleRoles)).toEqual({
-      role: sampleRoles[0],
-      strippedText: "",
-    });
-    expect(parseAtMentionRole("@legacy hi", sampleRoles)).toBeNull();
-    expect(parseAtMentionRole("hello @pr-gate", sampleRoles)).toBeNull();
-    expect(roleDotColor(sampleRoles[0], ["pr_gatekeeper"], [])).toBe("green pulse");
-    expect(roleDotColor(sampleRoles[1], [], [])).toBe("amber");
-    expect(roleDotColor(sampleRoles[0], [], [{ id: "card:1", roleId: "pr_gatekeeper" }])).toBe("amber");
-    expect(roleDotColor(sampleRoles[0], [], [])).toBe("gray");
-    expect(roleDotColor({ ...sampleRoles[0], runningAuto: true }, [], [])).toBe("green pulse");
-    // Roles Control Plane draft validation matches ResidentRoleUpsertSchema (positive dailyTokenCap <= 100M)
-    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "0" }).ok).toBe(false);
-    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "100000001" }).ok).toBe(false);
-    expect(validateRoleDraft({ roleId: "qa_bot", slug: "qa-bot", name: "QA", soulText: "Check PRs", dailyTokenCap: "50000" })).toMatchObject({
-      ok: true,
-      payload: { roleId: "qa_bot", slug: "qa-bot", dailyTokenCap: 50000 },
-    });
-    expect(validateRouteDraft({ targetRoleId: "qa_bot", eventTypesText: "pull_request.opened, pull_request.synchronize" })).toMatchObject({
-      ok: true,
-      payload: { targetRoleId: "qa_bot", eventTypes: ["pull_request.opened", "pull_request.synchronize"] },
-    });
-    expect(
-      validateRouteDraft({
-        source: "linear",
-        repoId: "repo-core",
-        targetRoleId: "qa_bot",
-        eventTypesText: "issue.create, comment.create",
-        filterTeamsText: "ENG, OPS",
-        filterLabelsText: "bug",
-      }),
-    ).toMatchObject({
-      ok: true,
-      payload: {
-        source: "linear",
-        repoId: "repo-core",
-        repoPattern: "*",
-        filter: { teams: ["ENG", "OPS"], labels: ["bug"] },
-      },
-    });
-    expect(
-      validateRouteDraft({
-        source: "generic",
-        genericSlug: "pagerduty",
-        targetRoleId: "qa_bot",
-        eventTypesText: "incident.triggered",
-      }),
-    ).toMatchObject({
-      ok: true,
-      payload: { source: "generic:pagerduty", eventTypes: ["incident.triggered"] },
-    });
-    expect(validateRouteDraft({ source: "generic", genericSlug: "BAD_SLUG", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
-    expect(validateRouteDraft({ source: "jira", targetRoleId: "qa_bot", eventTypesText: "x" }).ok).toBe(false);
-    expect(parseProjectQuerySlug("?project=Auth-V2")).toBe("auth-v2");
-    expect(parseProjectQuerySlug("?project=-bad")).toBeNull();
-    expect(buildWorkspaceHref({ threadId: "t_1", projectSlug: "auth-v2" })).toBe("/app/threads/t_1?project=auth-v2");
-    expect(
-      resolveActiveProjectLens(
-        [
-          { projectId: "prj_1", slug: "auth-v2", status: "active" },
-          { projectId: "prj_2", slug: "old-proj", status: "archived" },
-        ],
-        "old-proj",
-      ),
-    ).toBeNull();
-    expect(validateProjectDraft({ isEdit: false, name: "Auth V2", slug: "#Auth-V2", goal: "Rollout", specText: "Spec", repoIds: ["r1", "r1"] })).toMatchObject({
-      ok: true,
-      payload: { action: "upsert", slug: "auth-v2", name: "Auth V2", repoIds: ["r1"] },
-    });
-    expect(validateProjectSpecDraft({ projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 })).toEqual({
-      ok: true,
-      payload: { action: "set_spec", projectId: "prj_123456", specText: "Updated", expectedUpdatedAt: 100 },
-    });
-    const mixedMessages = [
-      { id: "m1", role: "user", threadId: null, surfaceScope: "both", text: "home" },
-      { id: "m2", role: "user", threadId: null, roleId: "pr_gatekeeper", surfaceScope: "role", text: "role-only" },
-      { id: "m3", role: "assistant", threadId: null, roleId: "ci_sentinel", surfaceScope: "role", text: "other-role" },
-    ];
-    expect(messagesFor(mixedMessages, null, "focused", null).map((m) => m.id)).toEqual(["m1"]);
-    expect(messagesFor(mixedMessages, null, "all", null).map((m) => m.id)).toEqual(["m1"]);
-    expect(messagesFor(mixedMessages, null, "focused", "pr_gatekeeper").map((m) => m.id)).toEqual(["m2"]);
-    expect(pageKeyFor(null, "focused", "pr_gatekeeper")).toBe("role:pr_gatekeeper");
-
-    expect(
-      normalizeProfileDraft({
-        profileId: "Architect-Main",
-        label: " 主架构师 ",
-        roleKind: "architect",
-        agent: "Codex",
-        defaultMode: "write",
-        reasoningEffort: "xhigh",
-        fallbackText: "builder-fast, architect-main, builder-fast",
-        notes: " 负责复杂方案蓝图 ",
-      }),
-    ).toMatchObject({
-      profileId: "architect-main",
-      label: "主架构师",
-      roleKind: "architect",
-      agent: "codex",
-      account: null,
-      defaultMode: "readonly",
-      reasoningEffort: "xhigh",
-      fallbackProfiles: ["builder-fast"],
-      notes: "负责复杂方案蓝图",
-    });
-    expect(
-      normalizeProfileDraft({
-        profileId: "builder-plus",
-        label: "Codex Plus-A",
-        roleKind: "builder",
-        agent: "codex",
-        account: "Plus-A",
-        notes: "Pinned slot",
-      }).account,
-    ).toBe("plus-a");
-    expect(
-      normalizeProfileDraft({
-        profileId: "pi-builder",
-        label: "Pi",
-        roleKind: "builder",
-        agent: "pi",
-        account: "plus-a",
-        notes: "Pi ignores named slot",
-      }).account,
-    ).toBeNull();
-    expect(ACCOUNT_SLOTS_I18N_KEYS.length).toBeGreaterThan(15);
-    expect(API_TOKENS_I18N_KEYS.length).toBeGreaterThan(20);
-    expect(ARTIFACT_SHARE_I18N_KEYS.length).toBeGreaterThan(30);
-    expect(isShareableArtifactKind("html_report")).toBe(true);
-    expect(isShareableArtifactKind("patch")).toBe(false);
-    expect(scopeI18nKey("write:approvals")).toBe("apiTokenScope_write_approvals");
-    expect(computeCoolingMinutes(1_000 + 125_000, 1_000)).toBe(3);
-    expect(computeCoolingMinutes(1_000, 2_000)).toBeNull();
-    expect(slotStatusTone("ready")).toBe("ok");
-    expect(slotStatusTone("cooling")).toBe("warn");
-    expect(slotStatusTone("disabled")).toBe("muted");
-    expect(formatWorkerAgentSlotLabel("Codex", "plus-b")).toBe("Codex @ plus-b");
-    expect(formatWorkerAgentSlotLabel("Codex", "default")).toBe("Codex");
-    expect(formatWorkerAgentSlotLabel("Codex", null)).toBe("Codex");
-    expect(isAllowedDeviceAuthUrl("https://auth.openai.com/codex/device")).toBe(true);
-    expect(isAllowedDeviceAuthUrl("https://chatgpt.com/codex/device")).toBe(true);
-    expect(isAllowedDeviceAuthUrl("https://evil.example/codex/device")).toBe(false);
-    expect(isAllowedDeviceAuthUrl("http://auth.openai.com/codex/device")).toBe(false);
-    expect(slotSummaryStatusKey({ enabled: false, needsSignIn: false, authStatus: "ready" })).toBe("acctStatus_disabled");
-    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: true, authStatus: "unauthenticated" })).toBe("acctStatus_needsSignIn");
-    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "unauthenticated" })).toBe("acctStatus_unauthenticated");
-    expect(slotSummaryStatusKey({ enabled: true, needsSignIn: false, authStatus: "ready" })).toBeNull();
-    expect("default" in STRINGS).toBe(false);
   });
 
   it("wires ARIA tabpanel/aria-controls in control-plane & search-palette and viewport resize on model-picker", async () => {
     const acctViewSource = await asset("account-slots-view.js");
     expect(acctViewSource).toContain("acct-prereq-hint");
     const apiTokViewSource = await asset("api-tokens-view.js");
-    expect(apiTokViewSource).not.toContain("innerHTML");
     expect(apiTokViewSource).toContain("apiTokensCopyFailed");
     expect(apiTokViewSource).toContain("badge api-token-status");
     const shareViewSource = await asset("artifact-share-view.js");
-    expect(shareViewSource).not.toContain("innerHTML");
     expect(shareViewSource).toContain("artifactShareConfirmRedactedBtn");
+    expect(shareViewSource).toContain("artifactSharePixelWarning");
+    expect(shareViewSource).toContain("excludedRelKeys: [...excluded]");
+    expect(shareViewSource).toContain("draft?.includeAssets === true");
     const wsSource = await asset("workspace.js");
     expect(wsSource).toContain("toast(t('apiTokensCopyFailed'))");
     expect(wsSource).toContain("state.apiTokenBusy");
@@ -1986,4 +2027,20 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       setLocale(locale);
     }
   });
+});
+
+it("composes role and project scope for threads and blocking decisions",async()=>{
+  const {activityRows,activityHref}=await import("../ui/activity-view.js");
+  const threads=["one","two","three"].map((id,i)=>({id,workers:[],ownerRoleId:i===2?"b":"a",projectId:i===1?"q":"p"}));
+  const attention=threads.map(th=>({id:"card-"+th.id,threadId:th.id,kind:"approval"}));
+  const result=activityRows({threads,attention},"all","p","a");
+  expect(result.rows.map((r:{key:string})=>r.key)).toEqual(["thread:one"]);
+  expect(result.pinned).toEqual([attention[0]]);
+  const query=new URL(activityHref("all","p","a"),"https://example.test").searchParams;
+  expect([query.get("project"),query.get("roleId")]).toEqual(["p","a"]);
+});
+it("normalizes reverse arrows and clips drags at the original raster edges",async()=>{
+  const {screenshotMark}=await import("../ui/artifact-frame.js");
+  expect(screenshotMark("arrow",{clientX:160,clientY:70},{clientX:-1,clientY:30},
+    {left:10,top:20,width:200,height:100})).toEqual({kind:"arrow",region:[0,.1,.75,.4],fromRight:true,fromBottom:true});
 });

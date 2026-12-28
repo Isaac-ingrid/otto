@@ -28,6 +28,9 @@ export function externalPanel(request) {
   async function refresh(payload) {
     if (busy) return;
     busy = true;
+    const buttons=[...panel.querySelectorAll('button:enabled')];
+    for (const b of buttons) b.disabled=true;
+    panel.setAttribute('aria-busy','true');
     notice.replaceChildren();
     try {
       if (payload) {
@@ -46,7 +49,11 @@ export function externalPanel(request) {
       render(res.data);
     } catch {
       notice.append(t('extFailed'));
-    } finally { busy = false; }
+    } finally {
+      busy=false;
+      panel.removeAttribute('aria-busy');
+      for (const b of buttons) b.disabled=false;
+    }
   }
   function form(action, label, parts, extra = {}) {
     return h('form', { class: 'model-form', autocomplete: 'off', dataset: { external: action },
@@ -104,6 +111,7 @@ export function externalPanel(request) {
         data.inbox.filter(m => m.threadId === b.threadId).map(incoming),
         data.deliveries.filter(d => d.bindingId === b.bindingId).map(diagnostic))));
   }
-  return h('section', { class: 'sessions-panel' }, h('h4', null, t('extTitle')),
+  const panel=h('section', { class: 'sessions-panel' }, h('h4', null, t('extTitle')),
     button(t('extRefresh'), () => refresh()), notice, pane);
+  return panel;
 }

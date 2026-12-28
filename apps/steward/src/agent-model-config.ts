@@ -22,8 +22,9 @@ export class AgentModelConfig {
     const machine = this.ledger.machines.get(deviceId);
     if (!machine || !machine.agents.includes(agent)) throw new WorkspaceError('agent_not_available', 404);
     if (!acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, agent), model)) throw new WorkspaceError('agent_model_unsupported', 409);
-    if (model === null) this.sql`DELETE FROM sh_agent_model_default WHERE deviceId = ${deviceId} AND agent = ${agent}`;
-    else this.sql`INSERT INTO sh_agent_model_default (deviceId, agent, model, updatedAt) VALUES (${deviceId}, ${agent}, ${model}, ${Date.now()})
+    const sql = this.sql;
+    if (model === null) sql`DELETE FROM sh_agent_model_default WHERE deviceId = ${deviceId} AND agent = ${agent}`;
+    else sql`INSERT INTO sh_agent_model_default (deviceId, agent, model, updatedAt) VALUES (${deviceId}, ${agent}, ${model}, ${Date.now()})
       ON CONFLICT(deviceId, agent) DO UPDATE SET model = excluded.model, updatedAt = excluded.updatedAt`;
   }
 }

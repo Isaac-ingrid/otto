@@ -627,15 +627,21 @@ export async function executeInPlaceHandoff(
   }
 
   const fromSlot = normalizeSlotName(source.account);
-  const excludeSlots = sameEngine ? new Set([fromSlot]) : undefined;
-  const observedModelId = sameEngine
+  const downgrade = sameEngine && input.auto && input.tier==="A" && !!finalModel && !!source.profileId &&
+    ledger.profiles.get(source.profileId)?.fallbackModels?.includes(finalModel) && finalModel!==source.requestedModel;
+  if (sameEngine && input.auto && !targetProfileId) targetProfileId=source.profileId ?? null;
+  const excludeSlots = sameEngine && !downgrade ? new Set([fromSlot]) : undefined;
+  const observedModelId = sameEngine && !downgrade
     ? (source.lastObservedModel?.id ?? source.launchObservedModel?.id ?? null)
     : null;
 
+  const downgradeOptions = downgrade ? {
+    activeCooldown:(dev:string,scope:string)=>ledger.cooldowns.modelAllowed(dev,scope,finalModel!) ? null : ledger.cooldowns.activeFor(dev,scope)
+  } : {};
   // Read-only pre-check BEFORE prompt assembly so refused handoffs avoid wasted I/O.
   const precheck = ledger.cooldowns.hasAvailableSlotOnMachine(machine, targetAgent, {
     model: finalModel,
-    ...(sameEngine ? { observedModelId, excludeSlots } : {}),
+    ...(sameEngine ? { observedModelId, excludeSlots, ...downgradeOptions } : {}),
     requestedAccount,
   });
   if (!precheck.ok) {
@@ -722,7 +728,7 @@ export async function executeInPlaceHandoff(
     const slotPick = ledger.cooldowns.pickSlot(machine, {
       agent: targetAgent,
       model: finalModel,
-      ...(sameEngine ? { observedModelId, excludeSlots } : {}),
+      ...(sameEngine ? { observedModelId, excludeSlots, ...downgradeOptions } : {}),
       requestedAccount,
     });
     if (!slotPick.ok) {

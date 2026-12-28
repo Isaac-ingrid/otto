@@ -1,4 +1,4 @@
-// Focused regression suite for Operational Gates, 050–089 Prod Verification Manifest,
+// Focused regression suite for Operational Gates, 050–093 Prod Verification Manifest,
 // 070–082 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -20,37 +20,10 @@ interface InternalSteward {
 
 const ORIGIN = "https://example.com";
 
-const UI_API_CALLER_MODULES = [
-  "workspace.js", "activity-view.js", "diff-review-view.js", "owner-takeover.js",
-  "owner-handoff.js", "external-view.js",
-  "onboarding.js",
-  "subtopics.js",
-  "control-plane.js",
-  "intent-watches.js",
-  "dep-observer-view.js",
-  "managed-skills-pane.js",
-  "fanout-view.js",
-  "account-slots-controller.js",
-  "api-tokens-view.js",
-  "artifact-frame.js",
-  "artifact-share-view.js",
-  "profiles.js",
-  "recipes-pane.js",
-  "roles-view.js",
-  "roles-pane.js",
-  "projects-view.js",
-  "projects-pane.js",
-  "checkpoint.js",
-  "pr-diagnosis.js",
-  "search-palette.js",
-  "telemetry.js",
-  "worktree-audit.js",
-  "ops.js",
-  "model-picker.js",
-  "session.js",
-];
+const UI_API_CALLER_MODULES = Object.keys(import.meta.glob("../ui/*.js"))
+  .map(path => path.split("/").pop()!).sort();
 
-describe("Ops gates, 050–089 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–093 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
@@ -61,7 +34,7 @@ describe("Ops gates, 050–089 verify-prod manifest, 070–082 retention, and /a
     await runInDurableObject(stub, async (instance: Steward) => {
       const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
       const tx = <T>(fn: () => T) => (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
-      const last = MIGRATIONS.at(-1)!;
+      const last = MIGRATIONS.find(m => m.id === "089_external_delegation_and_slack")!;
       const fault = { id: last.id, up(db: SqlExecutor) { last.up(db); throw new Error("after_ddl"); } };
       expect(() => runMigrations(sql, [fault], tx)).toThrow("after_ddl");
       expect(sql`SELECT id FROM _migrations WHERE id=${last.id}`).toHaveLength(0);
@@ -73,15 +46,16 @@ describe("Ops gates, 050–089 verify-prod manifest, 070–082 retention, and /a
     });
   });
 
-  it("verify-prod manifest (050–089) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("verify-prod manifest (050–093) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
       const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
       const tx = <T>(fn: () => T): T =>
         (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
-      expect(PROD_SCHEMA_EXPECTATIONS.migrationRange).toBe("050–089");
-      expect(MIGRATIONS.at(-1)?.id).toBe("089_external_delegation_and_slack");
+      expect(MIGRATIONS.at(-2)?.id).toBe("092_external_artifact_feedback");
+      expect(PROD_SCHEMA_EXPECTATIONS.migrationRange).toBe("050–093");
+      expect(MIGRATIONS.at(-1)?.id).toBe("093_bounded_media_annotations");
       expect(PROD_SCHEMA_EXPECTATIONS.latestMigration).toBe(MIGRATIONS.at(-1)?.id);
       expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_role_suggestion_owner_dedup");
       expect(PROD_SCHEMA_EXPECTATIONS.tables).toEqual(expect.arrayContaining(["sh_watch_observation","sh_intent_watch"]));
@@ -95,7 +69,7 @@ describe("Ops gates, 050–089 verify-prod manifest, 070–082 retention, and /a
       expect(isKnownWorkspaceApiRoute("PATCH", "/app/api/threads/t_probe/workflow")).toBe(true);
       runMigrations(sql, MIGRATIONS, tx);
 
-      for (const table of ["sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox", "sh_consult_root", "sh_consult_request"]) {
+      for (const table of ["sh_artifact_share_copy", "sh_artifact_feedback_link", "sh_artifact_feedback_item", "sh_artifact_media", "sh_model_backup", "sh_model_recovery", "sh_idle_maintenance", "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox", "sh_consult_root", "sh_consult_request"]) {
         const actual = sql<{ name: string }>`SELECT name FROM pragma_table_info(${table}) ORDER BY cid`;
         expect(PROD_SCHEMA_EXPECTATIONS.columns.filter(c => c.table === table).map(c => c.column))
           .toEqual(actual.map(c => c.name));

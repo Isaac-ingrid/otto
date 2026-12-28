@@ -51,11 +51,11 @@ export async function resetLedgerState(): Promise<void> {
     // SDK class, hence the shape cast.
     const storage = (instance as unknown as { ctx: { storage: { sql: { exec: (query: string) => unknown } } } }).ctx.storage;
     for (const table of [
-      "sh_context_policy", "sh_context_state", "sh_thread_constraint", "sh_continuation_brief",
+      "sh_idle_maintenance", "sh_context_policy", "sh_context_state", "sh_thread_constraint", "sh_continuation_brief",
       "sh_agent_model_default", "sh_machine", "sh_repo", "sh_thread", "sh_thread_repo", "sh_thread_summary", "sh_worker", "sh_report",
       "sh_timeline", "sh_question", "sh_notify", "sh_offline_dispatch", "sh_note", "sh_note_log", "event_inbox", "event_gap", "worker_ack", "outbox",
       "sh_web_link", "sh_web_session", "sh_web_request", "sh_web_pairing", "sh_deploy", "device", "pairing", "sh_reap_pending", "sh_pr_consent",
-      "sh_web_credential", "sh_web_webauthn_nonce", "sh_proposal", "sh_skill_offer", "sh_worker_usage", "sh_agent_cooldown",
+      "sh_web_credential", "sh_web_webauthn_nonce", "sh_proposal", "sh_skill_offer", "sh_worker_usage", "sh_agent_cooldown", "sh_model_backup", "sh_model_recovery",
       "sh_inbound_source", "sh_skipped_event", "sh_pr_blind_review", "sh_outbound_webhook", "sh_agent_profile", "sh_artifact",
       "sh_council_round_member", "sh_council_preset", "sh_role_playbook_entry", "sh_role_playbook_execution",
       "sh_committee_run", "sh_gate_review", "sh_parallel_group",
@@ -67,6 +67,7 @@ export async function resetLedgerState(): Promise<void> {
       "sh_quiet_policy", "sh_auto_handoff_policy",
       "sh_artifact_asset", "sh_artifact_upload_staging",
       "sh_api_token", "sh_api_event",
+      "sh_artifact_feedback_item", "sh_artifact_feedback_link", "sh_artifact_share_copy", "sh_artifact_media",
       "sh_artifact_share", "sh_auto_share_policy",
       "sh_squad_recipe",
       "sh_owner_takeover","sh_takeover_phase","sh_takeover_review","sh_takeover_reminder",

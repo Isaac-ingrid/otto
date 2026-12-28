@@ -11,7 +11,6 @@
 // the saved/verified/probe rows, and the connection test. It does NOT touch the PiHarness
 // or installModel — that wiring stays in Steward (ensureRootModel / selectComposerModel).
 import type { ModelThinkingLevel } from "@earendil-works/pi-ai";
-import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import type { ServerKey } from "@isaac2ingrid/protocol";
 import { testModelConnection, type ConnectionTestError } from "./llm/connection-test.ts";
 import { probeAcceptedThinkingLevels } from "./llm/thinking-probe.ts";

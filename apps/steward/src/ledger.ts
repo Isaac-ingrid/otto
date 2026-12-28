@@ -8,18 +8,11 @@ import { createTakeovers } from "./ledger-takeovers.ts";
 import {
   ulid,
   AgentModelObservationSchema,
-  MAX_GLOBAL_AUTO_SIBLINGS,
   MAX_IN_FLIGHT_SIBLINGS_PER_THREAD,
-  MAX_PENDING_OWNER_PROPOSALS,
   MAX_PROPOSAL_DEPTH,
-  MAX_PROPOSALS_PER_WORKER,
-  PROPOSAL_CONFIRM_TTL_MS,
-  type AgentModelObservation,
   type HandoffReason,
   type HelloMessage,
-  type ProposalKind,
   type ProposalRejectCode,
-  type ProposalStatus,
   type RepoSkillTarget,
   type SquadRecipe,
   type SquadRecipeSpec,
@@ -115,7 +108,6 @@ import {
   jsonOrNull,
   recallScore,
   routeSummaryOf,
-  selectReadonlyAgent,
   threadFromRow,
   viewFollowup,
   viewOffer,
@@ -301,7 +293,7 @@ function createCoreLedger(deps: LedgerDeps) {
     if (artifactStoredListeners.size === 0) return;
     queueMicrotask(() => {
       for (const id of ids) {
-        for (const listener of [...artifactStoredListeners]) {
+        for (const listener of Array.from(artifactStoredListeners)) {
           try {
             listener(id);
           } catch {
@@ -1638,11 +1630,13 @@ function createCoreLedger(deps: LedgerDeps) {
           return true;
         }
         if (worker.state === "starting") {
+          const lastOutcome = cmdId.startsWith("cooldown_resume:") && worker.lastOutcome === "error:rate_limited"
+            ? worker.lastOutcome : `resume_failed:${reason}`;
           sql`
-            UPDATE sh_worker SET state = 'idle', lastOutcome = ${`resume_failed:${reason}`}, updatedAt = ${now()}
+            UPDATE sh_worker SET state = 'idle', lastOutcome = ${lastOutcome}, updatedAt = ${now()}
             WHERE workerId = ${workerId}
           `;
-          emitWorkerStateChange(worker, "starting", "idle", { cmdId, lastOutcome: `resume_failed:${reason}` }, `Worker ${worker.workerId} resume failed`);
+          emitWorkerStateChange(worker, "starting", "idle", { cmdId, lastOutcome }, `Worker ${worker.workerId} resume failed`);
           timeline.add(worker.threadId, "note", `接续原会话失败（${reason}）；原会话未受影响，重新派发即可`, {
             workerId,
             cmdId,
@@ -2460,7 +2454,7 @@ function createCoreLedger(deps: LedgerDeps) {
           roleId: ownerRoleId,
           isPrivate: isPrivateTimeline,
           summary: text,
-          data: { timelineKind: kind, ...(refs ?? {}) },
+          data: { timelineKind: kind, ...refs },
         });
       });
     },
@@ -2887,7 +2881,7 @@ function createCoreLedger(deps: LedgerDeps) {
       });
     },
     /** `nextAttemptAt: null` settles the row permanently as failed. */
-    settleFailure(id: string, claim: string, attempts: number, error: string, nextAttemptAt: number | null, nowMs: number): void {
+    settleFailure(id: string, claim: string, attempts: number, error: string, nextAttemptAt: number | null, _nowMs: number): void {
       tx(() => {
         if (!outbound.stillOwns(id, claim)) return;
         if (nextAttemptAt === null) {
@@ -2949,7 +2943,7 @@ function createCoreLedger(deps: LedgerDeps) {
       });
     },
     /** Earliest moment the delivery alarm should fire again, or null when nothing is pending. */
-    nextWake(nowMs: number): number | null {
+    nextWake(_nowMs: number): number | null {
       const nextDue = sql<{ at: number | null }>`
         SELECT MIN(nextAttemptAt) AS at FROM sh_outbound WHERE status = 'queued'
       `[0]?.at ?? null;
@@ -3521,6 +3515,7 @@ function createCoreLedger(deps: LedgerDeps) {
       cron?: string | null;
       onceAt?: number | null;
       instruction: string;
+      notifyOnly?: "quiet"|"push";
       probeName?: string | null;
       deviceId?: string | null;
       pausedUntil?: number | null;
@@ -3530,9 +3525,9 @@ function createCoreLedger(deps: LedgerDeps) {
     }): RoutineRow {
       const ts = now();
       sql`
-        INSERT OR IGNORE INTO sh_routine (routineId, kind, createdFromMsg, scheduleKind, cron, onceAt, instruction, probeName, deviceId, pausedUntil, repoId, threadId, roleId, status, createdAt)
+        INSERT OR IGNORE INTO sh_routine (routineId, kind, createdFromMsg, scheduleKind, cron, onceAt, instruction, notifyOnly, probeName, deviceId, pausedUntil, repoId, threadId, roleId, status, createdAt)
         VALUES (${input.routineId}, ${input.kind}, ${input.createdFromMsg}, ${input.scheduleKind}, ${input.cron ?? null}, ${input.onceAt ?? null},
-                ${input.instruction}, ${input.probeName ?? null}, ${input.deviceId ?? null}, ${input.pausedUntil ?? null}, ${input.repoId ?? null}, ${input.threadId ?? null}, ${input.roleId ?? null}, 'active', ${ts})
+                ${input.instruction}, ${input.notifyOnly ?? null}, ${input.probeName ?? null}, ${input.deviceId ?? null}, ${input.pausedUntil ?? null}, ${input.repoId ?? null}, ${input.threadId ?? null}, ${input.roleId ?? null}, 'active', ${ts})
       `;
       return routines.get(input.routineId)!;
     },
@@ -4124,6 +4119,7 @@ function createCoreLedger(deps: LedgerDeps) {
     apiTokens,
     apiEvents,
     artifactShares,
+    evidenceSql: sql,
     recipes,
     onArtifactStored(listener: (artifactId: string) => void): () => void {
       artifactStoredListeners.add(listener);

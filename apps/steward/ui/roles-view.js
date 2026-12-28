@@ -419,6 +419,14 @@ function playbookPanel(role, detail, act) {
   const change = (action, e, extra={}) => act({action, roleId:role.roleId,entryId:e.entryId,
     base:action==='adopt' || action==='once' ? e.revision : version,...extra});
   const btn = (label,onclick) => h('button',{type:'button',class:'cp-mini-btn',onclick},t(label));
+  const inline = (key, initial, apply) => {
+    const field=h('textarea',{'aria-label':t(key),rows:2,required:true},initial);
+    return h('details',null,h('summary',null,t(key)),field,btn(key,()=>{
+      const value=field.value.trim();
+      if (value) apply(value);
+      else field.reportValidity();
+    }));
+  };
   const categories = {workflow:'pbWorkflow',deliverable:'pbDeliverable',principle:'pbPrinciple'};
   const category = h('select',{'aria-label':t('pbRule')},Object.entries(categories).map(([value,label])=>h('option',{value},t(label))));
   return h('section',{class:'context-section playbook'},
@@ -432,22 +440,14 @@ function playbookPanel(role, detail, act) {
           h('div',null,t('pbBase'),' v',e.revision),
           e.revision!==version ? h('strong',null,t('pbConflict')) : null,
           before ? h('del',null,before.body) : null,h('ins',null,e.body),
-          btn('pbAdopt',()=>change('adopt',e)),btn('pbOnce',()=>change('once',e)),btn('pbEdit',()=>{
-            const body = window.prompt(t('pbEdit'),e.body);
-            if (body) change('edit',e,{body});
-          })]);
+          btn('pbAdopt',()=>change('adopt',e)),btn('pbOnce',()=>change('once',e)),inline('pbEdit',e.body,body=>change('edit',e,{body}))]);
     }),
-    category,btn('pbRule',()=>{
-      const body = window.prompt(t('pbRule'));
-      if (body) act({action:'propose',roleId:role.roleId,rule:{category:category.value,body}});
-    }),
+    category,inline('pbRule','',body=>act({action:'propose',roleId:role.roleId,rule:{category:category.value,body}})),
     (role.executions || []).map(x=>h('details',null,
       h('summary',null,t('pbLoaded'),' · v',x.playbookRevision,' · ',x.executionId),
       x.entries.map(ref=>h('p',null,ref,' ',x.verified[ref] ? t('pbVerified')+' · '+x.verified[ref].reviewId :
-        x.executionId.startsWith('w_') ? btn('pbVerify',()=>{
-          const reviewId = window.prompt(t('pbVerify'));
-          if (reviewId) act({action:'verify',roleId:role.roleId,executionId:x.executionId,entryRef:ref,reviewId});
-        }) : null)))),
+        x.executionId.startsWith('w_') ? inline('pbVerify','',reviewId=>
+          act({action:'verify',roleId:role.roleId,executionId:x.executionId,entryRef:ref,reviewId})) : null)))),
     h('h3',{class:'section-title'},t('pbSkills')),
     h('code',null,(detail?.roles?.find(r=>r.roleId===role.roleId)?.skillBindings||[]).map(s=>s.slug+'@'+s.sha256).join(' · ') || '—'),
     h('h3',{class:'section-title'},t('pbPolicy')),h('code',null,role.allowedToolPreset));
@@ -503,7 +503,7 @@ export function renderRoleContextPanel({
       h('h3', { class: 'section-title' }, t('roleOwnedThreadsTitle'), h('span', null, String(ownedThreads.length))),
       ownedThreads.length === 0
         ? h('p', { class: 'muted-copy' }, t('roleNoOwnedThreads'))
-        : ownedThreads.slice(0, 8).map((th) => h('a', {
+        : ownedThreads.map((th) => h('a', {
           class: 'running-item',
           href: `/app/threads/${th.id}`,
           dataset: { nav: th.id },

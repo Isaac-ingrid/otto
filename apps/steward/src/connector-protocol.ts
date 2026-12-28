@@ -28,7 +28,7 @@ import {
   RegisterRepoResultSchema,
   HelloMessageSchema,
   MACHINE_DRAINING_ERROR_CODE,
-  MachineStatusMessageSchema,
+  MachineStatusMessageSchema, MachineStatsResultMessageSchema, type MachineStatsResultMessage, type Pressure,
   PingMessageSchema,
   REPO_SKILL_TIMEOUT_MS,
   RepoSkillResultMessageSchema,
@@ -89,7 +89,7 @@ import {
   type WorkerDiffResult,
 } from "@isaac2ingrid/protocol";
 import { ambiguousWakeText, commandAttentionWakeText, escapeMarkers } from "./wake-text.ts";
-import { isDirectReadonlyWorker, type Ledger, type OutboundDeliveryRow, type WorkerRow } from "./ledger.ts";
+import { isDirectReadonlyWorker, type Ledger } from "./ledger.ts";
 import type { SqlExecutor } from "./schema.ts";
 import type { ConnState, OutboxRow } from "./steward-types.ts";
 import { WorkspaceError } from "./workspace.ts";
@@ -149,6 +149,7 @@ function versionRangesOverlap(a: { min: number; max: number }, b: { min: number;
 
 /** Dependencies the module borrows from the Steward Durable Object. */
 export interface ConnectorProtocolDeps {
+  mediaUpload?:boolean;
   ownerTakeovers?: OwnerTakeovers;
   sql: SqlExecutor;
   tx: <T>(fn: () => T) => T;
@@ -180,12 +181,14 @@ export interface ConnectorProtocolDeps {
     limitedUntil: number;
     scopeKey: string;
     scopeLabel: string;
+    bare429?: boolean;
     reason: string | null;
   }) => Promise<unknown> | void;
   /** ADR-0016 Decision 4 step 4: fires when a handoff `start_worker` fails with `handoff_source_missing`. */
   onHandoffSourceMissing?: (workerId: string) => Promise<unknown> | void;
   onMachineOnline?: () => Promise<unknown> | void;
   /** ADR-0021: fires when a machine's draining state changes or a start is held for drain. */
+  onPressureChanged?: ()=>void;
   onMachineStatusChanged?: (deviceId: string, draining: boolean) => void;
   /** ADR-0021 Decision 1: quiet notice when a racing `start_worker` is parked for `machine_draining`. */
   onStartHeldForDrain?: (info: { cmdId: string; deviceId: string; workerId: string | null; threadId: string | null }) => Promise<unknown> | void;
@@ -309,6 +312,43 @@ export class ConnectorProtocol {
     };
   }
 
+  pressure(deviceId:string):Pressure {
+    const state=this.deps.connFor(deviceId)?.state as ConnState|null;
+    if (!state?.pressureAt || state.connEpoch===undefined || state.role==="web" ||
+      state.pressureAt>Date.now()+10000 || Date.now()-state.pressureAt>300000) return "unknown";
+    return state.pressure ?? "unknown";
+  }
+
+  private readonly statsReads=new Map<string,{deviceId:string;connectionId:string;finish:(v:MachineStatsResultMessage|null)=>void}>();
+  machineStats(deviceId:string,signal:AbortSignal):Promise<MachineStatsResultMessage|null> {
+    const conn=this.deps.connFor(deviceId);
+    const state=conn?.state as ConnState|null;
+    if (!conn || !state?.machineStats || state.deviceId!==deviceId || state.connEpoch===undefined ||
+      this.statsReads.size>=8 || signal.aborted || [...this.statsReads.values()].some(p=>p.deviceId===deviceId) ||
+      !this.sql`SELECT 1 FROM device WHERE deviceId=${deviceId} AND revoked=0`.length) return Promise.resolve(null);
+    const id=ulid();
+    return new Promise(resolve=>{
+      const finish=(value:MachineStatsResultMessage|null)=>{
+        if (!this.statsReads.delete(id)) return;
+        clearTimeout(timer);
+        signal.removeEventListener("abort",abort);
+        resolve(value);
+      };
+      const abort=()=>finish(null);
+      const timer=setTimeout(abort,6500);
+      signal.addEventListener("abort",abort,{once:true});
+      this.statsReads.set(id,{deviceId,connectionId:conn.id,finish});
+      try { conn.send(JSON.stringify({t:"machine_stats",id})); } catch { abort(); }
+    });
+  }
+  handleStats(connection:Connection,raw:unknown) {
+    const parsed=MachineStatsResultMessageSchema.safeParse(raw);
+    if (!parsed.success) return;
+    const p=this.statsReads.get(parsed.data.re);
+    if (!p || p.connectionId!==connection.id || this.deps.connFor(p.deviceId)?.id!==connection.id) return;
+    p.finish(parsed.data);
+  }
+
   isDeviceDraining(deviceId: string): boolean {
     return this.getMachineDrainState(deviceId).draining;
   }
@@ -339,12 +379,16 @@ export class ConnectorProtocol {
     const nextReason = msg.draining ? (msg.reason ?? (wasDraining ? auth.drainingReason ?? null : null)) : null;
     connection.setState({
       ...auth,
+      ...(msg.pressure && msg.pressureAt && msg.pressureAt<=Date.now()+10000 &&
+        (!auth.pressureAt || auth.pressureAt>Date.now()+10000 || msg.pressureAt>=auth.pressureAt)
+        ? {pressure:msg.pressure,pressureAt:msg.pressureAt}:{}),
       draining: msg.draining,
       drainingSince: nextDrainingSince,
       drainingReason: nextReason,
     } satisfies ConnState);
 
-    if (!msg.draining) {
+    if (msg.pressure && msg.pressure!==auth.pressure) this.deps.onPressureChanged?.();
+    if (!msg.draining && (wasDraining || !msg.pressure)) {
       const released = this.releaseDrainHeldCommands(auth.deviceId, { wasDraining });
       if (wasDraining || released > 0) {
         void this.deps.onMachineOnline?.();
@@ -542,6 +586,8 @@ export class ConnectorProtocol {
       workerCheckpoint: hello.capabilities?.workerCheckpoint === true,
       repoSkills: hello.capabilities?.repoSkills === true,
       worktreeAudit: hello.capabilities?.worktreeAudit === true,
+      machineStats:hello.capabilities?.machineStats===true,
+      pressure:hello.pressure, pressureAt:hello.pressureAt,
       localProbes: hello.capabilities?.localProbes === true,
       gitPrDiff: hello.capabilities?.gitPrDiff === true,
       patchRelay: hello.capabilities?.patchRelay === true,
@@ -588,6 +634,7 @@ export class ConnectorProtocol {
       limits: { maxMessageBytes: DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES, batchMs: 250, batchEvents: 50 },
       features: {
         machineStatus: true,
+        ...(this.deps.mediaUpload?{mediaUpload:true}:{}),
         ...(quietPolicy.enabled
           ? {
               quietHours: {
@@ -640,7 +687,7 @@ export class ConnectorProtocol {
             SELECT workerId, kind FROM outbox WHERE cmdId = ${pending.cmdId}
           `[0];
           if (row?.workerId && row.kind !== "start_worker") {
-            this.noteCommandAttention(pending.cmdId, "not_delivered", "connector restarted before the command reached the agent");
+            this.noteCommandAttention(pending.cmdId, "not_delivered");
           }
         }
       }
@@ -862,7 +909,7 @@ export class ConnectorProtocol {
         // never delivered (§6.3 recovery). Both land on the timeline and wake the steward;
         // the ordinary tool says the delivery happened, so silence would mislead.
         if (code === "session_in_use" || code === "not_delivered") {
-          this.noteCommandAttention(result.re, code, typeof error.message === "string" ? error.message : "");
+          this.noteCommandAttention(result.re, code);
         }
       }
     }
@@ -920,7 +967,7 @@ export class ConnectorProtocol {
   /** A delivery-class failure the user should hear about even without the LLM's help: a
    *  deterministic timeline note plus a wake (the steward relays/asks). Idempotent on the
    *  cmdId through the wake's dedupeKey. */
-  private noteCommandAttention(cmdId: string, code: string, message: string): void {
+  private noteCommandAttention(cmdId: string, code: string): void {
     const row = this.sql<{ workerId: string | null; kind: string; payload: string }>`
       SELECT workerId, kind, payload FROM outbox WHERE cmdId = ${cmdId}
     `[0];
@@ -1885,6 +1932,7 @@ export class ConnectorProtocol {
     for (const pending of this.worktreeCleanupReads.values()) {
       if (pending.connectionId === connectionId) pending.finish({ ok: false, code: "machine_offline" });
     }
+    for (const p of this.statsReads.values()) if (p.connectionId===connectionId) p.finish(null);
     for (const pending of this.probeReads.values()) {
       if (pending.connectionId === connectionId) pending.finish({ ok: false, code: "machine_offline" });
     }
@@ -2132,6 +2180,7 @@ export class ConnectorProtocol {
     for (const pending of this.worktreeCleanupReads.values()) {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }
+    for (const p of this.statsReads.values()) if (p.deviceId===deviceId) p.finish(null);
     for (const pending of this.probeReads.values()) {
       if (pending.deviceId === deviceId) pending.finish({ ok: false, code: "machine_offline" });
     }

@@ -112,7 +112,30 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
         updatedAt: Number(row.updatedAt),
       }));
     },
+    // A successful start is not quota evidence. Only the admitted probe can
+    // release a parked queue, one task per successful completion.
+    started(deviceId:string,scopeKey:string) {
+      const row=sql`SELECT 1 FROM sh_agent_cooldown WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}
+        AND probeWorkerId IS NULL AND parkedWorkerIdsJson='[]' AND limitedModel IS NULL`;
+      if (row.length) cooldowns.clear(deviceId,scopeKey);
+    },
+    reported(deviceId:string, scopeKey:string, workerId:string) {
+      const row = sql<{probeWorkerId:string|null;parkedWorkerIdsJson:string}>
+        `SELECT probeWorkerId,parkedWorkerIdsJson FROM sh_agent_cooldown WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}`[0];
+      // Ordinary, unqueued slot hints can still clear on success. A pool
+      // breaker, a model limit or a parked queue must survive unrelated reports.
+      if (row?.probeWorkerId === null) return cooldowns.started(deviceId, scopeKey);
+      if (row?.probeWorkerId !== workerId) return;
+      if (row.parkedWorkerIdsJson === "[]") return cooldowns.clear(deviceId, scopeKey);
+      sql`UPDATE sh_agent_cooldown SET limitedUntil=${now()},probeWorkerId=NULL WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}`;
+    },
+    modelAllowed(deviceId:string, scopeKey:string, model:string) {
+      const row=sql<{limitedModel:string|null}>`SELECT limitedModel FROM sh_agent_cooldown
+        WHERE deviceId=${deviceId} AND scopeKey=${scopeKey} AND limitedUntil>${now()}`[0];
+      return !row || (!!row.limitedModel && row.limitedModel!==model);
+    },
     record(input: {
+      limitedModel?: string | null;
       deviceId: string;
       agent: string;
       provider?: string | null;
@@ -129,12 +152,22 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
           SELECT * FROM sh_agent_cooldown WHERE deviceId = ${input.deviceId} AND scopeKey = ${resolvedScope}
         `[0];
         const existingActive = existingRow && Number(existingRow.limitedUntil) > tsNow ? existingRow : null;
-        const effectiveUntil = existingActive
+        const shared = input.limitedModel && existingActive?.limitedModel &&
+          existingActive.limitedModel!==input.limitedModel && tsNow-Number(existingActive.updatedAt)<=180_000;
+        // Empty string denotes a shared pool (no model is exempt), including
+        // when the caller has no resumable worker. NULL is a plain slot hint.
+        const limitedModel = shared || existingActive?.limitedModel === "" ? ""
+          : existingActive && !existingActive.limitedModel ? null : input.limitedModel ?? null;
+        const effectiveUntil = shared ? tsNow+180_000 : existingActive && !existingActive.probeWorkerId
           ? Math.max(Number(existingActive.limitedUntil), Math.round(input.limitedUntil))
           : Math.round(input.limitedUntil);
-        const priorParked = existingActive
-          ? (jsonOrNull<string[]>(existingActive.parkedWorkerIdsJson as string | null) ?? [])
+        const priorParked = existingRow
+          ? (jsonOrNull<string[]>(existingRow.parkedWorkerIdsJson as string | null) ?? [])
           : [];
+        // Another limit may arrive between lease acquisition and enqueue.
+        // Keep the prior probe recoverable even when that report came from a different worker.
+        if (typeof existingRow?.probeWorkerId === "string" && !priorParked.includes(existingRow.probeWorkerId))
+          priorParked.unshift(existingRow.probeWorkerId);
         const parkedWorkerIds = input.workerId
           ? [...new Set([...priorParked, input.workerId])]
           : priorParked;
@@ -162,6 +195,8 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
             notifiedBucket = excluded.notifiedBucket,
             updatedAt = excluded.updatedAt
         `;
+        sql`UPDATE sh_agent_cooldown SET limitedModel=${limitedModel},probeWorkerId=NULL
+          WHERE deviceId=${input.deviceId} AND scopeKey=${resolvedScope}`;
         const parkedWorker = input.workerId ? getWorker(input.workerId) : null;
         appendApiEvent?.({
           kind: "cooldown.upserted",
@@ -445,7 +480,11 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
       }
       return out.slice(0, 6);
     },
-    sweepExpired(nowMs: number = now()): Array<{
+    nextProbeDue() {
+      return sql<{at:number|null}>`SELECT MIN(limitedUntil) AS at FROM sh_agent_cooldown
+        WHERE probeWorkerId IS NOT NULL OR parkedWorkerIdsJson <> '[]'`[0]?.at ?? null;
+    },
+    sweepExpired(nowMs: number = now(), eligible: (worker:WorkerRow)=>boolean = () => true): Array<{
       deviceId: string;
       scopeKey: string;
       agent: string;
@@ -469,13 +508,22 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
           const scopeKey = String(row.scopeKey);
           const agent = String(row.agent);
           const provider = (row.provider as string | null) ?? null;
+          // A slow probe must not release a second worker just because its lease elapsed.
+          const previous=typeof row.probeWorkerId==="string" ? getWorker(row.probeWorkerId) : null;
+          if (previous && ["queued","starting","running","recovering"].includes(previous.state)) {
+            sql`UPDATE sh_agent_cooldown SET limitedUntil=${nowMs+180000}
+              WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}`;
+            continue;
+          }
           const parked = jsonOrNull<string[]>(row.parkedWorkerIdsJson as string | null) ?? [];
-          sql`DELETE FROM sh_agent_cooldown WHERE deviceId = ${deviceId} AND scopeKey = ${scopeKey}`;
+          if (previous?.state==="idle" && previous.lastOutcome==="error:rate_limited" &&
+              !parked.includes(previous.workerId)) parked.unshift(previous.workerId);
           const resumableWorkerIds: string[] = [];
           for (const wId of parked) {
             const w = getWorker(wId);
-            if (w && w.state === "idle" && w.lastOutcome === "error:rate_limited" && w.sessionId) {
+            if (w && eligible(w) && w.state === "idle" && w.lastOutcome === "error:rate_limited" && w.sessionId) {
               resumableWorkerIds.push(wId);
+              if (resumableWorkerIds.length>1) continue;
               const slotPrefix = `agent:${agent}:`;
               const scopeLabel = provider
                 ? `pi (${provider})`
@@ -488,6 +536,17 @@ export function createCooldownStore(deps: CooldownStoreDeps) {
               });
             }
           }
+          const [probe,...rest] = resumableWorkerIds;
+          if (probe) {
+            // Keep a bounded lease through hibernation. A second 429 merges
+            // the remaining queue and the probe into the new cooldown.
+            sql`UPDATE sh_agent_cooldown SET limitedUntil=${nowMs+180_000}, probeWorkerId=${probe},
+              parkedWorkerIdsJson=${JSON.stringify(rest)},limitedModel=NULL
+              WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}`;
+            results.push({deviceId,scopeKey,agent,provider,resumableWorkerIds:[probe]});
+            continue;
+          }
+          sql`DELETE FROM sh_agent_cooldown WHERE deviceId=${deviceId} AND scopeKey=${scopeKey}`;
           appendApiEvent?.({
             ts: nowMs,
             kind: "cooldown.cleared",

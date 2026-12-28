@@ -89,6 +89,8 @@ test("ADR-0026 role correction requires adoption and undo creates a new revision
   try {
     const l = server.ledger;
     const role = l.roles.upsert({ slug: "coach", name: "Coach", soulText: "Review carefully" });
+    l.threads.create({title:"Coach review",goal:"Check",ownerRoleId:role.roleId});
+    l.threads.create({title:"Unassigned",goal:"Check"});
     const body = "Compare alternatives";
     l.playbook.propose(role.roleId, { category: "workflow", body }, "user:test", body);
     await page.route("**/*", (route) =>
@@ -99,6 +101,15 @@ test("ADR-0026 role correction requires adoption and undo creates a new revision
     await page.locator("#login-password").fill(server.loginSecret);
     await page.locator("#password-signin").click();
     await expect(page.locator("#connection")).toHaveAttribute("data-state", "live");
+    await page.locator(".activity-link").click();
+    const activity=page.locator("#activity-view");
+    await activity.locator('[data-filter="all"]').click();
+    await expect(activity).toContainText("Unassigned");
+    await activity.locator(".activity-filters select").selectOption(role.roleId);
+    await expect(page).toHaveURL(/roleId=role_coach/);
+    await page.reload();
+    await expect(activity).toContainText("Coach review");
+    await expect(activity).not.toContainText("Unassigned");
     await page.locator('[data-nav-role="role_coach"]').first().click();
     const panel = page.locator("#context-panel .playbook");
     await expect(panel.locator("ins")).toHaveText(body);

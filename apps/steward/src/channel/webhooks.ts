@@ -121,7 +121,7 @@ function parseIpv6Groups(raw: string): number[] | null {
   if (!right) return null;
   const missing = 8 - (left.length + right.length);
   if (missing < 1) return null;
-  return [...left, ...new Array<number>(missing).fill(0), ...right];
+  return [...left, ...Array.from({ length: missing }, () => 0), ...right];
 }
 
 function isPrivateOrReservedIpv6(host: string): boolean {
@@ -504,8 +504,9 @@ export class OutboundWebhookStore {
   }
 
   remove(id: string): boolean {
-    this.sql`DELETE FROM sh_outbound_webhook WHERE id = ${id}`;
-    return (this.sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0) > 0;
+    const sql = this.sql;
+    sql`DELETE FROM sh_outbound_webhook WHERE id = ${id}`;
+    return (sql<{ changes: number }>`SELECT changes() AS changes`[0]?.changes ?? 0) > 0;
   }
 
   list(): OutboundWebhookView[] {

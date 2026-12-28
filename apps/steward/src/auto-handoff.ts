@@ -78,6 +78,7 @@ export async function runAutoRateLimitHandoff(
     limitedUntil: number;
     scopeKey: string;
     scopeLabel: string;
+    bare429?: boolean;
     reason: string | null;
   },
 ): Promise<
@@ -97,7 +98,8 @@ export async function runAutoRateLimitHandoff(
   }
   const nowMs = Date.now();
   const waitMs = info.limitedUntil - nowMs;
-  if (waitMs <= policy.minWaitMinutes * 60_000) {
+  const shortWait = waitMs <= policy.minWaitMinutes * 60_000;
+  if (shortWait && !info.bare429) {
     return { action: "skipped", reason: "below_threshold" };
   }
   const source = ledger.workers.get(info.workerId);
@@ -152,7 +154,7 @@ export async function runAutoRateLimitHandoff(
     requestedAccount: "auto",
     nowMs,
   });
-  if (sameAgentPrecheck.ok) {
+  if (!shortWait && sameAgentPrecheck.ok) {
     const slotAttempt = await deps.handoffWorker({
       workerId: source.workerId,
       cmdId: `autohandoff:${source.workerId}:${info.limitedUntil}:slot`,
@@ -182,6 +184,25 @@ export async function runAutoRateLimitHandoff(
     return { action: "skipped", reason: "legacy_connector_no_alt_slot" };
   }
 
+  const profile = source.profileId ? ledger.profiles.get(source.profileId) : null;
+  if (profile?.enabled && profile.agent===source.agent) {
+    const chain = [...new Set(profile.fallbackModels ?? [])];
+    const current = observedModelId ?? source.requestedModel;
+    for (const model of chain.slice(chain.indexOf(current ?? "")+1)) {
+      if (model===current || model===source.requestedModel) continue;
+      const attempt = await deps.handoffWorker({
+        workerId:source.workerId,cmdId:`autohandoff:${source.workerId}:${info.limitedUntil}:model:${chain.indexOf(model)}`,
+        provenance:"auto:tier_a",tier:"A",auto:true,targetAgent:source.agent,targetModel:model,
+        ...(shortWait ? {targetAccount:fromSlot} : {}),
+        reasonText:`同引擎限流，使用已配置备用模型 ${model}`,
+      });
+      if (attempt.kind==="dispatched") return {action:"dispatched",outcome:attempt};
+      if (NON_CANDIDATE_REFUSAL_CODES.has(attempt.code)) return {action:"skipped",reason:attempt.code};
+    }
+  }
+
+  if (shortWait) return { action: "skipped", reason: "below_threshold" };
+
   // Ping-pong exclusion: exclude source.agent AND any engine already in write lineage still cooling.
   const pingPongExcluded = computeCoolingLineageAgents(ledger, machine, source, {
     includeSourceAgent: true,
@@ -191,7 +212,7 @@ export async function runAutoRateLimitHandoff(
 
   // Build cross-engine candidate queue per Decision 3:
   // Priority 2: Profile's `fallbackProfiles` (same machine);
-  // Priority 3: Profile-less `autoHandoff.agentOrder` (unset => slot change only).
+  // Priority 3: Global `autoHandoff.agentOrder` (unset => slot change only).
   type CrossCandidate = { targetProfileId?: string; targetAgent?: string };
   const candidates: CrossCandidate[] = [];
   if (source.profileId) {
@@ -217,7 +238,8 @@ export async function runAutoRateLimitHandoff(
         candidates.push({ targetProfileId: res.profile.profileId });
       }
     }
-  } else if (policy.agentOrder && policy.agentOrder.length > 0) {
+  }
+  if (policy.agentOrder && policy.agentOrder.length > 0) {
     const installed = machine.agents.length > 0 ? machine.agents : [DEFAULT_AGENT];
     for (const ag of policy.agentOrder) {
       if (pingPongExcluded.has(ag)) continue;

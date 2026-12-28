@@ -8,15 +8,12 @@ import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { ShOutboundRow, Steward } from "../src/steward.ts";
 import {
-  FakeConnector,
   configureAndBind,
   connect,
-  messageEvent,
   nextClose,
   ownerDm,
   ownerStub,
   pairFakeConnector,
-  postEvent,
   resetLedgerState,
   waitWhileOutboundPending,
   webLogin,

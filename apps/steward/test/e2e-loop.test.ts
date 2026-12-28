@@ -8,7 +8,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
-  FakeConnector,
   configureAndBind,
   messageEvent,
   modelRequests,

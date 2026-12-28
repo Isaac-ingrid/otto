@@ -1,7 +1,7 @@
 // Resident Roles Stage 2 collaboration tools (`suggest_role_action`, `delegate_to_role`,
 // `handoff_to_role`) plus re-exported guard helpers from `./role-guard.ts`.
 import { slackRestricted, SLACK_BOUNDARY } from "./role-guard.ts";
-import { Type } from "@earendil-works/pi-ai";
+import { StringEnum, Type } from "@earendil-works/pi-ai";
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import { ProposedRoleActionSchema, type ProposedRoleAction } from "@isaac2ingrid/protocol";
 import { resolveDispatchSkills } from "../dispatch-skills.ts";
@@ -32,25 +32,18 @@ export function defineSuggestRoleActionTool(
       "在常驻岗位会话中提交待审建议（dedupeKey 去重 + 30 天冷静期；urgent 推 Needs you）。支持 start_worker / launch_plan / create_pr_watch / confirm_note / create_thread / add_thread_dep。",
     parameters: Type.Object({
       dedupeKey: Type.String({ minLength: 1, maxLength: 120 }),
-      severity: Type.Union([Type.Literal("info"), Type.Literal("warn"), Type.Literal("urgent")]),
+      severity: StringEnum(["info", "warn", "urgent"] as const),
       title: Type.String({ minLength: 1, maxLength: 120 }),
       rationale: Type.String({ minLength: 1, maxLength: 1000 }),
       repoRef: Type.Optional(Type.String()),
       threadId: Type.Optional(Type.String()),
       proposedAction: Type.Optional(
         Type.Object({
-          kind: Type.Union([
-            Type.Literal("start_worker"),
-            Type.Literal("create_pr_watch"),
-            Type.Literal("confirm_note"),
-            Type.Literal("create_thread"),
-            Type.Literal("add_thread_dep"),
-            Type.Literal("launch_plan"),
-          ]),
+          kind: StringEnum(["start_worker", "create_pr_watch", "confirm_note", "create_thread", "add_thread_dep", "launch_plan"] as const),
           threadId: Type.Optional(Type.String()),
           dependsOnThreadId: Type.Optional(Type.String()),
           satisfyOn: Type.Optional(
-            Type.Union([Type.Literal("report_done"), Type.Literal("pr_merged"), Type.Literal("manual")]),
+            StringEnum(["report_done", "pr_merged", "manual"] as const),
           ),
           prUrl: Type.Optional(Type.String()),
           satisfyRef: Type.Optional(Type.String()),
@@ -58,16 +51,16 @@ export function defineSuggestRoleActionTool(
           repoRef: Type.Optional(Type.String()),
           prompt: Type.Optional(Type.String()),
           profileId: Type.Optional(Type.String()),
-          mode: Type.Optional(Type.Union([Type.Literal("write"), Type.Literal("readonly")])),
+          mode: Type.Optional(StringEnum(["write", "readonly"] as const)),
           skillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),
           url: Type.Optional(Type.String()),
-          evidenceMode: Type.Optional(Type.Union([Type.Literal("checks-and-statuses"), Type.Literal("statuses-only")])),
+          evidenceMode: Type.Optional(StringEnum(["checks-and-statuses", "statuses-only"] as const)),
           noteId: Type.Optional(Type.String()),
           title: Type.Optional(Type.String()),
           goal: Type.Optional(Type.String()),
           repoId: Type.Optional(Type.String()),
           // ADR-0013 Stage 3: launch_plan fields (strictly validated by ProposedRoleActionSchema.safeParse)
-          topology: Type.Optional(Type.Union([Type.Literal("split"), Type.Literal("pipeline"), Type.Literal("race")])),
+          topology: Type.Optional(StringEnum(["split", "pipeline", "race"] as const)),
           architectPrompt: Type.Optional(Type.String()),
           architectProfile: Type.Optional(Type.String()),
           architectSkillSlugs: Type.Optional(Type.Array(Type.String(), { maxItems: 3 })),

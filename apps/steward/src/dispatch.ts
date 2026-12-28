@@ -2,6 +2,7 @@ import { reviewBlock } from "./review-repair.ts";
 import type { ReviewGuard } from "@isaac2ingrid/protocol";
 import { workerReserve, type Admission } from "./consultations.ts";
 import type { ConsultationRoute } from "./roles-routing.ts";
+import { reviewIndependence, reviewerRank, writeLineage } from "./review-independence.ts";
 import { councilHint, diverse, validManifest, validPreset, type CouncilRequest } from "./council.ts";
 import { resolveLaunchModelForTarget, validTaskModel } from "./dispatch-model.ts";
 // The deterministic dispatch service (ADR-0001 decision 6, spike bug 4): machine choice,
@@ -14,6 +15,7 @@ import { resolveLaunchModelForTarget, validTaskModel } from "./dispatch-model.ts
 // providerMsgId, never from data stuffed into the button.
 import {
   ulid,
+  INTERRUPT_THEN,
   acceptsAgentModel,
   agentModelCatalogFor,
   CancelFanoutInputSchema,
@@ -67,7 +69,7 @@ import {
   type DispatchPlanOutcome,
 } from "./parallel-groups.ts";
 import { decideContinuation, renderHandoffBrief, renderRepoContextBrief, type NewSessionReason } from "./handoff.ts";
-import { MAX_AUTO_HOPS, type Ledger, type OfflineDispatchRow, type ThreadRow, type WorkerRow } from "./ledger.ts";
+import { type Ledger, type OfflineDispatchRow, type ThreadRow, type WorkerRow } from "./ledger.ts";
 import type { StoredArtifact } from "./profiles-artifacts.ts";
 import {
   buildGateEscalationCard,
@@ -98,10 +100,12 @@ export function parseOwnerCommand(text: string): OwnerCommand | null {
 }
 
 export interface MachineCandidate {
+  eligible?: boolean;
   deviceId: string;
   name: string;
   online: boolean;
   /** ADR-0021: machine is online but draining for maintenance/upgrade. */
+  pressure?: import("@isaac2ingrid/protocol").Pressure;
   draining?: boolean;
   /** maxWorkers minus running workers. */
   freeSlots: number;
@@ -159,7 +163,10 @@ export function chooseMachine(input: {
     }
   }
 
-  const available = candidates.filter((c) => c.online && !c.draining);
+  const online = candidates.filter((c) => c.online && !c.draining);
+  const eligible = online.filter(c => c.eligible !== false);
+  // Keep downstream diagnostic refusals when no machine can serve the request.
+  const available = eligible.length ? eligible : online;
   if (available.length === 0) {
     const drainingOnline = candidates.filter((c) => c.online && c.draining);
     if (drainingOnline.length > 0) {
@@ -172,8 +179,10 @@ export function chooseMachine(input: {
   if (available.length === 1) return { kind: "machine", deviceId: available[0]!.deviceId, queued: false };
 
   // Several online healthy machines: most free slots wins; a tie is a question, never a coin flip.
-  const best = Math.max(...available.map((c) => c.freeSlots));
-  const winners = available.filter((c) => c.freeSlots === best);
+  const bestRank=Math.min(...available.map(c=>pressureRank(c.pressure)));
+  const preferred=available.filter(c=>pressureRank(c.pressure)===bestRank);
+  const best = Math.max(...preferred.map((c) => c.freeSlots));
+  const winners = preferred.filter((c) => c.freeSlots === best);
   if (winners.length === 1) return { kind: "machine", deviceId: winners[0]!.deviceId, queued: false };
   return { kind: "ask_which", candidates: winners };
 }
@@ -438,6 +447,7 @@ export interface DispatcherDeps {
   agentModelDefault?: (deviceId: string, agent: string) => string | null;
   isDeviceOnline?: (deviceId: string) => boolean;
   /** ADR-0021: ephemeral live drain state reported by the connector. */
+  pressure?:(id:string)=>import("@isaac2ingrid/protocol").Pressure;
   isDeviceDraining?: (deviceId: string) => boolean;
   /** ADR-0016: whether the connected connector advertised `capabilities.inPlaceHandoff: true`. */
   hasInPlaceHandoffCapability?: (deviceId: string) => boolean;
@@ -761,6 +771,7 @@ export class Dispatcher {
         machineHint: input.machineHint ?? null,
         lastMachine: attach?.lastMachine ?? null,
         allowCooldownProbe: input.allowCooldownProbe,
+        pressureRank:id=>pressureRank(this.#deps.pressure?.(id)),
         isDeviceDraining: isDrainingNow,
       });
       if (!profRes.ok) {
@@ -788,6 +799,7 @@ export class Dispatcher {
           deviceId: row.deviceId,
           name: m?.name ?? row.deviceId,
           online: isOnlineNow(row.deviceId),
+          pressure:this.#deps.pressure?.(row.deviceId),
           draining: isDrainingNow(row.deviceId),
           freeSlots: Math.max(0, (m?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
@@ -815,10 +827,18 @@ export class Dispatcher {
       }
       candidates = agentRows.map((row) => {
         const machine = this.ledger.machines.get(row.deviceId);
+        const model = input.model ?? (input.modelSource === undefined
+          ? this.#deps.agentModelDefault?.(row.deviceId, agent) : null) ?? null;
+        const eligible = !!machine && acceptsAgentModel(agentModelCatalogFor(machine.modelCatalogs, agent), model)
+          && (input.allowCooldownProbe || this.ledger.cooldowns.hasAvailableSlotOnMachine(machine, agent, {
+            model, requestedAccount: input.account ?? "auto"
+          }).ok);
         return {
+          eligible,
           deviceId: row.deviceId,
           name: machine?.name ?? row.deviceId,
           online: isOnlineNow(row.deviceId),
+          pressure:this.#deps.pressure?.(row.deviceId),
           draining: isDrainingNow(row.deviceId),
           freeSlots: Math.max(0, (machine?.maxWorkers ?? 1) - this.ledger.machines.runningCount(row.deviceId)),
         };
@@ -1539,7 +1559,7 @@ export class Dispatcher {
       "interrupt",
       {
         workerId: worker.workerId,
-        ...(input.then !== undefined ? { then: { text: input.then } } : {}),
+        ...(input.then !== undefined ? { [INTERRUPT_THEN]: { text: input.then } } : {}),
       },
       { workerId: worker.workerId, cmdId: input.cmdId },
     );
@@ -1665,6 +1685,7 @@ export class Dispatcher {
     limitedUntil: number;
     scopeKey: string;
     scopeLabel: string;
+    bare429?: boolean;
     reason: string | null;
   }): Promise<
     | { action: "dispatched"; outcome: Extract<InPlaceHandoffOutcome, { kind: "dispatched" }> }
@@ -1787,17 +1808,6 @@ export class Dispatcher {
     await this.#deps.sendText(`已收到按钮「${input.action}」。`, threadId);
   }
 
-  /** Retires the worker behind a withdrawn HELD command, routing by what the command was
-   *  (PR #54 review, blocker 2, applied to the offline ask): a start_worker withdrawal
-   *  closes the never-started worker (settleWithdrawnStart — the Thread frees immediately);
-   *  a resume-send withdrawal reverts the resume-pending worker quietly (the session itself
-   *  is intact). A never-started worker has no sessionId; a resumed one always does. */
-  private retireHeld(worker: { workerId: string; sessionId: string | null }, cmdId: string, note: string): void {
-    if (worker.sessionId === null) this.ledger.workers.settleWithdrawnStart(worker.workerId);
-    else this.ledger.workers.markResumeCancelled(worker.workerId, cmdId);
-    this.ledger.timeline.add(this.ledger.workers.get(worker.workerId)?.threadId ?? "", "note", note, { cmdId });
-  }
-
   /** Machine names (other than `except`) that currently register `repoRef` — the switch button's label. */
   private alternativeNames(repoRef: string, except: string): string[] {
     return [
@@ -1852,6 +1862,7 @@ export class Dispatcher {
           deviceId: id,
           name: m.name,
           online: liveOnline,
+          pressure:this.#deps.pressure?.(id),
           draining,
           freeSlots: Math.max(0, m.maxWorkers - this.ledger.machines.runningCount(id)),
         };
@@ -2415,14 +2426,9 @@ export class Dispatcher {
       (!profile?.enabled || (profile.deviceHint && ![deviceId, machine.name].includes(profile.deviceHint)))
     )
       return null;
-    const lineage = new Set(
-      l.workers
-        .listByThread(threadId)
-        .filter((w) => w.mode === "write")
-        .flatMap((w) => normalizeLineageEngines(w.lineageEngines, w.agent)),
-    );
+    const authors = writeLineage(l.workers.listByThread(threadId));
     const agent = (profile ? [profile.agent] : machine.agents).find(
-      (a) => !lineage.has(a) && machine.agents.includes(a) && machine.agentCapabilities?.[a]?.readonly === true,
+      (a) => reviewerRank(authors,a,profile?.model ?? validTaskModel(machine,a,this.#deps.agentModelDefault)) < 2 && machine.agents.includes(a) && machine.agentCapabilities?.[a]?.readonly === true,
     );
     if (!agent) return null;
     const selection = resolveLaunchModelForTarget(
@@ -2751,20 +2757,8 @@ export class Dispatcher {
       !this.#deps.isDeviceDraining?.(deviceId);
 
     const lookupCooldown = this.ledger.cooldowns.activeLookup();
-    // ADR-0016 Decision 7: exclude every engine in the thread's latest write lineage before
-    // falling back to an in-lineage engine when no external readonly engine is available.
-    const threadWriteLineage = new Set<string>();
-    if (attach) {
-      const latestWrite = this.ledger.workers
-        .listByThread(attach.threadId)
-        .filter((w) => w.mode === "write" && (w.workerRelation ?? "relay") !== "sibling")
-        .at(-1);
-      if (latestWrite) {
-        for (const eng of normalizeLineageEngines(latestWrite.lineageEngines, latestWrite.agent)) {
-          threadWriteLineage.add(eng);
-        }
-      }
-    }
+    const authors = writeLineage(attach ? this.ledger.workers.listByThread(attach.threadId) : []);
+    const threadWriteLineage = new Set(authors.engines);
 
     const pickHeterogeneousReadonlyTarget = (
       repoRef: string,
@@ -2787,8 +2781,12 @@ export class Dispatcher {
         return idx === -1 ? preferredAgentOrder.length : idx;
       };
       candidates.sort((a, b) => {
-        const la = threadWriteLineage.has(a.agent) ? 1 : 0;
-        const lb = threadWriteLineage.has(b.agent) ? 1 : 0;
+        const rank = (candidate: typeof a) => {
+          const m = this.ledger.machines.get(candidate.deviceId);
+          return reviewerRank(authors, candidate.agent, m && validTaskModel(m,candidate.agent,this.#deps.agentModelDefault));
+        };
+        const la = rank(a);
+        const lb = rank(b);
         if (la !== lb) return la - lb;
         const ua = agentUsageCount.get(a.agent) ?? 0;
         const ub = agentUsageCount.get(b.agent) ?? 0;
@@ -3092,6 +3090,7 @@ export class Dispatcher {
       const identities = resolvedMembers.map((m,i) => {
         const configuredProfile = input.members?.find(member => member.memberId === m.memberId)?.profile;
         return {requestedModel:memberSelections[i]!.model, account:memberSelections[i]!.slot,
+          writeFamilies:authors.families,lineageComplete:authors.complete,
           configuredProfile,writeLineage:[...threadWriteLineage],fallback:!!configuredProfile && configuredProfile !== m.profileId};
       });
       if (council) {
@@ -3497,7 +3496,8 @@ export class Dispatcher {
     const repoRef = repoRow?.name ?? builder.repoId;
     // ADR-0016 Decision 7: exclude every engine in the builder's write lineage before falling back
     // to same-engine clean-session review when no external engine is available.
-    const lineageSet = new Set(normalizeLineageEngines(builder.lineageEngines, builder.agent));
+    const authors = writeLineage([...this.ledger.workers.listByThread(builder.threadId), builder]);
+    const lineageSet = new Set(authors.engines);
 
     // 1. Prefer recipe-specified `verifyStage.verifierProfileId` (if enabled), then enabled `verifier`
     // profiles outside the write lineage (keep in-lineage as fallback).
@@ -3536,7 +3536,7 @@ export class Dispatcher {
       if (res.ok && res.online && !res.draining && !this.#deps.isDeviceDraining?.(res.deviceId)) {
         const m = this.ledger.machines.get(res.deviceId);
         const canReadonly = m?.agentCapabilities?.[res.agent]?.readonly ?? (res.agent !== "command");
-        if (canReadonly && !lineageSet.has(res.agent)) {
+        if (canReadonly && reviewerRank(authors, res.agent, selection(res.deviceId,res.agent,res.model).model) < 2) {
           return {
             deviceId: res.deviceId,
             machineName: res.machineName,
@@ -3601,9 +3601,10 @@ export class Dispatcher {
         const model = validTaskModel(m, kind, this.#deps.agentModelDefault);
         return this.ledger.cooldowns.hasAvailableSlotOnMachine(m, kind, { model, activeCooldown: lookupCooldown }).ok;
       };
-      const cross =
-        preferredOrder.find((a) => !lineageSet.has(a) && m.agents.includes(a) && supportsReadonly(a)) ??
-        m.agents.find((a) => !lineageSet.has(a) && supportsReadonly(a));
+      const rank = (agent:string) => reviewerRank(authors, agent, selection(m.deviceId,agent).model);
+      const cross = [...new Set([...preferredOrder,...m.agents])]
+        .filter(a => m.agents.includes(a) && supportsReadonly(a) && rank(a) < 2)
+        .sort((a,b) => rank(a)-rank(b))[0];
       if (cross) {
         return {
           deviceId: m.deviceId,
@@ -3614,7 +3615,7 @@ export class Dispatcher {
         };
       }
       if (!sameAgentFallback) {
-        const same = m.agents.find((a) => supportsReadonly(a));
+        const same = m.agents.filter(supportsReadonly).sort((a,b) => rank(a)-rank(b))[0];
         if (same) {
           sameAgentFallback = {
             deviceId: m.deviceId,
@@ -4113,7 +4114,7 @@ export class Dispatcher {
     this.ledger.timeline.add(
       builder.threadId,
       "dispatch",
-      `启动独立盲审 ${verifierWorkerId}（${target.agent}@${target.machineName}，第 ${curRound + 1} 轮）检验 ${builderWorkerId}`,
+      `启动净空审查 ${verifierWorkerId}（${target.agent}@${target.machineName}，第 ${curRound + 1} 轮）检验 ${builderWorkerId}`,
       {
         workerId: verifierWorkerId,
         builderWorkerId,
@@ -4141,6 +4142,14 @@ export class Dispatcher {
     const completed = this.ledger.qualityGates.completeReview(review.reviewId, "completed", verdict);
     if (!completed || !builder) return;
 
+    const builderGit = this.ledger.workers.reportsForWorker(builder.workerId).find(r => r.seq === review.builderSeq)?.git;
+    const independence = reviewIndependence(writeLineage(this.ledger.workers.listByThread(builder.threadId)), {
+      agent: verifier?.agent ?? "",
+      observedModel: verifier?.lastObservedModel?.id ?? verifier?.launchObservedModel?.id,
+      cleanSession: verifier?.mode === "readonly" && review.verifierBaseSeq === 0,
+      baselineVerified: !!builderGit?.head && builderGit.dirty === 0 &&
+        vReport?.git?.head === builderGit.head && vReport.git.dirty === 0,
+    });
     if (verdict) {
       const rawJson = JSON.stringify(verdict, null, 2);
       const boundedJson =
@@ -4169,6 +4178,7 @@ export class Dispatcher {
           summary: `[${verdict.verdict}] ${verdict.summary}`.slice(0, 500),
           files: verdict.findings.map((f) => ({ path: f.file, status: f.severity })),
           content: boundedJson,
+          metadata: {independence},
         });
       } catch {
         // Never let artifact size limits wedge gate adjudication.
@@ -4190,8 +4200,8 @@ export class Dispatcher {
       this.ledger.timeline.add(
         builder.threadId,
         "note",
-        `独立盲审通过（${verifier?.agent ?? "verifier"}）：${verdict.summary}`,
-        { builderWorkerId: builder.workerId, verifierWorkerId, reviewId: review.reviewId },
+        `审查通过（${verifier?.agent ?? "verifier"}）：${verdict.summary}`,
+        { builderWorkerId: builder.workerId, verifierWorkerId, reviewId: review.reviewId, independence },
       );
       this.ledger.workers.releaseGatedDoneReport(builder.workerId);
       this.#deps.onGatedBuilderPassed?.(builder.workerId);
@@ -4308,7 +4318,7 @@ export class Dispatcher {
     // `repair_once`
     const nextRound = Math.min(MAX_REPAIR_ROUNDS_CAP + 1, (builder.repairRound ?? 0) + 1);
     const bumpedContract: WorkerContract = {
-      ...(builder.contract ?? {}),
+      ...builder.contract,
       maxRepairRounds: Math.min(MAX_REPAIR_ROUNDS_CAP, Math.max(nextRound, builder.contract?.maxRepairRounds ?? 0)),
     };
     this.ledger.workers.setGateState(builderWorkerId, {
@@ -4346,3 +4356,5 @@ export function titleOf(prompt: string): string {
   const firstLine = prompt.trim().split("\n")[0]!;
   return firstLine.length <= 24 ? firstLine : `${firstLine.slice(0, 23)}…`;
 }
+
+function pressureRank(value?:string) { return value==="critical" ? 2 : value==="high" ? 1 : 0; }

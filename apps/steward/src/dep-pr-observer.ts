@@ -119,8 +119,8 @@ function buildTargetSqlPatterns(canonicalRef: string): TargetSqlPatterns | null 
     const base = `https://github.com/${slugEsc}/pull/${m[2]}`;
     return {
       keyExactLike: `github:pr%:${slugEsc}#${m[2]}:%`,
-      keyAltLike: `%\"eventkey\":\"github:pr%:${slugEsc}#${m[2]}:%`,
-      jsonUrlQuoteLike: `%${base}\"%`,
+      keyAltLike: `%"eventkey":"github:pr%:${slugEsc}#${m[2]}:%`,
+      jsonUrlQuoteLike: `%${base}"%`,
       jsonUrlSlashLike: `%${base}/%`,
       jsonUrlQueryLike: `%${base}?%`,
       wakeLineLike: `%${base}\n%`,
@@ -137,8 +137,8 @@ function buildTargetSqlPatterns(canonicalRef: string): TargetSqlPatterns | null 
     return {
       keyExactLike: `gitlab:mr:gitlab://${hostEsc}/${pathEsc}!${m[3]}:%`,
       keyAltLike: `gitlab:mr:${pathEsc}!${m[3]}:%`,
-      jsonUrlQuoteLike: `%${baseDash}\"%`,
-      jsonUrlSlashLike: `%${basePlain}\"%`,
+      jsonUrlQuoteLike: `%${baseDash}"%`,
+      jsonUrlSlashLike: `%${basePlain}"%`,
       jsonUrlQueryLike: `%${baseDash}?%`,
       wakeLineLike: `%https://${hostEsc}/${pathEsc}/%merge_requests/${m[3]}\n%`,
       extRefLower: null,

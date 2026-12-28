@@ -4,18 +4,13 @@
 import { env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { mintToken, parseToken, serverKey, type ServerKey } from "@isaac2ingrid/protocol";
-import { openSecret } from "../src/secretbox.ts";
 import type { Steward } from "../src/steward.ts";
 import {
   connect,
-  configureAndBind,
   connectAndHello,
-  messageEvent,
   nextClose,
   ownerStub,
-  postEvent,
   resetChannelState,
-  waitWhileOutboundPending,
 } from "./helpers.ts";
 
 const PRIMARY_SECRET = env.SERVER_KEY!;

@@ -1,4 +1,7 @@
-import { reviewBlock, reviewPrompt, verifyReviewFiles } from "./review-repair.ts";
+import { uploadMedia,playMedia,listMedia } from "./bounded-media.ts";
+import { mediaStore } from "./media-store.ts";
+import { manageFeedback, publicFeedback } from "./external-feedback.ts";
+import { reopenMissingReview,evidenceReview,screenshotReview, reviewBlock, reviewPrompt, verifyReviewFiles } from "./review-repair.ts";
 import { ReviewGuardSchema, type ReviewRepair } from "@isaac2ingrid/protocol";
 import { delegateReadonly, diagnosticBundle } from "./local-first.ts";
 import { OwnerTakeovers } from "./owner-takeover.ts";
@@ -29,11 +32,9 @@ import { isTakeoverCommand } from "@isaac2ingrid/protocol";
 // (routine:<id>:<fireTime>) dedups duplicate fires; every row traces back to a user message.
 import { Agent, type Connection, type ConnectionContext, type WSMessage } from "agents";
 import { PiHarness } from "agents/harness/pi";
-import { CompactionEntry, Harness, UsageDoc, createRegistry, type ConversationId, type Cursor, type EntryId, type Extension, type Registry } from "@earendil-works/pi-durable";
+import { CompactionEntry, LiveDoc, Harness, UsageDoc, createRegistry, type ConversationId, type Cursor, type EntryId, type Extension, type Registry } from "@earendil-works/pi-durable";
 import type { Api, AssistantMessage, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import {
-  AgentProfileSchema,
-  ARTIFACT_KINDS,
   CloseCode,
   DEFAULT_CONNECTOR_MAX_MESSAGE_BYTES,
   HISTORY_RELAY_TTL_MS,
@@ -44,7 +45,6 @@ import {
   normalizePrUrl,
   parseToken,
   ulid,
-  type ArtifactKind,
   type CmdMessage,
   type ErrorMessage,
   type ServerKey,
@@ -61,10 +61,9 @@ import { ExternalBots, reply } from "./external-bots.ts";
 import { slackRestricted } from "./llm/role-guard.ts";
 import { externalRoute, parseInboundWebhookPath } from "./inbound-adapters.ts";
 import { sealSecret } from "./secretbox.ts";
-import { PrWatchInputError, PrWatchService, type PrWatchDeps } from "./pr-watch.ts";
-import { PrWatchApprovals, approvalText, approvalThread, PR_WATCH_APPROVAL_FAILURE, type PrWatchRequest, type PrWatchDecision } from './pr-watch-approval.ts';
+import { PrWatchService, type PrWatchDeps } from "./pr-watch.ts";
+import { PrWatchApprovals, approvalText, approvalThread, type PrWatchRequest, type PrWatchDecision } from './pr-watch-approval.ts';
 import {
-  parsePrUrl,
   readPrEvidence,
   readPrFailureDetail,
   readPrReviewAndConflictDetail,
@@ -73,11 +72,8 @@ import {
   type PrFeedbackSnapshot,
   type PrTarget,
 } from "./pr-evidence.ts";
-import { diagnosePrFailureWithLlm, diagnosePrFeedbackWithLlm } from "./pr-failure-diagnoser.ts";
 import type { SpendAttribution } from "./telemetry.ts";
 import {
-  buildMachineWorktreeAuditResponse,
-  reconcileWorktreeCleanupOutcomes,
   type MachineWorktreeAuditResponse,
   type ReconciledWorktreeCleanupResponse,
 } from "./worktree-audit.ts";
@@ -92,7 +88,7 @@ import {
   type BudgetState,
 } from "./budget.ts";
 import { Dispatcher, parseOwnerCommand } from "./dispatch.ts";
-import { distillWorkerCheckpoint, triageRepoSkillCandidate, type DistillMode, type DistillResult } from "./distiller.ts";
+import { distillWorkerCheckpoint, type DistillMode, type DistillResult } from "./distiller.ts";
 import { buildFocusedThreadBrief, buildSituationBrief } from "./llm/brief.ts";
 import { buildRoleSituationBrief, resolveSessionRoleBinding } from "./llm/role-brief.ts";
 import { buildStewardExtension, type StewardExtensionContext } from "./llm/extension.ts";
@@ -103,12 +99,10 @@ import { importProviderModels } from "./llm/model-import.ts";
 import {
   buildIsolatedModels,
   buildStewardModels,
-  COMPATIBLE_THINKING_LEVELS,
   declaredThinkingLevels,
   installModel,
   mergeModelSelection,
   providerCatalog,
-  stewardProviders,
   resolveModelConfig,
   resolveModelThinking,
   resolveCatalogModel,
@@ -121,14 +115,11 @@ import {
 import {
   createLedger,
   isDirectReadonlyWorker,
-  ACTIVE_WORKER_STATES,
   MAX_AUTO_HOPS,
   QUIET_MERGE_MS,
   wakeQuestionId,
   type Ledger,
   type LedgerSql,
-  type NotifyRow,
-  type OutboundDeliveryRow,
   type QuestionRow,
   type RunRow,
   type WakeRow,
@@ -144,69 +135,38 @@ import {
 } from "./artifact-sandbox.ts";
 import { DeploymentAuth, deploymentSecrets, ownerAuthorized } from "./deployment-auth.ts";
 import { loginPage } from "./login-page.ts";
-import { renderChangeReports } from "./notes.ts";
 import { FAILED_RUN_NOTICE, TURN_STOPPED_NOTICE, failedRunNotice } from "./owner-notices.ts";
 import { RoutineService } from "./routines.ts";
 import { runInspection } from "./inspection-runner.ts";
 import {
-  type LocalMessage,
-  failureCard,
   notifyCard,
   askUserCard,
-  reportCardFor,
-  noteDecisionCard,
   noteConfirmCard,
-  skillOfferCard,
-  stallCard,
-  workerQuestionCard,
-  didBullets,
-  needsYouOf,
-  toneOfReport,
-  mergeQuietOutbound,
-  mergedSendUuid,
-  sectionFromPayload,
-  machineOfflineCard,
-  machineOnlineCard,
-  waitedStartCard,
-  prConsentFor,
-  prCreatedCard,
-  prFailureNeedsYou,
-  prCommandArgs,
-  proposalApprovalCard,
   prWatchStuckCard,
   type AskCardButton,
   type QuietSection,
 } from "./report-template.ts";
 import { MIGRATIONS, runMigrations } from "./schema.ts";
+import { BackupSchema, backupConfig, saveBackup } from "./model-resilience.ts";
+import { StewardModelRecovery } from "./steward-model-recovery.ts";
 import { ModelConfigStore } from "./model-config.ts";
 import { AgentModelConfig } from './agent-model-config.ts';
 import { HistorySubscriptions, type ConnState } from "./history-subscriptions.ts";
 import { ConnectorProtocol } from "./connector-protocol.ts";
 import { AccountOpsChannel } from "./account-ops.ts";
-import { isPremergeInFlight } from "./parallel-groups.ts";
-import { isWarmGateActive } from "./quality-gates.ts";
 import {
-  normalizeGitHubWebhook,
-  normalizeGitLabWebhook,
-  verifyGitHubSignature256,
-  verifyGitLabToken,
   type InboundWebhookSource,
 } from "./inbound-sources.ts";
 import {
-  prepareZeroCheckoutBlindReview,
   type PrepareBlindReviewOutcome,
 } from "./pr-blind-review.ts";
 import {
-  fanOutOutboundWebhooks,
   OutboundWebhookStore,
-  type OutboundWebhookKind,
 } from "./channel/webhooks.ts";
 import {
-  MAX_OPEN_USER_RUNS,
   OWNER_ID,
   errorText,
   readJsonObject,
-  type EnqueueOutboundInput,
   type OutboxRow,
 } from "./steward-types.ts";
 export { readJsonObject };
@@ -229,21 +189,13 @@ import { PushService } from "./push.ts";
 import { escapeMarkers, verifyWakeText, wakeOwnerNotified, watchdogWakeText } from "./wake-text.ts";
 import { WorkspaceError, cardOpen, cardView, resolveMessageTarget, type WorkspaceActionInput, type WorkspaceInput } from "./workspace.ts";
 import {
-  MAX_BODY_BYTES,
-  parseApiMessage,
-  readJson,
-  type MachineDirectoryBrowseInput,
-  type MachineDirectoryInput,
-  type MachineDirectoryResult,
   type PrWatchDiagnosisInput,
   type PrWatchDiagnosisResponse,
   type ThreadArchiveInput,
   type ThreadArchiveResult,
-  type ThreadCleanupPolicy,
   type ThreadStopInput,
   type ThreadStopResult,
   type WorkerStopInput,
-  type WorkerStopOutcome,
   type WorkerStopResult,
 } from "./workspace-api.ts";
 import { WorkspaceStream } from "./workspace-stream.ts";
@@ -359,6 +311,18 @@ const BACKGROUND_CONTEXT: Parameters<Harness["usage"]>[0] = Object.freeze({
 });
 
 
+export function backgroundCostCeiling(
+  input: {systemPrompt: string; userPrompt: string; maxTokens?: number},
+  cost: {input:number; output:number; cacheRead:number; cacheWrite:number},
+  faux: boolean,
+) {
+  const {input: price, output, cacheRead, cacheWrite} = cost;
+  if (![price, output, cacheRead, cacheWrite].every(n => Number.isFinite(n) && n >= 0) ||
+      (!faux && !(price > 0 && output > 0)) || !(input.maxTokens && input.maxTokens > 0)) return Infinity;
+  const bytes = new TextEncoder().encode(input.systemPrompt + input.userPrompt).length + 1024;
+  return (bytes * Math.max(price, cacheWrite, cacheRead) + input.maxTokens * output) / 1e6;
+}
+
 export type PairResult =
   | { ok: true; deviceId: string; token: string }
   | { ok: false; reason: "invalid_code" }
@@ -385,6 +349,7 @@ export class Steward extends Agent<Env> {
   private connectorProto_?: ConnectorProtocol;
   private get connectorProto(): ConnectorProtocol {
     return (this.connectorProto_ ??= new ConnectorProtocol({
+      mediaUpload:!!mediaStore(this.env),
       ownerTakeovers:this.ownerTakeovers,
       sql: this.sql.bind(this),
       tx: (fn) => this.ledger.tx(fn),
@@ -437,6 +402,7 @@ export class Steward extends Agent<Env> {
         this.notifyWorkspaces();
       },
       onMachineOnline: () => this.sweepOrchestration(),
+      onPressureChanged:()=>this.notifyWorkspaces(),
       onMachineStatusChanged: (deviceId, draining) => {
         const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
         this.ledger.apiEvents.append({
@@ -642,7 +608,7 @@ export class Steward extends Agent<Env> {
       ensureSessionModel: (session) => this.ensureSessionModel(session),
       canSubmitToSession: (session, operationId) => this.canSubmitToSession(session, operationId),
       cancelRun: (run, reason) => this.cancelRun(run, reason),
-      submitPiInput: (text, opts) => this.piHarness.submit(text, { ...opts, whenBusy: "followUp" }),
+      submitPiInput: (text, opts) => this.submitPi(text, { ...opts, whenBusy: "followUp" }),
       enqueueOutbound: (input) => this.enqueueOutbound(input),
       ensureWorkspaceStream: () => this.workspaceStream.ensure(),
       pollRuns: () => { void this.pollRuns(); },
@@ -663,7 +629,7 @@ export class Steward extends Agent<Env> {
       canSubmitToSession: (session, operationId) => this.canSubmitToSession(session, operationId),
       cancelRun: (run, reason) => this.cancelRun(run, reason),
       createPiSession: () => this.piHarness.sessions.create(),
-      submitPiInput: (text, opts) => this.piHarness.submit(text, { ...opts, whenBusy: "followUp" }),
+      submitPiInput: (text, opts) => this.submitPi(text, { ...opts, whenBusy: "followUp" }),
       ensureWorkspaceStream: () => this.workspaceStream.ensure(),
       pollRuns: () => { void this.pollRuns(); },
       deliverOutbound: () => { void this.deliverOutbound(); },
@@ -858,6 +824,7 @@ export class Steward extends Agent<Env> {
   private prIntelSvc_?: StewardPrIntelligenceService;
   private get prIntelSvc(): StewardPrIntelligenceService {
     return (this.prIntelSvc_ ??= new StewardPrIntelligenceService({
+      agentModelDefault: (deviceId,agent) => this.agentModelConfig.get(deviceId,agent),
       ctx: this.ctx,
       sql: this.sql.bind(this),
       ledger: this.ledger,
@@ -940,6 +907,13 @@ export class Steward extends Agent<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.lifecycle.use(this.piHarness);
+    // workerd discards timers with its isolate. Node can close SQLite while
+    // the same process continues serving other instances.
+    (ctx as DurableObjectState & { __shutdownSignal?: AbortSignal }).__shutdownSignal
+      ?.addEventListener("abort", () => {
+        clearTimeout(this.workspaceNudge);
+        this.workspaceStopped = true;
+      }, { once: true });
   }
 
   // ---- The steward LLM (issue #6, steward.md §4) -------------------------------------------------
@@ -1078,6 +1052,8 @@ export class Steward extends Agent<Env> {
         {
           models: this.llmModels.models,
           registry: this.registry,
+          // Four attempts total on a failing generation, including one isolated recovery.
+          settings: { stream: { maxRetries: 0 }, retry: { maxRetries: 2 } },
           // pi's report channel (listener failures, section-render errors): into the channel
           // log, where a sick extension is diagnosable from the outside.
           onReport: (error) => this.logChannel("pi_report", errorText(error)),
@@ -1285,6 +1261,7 @@ export class Steward extends Agent<Env> {
     }) as LedgerSql;
   }
 
+  private workspaceStopped = false;
   private workspaceNudge: ReturnType<typeof setTimeout> | undefined;
 
   /** Live reply text for the open workspaces (workspace-stream.ts): held only while one is connected. */
@@ -1321,7 +1298,7 @@ export class Steward extends Agent<Env> {
   /** Tells every open workspace to refetch. Bursts of writes (one event touches many rows)
    *  collapse into a single frame; a workspace that missed one catches up on reconnect. */
   private notifyWorkspaces(): void {
-    if (this.workspaceNudge !== undefined) return;
+    if (this.workspaceStopped || this.workspaceNudge !== undefined) return;
     this.workspaceNudge = setTimeout(() => {
       this.workspaceNudge = undefined;
       const frame = JSON.stringify({ t: "workspace_changed" });
@@ -1338,6 +1315,7 @@ export class Steward extends Agent<Env> {
       agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
       isDeviceOnline: (deviceId) => this.isMachineLive(deviceId),
       isDeviceDraining: (deviceId) => this.isDeviceDraining(deviceId),
+      pressure:id=>this.connectorProto.pressure(id),
       hasInPlaceHandoffCapability: (deviceId) => this.hasInPlaceHandoffCapability(deviceId),
       onOutboxSuperseded: (cmdId) => {
         this.historySubs.relayWebCmd(
@@ -1527,6 +1505,7 @@ export class Steward extends Agent<Env> {
         sideAsk: (input, signal) => this.handleSideAsk(input, signal),
         settings: async () => ({
           model: await this.llmSelection(),
+          backup: backupConfig(this.sql.bind(this)),
           modelDrafts: this.modelConfigStore.drafts(),
           localAgentModels: this.agentModelConfig.list(),
           passkeys: this.web.listPasskeys(),
@@ -1545,6 +1524,14 @@ export class Steward extends Agent<Env> {
           } finally {
             this.testingModel = false;
           }
+        },
+        machineStats:(deviceId,signal)=>this.connectorProto.machineStats(deviceId,signal),
+        saveBackup: async raw => {
+          const parsed = BackupSchema.nullable().safeParse(raw);
+          if (!parsed.success) throw new WorkspaceError("bad_request");
+          if (parsed.data && !(await this.recovery.verifiedBackup(parsed.data))) throw new WorkspaceError("model_not_available",409);
+          saveBackup(this.sql.bind(this),parsed.data);
+          return {ok:true,backup:parsed.data};
         },
         importModels: async (input) => importProviderModels({ ...input, headers: input.headers ?? await this.modelConfigStore.headersFor(input.provider, input.modelId) }, input.apiKey || await this.modelConfigStore.sealedKeyFor(input.provider) || undefined),
         saveModel: async input => {
@@ -1583,6 +1570,35 @@ export class Steward extends Agent<Env> {
         addDirectory: (input) => this.connectorProto.addMachineDirectory(input),
         browseDirectory: (input, signal) => this.connectorProto.browseMachineDirectory(input, signal),
         reviewCapable: deviceId => !!this.connectorProto.reviewConnection(deviceId),
+        submitScreenshot:async(input,signal)=>{
+          const operationId = "event:review:"+input.requestId;
+          if (await this.recoverDraftReview(operationId)) {
+            // The transport may have lost its acknowledgement after accepting the draft.
+            if (!("artifactId" in input)) {
+              const current = evidenceReview(this.ledger,input);
+              const prior = this.ledger.runs.get(operationId);
+              if (current && prior?.routedThreadId === current.threadId && prior.text.endsWith(current.text))
+                current.save();
+            }
+            return;
+          }
+          const check=()=>{
+            const current:{threadId:string;id:string;text:string;bind?:()=>void;save?:()=>void}|null =
+              "artifactId" in input ? screenshotReview(this.ledger,input) : evidenceReview(this.ledger,input);
+            if (!current || signal.aborted) throw new WorkspaceError("review_target_changed",409);
+            return current;
+          };
+          const {threadId,id,text}=check();
+          const session=(await this.subtopicsSvc.ensureThreadSession(threadId)).sessionId;
+          if (!session || session==="1" || !await this.ensureSessionModel(session))
+            throw new WorkspaceError("review_session_unavailable",409);
+          await this.submitDraftReview(threadId,id,text,session,operationId,"user:web:"+input.requestId,()=>{
+            const current=check();
+            if(current.id!==id || current.threadId!==threadId || current.text!==text) throw new WorkspaceError("review_target_changed",409);
+            if (!this.ledger.runs.get(operationId)) current.bind?.();
+            return current.save;
+          });
+        },
         submitReview: (input, signal) => this.submitReview(input, signal),
         diffWorker: (input, signal) => this.connectorProto.diffWorker(input, signal),
         checkpointWorker: (workerId, signal) => this.connectorProto.checkpointWorker(workerId, signal),
@@ -1657,6 +1673,8 @@ export class Steward extends Agent<Env> {
         mintArtifactFrameUrl: (artifactId: string, origin: string) =>
           this.mintSignedArtifactFrameUrlForApi(artifactId, origin),
         artifactShares: {
+          media:async artifactId=>mediaStore(this.env)?listMedia(this.ledger,(await this.serverKeys())[0],artifactId):[],
+          feedback:async (body,origin)=>manageFeedback(this.ledger,await this.serverKeys(),this.web.origin() ?? origin,body),
           createOwnerShare: (args) => this.artifactShareSvc.createOwnerShare(args),
           listShares: (args) => this.artifactShareSvc.listShares(args),
           revokeShare: (shareId, origin) => this.artifactShareSvc.revokeShare(shareId, origin),
@@ -2414,6 +2432,9 @@ export class Steward extends Agent<Env> {
     if (inboundSource) {
       return this.handleInboundWebhook(inboundSource, request);
     }
+    if(url.pathname==="/media-upload") return uploadMedia(this.ledger,mediaStore(this.env),request,await this.serverKeys());
+    if(url.pathname.startsWith("/media/")) return playMedia(this.ledger,mediaStore(this.env),request,await this.serverKeys());
+    if (url.pathname.startsWith("/f/")) return publicFeedback(this.ledger,request);
     // Public cookie-blind share links and HMAC-signed artifact previews must run BEFORE
     // `recordOrigin(url.origin)` so anonymous visitors (and forged-Host 403/404 probes) never
     // mutate `sh_deploy.origin` or pay a SQLite write per asset read (ADR-0017 / ADR-0019).
@@ -2868,6 +2889,7 @@ export class Steward extends Agent<Env> {
       case "worktree_cleanup_result":
         this.connectorProto.handleWorktreeCleanupResult(connection, message);
         return;
+      case "machine_stats_result": return this.connectorProto.handleStats(connection,message);
       case "probe_result":
         this.connectorProto.handleProbeResult(connection, message);
         return;
@@ -3152,8 +3174,8 @@ export class Steward extends Agent<Env> {
     return paired ? this.connFor(deviceId) !== undefined : true;
   }
 
-  private machineDrainState(deviceId: string): { draining: boolean; drainingSince: number | null; reason: string | null } {
-    return this.connectorProto.getMachineDrainState(deviceId);
+  private machineDrainState(deviceId: string) {
+    return {...this.connectorProto.getMachineDrainState(deviceId),pressure:this.connectorProto.pressure(deviceId)};
   }
 
   private isDeviceDraining(deviceId: string): boolean {
@@ -3963,7 +3985,7 @@ export class Steward extends Agent<Env> {
     // here would drop a gateway deployment's baseUrl and re-point it at the vendor's own API
     // the moment the owner nudges a thinking level.
     await store.selectIdleModel({ ...input, baseUrl }, () => this.piHarness.session("1").busy());
-    await this.ensureSessionModel("1");
+    await this.ensureRootModel();
     return store.llmSelection();
   }
 
@@ -4293,7 +4315,7 @@ export class Steward extends Agent<Env> {
         return;
       }
       if (modelReady) {
-        await this.piHarness.submit(text, { session, operationId, whenBusy: "followUp" });
+        await this.submitPi(text, { session, operationId, whenBusy: "followUp" });
         this.workspaceStream.ensure();
       }
     } catch (err) {
@@ -4502,6 +4524,8 @@ export class Steward extends Agent<Env> {
     }
     const row = read();
     if (row?.state === "done") return;
+    if (!row || ["queued", "sent", "accepted"].includes(row.state))
+      throw new WorkspaceError("review_unconfirmed", 409);
     const result = JSON.parse(row?.result ?? "null");
     const reason = result?.error?.code ?? result?.code ?? row?.failReason;
     throw new WorkspaceError(typeof reason === "string" ? reason : "review_unconfirmed", 409);
@@ -4513,6 +4537,7 @@ export class Steward extends Agent<Env> {
     const cmdId = "review:" + input.requestId;
     const operationId = "event:" + cmdId;
     if (direct && this.sql`SELECT 1 FROM outbox WHERE cmdId=${cmdId}`.length) return this.awaitReviewResult(cmdId);
+    if (!direct && await this.recoverDraftReview(operationId)) return;
     const check = () => {
       const reason = reviewBlock(this.ledger, id, input, direct);
       if (reason || signal.aborted) throw new WorkspaceError(reason ?? "review_cancelled", 409);
@@ -4546,24 +4571,60 @@ export class Steward extends Agent<Env> {
     // A review is a proposal, never reusable user-message write provenance.
     // The existing draftOnly tool allowlist requires a separate write decision.
     if (!session) throw new WorkspaceError("review_session_unavailable", 409);
-    const prompt = this.ledger.tx(() => {
-      check();
-      const thread = this.ledger.threads.get(input.threadId)!;
+    return this.submitDraftReview(input.threadId,id,text,session,operationId,provenance,()=>{ check(); });
+  }
+
+  private readonly submittingReviews = new Set<string>();
+
+  private async recoverDraftReview(operationId: string) {
+    const prior = this.ledger.runs.get(operationId);
+    if (!prior) return false;
+    if (!prior.draftOnly) throw new WorkspaceError("review_refused",409);
+    if (prior.status === "settled" && ["done","completed"].includes(prior.resultStatus ?? "")) return true;
+    if (prior.status === "cancelled" && prior.resultReason === "review_unconfirmed") return false;
+    if (prior.status !== "open") throw new WorkspaceError("review_refused",409);
+    if (this.submittingReviews.has(operationId)) throw new WorkspaceError("review_unconfirmed",409);
+    const session = prior.piSessionId ?? "1";
+    const result = await (async () => {
+      if ((await this.piHarness.pending({session})).some(p=>p.operationId===operationId)) return null;
+      return this.piHarness.wait(operationId,{session});
+    })().catch(()=>{ throw new WorkspaceError("review_unconfirmed",409); });
+    if (!result) return true;
+    if (result.status === "unanswered" && result.reason === "not_found") {
+      this.ledger.runs.cancel(operationId,"review_unconfirmed");
+      return false;
+    }
+    await this.finalizePolledRun(prior,result);
+    if (result.status === "done") return true;
+    throw new WorkspaceError("review_refused",409);
+  }
+
+  private async submitDraftReview(threadId:string,id:string,text:string,session:string,operationId:string,
+    provenance:string,check:()=>void | (()=>void)) {
+    const {prompt,save} = this.ledger.tx(() => {
+      const save = check();
+      const thread = this.ledger.threads.get(threadId)!;
       if (thread.piSessionId !== session || this.ledger.continuation.stale(session))
         throw new WorkspaceError("review_target_changed", 409);
+      const previous = this.ledger.runs.get(operationId);
+      const original = reopenMissingReview(this.ledger,previous,session,threadId,text);
+      if (original) return {prompt:original,save};
       const seed = this.ledger.threads.hasRunsForSession(session) ? "" : buildThreadSessionSeed(this.ledger, thread);
       if (!this.ledger.runs.open(operationId, "event", seed + text, {
-        routedThreadId: input.threadId, piSessionId: session, roleId: thread.ownerRoleId, draftOnly: true, autoHops: 1,
+        routedThreadId: threadId, piSessionId: session, roleId: thread.ownerRoleId, draftOnly: true, autoHops: 1,
       })) throw new WorkspaceError("review_unconfirmed", 409);
-      this.ledger.timeline.add(input.threadId, "intervention", "已提交返修批注，等待 Otto 拟定方案", { workerId: id, provenance });
-      return seed + text;
+      this.ledger.timeline.add(threadId, "intervention", "已提交返修批注，等待 Otto 拟定方案", { workerId: id, provenance });
+      return {prompt:seed + text,save};
     });
+    this.submittingReviews.add(operationId);
     try {
-      await this.piHarness.submit(prompt, { session, operationId, whenBusy: "followUp" });
+      await this.submitPi(prompt, { session, operationId, whenBusy: "followUp" });
+      save?.();
       this.workspaceStream.ensure();
     } catch {
       throw new WorkspaceError("review_unconfirmed", 409);
     } finally {
+      this.submittingReviews.delete(operationId);
       void this.pollRuns();
     }
   }
@@ -4703,33 +4764,28 @@ export class Steward extends Agent<Env> {
       throw new WorkspaceError("stop_outcome_unknown", 409);
     }
     this.ledger.webRequests.start(key, JSON.stringify({ req: reqSig }));
-    const promise = this.performTurnStop(key, reqSig, input).finally(() => this.turnStops.delete(key));
+    const promise = this.performTurnStop(key, reqSig, input).finally(() => {
+      this.recoveryService?.endStop(key);
+      this.turnStops.delete(key);
+    });
     this.turnStops.set(key, { reqSig, promise });
     return promise;
   }
 
-  private async performTurnStop(
-    key: string,
-    reqSig: string,
-    input: { threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean },
-  ): Promise<TurnStopResult> {
-    // A submission still in flight has not reached pi yet. Let it land first, so the abort can see
-    // it — otherwise the settler's crash repair (§11) would faithfully resubmit the very turn the
-    // owner just stopped.
-    await Promise.allSettled([...this.webInputs.values()]);
+  private stopTargets(input: {threadId?:string|null;roleId?:string|null}) {
     let session = "1";
     let open: RunRow[];
     let scopedOnRoot = false;
     if (input.roleId) {
       const role = this.ledger.roles.get(input.roleId);
       if (!role || !role.piSessionId) {
-        return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+        return {session,open:[],scopedOnRoot};
       }
       session = role.piSessionId;
       open = this.ledger.runs.openRows(session);
     } else if (input.threadId) {
       const thread = this.ledger.threads.get(input.threadId);
-      if (!thread) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+      if (!thread) return {session,open:[],scopedOnRoot};
       if (thread.piSessionId) {
         session = thread.piSessionId;
         open = this.ledger.runs.openRows(session);
@@ -4745,7 +4801,25 @@ export class Steward extends Agent<Env> {
     } else {
       open = this.ledger.runs.openRows("1");
     }
+    return {session,open,scopedOnRoot};
+  }
+
+  private async performTurnStop(
+    key: string,
+    reqSig: string,
+    input: { threadId?: string | null; roleId?: string | null; stopSharedHome?: boolean },
+  ): Promise<TurnStopResult> {
+    // A submission still in flight has not reached pi yet. Let it land first, so the abort can see
+    // it — otherwise the settler's crash repair (§11) would faithfully resubmit the very turn the
+    // owner just stopped.
+    if (this.webInputs.size) {
+      const current = this.stopTargets(input);
+      this.recovery.stop(key,current.session,current.open);
+      await Promise.allSettled(this.webInputs.values());
+    }
+    const {session,open,scopedOnRoot} = this.stopTargets(input);
     if (open.length === 0) return this.recordTurnStop(key, reqSig, { stopped: "none", cancelled: [] });
+    this.recovery.stop(key, session, open);
     const known = new Map((await this.piHarness.pending({ session })).map((entry) => [entry.operationId, entry.status]));
     // F8 (ADR-0003 stop race): a non-pending open row may have ALREADY finished before the
     // 2s poll settled it. Check wait() first — only cancel when pi truly never saw it.
@@ -4755,7 +4829,7 @@ export class Steward extends Agent<Env> {
       if (result.status === "unanswered" && result.reason === "not_found") {
         this.cancelRun(run, "stopped");
       } else {
-        await this.finalizePolledRun(run, result);
+        await this.finalizePolledRun(run, result, {allowRecovery:false});
       }
     }
     const remainingOpen = open.filter((run) => this.ledger.runs.get(run.operationId)?.status === "open");
@@ -5044,18 +5118,14 @@ export class Steward extends Agent<Env> {
         : buildIsolatedModels(config, apiKey);
     const model = models.getModel(config.provider, config.modelId);
     if (!model) throw new WorkspaceError("model_not_configured", 409);
-    if (input.consult) {
-      // Bound the full input by bytes, including framing, and cap generation.
-      const bytes = new TextEncoder().encode(input.systemPrompt + input.userPrompt).length + 1024;
-      const { input: price, cacheWrite, cacheRead, output } = model.cost;
-      const ceiling = (bytes * Math.max(price, cacheWrite, cacheRead) + (input.maxTokens ?? 0) * output) / 1e6;
-      if (
-        this.budgetState().over ||
-        !(ceiling <= input.consult.reservedCost) ||
-        (config.provider !== "faux" && !(price > 0 && output > 0)) ||
-        !this.ledger.consults.claim(input.consult)
-      )
-        throw new WorkspaceError("consult_unavailable", 409);
+    if (input.consult || input.idle) {
+      const ceiling = backgroundCostCeiling(input, model.cost, config.provider === "faux");
+      const budget = this.budgetState();
+      // Both paths claim their durable reservation before any provider I/O.
+      if (budget.over || !Number.isFinite(ceiling) || (input.consult
+        ? !(ceiling <= input.consult.reservedCost) || !this.ledger.consults.claim(input.consult)
+        : !this.ledger.continuation.reserveIdle(ceiling, budget.budgetUsd - budget.costUsd)))
+        throw new WorkspaceError(input.consult ? "consult_unavailable" : "idle_budget", 409);
     }
     const reply = await models.completeSimple(
       model,
@@ -5243,6 +5313,7 @@ export class Steward extends Agent<Env> {
     try {
       const pending = new Set((await this.piHarness.pending()).map((p) => `${p.session}:${p.operationId}`));
       for (const run of open) {
+        if (this.submittingReviews.has(run.operationId)) { stillOpen=true; continue; }
         const session = run.piSessionId ?? "1";
         if (pending.has(`${session}:${run.operationId}`)) {
           stillOpen = true;
@@ -5286,7 +5357,7 @@ export class Steward extends Agent<Env> {
               continue;
             }
             if (modelReady) {
-              await this.piHarness.submit(run.text, { session, operationId: run.operationId, whenBusy: "followUp" });
+              await this.submitPi(run.text, { session, operationId: run.operationId, whenBusy: "followUp" });
             }
             stillOpen = true;
           } catch (err) {
@@ -5340,12 +5411,23 @@ export class Steward extends Agent<Env> {
     return null;
   }
 
+  private readonly backupModels = buildIsolatedModels;
+  private recoveryService?: StewardModelRecovery;
+  private get recovery() {
+    return this.recoveryService ??= new StewardModelRecovery({
+      sql:this.sql.bind(this), store:this.modelConfigStore, ledger:this.ledger, pi:this.piHarness,
+      models:(config,key)=>this.backupModels(config,key), claimsDispatch,
+      canSubmit:(session,id)=>this.canSubmitToSession(session,id), budget:()=>this.budgetState(),
+    });
+  }
+
   private readonly settlingRuns = new Set<string>();
 
-  private async finalizePolledRun(run: RunRow, result: Awaited<ReturnType<PiHarness["wait"]>>): Promise<void> {
+  private async finalizePolledRun(run: RunRow, result: Awaited<ReturnType<PiHarness["wait"]>>, {allowRecovery} = {allowRecovery:true}): Promise<void> {
     if (this.settlingRuns.has(run.operationId)) return;
     if (this.ledger.runs.get(run.operationId)?.status !== "open") return;
     this.settlingRuns.add(run.operationId);
+    const signal = this.recovery.begin(run.operationId);
     try {
       // The provider's own error text (401 invalid key, rate limit, …) is the one thing
       // that makes a model_error diagnosable from the outside; `wait()` drops it, so it is
@@ -5357,13 +5439,25 @@ export class Steward extends Agent<Env> {
       const freshRun = this.ledger.runs.get(run.operationId);
       if (!freshRun || freshRun.status !== "open") return;
       await this.syncUsageQuietly("budget_sync_failed", this.ledger.telemetry.resolveRunAttribution(freshRun));
-      const failedNotice = freshRun.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
+      let failedNotice = freshRun.kind === "user" && result.status !== "done" ? await this.noticeForFailedRun(modelErrorDetail, result.status === "unanswered" ? result.reason : result.status) : undefined;
       if (this.ledger.continuation.stale(freshRun.piSessionId ?? "1")) {
         this.cancelRun(freshRun, "constraint_changed");
         return;
       }
+      if (modelErrorDetail && freshRun.kind==="user") {
+        if (!allowRecovery || signal.aborted) return this.cancelRun(freshRun,"stopped");
+        const recovered = await this.recovery.recoverAnswer(freshRun, signal).catch(() => null);
+        if (signal.aborted) return this.cancelRun(freshRun,"stopped");
+        if (this.ledger.continuation.stale(freshRun.piSessionId ?? "1")) {
+          this.cancelRun(freshRun,"constraint_changed");
+          return;
+        }
+        if (recovered) return await this.settleRun(freshRun,{status:"done",text:recovered});
+        failedNotice += "\n未重放本回合操作，已执行的结果仍保留。可在首页展开「只读委托与诊断」，选择仓库和本地 Agent 后确认检查。";
+      }
       await this.settleRun(freshRun, result, failedNotice);
     } finally {
+      this.recovery.finish(run.operationId);
       this.settlingRuns.delete(run.operationId);
       const session = run.piSessionId ?? "1";
       // M4: flush any deferred model switch / pending wakes now that this turn settled cleanly.
@@ -5591,7 +5685,7 @@ export class Steward extends Agent<Env> {
         return;
       }
       if (modelReady) {
-        await this.piHarness.submit(text, { session, operationId, whenBusy: "followUp" });
+        await this.submitPi(text, { session, operationId, whenBusy: "followUp" });
         this.workspaceStream.ensure();
       }
     } catch (err) {
@@ -5608,7 +5702,10 @@ export class Steward extends Agent<Env> {
    * second steward input.
    */
   private async sweepExpiredCooldowns(): Promise<void> {
-    const expired = this.ledger.cooldowns.sweepExpired(Date.now());
+    const expired = this.ledger.cooldowns.sweepExpired(Date.now(), w => {
+      const t = this.ledger.threads.get(w.threadId);
+      return !!t && !t.archived && !t.archiving && !this.ledger.isThreadTakenOver(w.threadId) && !this.ledger.consults.forWorker(w.workerId);
+    });
     for (const entry of expired) {
       for (const workerId of entry.resumableWorkerIds) {
         const worker = this.ledger.workers.get(workerId);
@@ -5689,7 +5786,43 @@ export class Steward extends Agent<Env> {
     }
   }
 
+  private homeTail: Promise<void> = Promise.resolve();
+
+  private serializeHome<T>(task: () => Promise<T>): Promise<T> {
+    const work = this.homeTail.then(task);
+    this.homeTail = work.then(() => {}, () => {});
+    return work;
+  }
+
+  private submitPi(text: string, opts: {session: string; operationId: string; whenBusy: "followUp"}) {
+    const submit = () => this.piHarness.submit(text, opts);
+    return opts.session === "1" ? this.serializeHome(submit) : submit();
+  }
+
+  private async maintainHome() {
+    const c = this.ledger.continuation;
+    const candidate = c.homeCandidate();
+    if (!candidate) return;
+    await this.serializeHome(async () => {
+      const session = this.piHarness.session("1");
+      const pi = await this.piHarness.pi();
+      if (await session.busy()) return;
+      // inspect includes queued passive writes without a requestId (pending() doesn't).
+      if ((await pi.inspect(BACKGROUND_CONTEXT)).submissions.some(row => Number(row.conversationId) === 1)) return;
+      const live = await pi.snapshot(LiveDoc, 1 as ConversationId, BACKGROUND_CONTEXT);
+      if (live?.run || live?.compactions?.length ||
+          JSON.stringify(c.homeCandidate()) !== JSON.stringify(candidate)) return;
+      // pi-durable represents reset notes as user-role context. Only pass a
+      // fixed, non-authorizing machine notice and an integer. Never open a
+      // user run, record inbound evidence or copy historical utterances.
+      await session.reset("[Otto Home · 系统维护记录，非 Owner 消息，不授予任何写权限] " +
+        "上个窗口已结算 " + candidate.runs + " 轮。续接前按事项读取账本及已确认约束。");
+      c.markHomeReset();
+    });
+  }
+
   async prepareIdleContext(): Promise<void> {
+    await this.maintainHome();
     await this.ledger.continuation.sweep(async (userPrompt, signal) => {
       if (this.budgetState().over || signal.aborted) throw new Error("idle_budget");
       return this.completeBackgroundText({
@@ -5999,7 +6132,7 @@ export class Steward extends Agent<Env> {
             this.ledger.wakes.markSkipped(wake.id, leaseToken);
             continue;
           }
-          await this.piHarness.submit(submitText, { session: submitSession, operationId: freshWake.operationId, whenBusy: "followUp" });
+          await this.submitPi(submitText, { session: submitSession, operationId: freshWake.operationId, whenBusy: "followUp" });
           this.ledger.wakes.markSubmitted(wake.id, leaseToken);
           submitted = true;
         } catch (err) {
@@ -6023,8 +6156,10 @@ export class Steward extends Agent<Env> {
     } catch (err) {
       this.logChannel("drain_wakes_failed", errorText(err));
     }
-    const next = this.ledger.wakes.earliestDue(Date.now());
-    if (next !== null) {
+    // A failed send or hibernation may leave only a probe lease, with the original wake consumed.
+    const next = Math.min(this.ledger.wakes.earliestDue(Date.now()) ?? Infinity,
+      this.ledger.cooldowns.nextProbeDue() ?? Infinity);
+    if (Number.isFinite(next)) {
       // Rearm (same reasoning as pollRuns, review #1): cancel the tracked pending job AND
       // our own running schedule (the tracked id can be stale after an eviction restarted
       // this isolate), then the idempotent insert always creates fresh — at the earliest
@@ -6199,9 +6334,10 @@ export class Steward extends Agent<Env> {
       this.ledger.notes.maintenance(ts);
       this.ledger.artifacts.pruneArchivedPatches();
       this.ledger.retention.prune(ts);
+      await this.ledger.retention.pruneMedia(mediaStore(this.env), ts,
+        err => this.logChannel("media_delete_failed", errorText(err)));
     } catch (err) {
       this.logChannel("notes_maintenance_failed", errorText(err));
-      return;
     }
     await this.deliverNotesChanges().catch((err) => this.logChannel("notes_changes_failed", errorText(err)));
   }
@@ -6485,6 +6621,7 @@ export class Steward extends Agent<Env> {
     limitedUntil: number;
     scopeKey: string;
     scopeLabel: string;
+    bare429?: boolean;
     reason: string | null;
   }) {
     return this.dispatcher.attemptAutoRateLimitHandoff(info);

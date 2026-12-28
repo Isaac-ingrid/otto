@@ -508,7 +508,7 @@ describe("ADR-0028 information boundaries", () => {
       sql`UPDATE sh_resident_role SET piSessionId=CASE WHEN roleId=${targetRoleId} THEN '43' ELSE '44' END`;
       sql`INSERT INTO sh_note(noteId,layer,scope_roleId,kind,text,bytes,source,createdAt)
         VALUES('private','role',${targetRoleId},'fact','PRIVATE_MARKER',14,'worker_reported',1)`;
-      sql`INSERT INTO sh_continuation_brief VALUES('role',${targetRoleId},1,'1',0,'{}','digest','rev','v1','{"body":"IDLE_MARKER"}',1,9999999999999)`;
+      sql`INSERT INTO sh_continuation_brief VALUES('role',${targetRoleId},1,'1',0,'{}','digest','rev','v1','{"body":"IDLE_MARKER"}',1,9999999999999,0)`;
       l.playbook.propose(
         targetRoleId,
         { category: "workflow", body: "PLAYBOOK_MARKER" },

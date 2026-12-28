@@ -11,7 +11,6 @@ import {
   messageEvent,
   modelRequests,
   ownerStub,
-  pairDevice,
   pairFakeConnector,
   postEvent,
   resetLedgerState,

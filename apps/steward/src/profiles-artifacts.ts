@@ -163,7 +163,7 @@ export const SHARED_HIGH_RISK_CREDENTIAL_RULES: ReadonlyArray<{
   },
   {
     category: "provider_token",
-    re: /\bsh1_[A-Za-z0-9_-]{43}\b/g,
+    re: /\b(?:sh1|fb1)_[A-Za-z0-9_-]{43}\b/g,
     label: "[REDACTED_SHARE_TOKEN]",
   },
   {
@@ -302,6 +302,7 @@ function viewProfileRow(r: Record<string, unknown>): AgentProfile {
         ? r.reasoningEffort
         : null,
     defaultMode: READONLY_LOCKED_ROLE_KINDS.has(roleKind) ? "readonly" : rawMode,
+    fallbackModels: parseJsonOr<string[]>(r.fallbackModelsJson, []),
     fallbackProfiles: parseJsonOr<string[]>(r.fallbackProfilesJson, []),
     enabled: Boolean(r.enabled),
     updatedAt: typeof r.updatedAt === "number" ? r.updatedAt : undefined,
@@ -367,12 +368,12 @@ export function createProfilesAndArtifacts(deps: {
       sql`
         INSERT INTO sh_agent_profile (
           profileId, label, roleKind, notes, deviceHint, agent, account, model, reasoningEffort,
-          defaultMode, fallbackProfilesJson, enabled, updatedAt
+          defaultMode, fallbackModelsJson, fallbackProfilesJson, enabled, updatedAt
         )
         VALUES (
           ${parsed.profileId}, ${parsed.label}, ${parsed.roleKind}, ${parsed.notes},
           ${parsed.deviceHint ?? null}, ${parsed.agent}, ${parsed.account ?? null}, ${parsed.model ?? null}, ${parsed.reasoningEffort ?? null},
-          ${effectiveMode}, ${JSON.stringify(fallbacks)}, ${parsed.enabled ? 1 : 0}, ${ts}
+          ${effectiveMode}, ${JSON.stringify([...new Set(parsed.fallbackModels)])}, ${JSON.stringify(fallbacks)}, ${parsed.enabled ? 1 : 0}, ${ts}
         )
         ON CONFLICT (profileId) DO UPDATE SET
           label = excluded.label,
@@ -384,6 +385,7 @@ export function createProfilesAndArtifacts(deps: {
           model = excluded.model,
           reasoningEffort = excluded.reasoningEffort,
           defaultMode = excluded.defaultMode,
+          fallbackModelsJson = excluded.fallbackModelsJson,
           fallbackProfilesJson = excluded.fallbackProfilesJson,
           enabled = excluded.enabled,
           updatedAt = excluded.updatedAt
@@ -539,6 +541,7 @@ export function createProfilesAndArtifacts(deps: {
       strictWriteMode?: boolean;
       excludeAgents?: ReadonlySet<string>;
       walkFallbacks?: boolean;
+      pressureRank?:(id:string)=>number;
       isDeviceDraining?: (deviceId: string) => boolean;
     }): ProfileResolution {
       const checkDraining = (deviceId: string): boolean =>
@@ -742,7 +745,8 @@ export function createProfilesAndArtifacts(deps: {
             const aLast = args.lastMachine && a.machine.deviceId === args.lastMachine ? 1 : 0;
             const bLast = args.lastMachine && b.machine.deviceId === args.lastMachine ? 1 : 0;
             if (aLast !== bLast) return bLast - aLast;
-            return b.freeSlots - a.freeSlots;
+            const rank=args.pressureRank;
+            return (rank && rank(a.machine.deviceId)-rank(b.machine.deviceId)) || b.freeSlots - a.freeSlots;
           });
           const picked = viableOnline[0]!;
           return {

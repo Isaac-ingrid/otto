@@ -27,7 +27,8 @@ export class SlackSender {
     private transport: typeof fetch) {}
 
   cancel(bindingId: string) {
-    this.sql`UPDATE sh_slack_reply_outbox SET status='cancelled',updatedAt=${Date.now()},lastError='disabled'
+    const sql = this.sql;
+    sql`UPDATE sh_slack_reply_outbox SET status='cancelled',updatedAt=${Date.now()},lastError='disabled'
       WHERE bindingId=${bindingId} AND status IN ('pending','sending')`;
   }
 

@@ -154,7 +154,7 @@ export function createApiEventStore(deps: { sql: SqlExecutor; now: () => number;
     notifyQueued = true;
     queueMicrotask(() => {
       notifyQueued = false;
-      for (const listener of [...listeners]) {
+      for (const listener of Array.from(listeners)) {
         try {
           listener();
         } catch {

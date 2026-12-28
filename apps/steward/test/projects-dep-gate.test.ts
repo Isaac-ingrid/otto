@@ -3,6 +3,7 @@
 //   Role suggestion accepts (start_worker & add_thread_dep), and web_direct WebSocket commands.
 // - Server-verified `inFlight` tokens (`answer`, `advisor`, `premerge`) and gateStatus exemptions.
 // - Overlap timeline note when adding an edge to a Thread with an in-flight write Worker.
+import { INTERRUPT_THEN } from "@isaac2ingrid/protocol";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { buildStewardExtension } from "../src/llm/extension.ts";
@@ -208,7 +209,7 @@ describe("ADR-0011 Stage 2 Step 1: Dispatcher write gate, inFlight verification,
       expect((await dispatcher.sendToWorker({ workerId: roWorkerId, text: "Continue ro", intent: "auto", provenance: "user:s2", cmdId: "test:send-ro-idle" })).kind).toBe("sent");
       const coldSend = await dispatcher.sendToWorker({ workerId: writeWorkerId, text: "Cold", intent: "auto", provenance: "user:s3", cmdId: "test:send-cold" });
       expect(coldSend).toMatchObject({ kind: "refused", error: "blocked_by_dependencies" });
-      expect((await dispatcher.interruptWorker({ workerId: writeWorkerId, then: "Sneak", provenance: "user:s3b", cmdId: "test:interrupt-then-cold" })).kind).toBe("refused");
+      expect((await dispatcher.interruptWorker({ workerId: writeWorkerId, [INTERRUPT_THEN]: "Sneak", provenance: "user:s3b", cmdId: "test:interrupt-then-cold" })).kind).toBe("refused");
 
       // 2. Gate statuses (`checking_local`, `pending_review`, `repairing`) allowed; `passed`/`none` refused
       for (const gs of ["checking_local", "pending_review", "repairing"] as const) {

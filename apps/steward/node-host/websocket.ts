@@ -84,7 +84,7 @@ export class HostSocket {
   dispatchEvent(event: Event): boolean {
     const set = this.#listeners.get(event.type);
     if (!set || set.size === 0) return false;
-    for (const listener of [...set]) {
+    for (const listener of Array.from(set)) {
       if (listener.once) set.delete(listener);
       (listener.callback as (value: Event) => void)(event);
     }

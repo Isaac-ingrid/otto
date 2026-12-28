@@ -149,7 +149,7 @@ export class ArtifactAutoShareCoordinator {
       const assetMetas = this.deps.ledger.artifacts.listAssets(artifact.artifactId);
       const scan = scanAndFreezeArtifactForShare({
         artifact,
-        includeAssets: true,
+        includeAssets: false,
         assetMetas,
         machineNames: machines.map((m) => m.name),
         deviceIds: machines.map((m) => m.deviceId),
@@ -205,7 +205,7 @@ export class ArtifactAutoShareCoordinator {
           rawToken,
           tokenEnc,
           snapshot: scan.snapshot,
-          includeAssets: true,
+          includeAssets: false,
           origin: "auto",
           expiresAt: now + SHARE_TTL_MS[policy.ttl],
           nowMs: now,

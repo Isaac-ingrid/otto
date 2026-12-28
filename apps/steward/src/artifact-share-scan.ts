@@ -119,6 +119,8 @@ export function isWellFormedShareToken(token: string | null | undefined): token 
 }
 
 export interface FrozenArtifactShareAsset {
+  sha256?: string;
+  masked?: boolean;
   relKey: string;
   mimeType: string;
   caption: string | null;
@@ -142,6 +144,7 @@ export interface FrozenArtifactShareSnapshot {
 }
 
 export type ShareScanFindingCategory =
+  | "embedded_image"
   | "pem_private_key"
   | "provider_token"
   | "auth_header"
@@ -156,6 +159,7 @@ export interface ShareScanFinding {
 export interface ShareScanResult {
   status: "clean" | "flagged";
   findings: ShareScanFinding[];
+  ambiguousMedia?: boolean;
   snapshot: FrozenArtifactShareSnapshot;
   previewText: string;
 }
@@ -223,11 +227,6 @@ function isStrictPlaceholderValue(value: string): boolean {
   return true;
 }
 
-// Review S11 + MF-9 + MF-11: Dangerous HTML `data:` URIs (`data:image/svg+xml`, `data:text/html`,
-// including entity-encoded colons `data&#58;` / `data&colon;`) with bounded linear-time params.
-const DANGEROUS_DATA_URI_RE =
-  /\bdata(?::|&colon;|&#0*58;?|&#x0*3a;?)(?:image\/svg\+xml|text\/html|application\/xhtml\+xml)(?:;[^,\s"'<>)]{0,128})?,[^\s"'<>)]+/gi;
-
 function shannonEntropy(value: string): number {
   if (value.length === 0) return 0;
   const counts = new Map<string, number>();
@@ -287,6 +286,51 @@ function buildDynamicStripPatterns(
     machinePatterns.push([new RegExp(`(?<![A-Za-z0-9_-])${escapeRegExp(clean)}(?![A-Za-z0-9_-])`, "gi"), "[REDACTED_MACHINE]"]);
   }
   return { devicePatterns, machinePatterns };
+}
+
+// Whitespace (including newlines) is legal inside Base64. Never use it as a
+// payload boundary. Also reject obfuscated schemes at the frozen snapshot boundary.
+const DATA_SCHEME = /\bdata(?:\s*:|&colon;|&#0*58;?|&#x0*3a;?)/i;
+// A scheme in a URL position is enough to reject even a malformed URI.
+// Elsewhere require a MIME type or data-URL delimiter: prose and JS often
+// use "Data: 42" and "{data:[...]}" without referring to a resource.
+const URL_PREFIX = /\b(?:(?:src|srcset|href|poster|data|background|action|formaction)\s*=|url\s*\()\s*(?:["']\s*)?/i;
+const DATA_HEADER = /(?=\s*(?:[a-z][\w.+-]*\/|[;,]))/i;
+const DATA_URI = new RegExp(
+  "(?:(" + URL_PREFIX.source + ")" + DATA_SCHEME.source + "|" + DATA_SCHEME.source + DATA_HEADER.source + ")", "i",
+);
+export const hasEmbeddedImages = (content: string) => DATA_URI.test(content);
+export function unsafeFrozenContent(content: string) {
+  const decoded = content.replace(/&#(x[\da-f]{1,6}|\d{1,7});?|\\([\da-f]{1,6})\s?/gi,
+    (_, entity: string, css: string) => {
+      const n = css ? parseInt(css,16) : /^x/i.test(entity) ? parseInt(entity.slice(1),16) : Number(entity);
+      return n < 128 ? String.fromCharCode(n) : "_";
+    }).replace(/&(?:tab|newline);|[\t\r\n]/gi, "");
+  return hasEmbeddedImages(decoded) || content.includes("[embedded image removed]");
+}
+
+function stripEmbeddedMedia(text: string) {
+  // Consume through the enclosing delimiter, including folded unquoted values.
+  // Keep scanning adjacent nodes for secrets. Ambiguity blocks the whole freeze in the service.
+  const uri = new RegExp(DATA_URI.source + `[^"'<>)]*`, "gi");
+  let ambiguous = false;
+  const clean = text.replace(uri, (match: string, prefix = "", offset: number) => {
+    const value = match.slice(prefix.length);
+    // A parenthesis inside a quoted src (or a stray quote inside url())
+    // cannot safely terminate that value. Reject the freeze even if the
+    // prefix alone looks like valid Base64.
+    let before = offset + prefix.length - 1;
+    while (before >= 0 && /\s/.test(text[before]!)) before--;
+    const open = text[before];
+    const close = text[offset + match.length];
+    if ((open === '"' || open === "'") && close !== open ||
+        open === "(" && close !== ")" ||
+        close === ")" && open !== "(") ambiguous = true;
+    if (!/^[^,]*;base64\s*,[\sa-z0-9+/=_%-]*$/i.test(value))
+      ambiguous = true;
+    return prefix + "[embedded-media-removed]";
+  });
+  return { ambiguous, clean };
 }
 
 const HTML_ASSET_PLACEHOLDER_RE = /\.\/assets\/[a-z0-9][a-z0-9_-]{0,47}\.(?:png|webp|jpg)/g;
@@ -376,6 +420,7 @@ export function scanAndFreezeArtifactForShare(input: {
   artifact: StoredArtifact;
   titleOverride?: string | null;
   includeAssets?: boolean;
+  excludedRelKeys?: readonly string[];
   assetMetas?: readonly ArtifactAssetMeta[];
   machineNames?: readonly string[];
   deviceIds?: readonly string[];
@@ -388,12 +433,15 @@ export function scanAndFreezeArtifactForShare(input: {
   const isHtmlKind = kind === "html_report" || kind === "html_decision";
   const nowMs = input.nowMs ?? Date.now();
   const includeAssets = input.includeAssets !== false;
+  const excluded = new Set(input.excludedRelKeys);
+  const permitted = (key: string) => includeAssets && !excluded.has(key);
   const { devicePatterns, machinePatterns } = buildDynamicStripPatterns(
     input.machineNames ?? [],
     input.deviceIds ?? [],
   );
   const findingCounts = new Map<ShareScanFindingCategory, number>();
   let totalHighRiskHits = 0;
+  let ambiguousMedia = false;
 
   const bumpFinding = (category: ShareScanFindingCategory, delta = 1) => {
     findingCounts.set(category, (findingCounts.get(category) ?? 0) + delta);
@@ -402,6 +450,12 @@ export function scanAndFreezeArtifactForShare(input: {
 
   const scanAndRedactField = (raw: string, opts?: { htmlSafe?: boolean }): string => {
     let text = raw;
+    if (hasEmbeddedImages(raw)) {
+      bumpFinding("embedded_image");
+      const stripped = stripEmbeddedMedia(raw);
+      ambiguousMedia ||= stripped.ambiguous;
+      text = stripped.clean;
+    }
     // 1. High-risk pattern scan & replacement (`flagged`) runs across the full raw string.
     for (const rule of HIGH_RISK_PATTERNS) {
       let matched = 0;
@@ -423,19 +477,12 @@ export function scanAndFreezeArtifactForShare(input: {
         return `${key}${sep}[REDACTED]${quote}`;
       },
     );
-    if (opts?.htmlSafe) {
-      let dataUriHits = 0;
-      text = text.replace(DANGEROUS_DATA_URI_RE, () => {
-        dataUriHits += 1;
-        return "data:text/plain,[REDACTED]";
-      });
-      if (dataUriHits > 0) bumpFinding("provider_token", dataUriHits);
-    }
     // 2. Baseline stripping (machine names, device IDs, absolute local paths, internal hosts/IPs, /link/wl1.*, emails).
     // For HTML artifacts, preserve `./assets/<relKey>` placeholders and tag structure against machine-name stripping.
     const savedPlaceholders: string[] = [];
     if (opts?.htmlSafe) {
       text = text.replace(HTML_ASSET_PLACEHOLDER_RE, (m) => {
+        if (!permitted(m.slice("./assets/".length))) return "[image omitted]";
         const token = `\u0000OTTO_ASSET_${savedPlaceholders.length}\u0000`;
         savedPlaceholders.push(m);
         return token;
@@ -489,11 +536,12 @@ export function scanAndFreezeArtifactForShare(input: {
 
   const hitsBeforeAssets = totalHighRiskHits;
   const assets: FrozenArtifactShareAsset[] = includeAssets
-    ? (input.assetMetas ?? []).map((a) => ({
+    ? (input.assetMetas ?? []).filter(a => permitted(a.relKey)).map((a) => ({
         relKey: a.relKey,
         mimeType: a.mimeType,
         caption: a.caption ? scanAndRedactField(a.caption) : null,
         byteLength: a.byteLength,
+        sha256: a.sha256,
       }))
     : [];
   const captionHadHits = totalHighRiskHits > hitsBeforeAssets;
@@ -522,6 +570,10 @@ export function scanAndFreezeArtifactForShare(input: {
   // Review S13: include redacted title/summary/files/captions in owner confirmation preview, and
   // append an explicit truncation notice whenever `previewRaw` exceeds the 4,000-char cap.
   const previewHeader: string[] = [];
+  if (isHtmlKind) {
+    previewHeader.push("仅扫描文本，截图像素未自动脱敏。", "图片 " + (assets.map(a => a.relKey).join(", ") || "无"));
+    if (findingCounts.has("embedded_image")) previewHeader.push("已移除内嵌媒体，请核对内容。");
+  }
   if (titleHadHits) previewHeader.push(`Title: ${title}`);
   if (summaryHadHits) previewHeader.push(`Summary: ${summary}`);
   if ((filesHadHits || status === "flagged") && files.length > 0) {
@@ -539,5 +591,5 @@ export function scanAndFreezeArtifactForShare(input: {
     previewRaw.length > PREVIEW_LIMIT
       ? `${clampUtf16Prefix(previewRaw, PREVIEW_LIMIT)}\n\n… [Preview truncated: showing first ${PREVIEW_LIMIT.toLocaleString("en-US")} of ${previewRaw.length.toLocaleString("en-US")} chars / 预览已截断]`
       : previewRaw;
-  return { status, findings, snapshot, previewText };
+  return { status, findings, snapshot, previewText, ...(ambiguousMedia ? {ambiguousMedia:true} : {}) };
 }

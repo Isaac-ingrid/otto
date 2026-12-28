@@ -13,6 +13,7 @@ export default defineConfig({
       // SERVER_KEY is a `wrangler secret put` value in real deployments; tests supply a
       // deterministic stand-in instead of relying on committed or ambient secrets.
       miniflare: {
+        r2Buckets:["TEST_MEDIA"],
         bindings: {
           SERVER_KEY: "test-server-key-not-a-secret",
           SERVER_KEY_PREVIOUS: "test-previous-server-key-not-a-secret",

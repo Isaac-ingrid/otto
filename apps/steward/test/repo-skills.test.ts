@@ -1,9 +1,8 @@
 // Tests for Direction 2B Stage 2: Steward repo_skill_op bounded relay, Web API security/idempotency,
 // CAS/conflict mapping, mid-flight disconnect cancellation, and read-only list_repo_skills LLM tool.
-import { SELF, runInDurableObject } from "cloudflare:test";
+import { SELF } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { Steward } from "../src/steward.ts";
 import {
   apiMessages,
   configureAndBind,

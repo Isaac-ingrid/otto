@@ -10,6 +10,7 @@
 // - Decision 7 cumulative write lineage union & heterogeneous blind-gate verifier exclusion
 // - Decision 5 terminal superseded:* event fence across every event type + both exceptions
 // - Decision 8 Web API (/app/api/workers/:id/handoff, /app/api/settings/auto-handoff, workspace snapshot)
+import { quotaSettlement, quotaSettlements } from "@isaac2ingrid/protocol/test/quota-settlements.ts";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -250,7 +251,7 @@ describe("ADR-0016 — Cross-Engine In-Place Handoff & Guards", () => {
         outcome: "error",
         errorClass: "rate_limited",
         limitedUntil: Date.now() + 19 * 60_000,
-        errorMessage: "19m cooldown",
+        errorMessage: "HTTP 429, reset in 19 minutes",
       },
     ]);
     await waitFor(
@@ -265,6 +266,11 @@ describe("ADR-0016 — Cross-Engine In-Place Handoff & Guards", () => {
       const s = raw as unknown as InternalSteward;
       expect(s.ledger.workers.listByThread(wShort.threadId)).toHaveLength(1);
     });
+
+    expect(await ownerStub().attemptAutoRateLimitHandoffForTest({
+      workerId:wShort.workerId,deviceId,limitedUntil:Date.now()+5*60_000,
+      scopeKey:"agent:codex:plus-a",scopeLabel:"codex",reason:"HTTP 429"
+    })).toMatchObject({action:"skipped",reason:"below_threshold"});
 
     // 2) 21 minutes left (> 20m default) -> Tier A fires automatically to same-agent alternate slot (default),
     //    and same-agent slot switch does NOT consume 24h cross-engine budget.
@@ -1394,4 +1400,54 @@ describe("ADR-0016 — Cross-Engine In-Place Handoff & Guards", () => {
     expect(replay.status).toBe(200);
     expect(replay.data.workerId).toBe(h1.data.workerId);
   });
+});
+
+it.each(quotaSettlements)("preserves the Connector reset classification through handoff: $errorMessage", async input => {
+  const {deviceId,ws,reader}=await connectHandoffMachine();
+  const {workerId}=await dispatchAndStart(ws,reader,{prompt:"quota",agent:"codex",account:"plus-a"});
+  const ts=Date.now();
+  const settlement=quotaSettlement(input,ts);
+  const observed: {bare429?:boolean; limitedUntil:number; reason?:string}[]=[];
+  await runInDurableObject(ownerStub(), raw=>{
+    const {dispatcher}=raw as unknown as InternalSteward;
+    const attempt=dispatcher.attemptAutoRateLimitHandoff;
+    dispatcher.attemptAutoRateLimitHandoff=async info=>{
+      dispatcher.attemptAutoRateLimitHandoff=attempt;
+      const outcome=await attempt.call(dispatcher,info);
+      observed.push({bare429:info.bare429,limitedUntil:info.limitedUntil,
+        reason:outcome.action==="skipped"?outcome.reason:outcome.action});
+      return outcome;
+    };
+  });
+  sendEvents(ws,[{workerId,seq:2,ts,type:"settled",...settlement}]);
+  await waitFor(()=>Promise.resolve(observed.length), n=>n===1, "Steward quota decision");
+  const decision=observed[0]!;
+  if(input.waitMs !== null) {
+    expect(decision).toEqual({bare429:false,limitedUntil:ts+60_000,reason:"below_threshold"});
+  } else {
+    expect(decision.bare429).toBe(true);
+    expect(decision.limitedUntil).toBeGreaterThanOrEqual(ts+180_000);
+  }
+  await runInDurableObject(ownerStub(),raw=>{
+    const {ledger}=raw as unknown as InternalSteward;
+    expect(ledger.cooldowns.activeFor(deviceId,"agent:codex:plus-a")?.limitedUntil).toBe(decision.limitedUntil);
+  });
+  ws.close();
+});
+
+it("keeps the current slot even with another free and selects the first accepted explicit model after a bare 429",async()=>{
+  const {ws,reader}=await connectHandoffMachine({codexSlots:[{slot:"default"},{slot:"other"}],modelCatalogs:{codex:{
+    capabilities:{selection:"launch",discovery:"enumerated",customModelInput:false,actualModelObservation:true,thinkingSelection:false},
+    status:"ready",models:[{id:"large",name:"Large"},{id:"small",name:"Small"}]}}});
+  await runInDurableObject(ownerStub(),raw=>{
+    (raw as unknown as InternalSteward).ledger.profiles.upsert({profileId:"fast",label:"Fast",roleKind:"builder",
+      notes:"alternate",agent:"codex",model:"large",fallbackModels:["missing","small"],fallbackProfiles:[],defaultMode:"write",enabled:true});
+  });
+  const source=await dispatchAndStart(ws,reader,{prompt:"model recovery",profileId:"fast"});
+  sendEvents(ws,[{workerId:source.workerId,seq:2,ts:Date.now(),type:"settled",outcome:"error",
+    errorClass:"rate_limited",errorMessage:"429 too many requests"}]);
+  const cmd=await reader.nextWhere(m=>m.t==="cmd" && m.kind==="start_worker");
+  expect(cmd.args).toMatchObject({model:"small",agent:"codex",handoffFromWorkerId:source.workerId});
+  expect((cmd.args as Record<string,unknown>).account).toBe(source.args.account);
+  ws.close();
 });

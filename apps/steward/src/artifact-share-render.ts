@@ -3,9 +3,9 @@
 // ADR-0017 HTML sandboxing without the Workspace decision bridge.
 import { ARTIFACT_REL_KEY_RE } from "@isaac2ingrid/protocol";
 import { scanHtml5Document } from "./artifact-sandbox.ts";
-import type { FrozenArtifactShareSnapshot } from "./artifact-share-scan.ts";
+import { unsafeFrozenContent, type FrozenArtifactShareSnapshot } from "./artifact-share-scan.ts";
 
-const COMMON_PUBLIC_SHARE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
+export const COMMON_PUBLIC_SHARE_HEADERS: Readonly<Record<string, string>> = Object.freeze({
   "cache-control": "no-store",
   "x-robots-tag": "noindex, nofollow",
   "referrer-policy": "no-referrer",
@@ -81,7 +81,7 @@ export function buildSharedTextCsp(origin: string, token: string): string {
   return [
     "default-src 'none'",
     "style-src 'unsafe-inline'",
-    `img-src ${assetPrefix} data:`,
+    `img-src ${assetPrefix}`,
     "font-src 'none'",
     "connect-src 'none'",
     "form-action 'none'",
@@ -90,14 +90,14 @@ export function buildSharedTextCsp(origin: string, token: string): string {
   ].join("; ");
 }
 
-export function buildSharedHtmlSandboxCsp(origin: string, token: string): string {
+export function buildSharedHtmlSandboxCsp(origin: string, token: string, includeAssets = true): string {
   const assetPrefix = `${origin}/s/${encodeURIComponent(token)}/assets/`;
   return [
     "sandbox allow-scripts",
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
-    `img-src ${assetPrefix} data:`,
+    includeAssets ? `img-src ${assetPrefix}` : "img-src 'none'",
     "font-src 'none'",
     "connect-src 'none'",
     "form-action 'none'",
@@ -125,6 +125,7 @@ export function renderSharedTextArtifactResponse(args: {
   expiresAt: number;
 }): Response {
   const { snapshot, origin, token, expiresAt } = args;
+  if (unsafeFrozenContent(snapshot.content)) return buildShareNotFoundResponse();
   const titleEsc = escapeHtml(snapshot.title);
   const kindEsc = escapeHtml(kindDisplayLabel(snapshot.kind));
   const summaryEsc = escapeHtml(snapshot.summary);
@@ -231,6 +232,7 @@ export function renderSharedHtmlArtifactResponse(args: {
   expiresAt: number;
 }): Response {
   const { snapshot, includeAssets, origin, token, expiresAt } = args;
+  if (unsafeFrozenContent(snapshot.content)) return buildShareNotFoundResponse();
   const allowedRelKeys = new Set(includeAssets ? snapshot.assets.map((a) => a.relKey) : []);
   // Handles quoted attributes, unquoted `<img src=./assets/x.png>`, CSS `url(...)`, and `srcset="..., ..."`.
   const placeholderRe = /(^|[\s"'=(,])\.\/assets\/([a-z0-9][a-z0-9_-]{0,47}\.(?:png|webp|jpg))(?=$|[\s"'&)#>,])/g;
@@ -271,7 +273,7 @@ export function renderSharedHtmlArtifactResponse(args: {
     status: 200,
     headers: {
       "content-type": "text/html; charset=utf-8",
-      "content-security-policy": buildSharedHtmlSandboxCsp(origin, token),
+      "content-security-policy": buildSharedHtmlSandboxCsp(origin, token, allowedRelKeys.size > 0),
       ...COMMON_PUBLIC_SHARE_HEADERS,
     },
   });

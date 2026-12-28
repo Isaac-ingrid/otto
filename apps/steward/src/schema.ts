@@ -3055,4 +3055,75 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX idx_external_quota ON sh_external_request(botId,createdAt)`;
     },
   },
+  {
+    id: "090_idle_maintenance",
+    up(sql) {
+      if (!hasTable(sql, "sh_continuation_brief")) return false;
+      sql`CREATE TABLE sh_idle_maintenance (
+        id INTEGER PRIMARY KEY CHECK (id=1),
+        budgetDay INTEGER NOT NULL DEFAULT 0, reservedMicros INTEGER NOT NULL DEFAULT 0,
+        homeResetAt INTEGER NOT NULL DEFAULT 0,
+        prepared INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0,
+        expired INTEGER NOT NULL DEFAULT 0, discarded INTEGER NOT NULL DEFAULT 0
+      )`;
+      sql`ALTER TABLE sh_continuation_brief ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0`;
+      sql`CREATE TRIGGER sh_idle_drop AFTER DELETE ON sh_continuation_brief WHEN old.consumed=0 BEGIN
+        UPDATE sh_idle_maintenance SET expired=expired+(old.expiresAt<=unixepoch()*1000),
+          discarded=discarded+(old.expiresAt>unixepoch()*1000) WHERE id=1;
+      END`;
+    },
+  },
+  {
+    id: "091_steward_model_resilience",
+    up(sql) {
+      if (!hasTable(sql, "sh_agent_profile") || !hasTable(sql, "sh_agent_cooldown") || !hasTable(sql,"sh_routine")) return false;
+      sql`CREATE TABLE sh_model_backup (id INTEGER PRIMARY KEY CHECK(id=0), configJson TEXT NOT NULL)`;
+      sql`CREATE TABLE sh_model_recovery (operationId TEXT PRIMARY KEY, budgetDay INTEGER NOT NULL,
+        reservedMicros INTEGER NOT NULL, provider TEXT NOT NULL, modelId TEXT NOT NULL)`;
+      sql`CREATE INDEX idx_model_recovery_day ON sh_model_recovery(budgetDay)`;
+      sql`ALTER TABLE sh_routine ADD COLUMN notifyOnly TEXT`;
+      sql`ALTER TABLE sh_agent_profile ADD COLUMN fallbackModelsJson TEXT NOT NULL DEFAULT '[]'`;
+      sql`ALTER TABLE sh_agent_cooldown ADD COLUMN probeWorkerId TEXT`;
+      sql`ALTER TABLE sh_agent_cooldown ADD COLUMN limitedModel TEXT`;
+    },
+  },
+  {
+    id: "092_external_artifact_feedback",
+    up(sql) {
+      if (!hasTable(sql,"sh_artifact_share")) return false;
+      sql`CREATE TABLE sh_artifact_share_copy (
+        shareId TEXT NOT NULL REFERENCES sh_artifact_share(shareId) ON DELETE CASCADE,
+        relKey TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(shareId,relKey))`;
+      sql`CREATE TABLE sh_artifact_feedback_link (
+        linkId TEXT PRIMARY KEY, shareId TEXT NOT NULL REFERENCES sh_artifact_share(shareId) ON DELETE CASCADE,
+        artifactId TEXT NOT NULL, snapshotSha256 TEXT NOT NULL, tokenSha256 TEXT NOT NULL UNIQUE,
+        tokenEnc TEXT NOT NULL, passwordHash TEXT, createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL,
+        revokedAt INTEGER, CHECK(expiresAt > createdAt))`;
+      sql`CREATE INDEX idx_feedback_share ON sh_artifact_feedback_link(shareId,expiresAt)`;
+      sql`CREATE TABLE sh_artifact_feedback_item (
+        itemId TEXT PRIMARY KEY, linkId TEXT NOT NULL REFERENCES sh_artifact_feedback_link(linkId) ON DELETE CASCADE,
+        note TEXT NOT NULL, nickname TEXT, markJson TEXT, createdAt INTEGER NOT NULL,
+        reviewStatus TEXT NOT NULL DEFAULT 'pending' CHECK(reviewStatus IN ('pending','accepted','rejected')),
+        visibility TEXT NOT NULL DEFAULT 'private' CHECK(visibility IN ('private','published','withdrawn')),
+        repairStatus TEXT NOT NULL DEFAULT 'unassigned' CHECK(repairStatus IN ('unassigned','dispatched','resolved')),
+        publicSummary TEXT, mergedInto TEXT)`;
+      sql`CREATE INDEX idx_feedback_inbox ON sh_artifact_feedback_item(linkId,visibility,createdAt)`;
+    },
+  },
+  {
+    id: "093_bounded_media_annotations",
+    up(sql) {
+      if (!hasTable(sql,"sh_artifact_asset")) return false;
+      sql`ALTER TABLE sh_artifact_asset ADD COLUMN timestampMs INTEGER`;
+      sql`CREATE TABLE sh_artifact_media (
+        mediaId TEXT PRIMARY KEY, artifactId TEXT NOT NULL, threadId TEXT NOT NULL, workerId TEXT NOT NULL,
+        sha256 TEXT NOT NULL, mimeType TEXT NOT NULL CHECK(mimeType IN ('video/webm','video/mp4')),
+        byteLength INTEGER NOT NULL CHECK(byteLength BETWEEN 1 AND 8388608),
+        durationMs INTEGER NOT NULL CHECK(durationMs BETWEEN 1 AND 15000),
+        createdAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'uploading',
+        annotationsJson TEXT NOT NULL DEFAULT '[]', deleteAttempt INTEGER NOT NULL DEFAULT 0)`;
+      sql`CREATE INDEX idx_media_expiry ON sh_artifact_media(expiresAt)`;
+      sql`CREATE INDEX idx_media_artifact ON sh_artifact_media(artifactId,state)`;
+    },
+  },
 ];

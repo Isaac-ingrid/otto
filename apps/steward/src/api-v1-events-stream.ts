@@ -57,7 +57,7 @@ export class ApiV1EventsStreamHandler {
   /** Immediately terminates every active SSE stream opened by `tokenId` (Review M6). */
   closeStreamsForToken(tokenId: string): number {
     let closedCount = 0;
-    for (const handle of [...this.liveStreams]) {
+    for (const handle of Array.from(this.liveStreams)) {
       if (handle.tokenId === tokenId) {
         handle.terminate("revoked");
         closedCount += 1;

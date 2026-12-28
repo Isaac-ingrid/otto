@@ -2,7 +2,7 @@
 // Built strictly with h() text nodes from dom.js — zero HTML sinks, zero inline styles, zero LLM calls.
 import { h, icon } from './dom.js';
 import { createWatchPane } from './intent-watches.js';
-import { formatClock, formatDay, formatUsd, safeUrl } from './format.js';
+import { formatClock, formatDay, safeUrl } from './format.js';
 import { localeTag, t, tOr } from './i18n.js';
 import { nextRovingItem } from './model.js';
 import { PROFILES_I18N_KEYS, createProfilesPane } from './profiles.js';

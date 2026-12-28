@@ -144,7 +144,7 @@ describe("readPrFailureDetail: bounded read-only CI failure logs & 3-tier fallba
     const logInitCall = calls[4]!;
     expect(logInitCall.url).toBe(`${API_ORIGIN}/repos/example/project/actions/jobs/101/logs`);
     expect(logInitCall.init?.redirect).toBe("manual");
-    expect((logInitCall.init?.headers as Record<string, string>).authorization).toContain("test-key-not-a-secret");
+    expect((logInitCall.init?.headers as Record<string, string> | undefined)?.authorization).toContain("test-key-not-a-secret");
 
     const blobCall = calls[5]!;
     expect(blobCall.url).toBe(logUrl);

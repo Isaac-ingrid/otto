@@ -124,75 +124,19 @@ export function matchesReceipt(
   );
 }
 
-// Closed catalog. Unknown providers and arbitrary suffixes cannot opt into a family.
-const catalog = new Map<string, string>();
-for (const [family, providers, aliases] of [
-  [
-    "claude",
-    ["anthropic"],
-    [
-      "claude",
-      "sonnet",
-      "opus",
-      "haiku",
-      "claude-3-5-sonnet",
-      "claude-3-7-sonnet",
-      "claude-sonnet-4",
-      "claude-opus-4",
-      "claude-sonnet-4-5",
-      "claude-sonnet-4-6",
-      "claude-opus-4-5",
-      "claude-opus-4-6",
-      "claude-opus-4-7",
-      "claude-haiku-4-5",
-    ],
-  ],
-  [
-    "gpt",
-    ["openai", "openai-codex"],
-    [
-      "gpt-4o",
-      "gpt-4.1",
-      "gpt-5",
-      "gpt-5.1",
-      "gpt-5.2",
-      "gpt-5.4",
-      "gpt-5.5",
-      "gpt-5-codex",
-      "gpt-5.1-codex",
-      "gpt-5.2-codex",
-      "gpt-5.3-codex",
-    ],
-  ],
-  [
-    "gemini",
-    ["google"],
-    ["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3-pro", "gemini-3-pro-preview", "gemini-3.1-pro-preview"],
-  ],
-  ["deepseek", ["deepseek"], ["deepseek-chat", "deepseek-reasoner", "deepseek-r1", "deepseek-v3"]],
-] as const) {
-  for (const id of aliases) {
-    catalog.set(id, family);
-    for (const provider of providers) catalog.set(provider + "/" + id, family);
-  }
-}
-export function modelFamily(model?: string | null) {
-  if (typeof model !== "string") return "unknown";
-  const id = model
-    .trim()
-    .toLowerCase()
-    .replace(/-20\d{6}$/, "")
-    .replace(/^((?:anthropic\/)?claude-\w+-4)\./, "$1-");
-  return (id && catalog.get(id)) || "unknown";
-}
+import { modelFamily } from "./review-independence.ts";
+export { modelFamily };
 export interface SeatIdentity {
   requestedModel: string | null;
   observedModel?: string | null;
   configuredProfile?: string;
   account: string;
   writeLineage: string[];
+  writeFamilies?: string[];
+  lineageComplete?: boolean;
   fallback: boolean;
 }
+// Seat diversity alone makes no claim about independence from the authors.
 export function diverse(seats: SeatIdentity[], observed: boolean) {
   const families = seats.map((s) => modelFamily(observed ? s.observedModel : s.requestedModel));
   return (

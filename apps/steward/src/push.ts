@@ -110,8 +110,9 @@ export class PushService {
 
   unsubscribe(endpoint: string): void {
     if (!validEndpoint(endpoint)) return;
-    this.sql`DELETE FROM sh_push_job WHERE endpoint = ${endpoint}`;
-    this.sql`DELETE FROM sh_push_sub WHERE endpoint = ${endpoint}`;
+    const sql = this.sql;
+    sql`DELETE FROM sh_push_job WHERE endpoint = ${endpoint}`;
+    sql`DELETE FROM sh_push_sub WHERE endpoint = ${endpoint}`;
   }
 
   /** Stable outbound id × endpoint: retries and DO restarts cannot create a second job. */

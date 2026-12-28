@@ -1,6 +1,6 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, expect, it, vi } from "vitest";
-import type { Steward } from "../src/steward.ts";
+import { backgroundCostCeiling, type Steward } from "../src/steward.ts";
 import type { Ledger, LedgerSql } from "../src/ledger.ts";
 import { buildThreadSessionSeed } from "../src/steward-subtopics.ts";
 import { buildRoleSessionSeed } from "../src/steward-roles-runtime.ts";
@@ -34,6 +34,54 @@ function idle(sql: LedgerSql) {
   sql`UPDATE sh_timeline SET ts=1`;
   sql`UPDATE sh_resident_role SET lastActiveAt=1`;
 }
+function cold(sql: LedgerSql, session: string) {
+  const ts = Date.now() - 7_300_000;
+  for (let i=0;i<12;i++)
+    sql`INSERT INTO sh_run(operationId,kind,status,text,piSessionId,createdAt,settledAt)
+        VALUES(${session+"-cold-"+i},'user','settled','NOT_AUTHORITY',${session},${ts},${ts})`;
+  idle(sql);
+  sql`UPDATE sh_thread SET lastActivityAt=${ts}`;
+}
+
+it("forgets only the originating thread and linked notes, invalidating the shared Role manifest", () =>
+  fixture(async (l,sql) => {
+    const rid = l.roles.upsert({slug:"shared",name:"Shared",soulText:"qa",scopeMode:"all_repos",allowedToolPreset:"observer"}).roleId;
+    const c=l.continuation, body="禁止修改数据库";
+    for (const id of ["A","B"]) {
+      l.threads.create({threadId:id,title:id,goal:"test",ownerRoleId:rid});
+      sql`INSERT INTO sh_thread_repo VALUES(${id},'repo')`;
+      expect(c.confirm(id,owner,{...approve,body,kind:"boundary"})).toBe(true);
+      l.runs.open(id,"user",body,{roleId:rid,routedThreadId:id});
+      l.runs.settle(id,{status:"completed",text:body});
+      sql`INSERT INTO sh_worker(workerId,threadId,deviceId,agent,mode,state,createdAt,updatedAt)
+        VALUES(${id},${id},'device','pi','write','idle',1,1)`;
+      sql`INSERT INTO sh_note(noteId,layer,scope_repoId,scope_roleId,kind,text,bytes,source,evidence,createdAt)
+        VALUES(${id},'project','repo',${rid},'fact',${body},21,'worker_reported',${"report:"+id+":1"},1)`;
+      sql`INSERT INTO sh_note_pressure(layer,scope_repoId,text,chars,evidence)
+        VALUES('project','repo',${body+id},8,${"worker:"+id})`;
+    }
+    const changes=JSON.stringify(["src/"+body+".ts",body]);
+    const git=JSON.stringify({branch:"refs/"+body,changedFiles:[body+".ts"]});
+    sql`INSERT INTO sh_report(workerId,seq,threadId,status,summary,changes,git,receivedAt) VALUES('A',1,'A','done',${body},${changes},${git},1)`;
+    const age=()=>{idle(sql);sql`UPDATE sh_run SET settledAt=1`;};
+    age();
+    expect(await c.prepare("role",rid)).toBe(true);
+    const brief=()=>sql`SELECT dependencyDigest FROM sh_continuation_brief WHERE scopeKind='role'`;
+    const before=brief();
+    expect(c.confirm("A",owner,remove(c.list("A")[0]!.constraintId))).toBe(true);
+    expect(brief()).toEqual([]);
+    expect(l.runs.get("B")).toMatchObject({text:body,resultText:body});
+    expect(sql`SELECT noteId,text FROM sh_note WHERE status='active'`).toEqual([{noteId:"B",text:body}]);
+    expect(sql`SELECT evidence FROM sh_note_pressure`).toEqual([{evidence:"worker:B"}]);
+    expect(sql`SELECT changes FROM sh_report`).toEqual([{changes:JSON.stringify(["src/"+body+".ts","[removed]"])}]);
+    expect(sql`SELECT git,summary FROM sh_report`).toEqual([{git,summary:"[removed]"}]);
+    expect(c.list("B")[0]?.body).toBe(body);
+    age();
+    expect(await c.prepare("role",rid)).toBe(true);
+    expect(brief()).not.toEqual(before);
+    expect(c.hard("role",rid).text).toContain("[B/boundary] "+body);
+  }));
+
 it("authenticates explicit confirmations, rejects material and keeps legacy workflow separate", async () => {
   const id = "t_confirm";
   await fixture(async (l, sql) => {
@@ -205,7 +253,7 @@ it("does no model work in free modes and discards stale asynchronous results, in
     if (!r.ok) throw Error();
     const age = () => {
       idle(sql);
-      sql`UPDATE sh_thread SET summary=${"progress ".repeat(50)}, lastActivityAt=${Date.now() - 700000}`;
+      sql`UPDATE sh_thread SET summary=${"progress ".repeat(50)}, lastActivityAt=${Date.now() - 7_300_000}`;
     };
     age();
     const fake = vi.fn(async () => "refined");
@@ -215,6 +263,9 @@ it("does no model work in free modes and discards stale asynchronous results, in
     expect(await c.prepare("thread", id, fake)).toBe(true);
     expect(fake).not.toHaveBeenCalled();
     expect(l.threads.get(id)?.piSessionId).toBe(r.sessionId);
+    expect(c.shouldRotate("thread", id, r.sessionId)).toBeNull();
+    cold(sql,r.sessionId);
+    expect(await c.prepare("thread", id, fake)).toBe(true);
     expect(c.shouldRotate("thread", id, r.sessionId)).toBe("idle_prepared");
     c.configure({ mode: "idle_smart", preferFresh: true });
     expect(
@@ -278,8 +329,8 @@ it("keeps a single generation under competing rotations and carries only a valid
     expect(c.confirm(id, owner, { ...approve, kind: "decision" })).toBe(true);
     expect(c.shouldRotate("thread", id, old.sessionId)).toBe("phase_decision");
     c.configure({ mode: "idle_smart", preferFresh: true });
-    idle(sql);
-    sql`UPDATE sh_thread SET lastActivityAt=${Date.now() - 800000},summary=${"progress ".repeat(40)}`;
+    cold(sql,old.sessionId);
+    sql`UPDATE sh_thread SET summary=${"progress ".repeat(40)}`;
     expect(await c.prepare("thread", id, async () => "cached L2")).toBe(true);
     l.wakes.queue("event", "rotate", "test", {
       operationId: "redirect",
@@ -315,6 +366,14 @@ it("executes zero faux calls in free modes and reserves at most four paid attemp
       throw Error("failed");
     });
     await c.sweep(fake);
+    expect(fake).not.toHaveBeenCalled();
+    c.configure({mode:"idle_smart",preferFresh:true});
+    for (const t of sql<{threadId:string}>`SELECT threadId FROM sh_thread`) {
+      const result=await s.rotateThreadSessionForTest(t.threadId);
+      if (!result.ok) throw Error();
+      cold(sql,result.sessionId);
+    }
+    await c.sweep(fake);
     expect(fake).toHaveBeenCalledTimes(4);
     await c.sweep(fake);
     expect(fake).toHaveBeenCalledTimes(4);
@@ -323,13 +382,82 @@ it("executes zero faux calls in free modes and reserves at most four paid attemp
   expect(await modelRequests()).toEqual([]);
 });
 
+it("upgrades warm deterministic preparation only after both cold and run thresholds and counts its lifecycle", () =>
+  fixture(async (l,sql,s) => {
+    const id=l.threads.create({title:"timing",goal:"test"}).threadId;
+    const session=await s.rotateThreadSessionForTest(id);
+    if (!session.ok) throw Error();
+    const c=l.continuation, refine=vi.fn(async () => "cold advice");
+    c.configure({mode:"idle_smart",preferFresh:true});
+    cold(sql,session.sessionId);
+    sql`UPDATE sh_thread SET summary=${"progress ".repeat(40)},lastActivityAt=${Date.now()-700_000}`;
+    expect(await c.prepare("thread",id,refine)).toBe(true);
+    expect(c.shouldRotate("thread",id,session.sessionId)).toBeNull();
+    expect(refine).not.toHaveBeenCalled();
+    sql`UPDATE sh_thread SET lastActivityAt=${Date.now()-7_300_000}`;
+    expect(await c.prepare("thread",id,refine)).toBe(true);
+    expect(refine).toHaveBeenCalledOnce();
+    expect(c.shouldRotate("thread",id,session.sessionId)).toBe("idle_prepared");
+    for (let i=0;i<2;i++) expect(buildThreadSessionSeed(l,l.threads.get(id)!)).toContain("cold advice");
+    expect(sql`SELECT prepared,consumed,discarded FROM sh_idle_maintenance`).toEqual([{prepared:2,consumed:1,discarded:1}]);
+    c.configure({mode:"idle_prepare",preferFresh:true});
+    await c.prepare("thread",id);
+    sql`UPDATE sh_continuation_brief SET expiresAt=1`;
+    await c.prepare("thread",id);
+    expect(sql`SELECT expired FROM sh_idle_maintenance`).toEqual([{expired:1}]);
+  }));
+
+it("bounds model prices and cumulative idle reservations even after policy edits", () =>
+  fixture(async (l,sql) => {
+    const input={systemPrompt:"s",userPrompt:"u",maxTokens:256};
+    expect(backgroundCostCeiling(input,{input:0,output:1,cacheRead:1,cacheWrite:1},false)).toBe(Infinity);
+    expect(backgroundCostCeiling(input,{input:1,output:2,cacheRead:3,cacheWrite:4},false)).toBeCloseTo(.004616,6);
+    const c = l.continuation;
+    expect(c.reserveIdle(.021,1)).toBe(false);
+    expect(c.reserveIdle(.01,.009)).toBe(false);
+    expect(c.reserveIdle(.02,1)).toBe(true);
+    c.configure({mode:"idle_smart",preferFresh:true});
+    expect(c.reserveIdle(.02,1)).toBe(true);
+    expect(c.reserveIdle(.011,1)).toBe(false);
+    expect(sql`SELECT reservedMicros FROM sh_idle_maintenance`).toEqual([{reservedMicros:40000}]);
+  }));
+
+it("resets cold Home once without replaying owner text, queued input or compaction", () =>
+  fixture(async (l,sql,s) => {
+    cold(sql,"1");
+    l.continuation.configure({mode:"idle_prepare",preferFresh:true});
+    const pi=await s.piHarness.pi(), root=s.piHarness.session("1");
+    const original=s.piHarness.session.bind(s.piHarness);
+    const session=vi.spyOn(s.piHarness,"session").mockImplementation(id => id==="1"?root:original(id));
+    const reset=vi.spyOn(root,"reset");
+    const busy=vi.spyOn(root,"busy").mockResolvedValue(false);
+    const inspect=vi.spyOn(pi,"inspect");
+    const snapshot=vi.spyOn(pi,"snapshot");
+    try {
+      busy.mockResolvedValueOnce(true);
+      await s.prepareIdleContext();
+      expect(reset).not.toHaveBeenCalled();
+      inspect.mockResolvedValueOnce({submissions:[{conversationId:1,status:"queued"}]} as never);
+      await s.prepareIdleContext();
+      snapshot.mockResolvedValueOnce({compactions:[{}]} as never);
+      await s.prepareIdleContext();
+      expect(reset).not.toHaveBeenCalled();
+      await Promise.all([s.prepareIdleContext(),s.prepareIdleContext()]);
+      expect(reset).toHaveBeenCalledOnce();
+      expect(reset.mock.calls[0]![0]).toContain("非 Owner 消息");
+      expect(reset.mock.calls[0]![0]).not.toContain("NOT_AUTHORITY");
+      expect(sql`SELECT * FROM sh_inbound`).toEqual([]);
+      expect(l.runs.hasOpenForSession("1")).toBe(false);
+    } finally {busy.mockRestore();reset.mockRestore();session.mockRestore();inspect.mockRestore();snapshot.mockRestore();}
+  }));
+
 it("submits the returning owner's message exactly once to the winner of concurrent auto-rotation", () =>
   fixture(async (l, sql, s) => {
     const id = l.threads.create({ goal: "test", title: "concurrent return" }).threadId;
     const old = await s.rotateThreadSessionForTest(id);
     if (!old.ok) throw Error();
     l.continuation.configure({ mode: "idle_prepare", preferFresh: true });
-    idle(sql);
+    cold(sql,old.sessionId);
     expect(await l.continuation.prepare("thread", id)).toBe(true);
     const runtime = s as unknown as {
       maybeAutoRotateSession(target: { kind: "thread"; threadId: string }): Promise<boolean>;

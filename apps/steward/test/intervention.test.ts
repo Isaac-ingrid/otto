@@ -5,6 +5,7 @@
 // undelivered texts, and the live-equivalent loop — an interrupt flipping the Thread to
 // idle — runs the whole path in seconds. The model is the scripted faux provider; the
 // connector is the protocol-level FakeConnector.
+import { INTERRUPT_THEN } from "@isaac2ingrid/protocol";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
@@ -184,7 +185,7 @@ describe("interrupt_worker (steward.md §7.2: basis ∈ {user_explicit, user_rep
       // user's hand) — the §7.2 hook blocks it and the model sees why.
       fauxAssistantMessage([fauxToolCall("interrupt_worker", { workerId, basis: "memory" })], { stopReason: "toolUse" }),
       // Second attempt: the user really did say stop.
-      fauxAssistantMessage([fauxToolCall("interrupt_worker", { workerId, then: "停下后改用 pnpm install 重来", basis: "user_explicit" })], { stopReason: "toolUse" }),
+      fauxAssistantMessage([fauxToolCall("interrupt_worker", { workerId, [INTERRUPT_THEN]: "停下后改用 pnpm install 重来", basis: "user_explicit" })], { stopReason: "toolUse" }),
       fauxAssistantMessage([fauxText("已停下它，并让它在停后改用 pnpm install。")]),
     );
     await dm("停下那个，停了以后改用 pnpm install 重来");
@@ -192,7 +193,7 @@ describe("interrupt_worker (steward.md §7.2: basis ∈ {user_explicit, user_rep
     expect(cmd).toMatchObject({
       kind: "interrupt",
       workerId,
-      args: { workerId, then: { text: "停下后改用 pnpm install 重来" } },
+      args: { workerId, [INTERRUPT_THEN]: { text: "停下后改用 pnpm install 重来" } },
     });
 
     await waitRunsSettled();

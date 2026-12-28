@@ -1,4 +1,4 @@
-// ADR-0012 Stage 1 Exit Token Cost Benchmark (docs/plan/managed-role-skills.md §6 & §7):
+// ADR-0012 Stage 1 Exit Token Cost Benchmark (docs/plan/archive/managed-role-skills.md §6 & §7):
 // Compares Steward prompt sections + tool-schema + transcript input footprint on a Role session
 // with 0 / 6 / 12 bound managed skills, verifies cache-key stability across turns, and confirms
 // zero `otto-role-skills-index` injection on Home.

@@ -1,3 +1,5 @@
+import { maskEditor } from './share-redaction-editor.js';
+import { feedbackInbox } from './feedback-inbox-view.js';
 // ADR-0019 Decisions 1, 2 & 4: Pure h() DOM renderer for per-artifact read-only share modal
 // (TTL, flagged-redaction preview confirmation, copy/revoke) and Settings Auto-Share panel.
 // Zero HTML sinks.
@@ -25,6 +27,7 @@ const FINDING_CATEGORY_I18N_KEYS = {
   provider_token: 'artifactShareFinding_provider_token',
   auth_header: 'artifactShareFinding_auth_header',
   url_credentials: 'artifactShareFinding_url_credentials',
+  embedded_image: 'artifactShareEmbeddedImage',
   high_entropy_assignment: 'artifactShareFinding_high_entropy_assignment',
 };
 
@@ -49,6 +52,8 @@ export const ARTIFACT_SHARE_I18N_KEYS = [
   'artifactShareTtl_30d',
   'artifactShareTitleField',
   'artifactShareTitlePlaceholder',
+  'artifactSharePixelWarning',
+  'artifactShareEmbeddedImage',
   'artifactShareIncludeAssets',
   'artifactShareCreateBtn',
   'artifactShareCreatingBtn',
@@ -201,7 +206,7 @@ function shareRow(share, { busy, confirmRevokeId, formatDate, formatAgo }) {
 }
 
 export function renderArtifactShareDialog({
-  artifact,
+  artifact, request, inboxes = new Map(),
   shares = [],
   loading = false,
   loadError = false,
@@ -218,8 +223,10 @@ export function renderArtifactShareDialog({
   const activeDraft = {
     ttl: typeof draft?.ttl === 'string' ? draft.ttl : '7d',
     titleOverride: typeof draft?.titleOverride === 'string' ? draft.titleOverride : '',
-    includeAssets: draft?.includeAssets !== false,
+    includeAssets: draft?.includeAssets === true,
   };
+  const copies = {...draft?.copies};
+  const excluded = new Set(draft?.excludedRelKeys ?? []);
   const findingSummary = Array.isArray(flagged?.findings)
     ? flagged.findings.map((f) => `${labelForFindingCategory(f.category)} × ${f.count}`).join(', ')
     : '';
@@ -266,6 +273,8 @@ export function renderArtifactShareDialog({
         disabled: busy ? true : null,
         oninput: (ev) => onDraftChange?.({ titleOverride: String(ev.currentTarget?.value ?? '') }),
       }),
+      isHtml ? h('p', { class: 'dialog-hint', role: 'note' }, t('artifactSharePixelWarning')) : null,
+      artifact?.embeddedImages ? h('p', { role: 'alert' }, t('artifactShareEmbeddedImage')) : null,
       isHtml
         ? h(
             'label',
@@ -275,12 +284,27 @@ export function renderArtifactShareDialog({
               name: 'includeAssets',
               dataset: { focus: 'share-include-assets' },
               checked: activeDraft.includeAssets ? true : null,
-              disabled: busy ? true : null,
+              disabled: busy || loading || loadError || !artifact?.images?.length ? true : null,
               onchange: (ev) => onDraftChange?.({ includeAssets: Boolean(ev.currentTarget?.checked) }),
             }),
             h('span', null, t('artifactShareIncludeAssets')),
           )
         : null,
+      isHtml ? (artifact.images ?? []).map(({ relKey, caption, byteLength, sha256 }) =>
+        h('div', null, h('label', { class: 'api-token-scope-option' },
+          h('input', {
+            type: 'checkbox', name: 'image', value: relKey,
+            disabled: busy || !activeDraft.includeAssets ? true : null,
+            checked: activeDraft.includeAssets && !excluded.has(relKey) ? true : null,
+            onchange: ev => {
+              if (ev.currentTarget.checked) excluded.delete(relKey);
+              else excluded.add(relKey);
+              onDraftChange?.({ excludedRelKeys: [...excluded] });
+            },
+          }),
+          h('span', null, [relKey, caption, byteLength + ' B'].filter(Boolean).join(' · ')),
+        ),activeDraft.includeAssets && !excluded.has(relKey) && sha256 ?
+          maskEditor(artifact.id,relKey,sha256,copies,busy,onDraftChange) : null)) : null,
       h(
         'button',
         { type: 'submit', class: 'button primary', disabled: busy ? true : null, dataset: { focus: 'share-create-submit' } },
@@ -336,7 +360,7 @@ export function renderArtifactShareDialog({
             )
           : sortedShares.length > 0
             ? [
-                visibleShares.map((s) => shareRow(s, { busy, confirmRevokeId, formatDate, formatAgo })),
+                visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),feedbackInbox(s,request,inboxes)]),
                 sortedShares.length > 12
                   ? h(
                       'button',
@@ -515,7 +539,7 @@ export function renderAutoShareSettingsPanel({
           'div',
           { class: 'artifact-share-list' },
           h('h4', null, t('artifactShareListHeading', { count: sortedShares.length })),
-          visibleShares.map((s) => shareRow(s, { busy, confirmRevokeId, formatDate, formatAgo })),
+          visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),feedbackInbox(s,request,inboxes)]),
           sortedShares.length > 12
             ? h(
                 'button',

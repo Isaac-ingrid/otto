@@ -189,7 +189,7 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
     expect(avatar.status).toBe(200);
     expect(avatar.headers.get("content-type")).toContain("image/png");
     const bytes = new Uint8Array(await avatar.arrayBuffer());
-    expect([...bytes.slice(0, 8)]).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
+    expect(Array.from(bytes.subarray(0, 8))).toEqual([137, 80, 78, 71, 13, 10, 26, 10]);
     for (const path of ["/brand/otto.svg", "/brand/otto-avatar.png"]) {
       const head = await request(path, { method: "HEAD" });
       expect(head.status).toBe(200);

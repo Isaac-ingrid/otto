@@ -240,7 +240,7 @@ export function preflightWorkspaceDepReadyAction(opts: {
     throw new WorkspaceError(
       check.code === "ready_signal_stale" ? "already_handled" : check.code,
       check.status,
-      { reason: check.reasonText, ...(check.details ?? {}) },
+      { reason: check.reasonText, ...check.details },
     );
   }
 }
@@ -362,7 +362,7 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
   });
   if (!check.ok) {
     const errCode = check.code === "ready_signal_stale" ? "suggestion_stale" : check.code;
-    throw new WorkspaceError(errCode, check.status, { reason: check.reasonText, ...(check.details ?? {}) });
+    throw new WorkspaceError(errCode, check.status, { reason: check.reasonText, ...check.details });
   }
   const profileId = storedAct?.profileId ?? check.defaultProfileId;
   if (profileId && !ledger.profiles.get(profileId)) {
