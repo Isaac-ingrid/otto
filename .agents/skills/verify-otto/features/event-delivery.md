@@ -32,6 +32,14 @@ Success requires all code anchors, the model baseline and the expected counterex
 `formal/README.md` for exact mappings, weak-fairness assumptions and excluded behaviors. Raw logs,
 config/model snapshots and traces remain in the printed evidence directory after cleanup.
 
+### Bounded consultations (ADR-0042)
+
+Run `corepack pnpm -C apps/steward exec vitest run test/consultations.test.ts` and
+repeat with `--config vitest.node.config.ts` and `STEWARD_TEST_RUNTIME=node`.
+These separate contracts exercise the authenticated `consult_role` entry point,
+measured review receipts, and durable reducer rollback with a simulated Connector.
+They do not establish provider billing or prove independent review quality.
+
 ## Gotchas
 
 The model has one worker, two events and one environmental crash; it does not prove arbitrary stream

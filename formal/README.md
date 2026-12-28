@@ -72,6 +72,17 @@ for all stream lengths, and no refinement mapping has been proved. Do not descri
 | `Process`, `AtMostOnce` | `apps/steward/src/ledger-events.ts`: durable inbox reduction / processedUpTo (isolates only deterministic malformed JSON/envelope payloads; preserves `processedUpTo` on runtime/SQLite errors for retry) | ack contract retry/dedup; `ledger.test.ts`: re-delivered batches apply once; `hardening-round3.test.ts`: transient `applyEvent` error preserves watermark & retries, overlapping `events_gap` preserves already-buffered inbox rows |
 | `NoFalseSuccess` (transport meaning only) | bounded broken notice instead of original report | `ledger.test.ts`: oversized-report failure followed by reported settlement still leaves a failure decision, not a green report |
 
+ADR-0040 adds a consumer of `Process`. The Council seat fence in `ledger-events.ts` and
+`council-store.ts` settlement, phase CAS, synthesis and wake transaction are exercised by
+`apps/steward/test/council-playbook.test.ts` with late reports, injected wake failure and
+ledger recreation. TLC does not model those multiple workers or the Council phase machine.
+
+ADR-0042 adds another consumer of `Process`. In `apps/steward/test/consultations.test.ts`
+a forced result-write failure must roll back the Worker report, result artifact and
+watermark together. The same suite covers reservation races, unknown cost holds,
+revision receipts, role isolation, and late replies. TLC does not model these budgets,
+multiple recipients or the outbound dispatch boundary.
+
 These tests execute real TypeScript and SQLite, not a second copy of the model. The ack anchor
 injects a database failure through the real message handler but uses a minimal connection double;
 it is not an end-to-end authentication or browser proof. The connector transport test uses a mock

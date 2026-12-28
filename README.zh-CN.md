@@ -33,6 +33,10 @@
 
 ## 快速开始
 
+### 长期本地运行
+
+使用 Node 24 和[配套发布本地 Steward 的版本](docs/design/local-first.md)，运行 `npx @isaac2ingrid/otto local`。根据终端提示打开回环地址，用私有登录文件里的密码登录。在「机器」里添加一个授权目录，选择只读 Agent，点击「检查最近一次改动」。无需 Steward 密钥，本地 Agent 可能计费。电脑休眠后后台巡检与远程观察暂停。
+
 ### 方式 A · 两条命令本地体验
 
 在隔离的 `/tmp/otto-local-test` 目录启动本地 Steward（`http://127.0.0.1:8787`，需 Node.js 22.18+）与自动配对的测试连接器，不触碰日常的 `~/.otto` 服务：

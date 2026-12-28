@@ -33,6 +33,10 @@
 
 ## Quick start
 
+### Persistent local workspace
+
+With Node 24 and a release that ships the [matching Steward archive](docs/design/local-first.md), run `npx @isaac2ingrid/otto local`. Use the printed loopback address and the password in the private login file. Add one directory under Machines, select a read-only agent and inspect the latest change. No Steward key is needed. Local agent charges may apply. Background checks and remote monitoring pause while the computer sleeps.
+
 ### Option A · Try locally in 2 commands
 
 Run the full Steward + Connector loop inside an isolated `/tmp/otto-local-test` stack (`http://127.0.0.1:8787`, Node.js 22.18+) without touching any existing `~/.otto` setup:
