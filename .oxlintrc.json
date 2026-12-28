@@ -1,0 +1,163 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "categories": {
+    "correctness": "error"
+  },
+  "ignorePatterns": [
+    "**/worker-configuration.d.ts",
+    "**/dist/**",
+    "**/playwright-report/**"
+  ],
+  "rules": {
+    "no-unused-expressions": [
+      "error",
+      {
+        "allowTaggedTemplates": true,
+        "allowShortCircuit": true,
+        "allowTernary": true
+      }
+    ],
+    "no-unused-vars": "warn",
+    "no-unused-private-class-members": "warn",
+    "no-control-regex": "warn",
+    "no-useless-escape": "warn",
+    "unicorn/no-thenable": "warn",
+    "unicorn/no-useless-spread": "warn",
+    "unicorn/no-useless-fallback-in-spread": "warn",
+    "unicorn/no-new-array": "warn"
+  },
+  "overrides": [
+    {
+      "files": [
+        "apps/steward/src/**"
+      ],
+      "env": {
+        "worker": true
+      },
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": [
+                  "**/node-host/**",
+                  "**/ui/**",
+                  "node:*",
+                  "!node:crypto"
+                ],
+                "message": "Worker path supports node:crypto only. Keep host and UI adapters separate."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "apps/steward/node-host/**",
+        "apps/connector/src/**",
+        "scripts/**",
+        "**/scripts/**"
+      ],
+      "env": {
+        "node": true
+      }
+    },
+    {
+      "files": [
+        "packages/protocol/src/**"
+      ],
+      "rules": {
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              "**/apps/**",
+              "@isaac2ingrid/otto",
+              "@isaac2ingrid/steward"
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "apps/steward/ui/**",
+        "site/**"
+      ],
+      "env": {
+        "browser": true
+      },
+      "rules": {
+        "no-eval": "error",
+        "no-new-func": "error",
+        "no-restricted-properties": [
+          "error",
+          {
+            "property": "innerHTML"
+          },
+          {
+            "property": "outerHTML"
+          },
+          {
+            "property": "insertAdjacentHTML"
+          },
+          {
+            "property": "srcdoc"
+          },
+          {
+            "object": "document",
+            "property": "write"
+          },
+          {
+            "object": "document",
+            "property": "writeln"
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "**/*.test.*",
+        "apps/steward/e2e/**"
+      ],
+      "plugins": [
+        "vitest"
+      ],
+      "rules": {
+        "vitest/no-focused-tests": "error",
+        "no-restricted-properties": [
+          "error",
+          {
+            "property": "only",
+            "message": "Run the entire suite, including Playwright specs."
+          }
+        ],
+        "vitest/valid-expect": [
+          "error",
+          {
+            "maxArgs": 2
+          }
+        ],
+        "vitest/no-conditional-expect": "off",
+        "vitest/no-standalone-expect": "off",
+        "vitest/require-mock-type-parameters": "off",
+        "vitest/require-to-throw-message": "off"
+      }
+    },
+    {
+      "files": [
+        "apps/steward/e2e/**"
+      ],
+      "rules": {
+        "no-empty-pattern": [
+          "error",
+          {
+            "allowObjectPatternsAsParameters": true
+          }
+        ]
+      }
+    }
+  ]
+}

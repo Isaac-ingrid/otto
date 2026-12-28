@@ -58,7 +58,7 @@ export function compareRuns(runs) {
   // only runId, so assigning a new ID to a reordered copy does not create new evidence.
   // Same outcomes in genuinely separate runs remain valid (different timestamps/timings).
   const artifacts = runs.map((run, index) => {
-    const { runId, results, ...metadata } = run;
+    const { runId: _runId, results: _results, ...metadata } = run;
     return hash(canonical({ ...metadata, results: rows[index] }));
   });
   if (new Set(artifacts).size !== runs.length) throw new Error('Duplicate run artifact');

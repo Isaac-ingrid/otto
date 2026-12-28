@@ -55,7 +55,7 @@ if (command === 'doctor') {
   mkdirSync(output, { recursive: true });
   writeFileSync(resolve(lock, 'owner.json'), JSON.stringify({ pid: process.pid, evidence: output }) + '\n');
   const sourceDirs = ['formal', 'scripts/verification', '.agents/skills/verify-otto', 'packages/protocol/src',
-    'apps/connector/src', 'apps/connector/test', 'apps/steward/src', 'apps/steward/ui',
+    'apps/connector/src', 'apps/connector/test', 'apps/steward/src', 'apps/steward/shared', 'apps/steward/ui',
     'apps/steward/node-host', 'apps/steward/e2e', 'apps/steward/test'];
   const inputFiles = ['package.json', 'pnpm-lock.yaml', 'apps/steward/package.json', 'apps/connector/package.json',
     'apps/steward/playwright.config.ts', 'apps/steward/vitest.node.config.ts'];

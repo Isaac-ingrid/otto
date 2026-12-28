@@ -58,7 +58,7 @@ test('missing --config path exits without a network call, even with a default ke
 }));
 
 test('capture is repeatable, LF-normalized and detects input edits; excludes result files', () => temporary(root => {
-  for (const dir of ['apps/steward/src', 'apps/steward/eval/results', 'packages/protocol/src', 'scripts/improvement']) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ['apps/steward/src', 'apps/steward/shared', 'apps/steward/eval/results', 'packages/protocol/src', 'scripts/improvement']) mkdirSync(join(root, dir), { recursive: true });
   for (const file of ['package.json', 'apps/steward/package.json', 'packages/protocol/package.json', 'pnpm-lock.yaml']) writeFileSync(join(root, file), '{}');
   const source = join(root, 'apps/steward/src/prompt.ts');
   writeFileSync(source, 'one\r\ntwo\r\n');
@@ -69,6 +69,9 @@ test('capture is repeatable, LF-normalized and detects input edits; excludes res
   assert.equal(captureProvenance(configuration, { root }).fingerprint, first.fingerprint);
   writeFileSync(source, 'changed');
   assert.notEqual(captureProvenance(configuration, { root }).fingerprint, first.fingerprint);
+  const beforeShared = captureProvenance(configuration, { root });
+  writeFileSync(join(root, 'apps/steward/shared/review.js'), 'export const revision = 1;');
+  assert.notEqual(captureProvenance(configuration, { root }).fingerprint, beforeShared.fingerprint);
   assert.equal(first.git.commit, null);
 }));
 

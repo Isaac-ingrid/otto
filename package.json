@@ -20,9 +20,13 @@
     "local:logs": "node scripts/local-dev.mjs logs",
     "local:reset": "node scripts/local-dev.mjs reset",
     "test:improvement": "node --test scripts/improvement/improvement.test.mjs",
-    "eval:compare": "node scripts/improvement/compare-results.mjs"
+    "eval:compare": "node scripts/improvement/compare-results.mjs",
+    "lint": "oxlint --deny-warnings",
+    "lint:hygiene": "node scripts/repo-hygiene.mjs",
+    "lint:dom": "node scripts/check-dom-sinks.mjs"
   },
   "devDependencies": {
+    "oxlint": "1.99.0",
     "typescript": "7.0.2"
   },
   "cloudflare": {

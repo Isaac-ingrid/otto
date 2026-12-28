@@ -1,0 +1,4 @@
+{
+  "compilerOptions": { "allowJs": true, "noEmit": true, "noLib": true, "noResolve": true, "types": [] },
+  "include": ["../apps/steward/ui/**/*.js", "../site/**/*.js"]
+}

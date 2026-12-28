@@ -17,13 +17,14 @@ function sources(root, dir) {
   return readdirSync(join(root, dir), { withFileTypes: true }).flatMap(entry => {
     const path = `${dir}/${entry.name}`;
     if (entry.isDirectory()) return sources(root, path);
-    return entry.isFile() && /\.(ts|mjs)$/.test(entry.name) ? [path] : [];
+    return entry.isFile() && /\.(ts|mjs|js)$/.test(entry.name) ? [path] : [];
   });
 }
 
 export function captureProvenance(configuration, { root = repoRoot } = {}) {
   const paths = [
     ...sources(root, 'apps/steward/src'),
+    ...sources(root, 'apps/steward/shared'),
     ...sources(root, 'apps/steward/eval').filter(path => !path.includes('/results/')),
     ...sources(root, 'packages/protocol/src'),
     ...sources(root, 'scripts/improvement'),
