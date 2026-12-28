@@ -1,107 +1,34 @@
-<svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="410" viewBox="0 0 1200 410"
-     role="img" aria-labelledby="hero-zh-title hero-zh-desc">
-  <title id="hero-zh-title">Otto — 在一个网页工作台里调度你各台电脑上的 coding agent</title>
-  <desc id="hero-zh-desc">暗色仪表盘风格 Hero：展示 Otto 几何标志、跨项目与常驻岗位协调能力，以及自托管 Steward 服务端通过纯出站 WebSocket 协同多台电脑本地 agent 的实时拓扑。</desc>
-
-  <!-- Solid canvas background + subtle vector grid lines -->
-  <rect width="1200" height="410" rx="10" fill="#070A08"/>
-  <path d="M60 1V409M120 1V409M180 1V409M240 1V409M300 1V409M360 1V409M420 1V409M480 1V409M540 1V409M600 1V409M660 1V409M720 1V409M780 1V409M840 1V409M900 1V409M960 1V409M1020 1V409M1080 1V409M1140 1V409M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199"
-        fill="none" stroke="#10150F" stroke-width="1"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="408.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
-
-  <!-- Outer stamped corner brackets -->
-  <path d="M 18 34 V 18 H 34" fill="none" stroke="#5ECB4A" stroke-width="2"/>
-  <path d="M 1182 376 V 392 H 1166" fill="none" stroke="#5ECB4A" stroke-width="2"/>
-
-  <!-- Left column: Identity & Value -->
-  <g id="title-block" transform="translate(56 42)">
-    <!-- Eyebrow pill -->
-    <rect x="0" y="0" width="340" height="36" rx="18" fill="#12200F" stroke="#283B24" stroke-width="1.2"/>
-    <circle cx="20" cy="18" r="5" fill="#8DFF62"/>
-    <text x="36" y="24" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600" letter-spacing="0.6">开源 · 自托管多机 AGENT 协调中枢</text>
-
-    <!-- Otto geometric mark + Display Title -->
-    <g transform="translate(-10 58) scale(0.68)">
-      <circle cx="28" cy="68" r="12.5" stroke="#438CA9" stroke-width="7" fill="none"/>
-      <rect x="50" y="38" width="7" height="46" rx="3.5" fill="#DF806D"/>
-      <rect x="47.5" y="47" width="14.5" height="7" rx="3.5" fill="#DF806D"/>
-      <rect x="68" y="38" width="7" height="46" rx="3.5" fill="#D9A441"/>
-      <rect x="65.5" y="47" width="14.5" height="7" rx="3.5" fill="#D9A441"/>
-      <circle cx="99.5" cy="68" r="12.5" stroke="#438CA9" stroke-width="7" fill="none"/>
-    </g>
-
-    <text x="88" y="124" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="62" font-weight="700" letter-spacing="-1.4">Otto</text>
-
-    <rect x="234" y="90" width="58" height="30" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
-    <text x="263" y="111" text-anchor="middle" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">MIT</text>
-
-    <!-- Concrete plain-language value -->
-    <text x="0" y="176" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">在一个网页工作台里，持续调度你</text>
-    <text x="0" y="214" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="27" font-weight="600">各台电脑上的 coding agent。</text>
-
-    <text x="0" y="254" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="19">跨仓项目、常驻岗位、多账号槽位与受限扇出 · 代码留在本机。</text>
-
-    <!-- Compact capability rail -->
-    <g transform="translate(0 284)">
-      <rect x="0" y="0" width="246" height="36" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
-      <text x="123" y="24" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">pi, Claude, Codex, ACP</text>
-
-      <rect x="258" y="0" width="174" height="36" rx="4" fill="#0F1410" stroke="#2B362A" stroke-width="1.2"/>
-      <text x="345" y="24" text-anchor="middle" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Node.js + SQLite</text>
-
-      <rect x="444" y="0" width="160" height="36" rx="4" fill="#0F1A0D" stroke="#263824" stroke-width="1.2"/>
-      <text x="524" y="24" text-anchor="middle" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">纯出站免开端口</text>
-    </g>
-  </g>
-
-  <!-- Right column: Live Multi-Machine Routing Panel -->
-  <g id="routing-panel" transform="translate(692 38)">
-    <rect x="0" y="0" width="456" height="334" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.5"/>
-    <path d="M 0 12 V 0 H 12" fill="none" stroke="#5ECB4A" stroke-width="2"/>
-    <path d="M 456 322 V 334 H 444" fill="none" stroke="#5ECB4A" stroke-width="2"/>
-
-    <!-- Panel top bar -->
-    <rect x="1" y="1" width="454" height="42" rx="4" fill="#090C0A"/>
-    <line x1="0" y1="43" x2="456" y2="43" stroke="#1E261D" stroke-width="1.2"/>
-    <circle cx="22" cy="22" r="5" fill="#8DFF62"/>
-    <text x="36" y="28" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="600">STEWARD · 你的云服务器</text>
-    <text x="436" y="28" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">7×24 在线</text>
-
-    <!-- Steward Core Card -->
-    <rect x="20" y="56" width="416" height="66" rx="4" fill="#0F1A0D" stroke="#2A4225" stroke-width="1.2"/>
-    <text x="36" y="83" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="20" font-weight="600">统一对话 · SQLite 事项账本</text>
-    <text x="36" y="109" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="18">跨仓项目 · 常驻岗位 · 多账号槽位 · 受限扇出</text>
-
-    <!-- Outbound WebSocket connector indicator -->
-    <line x1="64" y1="160" x2="64" y2="134" stroke="#5ECB4A" stroke-width="1.8"/>
-    <polygon points="64,126 58,136 70,136" fill="#5ECB4A"/>
-    <line x1="392" y1="160" x2="392" y2="134" stroke="#5ECB4A" stroke-width="1.8"/>
-    <polygon points="392,126 386,136 398,136" fill="#5ECB4A"/>
-    <text x="228" y="150" text-anchor="middle" fill="#7FD268" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">主动出站 WS · 无需开放端口</text>
-
-    <!-- Machine 1: Active -->
-    <rect x="20" y="164" width="416" height="46" rx="4" fill="#0F1410" stroke="#263824" stroke-width="1.2"/>
-    <circle cx="38" cy="187" r="5" fill="#8DFF62"/>
-    <text x="54" y="193" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600">mac-studio</text>
-    <text x="192" y="193" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">pi · worktree</text>
-    <rect x="342" y="173" width="82" height="28" rx="3" fill="#12200F" stroke="#2A4225"/>
-    <text x="383" y="192" text-anchor="middle" fill="#8DFF62" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">运行中</text>
-
-    <!-- Machine 2: Ready -->
-    <rect x="20" y="218" width="416" height="46" rx="4" fill="#0F1410" stroke="#1E261D" stroke-width="1.2"/>
-    <circle cx="38" cy="241" r="5" fill="#5ECB4A"/>
-    <text x="54" y="247" fill="#F1F7EE" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600">linux-box</text>
-    <text x="192" y="247" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">codex · 双槽位</text>
-    <rect x="342" y="227" width="82" height="28" rx="3" fill="#0B0F0C" stroke="#2B362A"/>
-    <text x="383" y="246" text-anchor="middle" fill="#7FD268" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16" font-weight="600">已就绪</text>
-
-    <!-- Machine 3: Sleeping -->
-    <rect x="20" y="272" width="416" height="46" rx="4" fill="#0B0F0C" stroke="#1E261D" stroke-width="1.2" stroke-dasharray="4 3"/>
-    <circle cx="38" cy="295" r="5" fill="#4A564E"/>
-    <text x="54" y="301" fill="#DBE4D7" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">win-desk</text>
-    <text x="192" y="301" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">claude · 待命</text>
-    <rect x="342" y="281" width="82" height="28" rx="3" fill="#090C0A" stroke="#1E261D"/>
-    <text x="383" y="300" text-anchor="middle" fill="#959F98" font-family="-apple-system, BlinkMacSystemFont, PingFang SC, Microsoft YaHei, sans-serif" font-size="16">休眠中</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="420" viewBox="0 0 1200 420" role="img" aria-labelledby="title desc">
+  <title id="title">Otto · 一个人，做得更多，依然心中有数。</title>
+  <desc id="desc">个人工程管家。在本机启动或全天自托管，从动态一路跟进到人工验收。</desc>
+  <rect width="1200" height="420" rx="10" fill="#070A08"/>
+  <path d="M60 1V419M120 1V419M180 1V419M240 1V419M300 1V419M360 1V419M420 1V419M480 1V419M540 1V419M600 1V419M660 1V419M720 1V419M780 1V419M840 1V419M900 1V419M960 1V419M1020 1V419M1080 1V419M1140 1V419M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199" fill="none" stroke="#111912" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="418" rx="10" fill="none" stroke="#243024"/>
+  <path d="M18 36V18H36M1164 402H1182v-18" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <g transform="translate(40 14)" fill="none">
+  <circle cx="28" cy="68" r="12.5" stroke="#438CA9" stroke-width="7"/>
+  <rect x="50" y="38" width="7" height="46" rx="3.5" fill="#DF806D"/>
+  <rect x="47.5" y="47" width="14.5" height="7" rx="3.5" fill="#DF806D"/>
+  <rect x="68" y="38" width="7" height="46" rx="3.5" fill="#D9A441"/>
+  <rect x="65.5" y="47" width="14.5" height="7" rx="3.5" fill="#D9A441"/>
+  <circle cx="99.5" cy="68" r="12.5" stroke="#438CA9" stroke-width="7"/>
+</g>
+  <text x="174" y="102" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="58" font-weight="700" fill="#F1F7EE">Otto</text>
+  <text x="54" y="156" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="22" font-weight="600" fill="#8DFF62">个人工程管家</text>
+  <text x="52" y="224" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="33" font-weight="700" fill="#F1F7EE">一个人，做得更多，依然心中有数。</text>
+  <rect x="54" y="262" width="500" height="62" rx="7" fill="#101C11" stroke="#374E33"/>
+  <text x="74" y="301" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="23" font-weight="600" fill="#8DFF62">$ npx @isaac2ingrid/otto local</text>
+  <text x="54" y="366" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="400" fill="#AAB7AC">Node 24  ·  需使用带配套 Steward 归档的发行版</text>
+  <rect x="670" y="42" width="484" height="336" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
+  <text x="700" y="84" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="17" font-weight="600" fill="#8DFF62">动态   /   登录修复</text>
+  <path d="M700 108H1124" fill="none" stroke="#2B392D" stroke-width="1"/>
+  <path d="M710 146V260" fill="none" stroke="#2B392D" stroke-width="3"/>
+  <circle cx="710" cy="146" r="6" fill="#8DFF62"/>
+  <text x="735" y="153" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="550" fill="#F1F7EE">意图巡检发现异常</text>
+  <circle cx="710" cy="203" r="6" fill="#8DFF62"/>
+  <text x="735" y="210" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="550" fill="#F1F7EE">双栏差异待审阅</text>
+  <circle cx="710" cy="260" r="6" fill="#F5B455"/>
+  <text x="735" y="267" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="550" fill="#F5B455">可人工接管</text>
+  <path d="M700 296H1124" fill="none" stroke="#2B392D" stroke-width="1"/>
+  <text x="700" y="341" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="18" font-weight="600" fill="#AAB7AC">全天自托管  ·  Docker / VPS / Workers</text>
 </svg>

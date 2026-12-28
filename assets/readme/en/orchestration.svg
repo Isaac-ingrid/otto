@@ -1,88 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg"
-     width="1200" height="370" viewBox="0 0 1200 370"
-     role="img" aria-labelledby="orch-title orch-desc">
-  <title id="orch-title">Bounded Fan-out, Orchestration and Two-Tier Quality Gates</title>
-  <desc id="orch-desc">Five-stage execution strip showing heterogeneous read-only committee or Architect blueprint creation, parallel cross-machine Builders with managed role skills in isolated worktrees, fail-closed Local Gate checks, author-blind cross-engine Verifier isolated from Role skills with warm in-place repair, and detached-HEAD 3-way Pre-Merge integration.</desc>
-
-  <defs>
-    <marker id="step-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#5ECB4A"/>
-    </marker>
-  </defs>
-
-  <!-- Solid canvas + vector grid lines -->
-  <rect width="1200" height="370" rx="10" fill="#070A08"/>
-  <path d="M60 1V369M120 1V369M180 1V369M240 1V369M300 1V369M360 1V369M420 1V369M480 1V369M540 1V369M600 1V369M660 1V369M720 1V369M780 1V369M840 1V369M900 1V369M960 1V369M1020 1V369M1080 1V369M1140 1V369M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199"
-        fill="none" stroke="#10150F" stroke-width="1"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="368.5" rx="10" fill="none" stroke="#1E261D" stroke-width="1.5"/>
-
-  <!-- Header -->
-  <text x="36" y="46" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18" font-weight="600" letter-spacing="0.8">BOUNDED FAN-OUT &amp; TWO-TIER QUALITY GATES</text>
-  <text x="1164" y="46" text-anchor="end" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="18">COMMITTEE · SPLIT · PIPELINE · RACE</text>
-  <line x1="36" y1="64" x2="1164" y2="64" stroke="#1E261D" stroke-width="1.2"/>
-
-  <!-- Stage 01: Architect -->
-  <g id="stage-1" transform="translate(36 86)">
-    <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
-    <text x="16" y="30" fill="#7AB8D4" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">01 · READ-ONLY</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Committee / Plan</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">2–4 lenses + skills</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Draft build plan</text>
-    <text x="16" y="168" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">SQLite &lt;= 64 KB</text>
-  </g>
-
-  <line x1="244" y1="184" x2="262" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr)"/>
-
-  <!-- Stage 02: Builders -->
-  <g id="stage-2" transform="translate(266 86)">
-    <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#2B362A" stroke-width="1.4"/>
-    <text x="16" y="30" fill="#5ECB4A" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">02 · WORKTREE</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Builders</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Managed skills in</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Across machines</text>
-    <text x="16" y="168" fill="#959F98" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Disjoint scopes</text>
-  </g>
-
-  <line x1="474" y1="184" x2="492" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr)"/>
-
-  <!-- Stage 03: Local Gate -->
-  <g id="stage-3" transform="translate(496 86)">
-    <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#3D2E14" stroke-width="1.4"/>
-    <text x="16" y="30" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">03 · TIER 1 GATE</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Local Checks</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Scope glob guard</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Allowlisted tests</text>
-    <text x="16" y="168" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Fail-closed CLI</text>
-  </g>
-
-  <line x1="704" y1="184" x2="722" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr)"/>
-
-  <!-- Stage 04: Blind Verifier -->
-  <g id="stage-4" transform="translate(726 86)">
-    <rect x="0" y="0" width="206" height="196" rx="5" fill="#0B0F0C" stroke="#4D2923" stroke-width="1.4"/>
-    <text x="16" y="30" fill="#EA9B8B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">04 · TIER 2 GATE</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Blind Verifier</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Cross-engine pass</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Builder held warm</text>
-    <text x="16" y="168" fill="#EA9B8B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">No Role-skill bias</text>
-  </g>
-
-  <line x1="934" y1="184" x2="952" y2="184" stroke="#5ECB4A" stroke-width="2" marker-end="url(#step-arr)"/>
-
-  <!-- Stage 05: Pre-Merge Trial -->
-  <g id="stage-5" transform="translate(956 86)">
-    <rect x="0" y="0" width="206" height="196" rx="5" fill="#0F1A0D" stroke="#5ECB4A" stroke-width="1.6"/>
-    <path d="M 0 12 V 0 H 12" fill="none" stroke="#8DFF62" stroke-width="2"/>
-    <path d="M 206 184 V 196 H 194" fill="none" stroke="#8DFF62" stroke-width="2"/>
-    <text x="16" y="30" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">05 · 3-WAY TRIAL</text>
-    <text x="16" y="64" fill="#F1F7EE" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="22" font-weight="700">Pre-Merge</text>
-    <text x="16" y="102" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Cloud patch relay</text>
-    <text x="16" y="130" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">git apply --3way</text>
-    <text x="16" y="168" fill="#8DFF62" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16">Clean otto/* out</text>
-  </g>
-
-  <!-- Warm repair feedback banner -->
-  <rect x="36" y="302" width="1126" height="44" rx="4" fill="#19130A" stroke="#3D2E14" stroke-width="1.2"/>
-  <text x="56" y="330" fill="#F5B455" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">↺ WARM REPAIR</text>
-  <text x="218" y="330" fill="#DBE4D7" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, PingFang SC, sans-serif" font-size="18">Findings from Tier 1 or Tier 2 wake the original warm builder to fix in place — no cold restart.</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="550" viewBox="0 0 1200 550" role="img" aria-labelledby="title desc">
+  <title id="title">Two independent readings of the same change</title>
+  <desc id="desc">Two read-only seats with different model families check the same baseline. A minority warning survives into the gate checklist.</desc>
+  <rect width="1200" height="550" rx="10" fill="#070A08"/>
+  <path d="M60 1V549M120 1V549M180 1V549M240 1V549M300 1V549M360 1V549M420 1V549M480 1V549M540 1V549M600 1V549M660 1V549M720 1V549M780 1V549M840 1V549M900 1V549M960 1V549M1020 1V549M1080 1V549M1140 1V549M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199M1 420H1199M1 480H1199" fill="none" stroke="#111912" stroke-width="1"/>
+  <rect x="1" y="1" width="1198" height="548" rx="10" fill="none" stroke="#243024"/>
+  <path d="M18 36V18H36M1164 532H1182v-18" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <text x="48" y="50" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="17" font-weight="600" fill="#8DFF62">02  /  VERIFIED TEAM COUNCIL</text>
+  <text x="48" y="98" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="33" font-weight="650" fill="#F1F7EE">Two independent readings of the same change</text>
+  <text x="839" y="53" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="16" font-weight="600" fill="#AAB7AC">COUNCIL MATRIX   /   EXAMPLE</text>
+  <rect x="46" y="130" width="1108" height="232" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
+  <rect x="46" y="130" width="1108" height="60" rx="7" fill="#101C11" stroke="#354933"/>
+  <circle cx="73" cy="161" r="5" fill="#8DFF62"/>
+  <text x="94" y="167" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="18" font-weight="600" fill="#8DFF62">EVIDENCE MANIFEST   /   BASELINE 84f1ac2</text>
+  <text x="796" y="167" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="18" font-weight="600" fill="#8DFF62">2 VERIFIED MODEL FAMILIES</text>
+  <path d="M305 190V362M706 190V362M46 237H1154M46 297H1154" fill="none" stroke="#2B392D" stroke-width="1"/>
+  <text x="70" y="221" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="600" fill="#AAB7AC">Read-only seat</text>
+  <text x="330" y="221" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="600" fill="#AAB7AC">Assumption</text>
+  <text x="731" y="221" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="18" font-weight="600" fill="#AAB7AC">Disconfirming evidence</text>
+  <text x="70" y="275" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="19" font-weight="600" fill="#F1F7EE">A   /   API</text>
+  <text x="330" y="275" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="400" fill="#F1F7EE">Retries are idempotent.</text>
+  <text x="731" y="275" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="400" fill="#F5B455">Two tokens in the legacy trace.</text>
+  <text x="70" y="337" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="19" font-weight="600" fill="#F1F7EE">B   /   Client</text>
+  <text x="330" y="337" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="400" fill="#F1F7EE">All clients use the new SDK.</text>
+  <text x="731" y="337" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="400" fill="#F5B455">Version 1 still sends requests.</text>
+  <circle cx="57" cy="400" r="5" fill="#F5B455"/>
+  <text x="76" y="408" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600" fill="#F5B455">Minority warning retained   /   Verify the oldest supported client before release.</text>
+  <rect x="46" y="445" width="229" height="63" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
+  <text x="68" y="485" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600" fill="#F1F7EE">Approved plan</text>
+  <path d="M286 477h42m-8 -7 8 7 -8 7" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <rect x="339" y="445" width="229" height="63" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
+  <text x="361" y="485" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600" fill="#F1F7EE">Local gate</text>
+  <path d="M579 477h42m-8 -7 8 7 -8 7" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <rect x="632" y="445" width="229" height="63" rx="7" fill="#101C11" stroke="#5ECB4A"/>
+  <text x="654" y="485" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600" fill="#8DFF62">Blind review</text>
+  <path d="M872 477h42m-8 -7 8 7 -8 7" fill="none" stroke="#5ECB4A" stroke-width="2"/>
+  <rect x="925" y="445" width="229" height="63" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
+  <text x="947" y="485" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="21" font-weight="600" fill="#F1F7EE">Merge trial</text>
 </svg>

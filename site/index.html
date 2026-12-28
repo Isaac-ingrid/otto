@@ -5,14 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
   <meta name="theme-color" content="#070a08">
-  <title>Otto · 一个人，做得更多，依然心中有数</title>
-  <meta name="description" content="Otto 是挂在你已有 Coding Agent（pi、Claude Code、Codex CLI、OpenCode 等）之上的自托管个人工程管家：以未了结的事项（Thread）为中心持续跟进、守住历史约束、用本地门禁与异构盲审核验结果，只在真正需要你判断时找你；完整代码仓库、本地凭据与原始会话留在本机磁盘，无需开放入站端口。仅在启用跨机补丁中继或云端蓝图时，才会向你自托管的 Steward 传输经过脱敏且大小受限的补丁或蓝图。">
+  <title>Otto · 一个人，做得更多，依然心中有数。</title>
+  <meta name="description" content="一个人，做得更多，依然心中有数。Otto 是自托管个人工程管家，从本机只读委托开始，跨天跟进事项、审阅差异、组织独立会诊，随时按需接管。">
   <link rel="canonical" href="https://isaac-ingrid.github.io/otto/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://isaac-ingrid.github.io/otto/">
   <meta property="og:title" content="Otto · Build more. Keep control.">
-  <meta property="og:description" content="Self-hosted Personal Engineering Steward above your local coding agents — keeping multi-day Threads, confirmed constraints, cross-repo gates, and independent blind verification intact. Full repositories, local credentials, and raw sessions stay on local disk. No inbound ports are required. Only when you enable cross-machine patch relay or cloud blueprints does your self-hosted Steward receive bounded, redacted patches or blueprints.">
-  <meta property="og:image" content="./og-card.svg">
+  <meta property="og:description" content="Otto is a self-hosted Personal Engineering Steward. Start locally, review diffs, verify independent findings and take over work in your IDE.">
+  <meta property="og:image" content="https://isaac-ingrid.github.io/otto/og-card.svg">
+  <meta property="og:image:alt" content="Otto · Personal Engineering Steward · Build more. Keep control.">
   <link rel="icon" type="image/svg+xml" href="./brand/otto.svg">
   <link rel="stylesheet" href="./styles.css">
   <script type="module" src="./app.js"></script>
@@ -27,8 +28,8 @@
       </a>
 
       <nav class="site-nav" aria-label="Primary">
-        <a href="#preview" data-i18n="navPreview">界面示例</a>
-        <a href="#architecture" data-i18n="navArch">系统结构</a>
+        <a href="#preview" data-i18n="navPreview">工作流</a>
+        <a href="#architecture" data-i18n="navArch">架构</a>
         <a href="#boundaries" data-i18n="navBoundaries">设计取舍</a>
         <a href="#quickstart" data-i18n="navQuickstart">安装运行</a>
         <a href="#docs" data-i18n="navDocs">文档</a>
@@ -55,22 +56,23 @@
           <span data-i18n="heroEyebrow">开源 · 个人工程管家</span>
         </span>
         <h1 data-i18n="heroTitle">一个人，做得更多，依然心中有数。</h1>
-        <p class="hero-lead" data-i18n="heroLead">Otto 是挂在你已有 Coding Agent 之上的自托管个人工程管家（Personal Engineering Steward）——不是 IDE，也不是抢占终端的 ADE。把单次编码闭环交给本机的 pi、Claude Code、Codex CLI 或 OpenCode，由 Otto 以「未了结的事（Thread）」为中心跨天、跨仓、跨机器持续跟进、守住你定过的约束、用本地门禁与异构盲审核验结果，只在真正需要你判断时找你；完整代码仓库、本地凭据与原始会话留在本机磁盘，无需开放入站端口。仅在启用跨机补丁中继或云端蓝图时，才会向你自托管的 Steward 传输经过脱敏且大小受限的补丁或蓝图。</p>
+        <p class="hero-lead" data-i18n="heroLead">本地 Agent 写代码，Otto 把决定、约束和验证依据留在同一个事项里。隔天换个会话也能接着做。你可以在手机上审阅变更，也可以回到 IDE 亲自接手。</p>
 
         <div class="hero-actions">
-          <a class="btn btn-primary" href="#quickstart" data-i18n="heroCtaStart">安装与运行</a>
-          <a class="btn" href="#preview" data-i18n="heroCtaPreview">查看典型场景</a>
+          <a class="btn btn-primary" href="#quickstart" data-i18n="heroCtaStart">本机启动</a>
+          <a class="btn" href="#preview" data-i18n="heroCtaPreview">浏览工作流</a>
           <div class="install-strip">
             <span class="prompt">$</span>
-            <code id="hero-cmd">otto --version</code>
+            <code id="hero-cmd">npx @isaac2ingrid/otto local</code>
             <button type="button" class="copy-btn" data-copy-target="hero-cmd" data-i18n="copyBtn">复制</button>
           </div>
         </div>
 
+        <p class="hero-note" data-i18n="heroNote">Node 24 · 需使用带配套 Steward 归档的发行版。只读委托无需管家 API 密钥，本地 Agent 仍可能计费。电脑休眠时，后台巡检和远程监控暂停。</p>
         <div class="hero-facts">
-          <span><i></i><span data-i18n="factAgents">本地适配器：pi · Claude Code · Codex CLI · OpenCode / Agentica（ACP）· dsh / zcode</span></span>
-          <span><i></i><span data-i18n="factOS">连接器环境：macOS · Linux · Windows（纯出站 WSS，含本地硬门禁、三路预合并、零检出盲审与探针）</span></span>
-          <span><i></i><span data-i18n="factHost">服务端编排：Linux VPS（Node.js 24 + SQLite）或 Cloudflare Workers（项目 · 岗位 · 托管技能 · 有界扇出）</span></span>
+          <span><i></i><span data-i18n="factAgents">本地工具 · pi · Claude Code · Codex CLI · OpenCode · Agentica · dsh · zcode · command</span></span>
+          <span><i></i><span data-i18n="factOS">连接器 · macOS / Linux / Windows</span></span>
+          <span><i></i><span data-i18n="factHost">管家 · 本机 / Docker / Linux VPS / Cloudflare Workers</span></span>
         </div>
       </div>
     </section>
@@ -78,48 +80,47 @@
     <section class="section" id="preview">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker" data-i18n="previewKicker">界面示例</span>
-          <h2 data-i18n="previewTitle">日常使用的六个典型场景</h2>
-          <p data-i18n="previewSub">点击下方标签（或按键盘 ← / → 方向键）切换不同工作流。</p>
+          <span class="section-kicker" data-i18n="previewKicker">工作台</span>
+          <h2 data-i18n="previewTitle">一次发布中的六个决定</h2>
+          <p data-i18n="previewSub">从登录功能的审阅到上线。点击页签或按 ← 和 → 切换场景。面板中的数据和按钮仅供演示。</p>
         </div>
 
         <div class="scenario-tabs" role="tablist" aria-label="Otto Scenarios" id="scenario-tablist">
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-threads" aria-selected="true" aria-controls="sc-panel" tabindex="0" data-scenario="threads">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-activity" aria-selected="true" aria-controls="sc-panel" tabindex="0" data-scenario="activity">
             <span class="tab-num">01</span>
-            <span data-i18n="scTabThreads">对话式事项与 /btw</span>
+            <span data-i18n="scTabActivity">动态与审阅</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-roles" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="roles">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-takeover" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="takeover">
             <span class="tab-num">02</span>
-            <span data-i18n="scTabRoles">常驻岗位与托管技能</span>
+            <span data-i18n="scTabTakeover">人工接管</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-projects" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="projects">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-council" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="council">
             <span class="tab-num">03</span>
-            <span data-i18n="scTabProjects">跨仓项目与依赖门禁</span>
+            <span data-i18n="scTabCouncil">独立会诊</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-fanout" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="fanout">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-constraints" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="constraints">
             <span class="tab-num">04</span>
-            <span data-i18n="scTabFanout">异构会诊与质量门禁</span>
+            <span data-i18n="scTabConstraints">跨天接力</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-pr" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="pr">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-watches" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="watches">
             <span class="tab-num">05</span>
-            <span data-i18n="scTabPr">多账号槽位、PR 盲审与探针</span>
+            <span data-i18n="scTabWatches">巡检与 Slack</span>
           </button>
-          <button type="button" class="scenario-tab" role="tab" id="sc-tab-audit" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="audit">
+          <button type="button" class="scenario-tab" role="tab" id="sc-tab-slots" aria-selected="false" aria-controls="sc-panel" tabindex="-1" data-scenario="slots">
             <span class="tab-num">06</span>
-            <span data-i18n="scTabAudit">双账本费用与运维清理</span>
+            <span data-i18n="scTabSlots">槽位与运维</span>
           </button>
         </div>
 
-        <div class="stamped-card mock-window" id="sc-panel" role="tabpanel" tabindex="0" aria-labelledby="sc-tab-threads">
+        <div class="stamped-card mock-window" id="sc-panel" role="tabpanel" tabindex="0" aria-labelledby="sc-tab-activity">
           <div class="mock-topbar">
             <div class="mock-topbar-left">
               <span class="mock-brand"><img src="./brand/otto.svg" alt=""> Otto</span>
-              <span class="mock-stat"><span class="status-dot"></span> Machines <strong id="mock-machines-stat">2/3</strong></span>
-              <span class="mock-stat">Running <strong id="mock-running-stat">1</strong></span>
-              <span class="mock-stat"><span class="status-dot amber"></span> Needs you <strong id="mock-waiting-stat">1</strong></span>
+              <span class="mock-stat"><span class="status-dot"></span> <span data-i18n="mockMachines">机器</span> <strong>2/3</strong></span>
+              <span class="mock-stat"><span data-i18n="mockRunning">运行中</span> <strong>1</strong></span>
+              <span class="mock-stat"><span class="status-dot amber"></span> <span data-i18n="mockNeeds">待处理</span> <strong>1</strong></span>
             </div>
             <div class="mock-topbar-right">
-              <span class="mock-stat tabular">Today <strong id="mock-spend-stat">$0.14</strong></span>
               <span class="mock-kbd">⌘ K</span>
             </div>
           </div>
@@ -127,58 +128,49 @@
           <div class="mock-grid">
             <aside class="mock-sidebar">
               <div>
-                <span class="mock-label" data-i18n="mockThreadsLabel">事项与项目</span>
+                <span class="mock-label" data-i18n="mockThreadsLabel">发布事项</span>
                 <div class="mock-thread-list" id="mock-threads">
-                  <div class="mock-thread active"><div>排查并发状态刷新失败</div><small>pi · mac-studio · subtopic</small></div>
-                  <div class="mock-thread"><div>#auth-v2 · 登录页联调</div><small>depready · web-app</small></div>
+                  <div class="mock-thread active">动态 · 审阅变更</div>
                 </div>
               </div>
               <div>
-                <span class="mock-label" data-i18n="mockMachinesLabel">已连接的电脑</span>
+                <span class="mock-label" data-i18n="mockMachinesLabel">电脑</span>
                 <div class="mock-machine-list">
                   <div class="mock-machine"><span class="mock-machine-name"><span class="status-dot"></span> mac-studio</span><span class="tabular">1/2</span></div>
                   <div class="mock-machine"><span class="mock-machine-name"><span class="status-dot"></span> thinkpad-linux</span><span class="tabular">0/2</span></div>
-                  <div class="mock-machine"><span class="mock-machine-name"><span class="status-dot gray"></span> win-desktop</span><span>offline</span></div>
+                  <div class="mock-machine"><span class="mock-machine-name"><span class="status-dot gray"></span> win-desktop</span><span data-i18n="mockOffline">离线</span></div>
                 </div>
               </div>
             </aside>
 
             <div class="mock-main" id="mock-main-pane">
               <div class="mock-main-head">
-                <h3 id="mock-pane-title">独立子会话对话、/btw 旁问与隔离 Worktree</h3>
-                <span id="mock-pane-sub">Thread Session · otto/fix-state-race</span>
+                <h3 id="mock-pane-title">动态 · 审阅变更</h3>
+                <span id="mock-pane-sub">session.ts · L42</span>
               </div>
               <div class="mock-feed" id="mock-feed">
-                <div class="mock-msg-user">/btw 先不改事项状态：为什么刚才刷新请求会绕过防抖锁？顺便让 mac-studio 在独立 worktree 里复现。</div>
-                <div class="mock-msg-agent">
-                  <span class="mock-msg-meta">THREAD SUB-SESSION · 刚刚</span>
-                  <div>此子会话与主对话并行不互锁：/btw 旁问不会改动事项状态；mac-studio 上的 pi 已在独立 worktree otto/fix-state-race 复现并发覆盖，原工作区未提交代码未受影响。</div>
-                </div>
+                <div class="mock-msg-user">登录失败为什么重试了两次？</div>
+                <div class="mock-msg-agent">客户端对所有失败都重试了。第 42 行需要区分会话过期和网络错误。</div>
               </div>
             </div>
 
             <aside class="mock-context" id="mock-context-pane">
-              <span class="mock-label" data-i18n="mockContextLabel">当前状态</span>
-              <div class="mock-fact-box">
-                <strong>mac-studio · pi</strong>
-                <p>在独立 Git worktree 中修改文件，原目录未提交的改动不受影响。</p>
-              </div>
+              <span class="mock-label" data-i18n="mockContextLabel">核对项</span>
+              <div class="mock-fact-box">阻塞审批不可折叠。手机列表在本次浏览期间顺序固定，新增阻塞项单独展示。</div>
             </aside>
           </div>
         </div>
 
-        <p class="scenario-caption" id="scenario-caption">
-          每个事项拥有独立的对话作用域与 /btw 只读旁问能力，连接器按本地写入策略检出独立 Git worktree，互不阻塞。
-        </p>
+        <p class="scenario-caption" id="scenario-caption">「动态」从账本汇总待办。可先看沙箱中的 HTML 证据，或分享有时限的脱敏只读链接。</p>
       </div>
     </section>
 
     <section class="section" id="architecture">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker" data-i18n="archKicker">系统结构</span>
-          <h2 data-i18n="archTitle">整体架构与职责划分</h2>
-          <p data-i18n="archSub">服务端用单个 SQLite 账本持久化项目、常驻岗位、跨仓托管技能、云端蓝图补丁与门禁状态；各台电脑经纯出站 WebSocket 接入，免开任何入站端口。</p>
+          <span class="section-kicker" data-i18n="archKicker">系统架构</span>
+          <h2 data-i18n="archTitle">一本账，分头执行</h2>
+          <p data-i18n="archSub">otto local 使用本机回环地址。要让管家持续在线，可用 Docker、Linux VPS 或 Cloudflare Workers。远端连接由连接器通过 WSS 主动发起。电脑休眠期间无法执行本机任务。</p>
         </div>
 
         <div class="stamped-card arch-card">
@@ -189,57 +181,67 @@
               </marker>
             </defs>
 
-            <rect x="16" y="34" width="248" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
-            <text x="34" y="64" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">01 · WEB &amp; CHANNELS</text>
-            <text x="34" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT1Title">浏览器与外部通知</text>
-            <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">• 9 页签控制面 + 项目与岗位视图</text>
-            <text x="34" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B2">• Cmd/Ctrl+K 全文混合检索</text>
-            <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">• Passkey、Push 与多端签名卡</text>
-            <text x="34" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">ES Modules · Zero HTML sinks</text>
+            <g data-stack="translate(10 -26)">
+              <rect x="16" y="34" width="248" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
+              <text x="34" y="64" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">01 · WEB &amp; CHANNELS</text>
+              <text x="34" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT1Title">工作台</text>
+              <text x="34" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B1">动态 · 单栏与双栏审阅</text>
+              <text x="34" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B2">所有者审批 · /to-otto</text>
+              <text x="34" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT1B3">Slack 与外部 Bot 独立鉴权</text>
+              <text x="34" y="192" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="11">/app · Activity</text>
+            </g>
 
-            <line x1="268" y1="112" x2="348" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
-            <text x="308" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5">HTTPS / WS</text>
-            <text x="308" y="132" text-anchor="middle" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="10" data-i18n="svgLink1">实时同步</text>
+            <g data-stack="translate(-158 114)">
+              <line x1="276" y1="112" x2="340" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+              <text x="308" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5">HTTPS</text>
+              <text x="308" y="132" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10" data-i18n="svgLink1">同步</text>
+            </g>
 
-            <rect x="354" y="18" width="284" height="214" rx="5" fill="#101810" stroke="#5ECB4A" stroke-width="1.5"/>
-            <text x="374" y="48" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">02 · STEWARD</text>
-            <text x="374" y="76" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT2Title">云服务器（或 Workers）</text>
-            <rect x="374" y="92" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">确定逻辑：依赖 / 预合并 / 槽位冷却</text>
-            <rect x="374" y="134" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">协调层：常驻岗位 / 技能 / 扇出</text>
-            <rect x="374" y="176" width="244" height="36" rx="3" fill="#0B0F0C" stroke="#263824"/>
-            <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">SQLite（项目/技能/产物/FTS5）</text>
+            <g data-stack="translate(-346 244)">
+              <rect x="354" y="18" width="284" height="214" rx="5" fill="#101810" stroke="#5ECB4A" stroke-width="1.5"/>
+              <text x="374" y="48" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">02 · STEWARD</text>
+              <text x="374" y="76" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600" data-i18n="svgT2Title">本机或全天自托管</text>
+              <rect x="374" y="92" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
+              <text x="386" y="113" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B1">持久约束 · 依赖图</text>
+              <rect x="374" y="134" width="244" height="34" rx="3" fill="#0B0F0C" stroke="#263824"/>
+              <text x="386" y="155" fill="#DBE4D7" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B2">意图巡检 · 有界咨询</text>
+              <rect x="374" y="176" width="244" height="36" rx="3" fill="#0B0F0C" stroke="#263824"/>
+              <text x="386" y="198" fill="#8DFF62" font-family="ui-monospace, Menlo, monospace" font-size="11.5" data-i18n="svgT2B3">SQLite 账本 · 050–089</text>
+            </g>
 
-            <line x1="722" y1="112" x2="642" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-end="url(#arrow-green)"/>
-            <text x="682" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5" data-i18n="svgLink2Top">出站连接</text>
-            <text x="682" y="132" text-anchor="middle" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="10" data-i18n="svgLink2Bot">免开入站端口</text>
+            <g data-stack="translate(-532 397)">
+              <line x1="650" y1="112" x2="714" y2="112" stroke="#5ECB4A" stroke-width="1.6" marker-start="url(#arrow-green)"/>
+              <text x="682" y="98" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10.5" data-i18n="svgLink2Top">WSS</text>
+              <text x="682" y="132" text-anchor="middle" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="10" data-i18n="svgLink2Bot">出站</text>
+            </g>
 
-            <rect x="726" y="34" width="238" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
-            <text x="744" y="64" fill="#F5B455" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">03 · CONNECTORS</text>
-            <text x="744" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600">macOS / Linux / Windows</text>
-            <text x="744" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B1">• pi / Claude / Codex（多账号槽位）</text>
-            <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">• 本地凭据隔离、硬门禁与探针</text>
-            <text x="744" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B3">• 仓库留本机磁盘 + 系统桌面通知</text>
-            <text x="744" y="192" fill="#6C7A70" font-family="ui-monospace, Menlo, monospace" font-size="11">@isaac2ingrid/otto</text>
+            <g data-stack="translate(-695 505)">
+              <rect x="726" y="34" width="238" height="182" rx="5" fill="#0F1410" stroke="#2B362A" stroke-width="1.5"/>
+              <text x="744" y="64" fill="#F5B455" font-family="ui-monospace, Menlo, monospace" font-size="11" letter-spacing="1.2">03 · CONNECTORS</text>
+              <text x="744" y="92" fill="#F1F7EE" font-family="-apple-system, PingFang SC, sans-serif" font-size="16" font-weight="600">macOS / Linux / Windows</text>
+              <text x="744" y="118" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B1">本地 Agent · 账号槽位</text>
+              <text x="744" y="142" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B2">独立工作树 · 接管冻结</text>
+              <text x="744" y="166" fill="#959F98" font-family="-apple-system, PingFang SC, sans-serif" font-size="12.5" data-i18n="svgT3B3">版本核验 · 本地门禁</text>
+              <text x="744" y="192" fill="#959F98" font-family="ui-monospace, Menlo, monospace" font-size="11">@isaac2ingrid/otto</text>
+            </g>
           </svg>
         </div>
 
         <div class="pillar-grid">
           <article class="info-card">
-            <span class="tag" data-i18n="pillarATag">离线可用</span>
-            <h3 data-i18n="pillarATitle">本地设备休眠时仍可规划项目与审阅建议</h3>
-            <p data-i18n="pillarABody">笔记本休眠期间，网页工作台依然可编辑 #slug 跨仓项目规范、审阅常驻岗位的入站分诊建议、管理托管技能或查看云端蓝图；依赖解锁后的写任务只在目标机器在线且经你确认目标仓后才下发。</p>
+            <span class="tag" data-i18n="pillarATag">01 / 管家</span>
+            <h3 data-i18n="pillarATitle">记得下一步做什么</h3>
+            <p data-i18n="pillarABody">事项跨机器保留决策。唤醒租约让调度任务在中断后恢复。安静时段内，部分提醒延后发送。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="pillarBTag">网络与密钥</span>
-            <h3 data-i18n="pillarBTitle">纯出站连接，模型密钥各自独立</h3>
-            <p data-i18n="pillarBBody">家庭或办公电脑只需能访问服务器的 HTTPS 地址即可接入，无需开通入站端口。服务端与本地 coding agent 各自读取独立配置，多账号凭据与会话记录始终留在本机隔离目录，绝不上传服务端。</p>
+            <span class="tag" data-i18n="pillarBTag">02 / 连接器</span>
+            <h3 data-i18n="pillarBTitle">由你指定工作目录</h3>
+            <p data-i18n="pillarBBody">仓库和本地 Agent 凭据留在开发机。报告、按需读取的差异和证据可能把代码传给管家。开发机无需开放入站端口。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="pillarCTag">部署方式</span>
-            <h3 data-i18n="pillarCTitle">常规 Linux VPS 即可独立运行</h3>
-            <p data-i18n="pillarCBody">服务端编译产物为单个 Node.js 文件配合 SQLite 数据库，通过 systemd 即可托管；如不想维护服务器，同一套代码也支持运行在 Cloudflare Workers 上。</p>
+            <span class="tag" data-i18n="pillarCTag">03 / 工作台</span>
+            <h3 data-i18n="pillarCTitle">分清谁能授权</h3>
+            <p data-i18n="pillarCBody">在「动态」中审阅请求，在「调度与盯盘」管理巡检，到「设置 → 安全与令牌」配置外部 Bot 和 Slack。控制面共十个页签，包含「配方」。</p>
           </article>
         </div>
       </div>
@@ -249,50 +251,50 @@
       <div class="container">
         <div class="section-head">
           <span class="section-kicker" data-i18n="boundKicker">设计取舍</span>
-          <h2 data-i18n="boundTitle">关键工程取舍</h2>
-          <p data-i18n="boundSub">针对跨仓多机开发中常见的上下文冲刷、目标错派、技能漂移、自审盲区、配额限流与无人值守死循环问题，系统在实现上做了以下硬边界。</p>
+          <h2 data-i18n="boundTitle">遇到边界时，谁来决定？</h2>
+          <p data-i18n="boundSub">补丁过期、机器离线或收到外部消息时，Otto 能做的事也随之改变。</p>
         </div>
 
         <div class="boundary-grid">
           <article class="info-card">
-            <span class="tag" data-i18n="bound1Tag">结构化账本与作用域</span>
-            <h3 data-i18n="bound1Title">项目规范、独立子会话与备注均落入 SQLite</h3>
-            <p data-i18n="bound1Body">跨仓项目的共享规范（otto-project-spec）、事项独立子会话、常驻岗位记忆与 worker 汇报全部持久化在 SQLite 结构化表中；各事项子会话并行不互锁，避免长对话压缩冲掉早期约束。</p>
+            <span class="tag" data-i18n="bound1Tag">审阅</span>
+            <h3 data-i18n="bound1Title">审阅后补丁又变了</h3>
+            <p data-i18n="bound1Body">管家与连接器复核版本，过期批注保留为草稿，等你重新核对行号。批注不会增加写权限。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound2Tag">确定性代码优先</span>
-            <h3 data-i18n="bound2Title">依赖解锁、PR 观察与本地探针零模型开销</h3>
-            <p data-i18n="bound2Body">DAG 依赖边满足（report_done / pr_merged / manual）、PR 轮询及 ~/.otto/probes/ 下经 SHA-256 审批的巡检脚本均由确定性代码驱动（未触发消耗 0 Token）；worker 漏调 report 时最多做一次只读补报。</p>
+            <span class="tag" data-i18n="bound2Tag">控制权</span>
+            <h3 data-i18n="bound2Title">你要亲自改几行</h3>
+            <p data-i18n="bound2Body">人工接管在两端冻结自动写入。推送后交回干净的工作树。Otto 先核验远端 SHA，再验收。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound7Tag">托管技能与云端补丁</span>
-            <h3 data-i18n="bound7Title">跨仓托管技能零磁盘污染，补丁三路续接</h3>
-            <p data-i18n="bound7Body">托管技能（≤8KiB）存于 SQLite 并按岗位绑定，仅在派发新会话时注入（≤3 份且 ≤16KiB，盲审与二诊严格隔离），不写目标仓库磁盘；≤64KB 蓝图与 ≤256KB 脱敏补丁支持跨机 git apply --3way 接力。</p>
+            <span class="tag" data-i18n="bound7Tag">接续</span>
+            <h3 data-i18n="bound7Title">会话结束，决定依然有效</h3>
+            <p data-i18n="bound7Body">已确认约束保存在会话之外。遗忘正文会使旧简报失效，但无法擦除正在运行的外部 Agent 已读到的内容。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound8Tag">有界扇出与双层门禁</span>
-            <h3 data-i18n="bound8Title">异构会诊制动保护，温备盲审与预合并试跑</h3>
-            <p data-i18n="bound8Body">自动入站扇出默认关闭（autoFanout），支持岗位并发上限（maxConcurrentWorkers）且不按 Worker Token 硬拦派工；会诊经禁写回合起草 launch_plan，施工通过本地硬校验、异构盲审温备返修与临时分离头三路预合并。</p>
+            <span class="tag" data-i18n="bound8Tag">证据</span>
+            <h3 data-i18n="bound8Title">两个 Agent 用了同一家族的模型</h3>
+            <p data-i18n="bound8Body">不同账号不能证明模型异构。会诊核对实际模型家族和代码基线，补丁仍需经过独立的盲审门禁。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound3Tag">目标绑定与两步重确认</span>
-            <h3 data-i18n="bound3Title">拒绝静默猜仓，变更差异须两步重新盖章</h3>
-            <p data-i18n="bound3Body">依赖解锁启动（targetToken）与并行施工方案（planTargetToken + 粘性选机）均强绑定展示给你的仓库、机器与技能版本（{slug, sha256}）；若技能编辑或机器离线，卡片列出差异并仅重盖章、绝不直接派发。</p>
+            <span class="tag" data-i18n="bound3Tag">分享</span>
+            <h3 data-i18n="bound3Title">请别人看一份报告</h3>
+            <p data-i18n="bound3Body">HTML 证据在沙箱中打开。脱敏链接只读，可撤销，到期失效。有效期内拿到链接的人都能阅读。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound4Tag">独立停止与熔断</span>
-            <h3 data-i18n="bound4Title">三路停止 + 扇出急停，8 跳自动推进熔断</h3>
-            <p data-i18n="bound4Body">停止当前回复轮次、中断本地 worker、取消 PR 跟进与停止单次扇出（cancel_fanout，写组保留各 worktree 改动）互不牵连；无人值守推进链超过 8 跳（autoHops）强制熔断，运维清理保留静默期防重弹。</p>
+            <span class="tag" data-i18n="bound4Tag">委托</span>
+            <h3 data-i18n="bound4Title">Slack 消息要求写入</h3>
+            <p data-i18n="bound4Body">Slack 和使用 eb1.* 凭据的外部 Bot 无权批准写入。妥善保管 Owner API 令牌，可信自动化可按权限订阅事件。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound5Tag">多账号槽位与限流恢复</span>
-            <h3 data-i18n="bound5Title">同机多账号槽位隔离、按槽位冷却与一键冷交接</h3>
-            <p data-i18n="bound5Body">Codex CLI 与 Claude Code 支持在同机隔离多个本地账号槽位（0o700 独立目录 + 纯配置镜像 + 网页端零轮询设备码登录），并行任务自动分摊到空闲槽位；单账号限流仅冷却该槽位，默认零开销到期续跑，也可一键将未提交 worktree 原子冷交接给同机健康槽位。</p>
+            <span class="tag" data-i18n="bound5Tag">咨询</span>
+            <h3 data-i18n="bound5Title">另一个岗位已有答案</h3>
+            <p data-i18n="bound5Body">先查产物。咨询和复核共享根请求预算，复核只对指定版本有效。查状态不会唤醒其他 Agent。</p>
           </article>
           <article class="info-card">
-            <span class="tag" data-i18n="bound6Tag">零检出盲审与通知</span>
-            <h3 data-i18n="bound6Title">裸 Git 对象盲审，多端通知不泄密</h3>
-            <p data-i18n="bound6Body">PR 盲审直接从裸 Git 对象提取差异（禁用 hooks、拒绝章鱼合并、不触碰本地脏工作区），剥离原作者推理后交由异构只读引擎审查；支持桌面通知与按岗位过滤的飞书 V2 / 企微 / 钉钉 / Slack 签名推送（剥离登录令牌）。</p>
+            <span class="tag" data-i18n="bound6Tag">自动化</span>
+            <h3 data-i18n="bound6Title">发布期间收到新事件</h3>
+            <p data-i18n="bound6Body">入站适配器核验 GitHub、GitLab、Linear 或通用来源的签名。声明式配方保留审批门禁，排空中的连接器暂停接单。</p>
           </article>
         </div>
       </div>
@@ -301,36 +303,36 @@
     <section class="section" id="quickstart">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker" data-i18n="qsKicker">上手步骤</span>
-          <h2 data-i18n="qsTitle">安装与运行</h2>
-          <p data-i18n="qsSub">可以先在本地启动临时环境体验完整流程，确认符合需求后再部署到云服务器长期运行。</p>
+          <span class="section-kicker" data-i18n="qsKicker">安装运行</span>
+          <h2 data-i18n="qsTitle">从一台电脑开始</h2>
+          <p data-i18n="qsSub">选用配套发行版在本机运行，也可自托管常在线的管家，再配对其他电脑。托管版 Otto Cloud 和端到端加密中继仍在规划中。</p>
         </div>
 
         <div class="scenario-tabs" role="tablist" aria-label="Quickstart Modes" id="qs-tablist">
           <button type="button" class="scenario-tab" role="tab" id="qs-tab-local" aria-selected="true" aria-controls="qs-panel" tabindex="0" data-qs="local">
             <span class="tab-num">1</span>
-            <span data-i18n="qsTabLocal">本地快速体验</span>
+            <span data-i18n="qsTabLocal">本机优先</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="qs-tab-vps" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-qs="vps">
             <span class="tab-num">2</span>
-            <span data-i18n="qsTabVps">部署至云服务器</span>
+            <span data-i18n="qsTabVps">全天自托管</span>
           </button>
           <button type="button" class="scenario-tab" role="tab" id="qs-tab-connect" aria-selected="false" aria-controls="qs-panel" tabindex="-1" data-qs="connect">
             <span class="tab-num">3</span>
-            <span data-i18n="qsTabConnect">接入工作电脑</span>
+            <span data-i18n="qsTabConnect">接入电脑</span>
           </button>
         </div>
 
         <div class="stamped-card qs-panel" id="qs-panel" role="tabpanel" tabindex="0" aria-labelledby="qs-tab-local">
-          <p class="qs-desc" id="qs-desc">拉下代码后执行一条命令，即可在临时目录启动本地服务端（127.0.0.1:8787）与测试连接器，并输出登录链接：</p>
+          <p class="qs-desc" id="qs-desc">选择带配套 Steward 归档的发行版。保留终端，访问打印的地址，用 ~/.otto-local/login.json 中的 LOGIN_PASSWORD 登录。在「机器」添加目录，无需管家 API 密钥即可执行只读检查。事项中出现报告和 Git 证据即完成。</p>
           <div class="code-block">
             <div class="code-head">
-              <span id="qs-code-label">Local dev stack</span>
+              <span id="qs-code-label">Node 24 · Local-First</span>
               <button type="button" class="copy-btn" data-copy-target="qs-code" data-i18n="copyBtn">复制</button>
             </div>
-            <pre><code id="qs-code">corepack pnpm install --frozen-lockfile
-pnpm local:up</code></pre>
+            <pre><code id="qs-code">npx @isaac2ingrid/otto local</code></pre>
           </div>
+          <p class="qs-desc" id="qs-note">本地 Agent 可能计费。电脑休眠会暂停后台巡检和远程监控。用 otto doctor --bundle 预览诊断包。需要隔离的开发环境，可在仓库执行 corepack pnpm install --frozen-lockfile，再运行 pnpm local:up。</p>
         </div>
       </div>
     </section>
@@ -338,9 +340,9 @@ pnpm local:up</code></pre>
     <section class="section" id="docs">
       <div class="container">
         <div class="section-head">
-          <span class="section-kicker" data-i18n="docsKicker">文档</span>
-          <h2 data-i18n="docsTitle">架构决策与说明文档</h2>
-          <p data-i18n="docsSub">核心 ADR（对话式事项、常驻岗位、跨仓项目依赖、托管技能、有界岗位扇出）及自托管运维指南均整理在仓库 docs/ 目录中。</p>
+          <span class="section-kicker" data-i18n="docsKicker">参考资料</span>
+          <h2 data-i18n="docsTitle">操作指南与架构决策</h2>
+          <p data-i18n="docsSub">查阅运行手册，或按主题阅读截至 ADR-0043 的架构决策。</p>
         </div>
 
         <div class="docs-grid" id="docs-grid"></div>
@@ -350,7 +352,7 @@ pnpm local:up</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <span data-i18n="footerCopy">Otto · MIT License</span>
+      <span data-i18n="footerCopy">Otto · MIT 许可证</span>
       <div class="footer-links" id="footer-links"></div>
     </div>
   </footer>
