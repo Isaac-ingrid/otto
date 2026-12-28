@@ -1,3 +1,4 @@
+import { protectedTarget, withWorkspaceMutation } from "./owner-takeover.ts";
 // Read-only machine worktree inspection & controlled cleanup engine (Direction E).
 // Invariants (ADR-0022):
 // 1. Audit is strictly read-only (`git --no-optional-locks`, never runs `prune` or modifies files).
@@ -595,6 +596,7 @@ export async function executeWorktreeCleanup(
   deps: WorktreeCleanupDeps,
   args: WorktreeCleanupArgs,
 ): Promise<WorktreeCleanupResult> {
+
   const worktreesRoot = join(deps.stateDir, "worktrees");
   const confirmedRisks = args.confirmedRisks === true;
   const allWorkers = deps.store.listWorkers();
@@ -610,14 +612,14 @@ export async function executeWorktreeCleanup(
 
   for (const target of args.targets) {
     outcomes.push(
-      await cleanupSingleTarget({
+      await withWorkspaceMutation(deps.store,{repoId:target.repoId},() => cleanupSingleTarget({
         deps,
         worktreesRoot,
         confirmedRisks,
         allWorkers,
         target,
         reposToPrune,
-      }),
+      })),
     );
   }
 
@@ -626,6 +628,7 @@ export async function executeWorktreeCleanup(
     const repo = deps.store.getRepo(repoId);
     if (!repo || repo.capability.kind !== "git") continue;
     try {
+      if (deps.store.database.prepare("SELECT 1 FROM owner_takeover WHERE repoId=? AND releasedAt IS NULL").get(repoId)) continue;
       await gitMutate(repo.path, ["worktree", "prune"]);
       prunedRepoIds.push(repoId);
     } catch {
@@ -748,6 +751,15 @@ async function cleanupSingleTarget(input: {
     }
   }
 
+  const occupied = (branch?: string | null) => protectedTarget(deps.store,{
+    ...matchedWorker,repoId:repo.repoId,branch,worktree:candidatePath,
+  });
+  const blocked = (): WorktreeCleanupItemOutcome => ({
+    targetKey,kind:target.kind,repoId:repo.repoId,workerId:matchedWorker?.workerId ?? null,
+    worktreeKey:target.kind === "orphan_dir" ? target.worktreeKey : null,
+    branch:matchedWorker?.branch ?? null,status:"blocked_locked",
+  });
+  if (occupied(matchedWorker?.branch)) return blocked();
   const containment = await inspectManagedContainment(worktreesRoot, expectedBucket, repo.path, candidatePath);
   if (!containment.managed || containment.isSymlink) {
     return {
@@ -805,6 +817,7 @@ async function cleanupSingleTarget(input: {
   ]);
 
   const effectiveBranch = liveGit.branch ?? matchedWorker?.branch ?? null;
+  if (occupied(effectiveBranch)) return blocked();
   if (
     target.expectedBranch !== undefined &&
     target.expectedBranch !== null &&

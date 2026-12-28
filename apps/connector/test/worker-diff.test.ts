@@ -67,6 +67,11 @@ describe("collectWorkerDiff & UTF-8 byte slicing", () => {
     expect(res.diff.patch).toContain("export const x = 42;");
 
     const byPath = new Map(res.diff.files.map((f) => [f.path, f]));
+    const renamed = await collectWorkerDiff({ workDir: wt.path, base: wt.base, filePath: "DOCS.md" });
+    expect(renamed).toMatchObject({ ok: true, diff: { patch: expect.stringContaining("rename from README.md"),
+      files: expect.arrayContaining([expect.objectContaining({ path: "DOCS.md", patchDigestVersion: 1 })]) } });
+    const binary = await collectWorkerDiff({ workDir: wt.path, base: wt.base, filePath: "bin.dat" });
+    expect(binary.ok && binary.diff.files.find(f => f.binary)?.patchDigest).toBeUndefined();
     expect(byPath.get("DOCS.md")).toMatchObject({ status: "R", oldPath: "README.md", binary: false });
     expect(byPath.get("bin.dat")).toMatchObject({ status: "A", binary: true });
     expect(byPath.get("src/new.ts")).toMatchObject({ status: "U", insertions: 1, deletions: 0, binary: false });
@@ -100,6 +105,7 @@ describe("collectWorkerDiff & UTF-8 byte slicing", () => {
     expect(singleHuge.ok).toBe(true);
     if (singleHuge.ok) {
       expect(singleHuge.diff.patchTruncated).toBe(true);
+      expect(singleHuge.diff.files[0]?.patchDigest).toBeUndefined();
       expect(WorkerDiffPayloadSchema.safeParse(singleHuge.diff).success).toBe(true);
     }
 
@@ -109,6 +115,56 @@ describe("collectWorkerDiff & UTF-8 byte slicing", () => {
         code: "invalid_path",
       });
     }
+  });
+
+  it("hashes before redaction, includes the final newline and certifies only canonical context", async () => {
+    const opts = { workDir: repo, base: "HEAD", filePath: "new.txt", extraSecrets: ["secret-one-1234", "secret-two-1234"] };
+    const digest = async (text: string, contextLines?: number) => {
+      writeFileSync(join(repo, "new.txt"), text);
+      const result = await collectWorkerDiff({ ...opts, contextLines });
+      if (!result.ok) throw Error(result.code);
+      expect(result.diff.patch).not.toContain("secret");
+      return result.diff.files[0]?.patchDigest;
+    };
+    const first = await digest("secret-one-1234");
+    expect(first).toMatch(/^[a-f0-9]{64}$/);
+    expect(await digest("secret-one-1234", 3)).toBe(first);
+    expect(await digest("secret-two-1234")).not.toBe(first);
+    expect(await digest("secret-one-1234\n")).not.toBe(first);
+    expect(await digest("secret-one-1234", 4)).toBeUndefined();
+  });
+
+  it("checks the live local takeover lock and sends only a matching guarded prompt", async () => {
+    const stateDir = join(dir, "state");
+    const store = new LocalStore(join(stateDir, "connector.sqlite"));
+    const workerId = "guarded", threadId = "t_review";
+    store.addRepo({ repoId: repo, name: "repo", path: repo,
+      capability: { kind: "git", gitRoot: repo, defaultBranch: "main", remote: null } });
+    const scenario = writeScenario(dir, "review", [reportRun({ status: "done", summary: "one" }),
+      reportRun({ status: "done", summary: "two" })]);
+    let settled = 0;
+    const manager = new WorkerManager({ store, stateDir, adapters: [fakePiAdapter(stateDir, scenario)],
+      emit: (_, event) => { if (event.type === "settled") settled++; } });
+    try {
+      const result = await manager.startWorker("initial", { workerId, threadId, repoId: repo, mode: "write", prompt: "start" });
+      await waitFor(() => settled === 1, 15000, "settled");
+      writeFileSync(join(result.worktree!, "note.txt"), "one\n");
+      const read = await manager.diffWorker({ workerId, filePath: "note.txt" });
+      if (!read.ok) throw Error(read.code);
+      const { branch, base, head, files } = read.diff;
+      const args = { workerId, text: "revise", reviewGuard: { threadId, branch, revision: "c".repeat(64),
+        files: [{ path: "note.txt", baseSha: base, headSha: head, expectedPatchDigest: files[0]!.patchDigest, patchDigestVersion: 1 }] } };
+      const send = (suffix: string) => manager.handleCommand("review:" + suffix, "send", args, workerId);
+      const blocked = send("locked");
+      store.database.exec(`INSERT INTO owner_takeover(takeoverId,threadId,workerId,repoId,branch,worktreeKey,
+        remoteName,remoteDigest,deviceId,status,createdAt,updatedAt)
+        VALUES ('lock','t_review','guarded','repo','branch','key','remote','digest','dev','ACTIVE',1,1)`);
+      await expect(blocked).rejects.toMatchObject({ code: "owner_takeover" });
+      store.database.exec("UPDATE owner_takeover SET releasedAt=2,status='RELEASED'");
+      await expect(send("ok")).resolves.toMatchObject({ delivery: "prompt" });
+      await waitFor(() => settled === 2, 15000, "guarded send");
+      await manager.stopProcess(workerId);
+    } finally { manager.stop(); store.close(); }
   });
 
   it("wires WorkerManager.diffWorker and cleans readonly/zero-ahead worktrees with force=false", async () => {
@@ -151,6 +207,19 @@ describe("collectWorkerDiff & UTF-8 byte slicing", () => {
       expect(dirtyDiff.ok).toBe(true);
       if (dirtyDiff.ok) expect(dirtyDiff.diff.files.map((f) => f.path)).toContain("note.txt");
 
+      if (!dirtyDiff.ok) throw Error("missing diff");
+      const { head, branch, base, files } = dirtyDiff.diff;
+      const args = { workerId: "w-diff-1", text: "repair", reviewGuard: {
+        threadId: "t-diff-1", branch, revision: "a".repeat(64),
+        files: [{ path: "note.txt", baseSha: base, headSha: head, patchDigestVersion: 1,
+          expectedPatchDigest: files[0]!.patchDigest }],
+      } };
+      writeFileSync(join(started.worktree!, "note.txt"), "changed after preflight\n");
+      await expect(manager.handleCommand("review:stale", "send", args, args.workerId))
+        .rejects.toMatchObject({ code: "stale_diff" });
+      expect(store.getWorker(args.workerId)?.state).toBe("idle");
+      await expect(manager.handleCommand("review:invalid", "send", { text: "no anchor" }, args.workerId))
+        .rejects.toMatchObject({ code: "invalid_review" });
       await expect(manager.cleanupWorktree("w-diff-1", false)).rejects.toMatchObject({ code: "worktree_dirty" });
       rmSync(join(started.worktree!, "note.txt"));
       await expect(manager.cleanupWorktree("w-diff-1", false)).resolves.toMatchObject({ removed: started.worktree });

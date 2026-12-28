@@ -1,7 +1,11 @@
 // Deterministic L1 Worker Checkpoint collector (`worker_checkpoint` -> `worker_checkpoint_result`).
 // Summarizes normalized session history (`pi`, `claude-code`, `codex`) plus live Git worktree
 // facts into a compact, secret-redacted snapshot within WORKER_CHECKPOINT_MAX_BYTES (32 KiB).
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { promisify } from "node:util";
+import type { WorkerRow } from "./store.ts";
 import {
   L1_CHECKPOINT_MARKER,
   WORKER_CHECKPOINT_MAX_BYTES,
@@ -242,6 +246,13 @@ export function injectL1CheckpointIntoPrompt(prompt: string, block: string | nul
   return `${block}\n\n${prompt}`;
 }
 
+/** Project only repository-relative Git names, never touchedFiles (raw tool arguments). */
+export function ownerCheckpointFiles(result:WorkerCheckpointResult,secrets:readonly string[]) {
+  if (!result.ok) return [];
+  return (result.checkpoint.git?.changedFiles ?? []).filter(f => f && !/^(?:[\\/]|\w:)|\.\.|[\r\n]/.test(f))
+    .slice(0,32).map(f => cleanText(f,256,secrets)).filter(Boolean);
+}
+
 export interface CollectWorkerCheckpointOptions {
   workerId: string;
   agent: string;
@@ -356,4 +367,108 @@ export async function collectWorkerCheckpoint(opts: CollectWorkerCheckpointOptio
   }
 
   return { ok: true, checkpoint: payload };
+}
+
+export type CheckpointVersion = (
+  workerId: string,
+  threadId: string,
+) => Promise<{ revision: number; prepare: boolean } | null>;
+const execGit = promisify(execFile);
+
+// ADR-0039: no prompts, transcript, command arguments, absolute paths or diff
+// content are persisted. A dirty untracked file cannot be verified via git diff.
+export async function idleGitSnapshot(w: WorkerRow, cwd: string, secrets: readonly string[], signal: AbortSignal) {
+  const git = async (...args: string[]) =>
+    (
+      await execGit("git", ["--no-optional-locks", ...args], {
+        cwd,
+        signal,
+        windowsHide: true,
+        timeout: 1200,
+        maxBuffer: 128 * 1024,
+        encoding: "buffer",
+      })
+    ).stdout;
+  const head = (await git("rev-parse", "--verify", "HEAD")).toString().trim();
+  const [branch, status, diff, files] = await Promise.all([
+    git("branch", "--show-current"),
+    git("status", "--porcelain=v1", "-z"),
+    git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"),
+    git("diff", "--no-ext-diff", "--name-only", "-z", w.base && /^[a-f0-9]{40,64}$/.test(w.base) ? w.base : "HEAD"),
+  ]);
+  if (!/^[a-f0-9]{40,64}$/.test(head) || head !== (await git("rev-parse", "HEAD")).toString().trim()) return null;
+  const paths = files.toString().split("\0").filter(Boolean);
+  const dirty = status.toString().split("\0").filter(Boolean);
+  const repo = createHash("sha256")
+    .update(JSON.stringify([w.repoId, cwd, w.sessionId, w.agent, w.account, w.base]))
+    .digest("hex");
+  const fingerprint = createHash("sha256")
+    .update(repo)
+    .update(head)
+    .update(branch)
+    .update(status)
+    .update(diff)
+    .digest("hex");
+  const payload = JSON.stringify({
+    repo,
+    head,
+    fingerprint,
+    agent: w.agent,
+    branch: cleanText(branch.toString(), 160, secrets),
+    dirty: dirty.length,
+    verifiable: !dirty.some((x) => x.startsWith("?? ")),
+    verificationRef: w.contractJson ? "local_gate:" + w.workerId : null,
+    changedFiles: paths.slice(0, 24).map((f) => cleanText(f, 160, secrets)),
+  });
+  return Buffer.byteLength(payload) <= 8192 ? payload : null;
+}
+
+export async function boundedIdle<T>(fn: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T | null> {
+  const controller = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(
+          () => {
+            controller.abort();
+            resolve(null);
+          },
+          Math.min(ms, 2000),
+        );
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function verifiedIdleBlock(
+  saved: { workerId: string; threadId: string; revision: number; capturedAt: number; payload: string },
+  w: WorkerRow,
+  current: string | null,
+  check: CheckpointVersion,
+) {
+  if (
+    !current ||
+    saved.workerId !== w.workerId ||
+    saved.threadId !== w.threadId ||
+    current !== saved.payload ||
+    Date.now() - saved.capturedAt > 86400000 ||
+    saved.capturedAt > Date.now()
+  )
+    return null;
+  const data = JSON.parse(current);
+  if (!data.verifiable) return null;
+  const version = await check(w.workerId, w.threadId).catch(() => null);
+  if (!version?.prepare || version.revision !== saved.revision) return null;
+  const block = wrapPeerAgentMessage({
+    kind: "handoff",
+    fromLabel: w.workerId,
+    body: "Git L1 (historical) " + current,
+  });
+  return Buffer.byteLength(block) <= L1_HANDOFF_CHECKPOINT_MAX_BYTES ? block : null;
 }

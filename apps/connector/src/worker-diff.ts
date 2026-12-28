@@ -4,6 +4,7 @@
 // Collects changed file summaries (`base` vs working tree + untracked files) and unified
 // diff patches with strict byte budgets, `execFile("git", ..., ["--", filePath])` argv
 // isolation (zero shell), symlink/traversal guards, and secret redaction.
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, lstatSync, openSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
@@ -72,7 +73,7 @@ function formatUntrackedPatch(relPath: string, content: string): string {
     return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n`;
   }
   const rawLines = content.endsWith("\n") ? content.slice(0, -1).split("\n") : content.split("\n");
-  const body = rawLines.map((l) => `+${l}`).join("\n");
+  const body = rawLines.map((l) => `+${l}`).join("\n") + (content.endsWith("\n") ? "" : "\n\\ No newline at end of file");
   return `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${rawLines.length} @@\n${body}\n`;
 }
 
@@ -150,6 +151,13 @@ export async function collectWorkerDiff(opts: CollectWorkerDiffOptions): Promise
   }
 
   const ctx = Math.min(20, Math.max(0, opts.contextLines ?? 3));
+  // v1 is UTF-8, three context lines, literal pathspecs, full object ids and
+  // deterministic diff formatting. Never hash the redacted or clipped preview.
+  const diffArgs = ["--literal-pathspecs", "-c", "core.quotePath=true", "-c", "diff.suppressBlankEmpty=false",
+    "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--full-index", "--diff-algorithm=myers",
+    "--no-indent-heuristic", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+    "--no-relative", "-M50%"];
+  const patchArgs = [...diffArgs, `--unified=${ctx}`, baseSha];
   const [branchOut, aheadOut, statusOut, remoteRefs, headOut, commitsOut, nameStatusZ, numstatZ, untrackedZ] =
     await Promise.all([
       git(opts.workDir, ["rev-parse", "--abbrev-ref", "HEAD"]),
@@ -158,8 +166,8 @@ export async function collectWorkerDiff(opts: CollectWorkerDiffOptions): Promise
       git(opts.workDir, ["branch", "--all", "--contains", "HEAD"]),
       git(opts.workDir, ["rev-parse", "HEAD"]),
       git(opts.workDir, ["log", "--format=%H%x09%s", `-n`, String(WORKER_DIFF_MAX_COMMITS), `${baseSha}..HEAD`]),
-      git(opts.workDir, ["diff", "--name-status", "-M", "-z", baseSha]),
-      git(opts.workDir, ["diff", "--numstat", "-M", "-z", baseSha]),
+      git(opts.workDir, [...diffArgs, "--name-status", "-z", baseSha]),
+      git(opts.workDir, [...diffArgs, "--numstat", "-z", baseSha]),
       git(opts.workDir, ["ls-files", "--others", "--exclude-standard", "-z"]),
     ]);
 
@@ -193,29 +201,38 @@ export async function collectWorkerDiff(opts: CollectWorkerDiffOptions): Promise
       return { sha, subject: subject.slice(0, 500) };
     });
 
+  // Only certify a patch with a single, unambiguous file identity. Multi-file
+  // overviews are read-only until the user opens an individual file.
+  const selected = opts.filePath ?? (allFiles.length === 1 ? allFiles[0]?.path : undefined);
+  const file = selected && byPath.get(selected);
+  let rawPatch = "";
   let patch = "";
   let patchTruncated = false;
 
-  if (opts.filePath !== undefined) {
-    if (untrackedSet.has(opts.filePath)) {
-      const preview = readUntrackedPreview(opts.workDir, opts.filePath, WORKER_DIFF_INLINE_PATCH_MAX_BYTES);
+  if (selected && file && isSafeRelativeGitPath(selected)) {
+    if (untrackedSet.has(selected)) {
+      const preview = readUntrackedPreview(opts.workDir, selected, WORKER_DIFF_INLINE_PATCH_MAX_BYTES);
       if (preview && !preview.binary) {
-        const redacted = redactText(formatUntrackedPatch(opts.filePath, preview.text), opts.extraSecrets ?? []);
+        rawPatch = formatUntrackedPatch(selected, preview.text);
+        const redacted = redactText(rawPatch, opts.extraSecrets ?? []);
         const sliced = sliceUtf8ByBytes(redacted, WORKER_DIFF_INLINE_PATCH_MAX_BYTES);
         patch = sliced.text;
         patchTruncated = preview.truncated || sliced.truncated;
       } else if (preview?.binary) {
-        patch = `diff --git a/${opts.filePath} b/${opts.filePath}\nnew file mode 100644\nBinary files /dev/null and b/${opts.filePath} differ\n`;
+        file.binary = true;
+        patch = `diff --git a/${selected} b/${selected}\nnew file mode 100644\nBinary files /dev/null and b/${selected} differ\n`;
       }
     } else {
-      const rawDiff = (await git(opts.workDir, ["diff", "--no-ext-diff", `--unified=${ctx}`, "-M", baseSha, "--", opts.filePath])) ?? "";
-      const redacted = redactText(rawDiff, opts.extraSecrets ?? []);
+      const paths = file.oldPath ? [file.oldPath, selected] : [selected];
+      rawPatch = (await git(opts.workDir, [...patchArgs, "--", ...paths])) ?? "";
+      const redacted = redactText(rawPatch, opts.extraSecrets ?? []);
       const sliced = sliceUtf8ByBytes(redacted, WORKER_DIFF_INLINE_PATCH_MAX_BYTES);
       patch = sliced.text;
       patchTruncated = sliced.truncated;
     }
-  } else {
-    const rawTracked = (await git(opts.workDir, ["diff", "--no-ext-diff", `--unified=${ctx}`, "-M", baseSha])) ?? "";
+    if (opts.filePath === undefined && patchTruncated) patch = "";
+  } else if (opts.filePath === undefined) {
+    const rawTracked = (await git(opts.workDir, patchArgs)) ?? "";
     if (Buffer.byteLength(rawTracked, "utf8") > WORKER_DIFF_INLINE_PATCH_MAX_BYTES) {
       patch = "";
       patchTruncated = true;
@@ -261,8 +278,24 @@ export async function collectWorkerDiff(opts: CollectWorkerDiffOptions): Promise
     filesTruncated,
   };
 
+  if (file && file.status !== "D" && !file.binary && !filesTruncated && !patchTruncated &&
+      ctx === 3 && headOut?.trim() && branchOut?.trim() && nameStatusZ !== null && numstatZ !== null &&
+      untrackedZ !== null && !/[\r\n\uFFFD]/.test(file.path + (file.oldPath ?? "")) &&
+      !/[\0\uFFFD]/.test(rawPatch) && rawPatch.startsWith("diff --git ") &&
+      !rawPatch.includes("\ndiff --git ") && rawPatch.includes("\n@@ ") &&
+      Buffer.byteLength(rawPatch) <= WORKER_DIFF_INLINE_PATCH_MAX_BYTES) {
+    file.patchDigestVersion = 1;
+    file.patchDigest = createHash("sha256").update(JSON.stringify([
+      1, baseSha, basePayload.head, basePayload.branch, file.status, file.oldPath, file.path, rawPatch,
+    ]), "utf8").digest("hex");
+  }
+
   let candidate: WorkerDiffPayload = { ...basePayload, patch, patchTruncated };
   if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > WORKER_DIFF_MESSAGE_MAX_BYTES) {
+    if (file) {
+      delete file.patchDigest;
+      delete file.patchDigestVersion;
+    }
     if (opts.filePath !== undefined) {
       const overhead = Buffer.byteLength(JSON.stringify({ ...basePayload, patch: "", patchTruncated: true }), "utf8") + 1024;
       const room = Math.max(0, WORKER_DIFF_MESSAGE_MAX_BYTES - overhead);
@@ -273,5 +306,12 @@ export async function collectWorkerDiff(opts: CollectWorkerDiffOptions): Promise
     }
   }
 
+  if (Buffer.byteLength(JSON.stringify(candidate), "utf8") > WORKER_DIFF_MESSAGE_MAX_BYTES) {
+    candidate = { ...basePayload, patch: "", patchTruncated: true };
+    while (candidate.files.length && Buffer.byteLength(JSON.stringify(candidate), "utf8") > WORKER_DIFF_MESSAGE_MAX_BYTES) {
+      candidate.files = candidate.files.slice(0, Math.floor(candidate.files.length / 2));
+      candidate.filesTruncated = true;
+    }
+  }
   return { ok: true, diff: candidate };
 }

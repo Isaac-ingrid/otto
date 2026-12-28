@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { WorkerManager, type StartWorkerArgs } from "../src/worker-manager.ts";
 import { VERSION } from "../src/version.ts";
@@ -105,7 +105,7 @@ describe("WorkerManager over fake-pi (connector-pi.md §4–§8, §11)", () => {
     // start_worker resolves once running (§6.3), with the worktree facts.
     expect(result.sessionId).toBe("w-test-worker-1");
     expect(result.branch).toBe("otto/fix-the-login-bug-1");
-    expect(result.cwd).toMatch(/state\/worktrees\/repo-a-[0-9a-f]{8}\/fix-the-login-bug-1$/);
+    expect(result.cwd?.split(sep).join("/")).toMatch(/state\/worktrees\/repo-a-[0-9a-f]{8}\/fix-the-login-bug-1$/);
     expect(result.worktree).toBe(result.cwd);
     expect(existsSync(join(result.cwd!, "fix.txt"))).toBe(true);
 

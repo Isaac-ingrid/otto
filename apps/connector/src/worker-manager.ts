@@ -1,3 +1,6 @@
+import { COMMITTEE_MEMBER_ID_RE, ReviewGuardSchema, type ReviewGuard } from "@isaac2ingrid/protocol";
+import { observeCouncilTree } from "./council-baseline.ts";
+import { boundedIdle, idleGitSnapshot, verifiedIdleBlock, injectL1CheckpointIntoPrompt, type CheckpointVersion, ownerCheckpointFiles } from "./worker-checkpoint.ts";
 // WorkerManager, docs/design/connector-pi.md §2/§4.4/§5/§6/§8/§9/§11: worker lifecycle,
 // command handling with dedup, locks, worktrees, event normalization into persisted
 // WorkerEvents (seq per worker, written to LocalStore BEFORE send), the merge of GitFacts
@@ -10,6 +13,8 @@ import type { AgentAdapter, Delivery, ErrorClass, RawAdapterEvent, StartSpec, Wo
 import { PartialInterruptError } from "./agent.ts";
 import { classifyError } from "./adjudication.ts";
 import { killOrphans, listDescendants, type ProcRef } from "./descendants.ts";
+import { isTakeoverCommand } from "@isaac2ingrid/protocol";
+import { assertReviewHead, stopTakeoverWriter, protectedTarget, withWorkspaceMutation, handleTakeover } from "./owner-takeover.ts";
 import { collectGitFacts } from "./git-facts.ts";
 import { HookExecutionError, runWorktreeHook } from "./hooks.ts";
 import { openPr, PrError, type PrExec } from "./pr.ts";
@@ -116,6 +121,7 @@ export class CommandError extends Error {
 
 /** `send` args (connector-pi.md §6.1/§6.2): intent picks the delivery per the state table. */
 export interface SendArgs {
+  reviewGuard?: ReviewGuard;
   workerId: string;
   text: string;
   intent: "now" | "after" | "auto";
@@ -176,6 +182,7 @@ function isSupersededWorker(worker: WorkerRow | null | undefined): boolean {
 
 /** `start_worker` args (connector-pi.md §6.1 / protocol §6.2). */
 export interface StartWorkerArgs {
+  councilSeatId?: string;
   workerId: string;
   threadId: string;
   repoId: string;
@@ -190,6 +197,7 @@ export interface StartWorkerArgs {
   /** ADR-0030: distinguishes same-agent slot handoff vs cross-engine in-place handoff. */
   handoffReason?: HandoffReason;
   base?: string;
+  reviewHead?: string;
   images?: { data: string; mimeType: string }[];
   model?: string;
   modelSource?: 'agent-default' | 'task-default' | 'override';
@@ -239,6 +247,7 @@ export interface RecoveryOptions {
 }
 
 export interface WorkerManagerOptions {
+  checkpointVersion?: CheckpointVersion;
   store: LocalStore;
   stateDir: string;
   /** Every agent this connector drives (issue #17: pi + Claude Code). The first entry is
@@ -298,6 +307,7 @@ const LOCAL_ONLY_ARGS = [
 
 export class WorkerManager {
   private readonly store: LocalStore;
+  private readonly checkpointVersion?: CheckpointVersion;
   private readonly stateDir: string;
   /** Every agent behind the contract (issue #17), keyed by kind; the default handles
    *  commands that name no agent (legacy rows included — their worker.agent is 'pi'). */
@@ -374,6 +384,7 @@ export class WorkerManager {
    * continuation note. Survives process_exit (the process dies before the respawn); a new
    * start_worker for the same id overwrites it.
    */
+  private readonly councilTrees = new Map<string,{seatId:string;cwd:string;repoId:string;before:Awaited<ReturnType<typeof observeCouncilTree>>}>();
   private readonly runPrompts = new Map<string, string>();
   /** Stage 3 local deterministic gate contract per worker (write runs). */
   private readonly workerContracts = new Map<string, WorkerContract>();
@@ -386,6 +397,7 @@ export class WorkerManager {
 
   constructor(options: WorkerManagerOptions) {
     this.store = options.store;
+    this.checkpointVersion = options.checkpointVersion;
     this.stateDir = options.stateDir;
     const list = options.adapters ?? (options.adapter ? [options.adapter] : [new PiAdapter({ stateDir: options.stateDir })]);
     if (list.length === 0) throw new Error("WorkerManager needs at least one AgentAdapter");
@@ -511,6 +523,11 @@ export class WorkerManager {
     return Promise.all([...this.adapters.values()].map((a) => a.stopProcess(workerId))).then(() => undefined);
   }
 
+  private workerPidsFor(workerId: string) {
+    return [...this.adapters.values()].flatMap(a => a.workerPids?.() ?? [])
+      .filter(p => p.workerId === workerId).map(p => p.pid);
+  }
+
   /** Handles a steward command envelope; returns data for cmd_result or throws CommandError. */
   async handleCommand(
     commandId: string,
@@ -518,6 +535,22 @@ export class WorkerManager {
     args: Record<string, unknown>,
     envelopeWorkerId?: string,
   ): Promise<unknown> {
+    if (isTakeoverCommand(kind)) {
+      return handleTakeover({
+        store: this.store, stateDir: this.stateDir,
+        pids: id => this.workerPidsFor(id),
+        busy: w => this.transitions.has(w.workerId) || this.launching.has(w.workerId),
+        running: w => [...this.adapters.values()].some(a => a.isRunning?.(w.workerId)),
+        stop: w => this.supersedeStopSource(w,"attended_handoff"),
+        files: async workerId => {
+          const result = await this.checkpointWorker({workerId});
+          return ownerCheckpointFiles(result,this.redactionSecrets());
+        },
+      },commandId,kind,args);
+    }
+    const target = this.store.getWorker(String(args.workerId ?? envelopeWorkerId ?? ""));
+    if (kind !== "stop_process" && target && protectedTarget(this.store,target))
+      throw new CommandError("owner_takeover","owner_takeover");
     switch (kind) {
       case "start_worker":
         rejectLocalOnlyArgs(args);
@@ -527,8 +560,19 @@ export class WorkerManager {
           commandWorkerId(args, envelopeWorkerId, kind),
           () => this.startWorker(commandId, parseStartWorkerArgs(args)),
         );
-      case "send":
-        return this.sendToWorker(commandId, parseSendArgs(args, envelopeWorkerId));
+      case "send": {
+        const input = parseSendArgs(args, envelopeWorkerId);
+        if (args.reviewGuard !== undefined || args.expectedPatchDigest !== undefined || commandId.startsWith("review:")) {
+          const guard = ReviewGuardSchema.safeParse(args.reviewGuard);
+          if (!guard.success || !target || target.workerId !== envelopeWorkerId ||
+              target.workerId !== input.workerId || args.images !== undefined) {
+            throw new CommandError("invalid_review", "invalid_review");
+          }
+          input.reviewGuard = guard.data;
+          return withWorkspaceMutation(this.store, target, () => this.sendToWorker(commandId, input));
+        }
+        return this.sendToWorker(commandId, input);
+      }
       case "interrupt":
         return this.interruptWorker(commandId, parseInterruptArgs(args, envelopeWorkerId));
       case "stop_process": {
@@ -604,6 +648,12 @@ export class WorkerManager {
   }
 
   async startWorker(commandId: string, args: StartWorkerArgs): Promise<StartWorkerResult> {
+    const source = args.handoffFromWorkerId && this.store.getWorker(args.handoffFromWorkerId);
+    if (source && protectedTarget(this.store,source)) throw new CommandError("owner_takeover","owner_takeover");
+    return withWorkspaceMutation(this.store,{...args,branch:args.base},() => this.startUnclaimed(commandId,args));
+  }
+
+  private async startUnclaimed(commandId: string, args: StartWorkerArgs): Promise<StartWorkerResult> {
     // ADR-0035 Decision 1 race guard: refuse new `start_worker` commands while draining before
     // acquiring locks or writing rows; Steward parks the command back to `queued` with `held = 1`.
     if (this.store.isDraining(this.now())) {
@@ -633,6 +683,7 @@ export class WorkerManager {
 
     // --- §3 capability gate (issue #17): the command's agent must exist here, and its
     // honest declarations are enforced — never quietly run a task the agent cannot honor.
+    if (protectedTarget(this.store,{...args,branch:args.base})) throw new CommandError("owner_takeover","owner_takeover");
     const agentKind = args.agent ?? "pi";
     const adapter = this.adapterFor(agentKind);
     this.validateRequestedModel(adapter, args.model);
@@ -652,6 +703,7 @@ export class WorkerManager {
     // column is write-once). A start under a different agent would launch under the new
     // adapter while every later command still routes to the old one — reject instead.
     const existingRow = this.store.getWorker(args.workerId);
+    if (isSupersededWorker(existingRow)) throw new CommandError("worker_superseded","worker_superseded");
     if (existingRow && (existingRow.agent ?? "pi") !== agentKind) {
       throw new CommandError(
         "agent_mismatch",
@@ -737,6 +789,9 @@ export class WorkerManager {
     repo: RegisteredRepo,
     preResolvedAccountSpec?: Pick<StartSpec, "account" | "accountDir" | "managedAccount">,
   ): Promise<StartWorkerResult> {
+    const prior = args.handoffFromWorkerId && this.store.getWorker(args.handoffFromWorkerId);
+    if (protectedTarget(this.store,{...args,branch:args.base}) || (prior && protectedTarget(this.store,prior)))
+      throw new CommandError("owner_takeover","owner_takeover");
     const agentKind = args.agent ?? "pi";
     const adapter = this.adapterFor(agentKind); // unknown agents never reach a lock or a row
     this.validateRequestedModel(adapter, args.model);
@@ -803,6 +858,10 @@ export class WorkerManager {
           adoptedWorktree = await resolveHandoffWorktree(
             {
               worktrees: this.worktrees,
+              assertAvailable:(worktree,branch) => {
+                if (protectedTarget(this.store,{repoId:args.repoId,worktree,branch}))
+                  throw new CommandError("owner_takeover","owner_takeover");
+              },
               listWorkers: () => this.store.listWorkers(),
               isAdapterRunning: (w) => Boolean(this.adapterOfWorkerOrNull(w)?.isRunning?.(w.workerId)),
               clearWorkerWorktree: (id) => this.store.clearWorkerWorktree(id),
@@ -922,23 +981,45 @@ export class WorkerManager {
         }
       }
 
-      // ADR-0030 Decision 6: Connector-local L1 checkpoint zero-RTT injection (bounded <= 3 s).
+      if (args.reviewHead) {
+        if (!readonlyWorktree || base !== args.reviewHead) throw new CommandError("head_changed","head_changed");
+        await assertReviewHead(cwd,args.reviewHead);
+      }
+
+      // ADR-0039: verify the source on the current connection before any L1 injection.
       let effectivePrompt = args.prompt;
       if (args.handoffFromWorkerId || args.prompt.includes(L1_CHECKPOINT_MARKER)) {
-        effectivePrompt = await collectAndInjectL1HandoffCheckpoint(
-          {
-            readNormalizedHistory: (w, maxBytes) => this.readNormalizedHistory(w, undefined, maxBytes),
-            redactionSecrets: () => this.redactionSecrets(),
-            emitSkipped: () => this.emitEvent(args.workerId, "progress", { phase: "handoff_checkpoint_skipped" }),
-            timeoutMs: this.l1CheckpointTimeoutMs,
-          },
-          {
-            prompt: args.prompt,
-            sourceSnapshot: handoffSourceSnapshot,
-            repo,
-            adopted: { worktree, base },
-          },
-        );
+        const source=handoffSourceSnapshot;
+        const saved=source && this.store.takeIdleCheckpoint(source.workerId);
+        if (saved && source) {
+          const block=await boundedIdle(async signal=>{
+            if (!this.checkpointVersion || protectedTarget(this.store,source)) return null;
+            const current=await idleGitSnapshot(source,cwd,this.redactionSecrets(),signal);
+            return verifiedIdleBlock(saved,source,current,this.checkpointVersion);
+          },this.l1CheckpointTimeoutMs);
+          if (!block && args.mode==="write" && args.prompt.includes("【交接简报】"))
+            throw new CommandError("checkpoint_unverified","Worktree or checkpoint changed. Start a fresh task.");
+          effectivePrompt=injectL1CheckpointIntoPrompt(args.prompt,block);
+        } else {
+          effectivePrompt = await collectAndInjectL1HandoffCheckpoint(
+            {
+              readNormalizedHistory: (w, maxBytes) => this.readNormalizedHistory(w, undefined, maxBytes),
+              redactionSecrets: () => this.redactionSecrets(),
+              emitSkipped: () => this.emitEvent(args.workerId, "progress", { phase: "handoff_checkpoint_skipped" }),
+              timeoutMs: this.l1CheckpointTimeoutMs,
+            },
+            {
+              prompt: args.prompt,
+              sourceSnapshot: handoffSourceSnapshot,
+              repo,
+              adopted: { worktree, base },
+            },
+          );
+          if (source && this.checkpointVersion) {
+            const version=await this.checkpointVersion(source.workerId,source.threadId).catch(()=>null);
+            if (!version || version.revision!==0) effectivePrompt=injectL1CheckpointIntoPrompt(args.prompt,null);
+          }
+        }
       }
       if (this.stopRequested.has(args.workerId)) {
         throw new CommandError("aborted", "worker was stopped during startup");
@@ -985,6 +1066,11 @@ export class WorkerManager {
       };
 
       try {
+        if (args.councilSeatId && args.mode === "readonly") {
+          const before = await observeCouncilTree(cwd,args.repoId);
+          if (this.stopRequested.has(args.workerId)) throw new CommandError("aborted","stopped during observation");
+          this.councilTrees.set(args.workerId,{seatId:args.councilSeatId,cwd,repoId:args.repoId,before});
+        }
         handle = await adapter.start(spec);
       } catch (err) {
         if (this.stopRequested.has(args.workerId)) {
@@ -1037,6 +1123,7 @@ export class WorkerManager {
     } catch (err) {
       releaseLock(this.stateDir, args.workerId);
       this.active.delete(args.workerId);
+      this.councilTrees.delete(args.workerId);
       // The launch failed (or was aborted by a stop): the original prompt is void either way.
       this.runPrompts.delete(args.workerId);
       const rollbackWorktree = async (processRan: boolean) => {
@@ -1176,10 +1263,11 @@ export class WorkerManager {
    *  Cancels timers, stops the adapter, flushes deferred sends with "superseded", cleans orphans,
    *  forgets watchdog, clears runPrompts, marks `idle`/`superseded:<reason>`, and NEVER calls
    *  `pumpQueuedWorkers()` (the handoff successor takes the serial slot immediately). */
-  private async supersedeStopSource(prev: WorkerRow, handoffReason: HandoffReason): Promise<void> {
+  private async supersedeStopSource(prev: WorkerRow, handoffReason: HandoffReason | "attended_handoff"): Promise<void> {
     const prevId = prev.workerId;
     const wasInFlight = IN_FLIGHT_STATES.has(prev.state) || prev.state === "lost";
     this.cancelIdleReclaim(prevId);
+    this.deferredAutoResumes.delete(prevId);
     const timer = this.resumeTimers.get(prevId);
     if (timer) {
       clearTimeout(timer);
@@ -1201,7 +1289,10 @@ export class WorkerManager {
     // never schedules auto-resume or pumps the serial queue out from under the successor.
     this.store.setWorkerState(prevId, "idle", `superseded:${handoffReason}`);
     const owner = this.adapterOfWorkerOrNull(prev);
-    if (owner) await owner.stopProcess(prevId).catch(() => undefined);
+    if (handoffReason === "attended_handoff") {
+      await stopTakeoverWriter(this.store, prevId, this.workerPidsFor(prevId), this.listDescendantsFn,
+        () => this.stopProcessEverywhere(prevId), this.killOrphansFn);
+    } else if (owner) await owner.stopProcess(prevId).catch(() => undefined);
     else await this.stopProcessEverywhere(prevId).catch(() => undefined);
     await this.flushDeferredSends(prevId, "superseded");
     await this.cleanupOrphans(prevId);
@@ -1327,7 +1418,7 @@ export class WorkerManager {
     const inFlight = workers.some((w) => w.mode === "write" && IN_FLIGHT_STATES.has(w.state));
     const lost = workers.some((w) => w.mode === "write" && w.state === "lost"); // resume may still bring it back
     const next = workers.find((w) => w.state === "queued"); // creation order (FIFO)
-    if (!next || inFlight || lost) return;
+    if (!next || inFlight || lost || protectedTarget(this.store,next)) return;
     const queued = this.store.getQueuedStart(next.workerId);
     if (!queued) {
       // The persisted start args vanished (e.g. a queue row from before this feature's
@@ -1364,7 +1455,7 @@ export class WorkerManager {
     try {
       // The command result already went out with queued:true; the `started` event (emitted
       // by launchWorker) is what tells the steward the run is now live.
-      await this.launchWorker(queued.commandId, args, repo);
+      await withWorkspaceMutation(this.store,{ ...worker,branch:args.base },() => this.launchWorker(queued.commandId,args,repo));
     } catch (err) {
       if (err instanceof CommandError && err.code === "aborted") {
         // A stop_process settled this worker while the launch was between its synchronous
@@ -1414,6 +1505,11 @@ export class WorkerManager {
    * refuses outright while the worker may still use it (in flight, queued, or awaiting a
    * resume). Nothing in the connector ever deletes a worktree on its own (§8.2). */
   async cleanupWorktree(workerId: string, force: boolean): Promise<{ removed: string }> {
+    return withWorkspaceMutation(this.store,this.store.getWorker(workerId) ?? {workerId},
+      () => this.cleanupUnclaimed(workerId,force));
+  }
+
+  private async cleanupUnclaimed(workerId: string, force: boolean): Promise<{ removed: string }> {
     const worker = this.store.getWorker(workerId);
     if (!worker) throw new CommandError("not_found", `worker ${workerId} is unknown on this machine`);
     if (!worker.worktree) {
@@ -1655,6 +1751,11 @@ export class WorkerManager {
    *  `pr_created{url}` / `pr_failed{stage,message}` — so the chat hears it asynchronously
    *  even though the command result settles with the URL too. */
   async prWorker(commandId: string, workerId: string, title: string, body: string): Promise<{ url: string; branch: string }> {
+    return withWorkspaceMutation(this.store,this.store.getWorker(workerId) ?? {workerId},
+      () => this.publishUnclaimed(commandId,workerId,title,body));
+  }
+
+  private async publishUnclaimed(commandId: string, workerId: string, title: string, body: string) {
     const worker = this.requireWorker(workerId);
     if (!worker.worktree || !worker.branch) {
       throw new CommandError(
@@ -1755,6 +1856,36 @@ export class WorkerManager {
    * `after`), idle-hot prompts, idle-cold relaunches the process with `--session-id`, and
    * starting/lost/recovering queue until the transition completes. §6.3 image cap applies.
    */
+  // A guarded prompt must never enter a pending/serial/mid-run queue that
+  // could deliver it later without its version check.
+  private assertReviewTarget(worker: WorkerRow, guard: ReviewGuard): void {
+    const current = this.requireWorker(worker.workerId);
+    if (protectedTarget(this.store, current)) throw new CommandError("owner_takeover", "owner_takeover");
+    if (current.mode !== "write" || !current.worktree || current.worktreeCleanedAt || current.worktree !== worker.worktree ||
+        current.repoId !== worker.repoId || current.base !== worker.base || current.agent !== worker.agent ||
+        current.account !== worker.account || current.lastOutcome !== worker.lastOutcome ||
+        current.threadId !== guard.threadId || current.branch !== guard.branch ||
+        current.sessionId !== worker.sessionId || current.state !== "idle" || isSupersededWorker(current) ||
+        this.stopRequested.has(worker.workerId) || this.serialSlotHeldByAnother(current) || this.store.isDraining()) {
+      throw new CommandError("review_target_changed", "review_target_changed");
+    }
+  }
+
+  private async verifyReview(worker: WorkerRow, guard: ReviewGuard): Promise<void> {
+    await Promise.all(guard.files.map(async file => {
+      const result = await this.diffWorker({ workerId: worker.workerId, filePath: file.path, contextLines: 3 });
+      const diff = result.ok && result.diff;
+      const current = diff && diff.files.find(f => f.path === file.path);
+      if (!diff || !current || diff.patchTruncated || diff.filesTruncated || !diff.patch || current.binary ||
+          current.status === "D" || diff.base !== file.baseSha || diff.head !== file.headSha ||
+          diff.branch !== guard.branch || current.oldPath !== file.oldPath ||
+          current.patchDigestVersion !== 1 || current.patchDigest !== file.expectedPatchDigest) {
+        throw new CommandError("stale_diff", "stale_diff");
+      }
+    }));
+    this.assertReviewTarget(worker, guard);
+  }
+
   private async sendToWorker(commandId: string, args: SendArgs): Promise<SendResult> {
     const worker = this.requireWorker(args.workerId);
     if (args.text.length === 0) throw new CommandError("bad_request", "text is required");
@@ -1781,6 +1912,7 @@ export class WorkerManager {
         );
       }
     }
+    if (args.reviewGuard) this.assertReviewTarget(worker, args.reviewGuard);
     this.cancelIdleReclaim(args.workerId); // the send revives the worker
     if (worker.state === "starting" || worker.state === "recovering" || worker.state === "lost") {
       // §6.2 queue rows: hold until startup/resume completes (or an interrupt supersedes).
@@ -1797,14 +1929,20 @@ export class WorkerManager {
         });
       });
     }
-    return this.deliverSend(worker, commandId, args);
+    if (!args.reviewGuard) return this.deliverSend(worker, commandId, args);
+    try {
+      return await this.deliverSend(worker, commandId, args);
+    } catch (error) {
+      if (this.store.getWorker(worker.workerId)?.state === "idle") this.armIdleReclaim(worker.workerId);
+      throw error;
+    }
   }
 
   /** The state table's delivery cells for idle/running workers (§6.2). */
   private async deliverSend(
     worker: WorkerRow,
     commandId: string,
-    input: { text: string; intent: SendArgs["intent"]; images?: SendArgs["images"] },
+    input: Omit<SendArgs, "workerId">,
   ): Promise<SendResult> {
     const { workerId } = worker;
     if (isSupersededWorker(worker)) {
@@ -1890,10 +2028,13 @@ export class WorkerManager {
   private async deliverHotPrompt(
     worker: WorkerRow,
     commandId: string,
-    input: { text: string; images?: SendArgs["images"] },
+    input: Pick<SendArgs, "text" | "images" | "reviewGuard">,
   ): Promise<SendResult> {
     const { workerId } = worker;
     await this.requireWorkerAccountForContinuation(worker);
+    if (input.reviewGuard) await this.verifyReview(worker, input.reviewGuard);
+    if (protectedTarget(this.store,worker) || isSupersededWorker(this.store.getWorker(workerId)))
+      throw new CommandError("worker_superseded","worker_superseded");
     this.store.setWorkerState(workerId, "running");
     this.expectCommandMarker(commandId, workerId);
     try {
@@ -1917,7 +2058,7 @@ export class WorkerManager {
   private async relaunchForSend(
     worker: WorkerRow,
     commandId: string,
-    input: { text: string; images?: SendArgs["images"] },
+    input: Pick<SendArgs, "text" | "images" | "reviewGuard">,
   ): Promise<SendResult> {
     const { workerId } = worker;
     if (isSupersededWorker(this.store.getWorker(workerId) ?? worker)) {
@@ -1933,6 +2074,18 @@ export class WorkerManager {
     // exactly as it was — idle, lock released — so a retry after the holder exits works.
     try {
       await this.checkSessionBeforeRelaunch(worker);
+      const saved = this.store.takeIdleCheckpoint(workerId);
+      if (saved && this.checkpointVersion) {
+        const block=await boundedIdle(async signal=>{
+          const current=await idleGitSnapshot(worker,cwd,this.redactionSecrets(),signal);
+          return verifiedIdleBlock(saved,worker,current,this.checkpointVersion!);
+        },this.l1CheckpointTimeoutMs);
+        if (protectedTarget(this.store,worker)) throw new CommandError("owner_takeover","owner_takeover");
+        if (!block && worker.mode==="write")
+          throw new CommandError("checkpoint_unverified","Worktree or checkpoint changed. Start a fresh task.");
+        if (block) input={...input,text:block+"\n\n"+input.text};
+      }
+      if (input.reviewGuard) await this.verifyReview(worker, input.reviewGuard);
     } catch (err) {
       releaseLock(this.stateDir, workerId);
       throw err;
@@ -2323,10 +2476,32 @@ export class WorkerManager {
   /** §4.1: past the idle window the process is closed and the session stays on disk. The
    *  next `send` relaunches with `--session-id` (cold start ≈ 350 ms, measured). */
   private async reclaimIdleProcess(workerId: string): Promise<void> {
-    if (this.crashed) return;
-    const worker = this.store.getWorker(workerId);
-    if (!worker || worker.state !== "idle") return;
-    if (!(this.adapterOfWorkerOrNull(worker)?.isRunning?.(workerId) ?? false)) return;
+    const eligible = () => {
+      if (this.crashed || !this.store.isOpen || this.transitions.has(workerId) || this.launching.has(workerId) ||
+          this.pendingSends.has(workerId) || this.deferredSends.has(workerId) || this.idleTimers.has(workerId)) return null;
+      const w=this.store.getWorker(workerId);
+      if (!w || w.state!=="idle" || w.lastOutcome==="local_gate_retry" || protectedTarget(this.store,w) ||
+          [...this.runningPremerges.values()].some(g=>g.repoId===w.repoId) || this.runningHooks.has(workerId) ||
+          isSupersededWorker(w) || !this.adapterOfWorkerOrNull(w)?.isRunning?.(workerId)) return null;
+      return w;
+    };
+    const worker=eligible();
+    if (!worker) return;
+    if (this.checkpointVersion) {
+      const capture=await boundedIdle(async signal=>{
+        const version=await this.checkpointVersion!(workerId,worker.threadId);
+        const cwd=worker.worktree ?? this.store.getRepo(worker.repoId)?.path;
+        if (!version?.prepare || !cwd || signal.aborted || !eligible()) return null;
+        const payload=await idleGitSnapshot(worker,cwd,this.redactionSecrets(),signal);
+        return payload && {payload,revision:version.revision};
+      },this.l1CheckpointTimeoutMs);
+      const live=eligible();
+      if (!live || worker.updatedAt!==live.updatedAt || worker.sessionId!==live.sessionId) return;
+      if (capture) {
+        try { this.store.saveIdleCheckpoint(workerId,worker.threadId,capture.revision,capture.payload); }
+        catch { /* a checkpoint is optional, reclaim is not */ }
+      }
+    }
     await this.stopProcess(workerId).catch((err) => {
       console.error(`[otto] idle reclaim failed for ${workerId}:`, err);
     });
@@ -2388,12 +2563,13 @@ export class WorkerManager {
    */
   async reconcileStartup(): Promise<void> {
     for (const workerId of this.store.listOrphanSnapshots()) {
+      if (protectedTarget(this.store,{workerId})) continue;
       await this.cleanupOrphans(workerId).catch(() => undefined);
     }
     removeStaleLocks(this.stateDir);
     for (const worker of this.store.listWorkers()) {
       if (this.crashed) return;
-      if (isSupersededWorker(worker)) continue;
+      if (isSupersededWorker(worker) || protectedTarget(this.store,worker)) continue;
       if (worker.state === "lost") {
         // A resume was pending when the connector died (e.g. killed mid-reconciliation or
         // inside the backoff window): schedule again — the persisted budget bounds this.
@@ -2948,7 +3124,8 @@ export class WorkerManager {
     }
     for (const { workerId, pid } of pids) {
       try {
-        this.store.setOrphanSnapshot(workerId, await this.listDescendantsFn(pid));
+        const children = await this.listDescendantsFn(pid);
+        if (!protectedTarget(this.store,{workerId})) this.store.setOrphanSnapshot(workerId,children);
       } catch {
         // ps failed; the previous snapshot stays — better a stale list than none
       }
@@ -3142,6 +3319,11 @@ export class WorkerManager {
             ...(gateReceipt ? { gateReceipt } : {}),
           });
         }
+        const tree = this.councilTrees.get(event.workerId);
+        this.councilTrees.delete(event.workerId);
+        const after = tree ? await observeCouncilTree(tree.cwd,tree.repoId) : null;
+        const councilReceipt = tree && {seatId:tree.seatId,workerId:event.workerId,
+          repositories:after && tree.before?.observedSnapshotDigest === after.observedSnapshotDigest ? [after] : []};
         // CM-3: final guard right before mutating local state / emitting settled / pumping queue.
         if (isSupersededWorker(this.store.getWorker(event.workerId))) {
           for (const waiter of this.abortWaiters.get(event.workerId) ?? []) waiter();
@@ -3158,6 +3340,7 @@ export class WorkerManager {
         );
         this.pendingTelemetry.delete(event.workerId);
         await this.emitEvent(event.workerId, "settled", {
+          ...(councilReceipt ? {councilReceipt,...this.modelEventFields(event.workerId)} : {}),
           outcome: event.outcome,
           errorClass: event.errorClass,
           limitedUntil: event.limitedUntil,
@@ -3471,6 +3654,11 @@ function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {
     prompt: String(args.prompt ?? ""),
     images,
   };
+  if (args.councilSeatId !== undefined) {
+    if (mode !== "readonly" || typeof args.councilSeatId !== "string" || !COMMITTEE_MEMBER_ID_RE.test(args.councilSeatId))
+      throw new CommandError("bad_request", "Invalid Council seat");
+    parsed.councilSeatId = args.councilSeatId;
+  }
   if (typeof args.agent === "string" && args.agent.length > 0) parsed.agent = args.agent;
   if (args.account !== undefined && args.account !== null) {
     const acct = AccountSlotSchema.safeParse(args.account);
@@ -3478,6 +3666,11 @@ function parseStartWorkerArgs(args: Record<string, unknown>): StartWorkerArgs {
     if (acct.data !== "default") parsed.account = acct.data;
   }
   if (typeof args.base === "string" && args.base.length > 0) parsed.base = args.base;
+  if (args.reviewHead !== undefined) {
+    if (typeof args.reviewHead !== "string" || args.reviewHead !== parsed.base || mode !== "readonly" ||
+        args.initialPatch || args.handoffFromWorkerId) throw new CommandError("bad_request","invalid review");
+    parsed.reviewHead = args.reviewHead;
+  }
   if (args.handoffFromWorkerId !== undefined && args.handoffFromWorkerId !== null) {
     const hId = String(args.handoffFromWorkerId);
     if (!WORKER_ID_RE.test(hId)) throw new CommandError("bad_request", "Invalid handoffFromWorkerId");

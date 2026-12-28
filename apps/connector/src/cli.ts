@@ -36,6 +36,8 @@ import { fileURLToPath } from "node:url";
 import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { Agent, EnvHttpProxyAgent, fetch as undiciFetch, type Dispatcher } from "undici";
+import { localCommand } from "./local-runtime.ts";
+import { doctorBundle } from "./diagnostic.ts";
 import { runDaemon } from "./daemon.ts";
 import {
   acquireDaemonLock,
@@ -127,6 +129,8 @@ export function binEntryPath(): string {
 const USAGE = `otto ${VERSION} — the Otto connector
 
 usage:
+  otto local [migrate ...]                    private foreground steward and connector (Node 24)
+  otto doctor --bundle [file]                 preview redacted JSON, optionally save this rendering
   otto connect <url> <code> [--proxy <url>] [--foreground]
                                           pair and install the background service; --proxy
                                           routes both channels through an HTTP proxy
@@ -270,6 +274,8 @@ async function main(argv: string[]): Promise<void> {
   }
 
   switch (command) {
+    case "local":
+      return localCommand(rest, runDaemonAttached);
     case "connect":
       return connectCommand(rest);
     case "status":
@@ -277,6 +283,7 @@ async function main(argv: string[]): Promise<void> {
     case "proxy":
       return proxyCommand(rest);
     case "doctor":
+      if (rest[0] === "--bundle") return doctorBundle(stateDir(), rest[1]);
       return doctorCommand();
     case "logs":
       return logsCommand(rest);
@@ -1327,6 +1334,7 @@ async function runDaemonAttached(
       });
     setTimeout(() => process.exit(0), 5000).unref();
   };
+  if (process.connected) process.once("disconnect", shutdown);
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   // The ConnectorApp's sockets/timers hold the event loop open; nothing else to do.

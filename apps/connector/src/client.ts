@@ -1,3 +1,5 @@
+import { isTakeoverCommand } from "@isaac2ingrid/protocol";
+import { HALF_HOUR, observeTakeovers, resetObservations } from "./owner-takeover.ts";
 // Connector WebSocket client: connect, hello/welcome, reconnect (protocol §3.3/§3.5), the
 // reliable command/event exchange (§4), and the bidirectional application-level heartbeat
 // (ADR-0001 correction to §3.2): uplink `ping` with a pong timeout, plus an inter-frame
@@ -113,6 +115,7 @@ export interface ClientOptions {
   handleCommand?: CommandHandler;
   workersSnapshot?: () => Array<Record<string, unknown>>;
   discoverModels?: (agent: string) => Promise<AgentModelCatalog>;
+  reviewGuardV1?: boolean;
   diffWorker?: (args: WorkerDiffArgs) => Promise<WorkerDiffResult>;
   checkpointWorker?: (args: WorkerCheckpointArgs) => Promise<WorkerCheckpointResult>;
   repoSkillOp?: (op: RepoSkillOpArgs) => Promise<RepoSkillResult>;
@@ -126,6 +129,7 @@ export interface ClientOptions {
   accountOp?: (op: AccountOpArgs) => Promise<AccountOpResult>;
   /** ADR-0030: advertises cross-engine in-place handoff + local L1 checkpoint injection support. */
   inPlaceHandoff?: boolean;
+  takeoverStateDir?: string;
   /** ADR-0031: advertises single-frame HTML/screenshot `artifact_upload` channel support. */
   artifactUpload?: boolean;
   /** ADR-0035: reads current local drain status so mid-drain reconnects announce draining on `hello`. */
@@ -198,6 +202,26 @@ export class ConnectorClient {
     }
   >();
   private welcomed = false;
+  private readonly versions = new Map<string,(value:unknown)=>void>();
+
+  checkpointVersion(workerId:string,threadId:string):Promise<{revision:number;prepare:boolean}|null> {
+    const ws=this.ws;
+    if (!ws || !this.welcomed || ws.readyState!==this.WebSocketImpl.OPEN || this.versions.size>=32)
+      return Promise.resolve(null);
+    const id=ulid();
+    return new Promise(resolve=>{
+      const timer=setTimeout(()=>this.versions.get(id)?.(null),800);
+      this.versions.set(id,raw=>{
+        clearTimeout(timer);
+        this.versions.delete(id);
+        const v=raw as {revision:number;prepare:boolean}|null;
+        resolve(this.ws===ws && this.welcomed && v && Number.isSafeInteger(v.revision) && v.revision>=0 &&
+          typeof v.prepare==="boolean" ? v : null);
+      });
+      try { ws.send(JSON.stringify({t:"checkpoint_version",id,workerId,threadId})); }
+      catch { this.versions.get(id)?.(null); }
+    });
+  }
   private stewardFeatures: WelcomeFeatures = {};
   private flushingBlocked = false;
   private preFlushRetryTimer?: NodeJS.Timeout;
@@ -369,6 +393,7 @@ export class ConnectorClient {
           capabilities: {
             directoryBrowse: true,
             workerDiff: Boolean(this.options.diffWorker),
+            reviewGuardV1: this.options.reviewGuardV1,
             workerCheckpoint: Boolean(this.options.checkpointWorker),
             repoSkills: Boolean(this.options.repoSkillOp),
             worktreeAudit: Boolean(this.options.auditWorktrees && this.options.cleanupWorktrees),
@@ -379,6 +404,7 @@ export class ConnectorClient {
             premergeVerify: Boolean(this.options.premergeVerify),
             accountOps: Boolean(this.options.accountOp),
             inPlaceHandoff: Boolean(this.options.inPlaceHandoff),
+            ownerTakeover: Boolean(this.options.takeoverStateDir),
             artifactUpload: Boolean(this.options.artifactUpload),
           },
           machine: {
@@ -422,6 +448,7 @@ export class ConnectorClient {
       this.stewardFeatures = {};
       this.flushingBlocked = false;
       this.clearConnectionTimers();
+      for (const finish of this.versions.values()) finish(null);
       this.sendQueue = []; // unsent events stay in the durable log and are replayed after welcome
       this.history?.reset(); // §6.6: history requests are not re-sent; the browser retries
       for (const [uploadId, pending] of this.pendingArtifactUploads) {
@@ -513,7 +540,12 @@ export class ConnectorClient {
         this.options.onWelcome?.(welcome);
         return;
       }
+      case "checkpoint_version_result":
+        if (ws===this.ws && typeof message.re==="string") this.versions.get(message.re)?.(message.version);
+        return;
       case "pong":
+        if (this.options.takeoverStateDir && Array.isArray(message.observeTakeovers))
+          this.observed = new Set(message.observeTakeovers.filter((id): id is string => typeof id === "string"));
         this.pendingPing = undefined;
         return;
       case "events_ack":
@@ -709,6 +741,14 @@ export class ConnectorClient {
   }
 
   private handleCmd(ws: WebSocket, cmd: CmdMessage): void {
+    // ADR-0036 has its own transactional log. Never answer from cmdId alone.
+    if (isTakeoverCommand(cmd.kind) && this.options.takeoverStateDir && this.options.handleCommand) {
+      // The result follows a durable phase write. Do not acknowledge an unlogged preflight.
+      void this.options.handleCommand(cmd).then(result => {
+        if (this.ws === ws) this.send(ws,{t:"cmd_result",re:cmd.id,...result});
+      }).catch(() => {});
+      return;
+    }
     const known = this.commands.get(cmd.id);
     if (known) {
       if (known.state === "done" || known.state === "failed") {
@@ -781,6 +821,8 @@ export class ConnectorClient {
     this.pingTimer = setInterval(() => this.pingTick(ws), this.pingIntervalMs);
   }
 
+  private observed = new Set<string>();
+  private nextObservation = 0;
   private pingTick(ws: WebSocket): void {
     if (this.ws !== ws || this.stopped || ws.readyState !== this.WebSocketImpl.OPEN) return;
     const now = Date.now();
@@ -798,10 +840,22 @@ export class ConnectorClient {
     }
     if (this.pendingPing) return; // still waiting for the previous pong
     this.pendingPing = { id: ulid(), sentAt: now };
-    this.send(ws, { t: "ping", id: this.pendingPing.id });
+    const stateDir = this.options.takeoverStateDir;
+    if (stateDir && this.observed.size && now >= this.nextObservation) {
+      this.nextObservation = now + HALF_HOUR;
+      void observeTakeovers(this.store,stateDir,this.observed,now,() => this.ws === ws && this.welcomed).catch(() => {});
+    }
+    const ready = stateDir ? this.store.database.prepare(`SELECT takeoverId, notifiedHead AS head FROM owner_takeover
+      WHERE status='ACTIVE' AND observedHead=notifiedHead AND cleanSince<=?`).all(now-4*HALF_HOUR) : [];
+    this.send(ws, { t: "ping", id: this.pendingPing.id, ...(ready.length ? {takeovers:ready} : {}) });
   }
 
   private clearConnectionTimers(): void {
+    if (this.options.takeoverStateDir) {
+      resetObservations(this.store);
+      this.nextObservation = 0;
+      this.observed.clear();
+    }
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = undefined;
     if (this.flushTimer) clearTimeout(this.flushTimer);

@@ -70,6 +70,23 @@ afterEach(() => {
 });
 
 describe("ConnectorClient", () => {
+  it("binds checkpoint revision replies to the live authenticated socket and request",async()=>{
+    const client=new ConnectorClient({store,WebSocketImpl:FakeWebSocket as never});
+    client.start();
+    const ws=FakeWebSocket.instances[0]!;
+    expect(await client.checkpointVersion("w","t")).toBeNull();
+    ws.simulateOpen();
+    ws.simulateMessage({t:"welcome",re:"x",protocol:1,serverTime:1,sessionId:"s",acks:{},limits:{}});
+    const reply=client.checkpointVersion("w","t");
+    const request=JSON.parse(ws.sent.at(-1)!);
+    expect(request).toMatchObject({t:"checkpoint_version",workerId:"w",threadId:"t"});
+    ws.simulateMessage({t:"checkpoint_version_result",re:request.id,version:{revision:5,prepare:true}});
+    expect(await reply).toEqual({revision:5,prepare:true});
+    const interrupted=client.checkpointVersion("w","t");
+    ws.simulateClose(1006);
+    expect(await interrupted).toBeNull();
+    client.stop();
+  });
   it("connects to wss://<host>/agents/steward/owner and sends a well-formed hello with an incrementing connEpoch", () => {
     const client = new ConnectorClient({ store, WebSocketImpl: FakeWebSocket as never });
     client.start();

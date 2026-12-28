@@ -255,6 +255,7 @@ export class ConnectorApp {
             options.store.getCommandAdaptersConfig(),
           ));
     this.manager = new WorkerManager({
+      checkpointVersion:(workerId,threadId)=>this.client.checkpointVersion(workerId,threadId),
       store: options.store,
       stateDir: options.stateDir,
       adapters,
@@ -317,6 +318,7 @@ export class ConnectorApp {
       snapshot: () => this.snapshot(),
       workersSnapshot: () => this.workersSnapshot(),
       discoverModels: agent => this.manager.refreshAgentModels(agent),
+      reviewGuardV1: true,
       diffWorker: (request) => {
         this.log?.("worker_diff_requested", { workerId: request.workerId, hasFilePath: Boolean(request.filePath) });
         return this.manager.diffWorker(request);
@@ -381,6 +383,7 @@ export class ConnectorApp {
       },
       qualityGates: true,
       inPlaceHandoff: true,
+      takeoverStateDir: this.stateDir,
       artifactUpload: true,
       getDrainStatus: () => {
         if (!this.store.isOpen) return { draining: false };

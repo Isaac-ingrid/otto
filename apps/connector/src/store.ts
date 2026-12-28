@@ -61,6 +61,40 @@ export class LocalStore {
         // Fallback to default journal mode on filesystems that disallow WAL.
       }
     }
+    this.db.exec(`CREATE TABLE IF NOT EXISTS idle_checkpoint (
+      workerId TEXT PRIMARY KEY, threadId TEXT NOT NULL, revision INTEGER NOT NULL,
+      capturedAt INTEGER NOT NULL, payload TEXT NOT NULL CHECK(length(CAST(payload AS BLOB))<=8192)
+    )`);
+    this.db.exec(`CREATE TABLE IF NOT EXISTS owner_takeover (
+      takeoverId TEXT PRIMARY KEY,
+      threadId TEXT NOT NULL,
+      workerId TEXT NOT NULL,
+      repoId TEXT NOT NULL,
+      branch TEXT NOT NULL,
+      worktreeKey TEXT NOT NULL,
+      remoteName TEXT NOT NULL, remoteDigest TEXT NOT NULL, deviceId TEXT NOT NULL,
+      observedHead TEXT, cleanSince INTEGER, notifiedHead TEXT, checkedAt INTEGER,
+      initialHead TEXT,
+      status TEXT NOT NULL CHECK (status IN
+        ('PREPARING','ACTIVE','RETURNING','RELEASED','ABANDONED')),
+      returnHead TEXT,
+      createdAt INTEGER NOT NULL,
+      updatedAt INTEGER NOT NULL,
+      releasedAt INTEGER,
+      CHECK ((releasedAt IS NULL) = (status IN ('PREPARING','ACTIVE','RETURNING')))
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS takeover_active_path
+      ON owner_takeover(worktreeKey) WHERE releasedAt IS NULL;
+    CREATE UNIQUE INDEX IF NOT EXISTS takeover_active_branch
+      ON owner_takeover(repoId, branch) WHERE releasedAt IS NULL;
+    CREATE TABLE IF NOT EXISTS takeover_phase (
+      cmdId TEXT PRIMARY KEY, takeoverId TEXT NOT NULL, seq INTEGER NOT NULL, payloadDigest TEXT NOT NULL,
+      payload TEXT NOT NULL, receipt TEXT, UNIQUE(takeoverId, seq)
+    );
+    CREATE TABLE IF NOT EXISTS takeover_notified (
+      takeoverId TEXT, head TEXT, PRIMARY KEY(takeoverId,head)
+    );`);
     this.db.exec(`CREATE TABLE IF NOT EXISTS credentials (
       id INTEGER PRIMARY KEY CHECK (id = 0),
       serverUrl TEXT NOT NULL,
@@ -602,6 +636,17 @@ export class LocalStore {
   }
 
   // --- Workers (connector-pi.md §5.1) ----------------------------------------------------
+
+  saveIdleCheckpoint(workerId:string,threadId:string,revision:number,payload:string) {
+    const ts=Date.now();
+    this.db.prepare("DELETE FROM idle_checkpoint WHERE capturedAt<?").run(ts-86400000);
+    this.db.prepare("INSERT OR REPLACE INTO idle_checkpoint VALUES(?,?,?,?,?)").run(workerId,threadId,revision,ts,payload);
+  }
+
+  takeIdleCheckpoint(workerId:string) {
+    return this.db.prepare("DELETE FROM idle_checkpoint WHERE workerId=? RETURNING *").get(workerId) as
+      {workerId:string;threadId:string;revision:number;capturedAt:number;payload:string}|undefined;
+  }
 
   upsertWorker(worker: WorkerRow): void {
     this.db

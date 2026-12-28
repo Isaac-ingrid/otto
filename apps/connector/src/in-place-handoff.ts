@@ -61,6 +61,7 @@ export interface AdoptedHandoffWorktree {
 }
 
 export interface ResolveHandoffWorktreeDeps {
+  assertAvailable?: (path:string,branch:string | null)=>void;
   worktrees: WorktreeManager;
   listWorkers: () => WorkerRow[];
   isAdapterRunning: (worker: WorkerRow) => boolean;
@@ -87,6 +88,7 @@ export async function resolveHandoffWorktree(
   const { repo, sourceSnapshot } = args;
   const excludeIds = new Set<string>([args.successorWorkerId, args.handoffFromWorkerId]);
   const assertNotOwned = (candidatePath: string): void => {
+    deps.assertAvailable?.(candidatePath,sourceSnapshot?.branch ?? args.base ?? null);
     const owner = findLiveWorktreeOwner(
       deps.listWorkers(),
       candidatePath,

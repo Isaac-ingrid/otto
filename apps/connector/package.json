@@ -8,7 +8,9 @@
   },
   "files": [
     "bin",
-    "dist",
+    "dist/cli.js",
+    "dist/ext/otto-pi.ts",
+    "dist/mcp/report-server.mjs",
     "brand"
   ],
   "engines": {

@@ -1,0 +1,8 @@
+# Build context is the checkout after node apps/connector/build.mjs
+FROM node:24-bookworm-slim
+WORKDIR /opt/otto
+RUN mkdir /data && chown node:node /data
+COPY apps/steward/dist/local/node ./node
+COPY apps/steward/ui ./ui
+USER node
+ENTRYPOINT ["node", "node/steward-node.mjs"]

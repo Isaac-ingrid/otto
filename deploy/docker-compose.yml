@@ -1,0 +1,17 @@
+services:
+  steward:
+    image: ghcr.io/isaac-ingrid/otto-steward:${OTTO_VERSION:?Set a published release version}
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      NODE_ENV: production
+      HOST: 0.0.0.0
+      OTTO_DB_PATH: /data/steward.sqlite
+      OTTO_PUBLIC_ORIGIN: ${OTTO_PUBLIC_ORIGIN:?Set your HTTPS origin}
+      LOGIN_PASSWORD: ${LOGIN_PASSWORD:?Set a unique password of at least 15 characters}
+    volumes:
+      - otto:/data
+volumes:
+  otto:
