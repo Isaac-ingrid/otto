@@ -2196,6 +2196,28 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       agentRow(dirty, "A", "codex").draft = { model: "local-two" };
       expect(saveBtn(walk(agentModels([entry("launch")], [], dirty, String)))?.props).not.toHaveProperty("disabled");
       expect(saveBtn(walk(agentModels([entry("none")], [], new Map(), String)))?.props).not.toHaveProperty("disabled");
+
+      const withOverride = walk(agentModels([entry("launch")], [], new Map(), String));
+      expect(withOverride.some(el => el.dataset.action === "agent-model-reset")).toBe(true);
+      const withoutOverride = walk(agentModels([{ ...entry("launch"), model: null }], [], new Map(), String));
+      expect(withoutOverride.some(el => el.dataset.action === "agent-model-reset")).toBe(false);
+
+      const { updateAgentModel } = await import("../ui/agent-models-view.js");
+      const rows = new Map();
+      let sent: { url: string; body: unknown } | null = null;
+      let reloaded = 0;
+      const fakeForm = { dataset: { deviceId: "A", agentModel: "codex" }, elements: { model: { value: "local-one", disabled: false } } };
+      await updateAgentModel(
+        fakeForm,
+        "reset",
+        rows,
+        async (url: string, body: unknown) => { sent = { url, body }; return { status: 200, data: { ok: true } }; },
+        async () => { reloaded += 1; },
+        () => {},
+      );
+      expect(sent).toEqual({ url: "/app/api/settings/agent-model", body: { deviceId: "A", agent: "codex", model: null } });
+      expect(reloaded).toBe(1);
+      expect(agentRow(rows, "A", "codex").notice).toBe("agentModelResetDone");
     } finally { restore(); }
   });
 
@@ -2509,4 +2531,158 @@ it("normalizes reverse arrows and clips drags at the original raster edges",asyn
   const {screenshotMark}=await import("../ui/artifact-frame.js");
   expect(screenshotMark("arrow",{clientX:160,clientY:70},{clientX:-1,clientY:30},
     {left:10,top:20,width:200,height:100})).toEqual({kind:"arrow",region:[0,.1,.75,.4],fromRight:true,fromBottom:true});
+});
+
+describe("mobile Web Push service worker, login return-path, and push controller", () => {
+  it("preserves safe /app deep links with query params and rejects open redirects in login.js", async () => {
+    const { safeNextPath } = await import("../ui/login.js");
+    const origin = "https://otto.example.com";
+    expect(safeNextPath("/app/threads/t_123", origin)).toBe("/app/threads/t_123");
+    expect(safeNextPath("/app/threads/t_123?project=otto&reauth=1&next=%2Fevil", origin)).toBe("/app/threads/t_123?project=otto");
+    expect(safeNextPath("/app/roles/r_ops", origin)).toBe("/app/roles/r_ops");
+    expect(safeNextPath("/app?activity=pending", origin)).toBe("/app?activity=pending");
+    expect(safeNextPath("//evil.example/app", origin)).toBe("/app");
+    expect(safeNextPath("https://evil.example/app/threads/t_1", origin)).toBe("/app");
+    expect(safeNextPath("/app/../../etc/passwd", origin)).toBe("/app");
+    expect(safeNextPath("/login", origin)).toBe("/app");
+    expect(safeNextPath(null, origin)).toBe("/app");
+  });
+
+  it("handles locked screen, existing /app window, expired '/' login window, navigate rejection, and bad URLs in push-sw.js", async () => {
+    const listeners = new Map<string, (event: unknown) => void>();
+    const notifications: Array<{ title: string; opts: Record<string, unknown> }> = [];
+    let mockWindows: Array<{ url: string; navigate?: (u: string) => Promise<void>; focus: () => Promise<void> }> = [];
+    const opened: string[] = [];
+
+    const prevSelf = (globalThis as unknown as { self?: unknown }).self;
+    (globalThis as unknown as { self: unknown }).self = {
+      location: { origin: "https://otto.example.com" },
+      addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn),
+      registration: {
+        showNotification: async (title: string, opts: Record<string, unknown>) => {
+          notifications.push({ title, opts });
+        },
+      },
+      clients: {
+        matchAll: async () => mockWindows,
+        openWindow: async (url: string) => { opened.push(url); },
+      },
+    };
+    try {
+      const swPath: string = "../ui/push-sw.js";
+      await import(swPath);
+      const fire = async (type: string, event: Record<string, unknown>) => {
+        let pending: Promise<unknown> | undefined;
+        listeners.get(type)!({ ...event, waitUntil: (p: Promise<unknown>) => { pending = p; } });
+        await pending;
+      };
+
+      // 1. Push payload sanitization: thread + role URLs pass, external URL falls back to /app.
+      await fire("push", { data: { json: () => ({ kind: "attention", tag: "t1", url: "/app/threads/t_42" }) } });
+      await fire("push", { data: { json: () => ({ kind: "attention", tag: "r1", url: "/app/roles/r_ops" }) } });
+      await fire("push", { data: { json: () => ({ kind: "attention", tag: "bad", url: "https://evil.example/phish" }) } });
+      expect(notifications.map((n) => (n.opts.data as { url: string }).url)).toEqual([
+        "/app/threads/t_42",
+        "/app/roles/r_ops",
+        "/app",
+      ]);
+
+      // 2. Locked screen (no open windows) -> opens target thread window.
+      mockWindows = [];
+      await fire("notificationclick", { notification: { close: () => {}, data: { url: "/app/threads/t_42" } } });
+      expect(opened).toEqual(["/app/threads/t_42"]);
+
+      // 3. Existing /app window on another thread -> navigates and focuses.
+      const navCalls: string[] = [];
+      let focusCount = 0;
+      mockWindows = [{
+        url: "https://otto.example.com/app/threads/t_other",
+        navigate: async (u) => { navCalls.push(u); },
+        focus: async () => { focusCount += 1; },
+      }];
+      await fire("notificationclick", { notification: { close: () => {}, data: { url: "/app/threads/t_42" } } });
+      expect(navCalls).toEqual(["/app/threads/t_42"]);
+      expect(focusCount).toBe(1);
+
+      // 4. Existing expired-session login window at '/' -> navigates it to target thread so login preserves nextPath.
+      navCalls.length = 0;
+      focusCount = 0;
+      mockWindows = [{
+        url: "https://otto.example.com/?reauth=1",
+        navigate: async (u) => { navCalls.push(u); },
+        focus: async () => { focusCount += 1; },
+      }];
+      await fire("notificationclick", { notification: { close: () => {}, data: { url: "/app/threads/t_42" } } });
+      expect(navCalls).toEqual(["/app/threads/t_42"]);
+      expect(focusCount).toBe(1);
+
+      // 5. Mobile Safari fallback when navigate() rejects -> opens a fresh window instead of focusing stale tab.
+      opened.length = 0;
+      focusCount = 0;
+      mockWindows = [{
+        url: "https://otto.example.com/app",
+        navigate: async () => { throw new Error("not allowed"); },
+        focus: async () => { focusCount += 1; },
+      }];
+      await fire("notificationclick", { notification: { close: () => {}, data: { url: "/app/roles/r_ops" } } });
+      expect(opened).toEqual(["/app/roles/r_ops"]);
+      expect(focusCount).toBe(0);
+    } finally {
+      (globalThis as unknown as { self?: unknown }).self = prevSelf;
+    }
+  });
+
+  it("manages Web Push opt-out, disable, test, and quiet preferences cleanly via push-client.js", async () => {
+    const { createPushController } = await import("../ui/push-client.js");
+    const store = new Map<string, string>();
+    const prevStorage = (globalThis as unknown as { localStorage?: unknown }).localStorage;
+    (globalThis as unknown as { localStorage: unknown }).localStorage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => store.set(k, v),
+      removeItem: (k: string) => store.delete(k),
+    };
+    try {
+      const sub = {
+        endpoint: "https://fcm.googleapis.com/fcm/send/demo",
+        toJSON: () => ({ endpoint: "https://fcm.googleapis.com/fcm/send/demo", keys: { p256dh: "k", auth: "a" } }),
+        unsubscribe: async () => true,
+      };
+      const calls: Array<{ url: string; body: unknown }> = [];
+      const toasts: string[] = [];
+      const state: Record<string, unknown> = {
+        settings: { push: { available: true, publicKey: "AAAA" } },
+        pushSubscription: sub,
+        pushBusy: false,
+        pushAction: null,
+        pushNotice: null,
+        pushQuiet: true,
+        dialog: { type: "account" },
+      };
+      const ctrl = createPushController({
+        state,
+        request: async (url: string, body: unknown) => { calls.push({ url, body }); return { status: 200 }; },
+        toast: (msg: string) => toasts.push(msg),
+        t: (key: string) => key,
+        bumpDialog: () => {},
+      });
+
+      await ctrl.testPush();
+      expect(calls.at(-1)).toEqual({ url: "/app/api/push/test", body: { endpoint: sub.endpoint } });
+      expect(state.pushNotice).toBe("pushTestSent");
+
+      await ctrl.setPushQuiet(false);
+      expect(state.pushQuiet).toBe(false);
+      expect(store.get("otto.push.quiet")).toBe("false");
+      expect(state.pushNotice).toBe("pushQuietSaved");
+
+      await ctrl.disablePush();
+      expect(calls.at(-1)).toEqual({ url: "/app/api/push/unsubscribe", body: { endpoint: sub.endpoint } });
+      expect(state.pushSubscription).toBeNull();
+      expect(store.get("otto.push.disabled")).toBe("true");
+      expect(state.pushNotice).toBe("pushOff");
+      expect(toasts).toEqual(["pushTestSent", "pushQuietSaved", "pushOff"]);
+    } finally {
+      (globalThis as unknown as { localStorage?: unknown }).localStorage = prevStorage;
+    }
+  });
 });

@@ -1,14 +1,17 @@
 // No task text, links or credentials are ever carried in a notification. Opening it returns
 // to the ordinary authenticated workspace, which remains authoritative for pending decisions.
+const TARGET_URL_RE = /^\/app(?:\/(?:threads|roles)\/[A-Za-z0-9_-]{1,64})?$/;
+
+function safeAppTarget(rawUrl, fallback) {
+  return typeof rawUrl === 'string' && TARGET_URL_RE.test(rawUrl) ? rawUrl : fallback;
+}
+
 self.addEventListener('push', (event) => {
   event.waitUntil((async () => {
     let message = {};
     try { message = event.data?.json() ?? {}; } catch { /* generic wake-up */ }
     const attention = message.kind === 'attention';
-    const safeTargetUrl =
-      typeof message.url === 'string' && /^\/app(?:\/threads\/[A-Za-z0-9_-]{1,64})?$/.test(message.url)
-        ? message.url
-        : '/app';
+    const safeTargetUrl = safeAppTarget(message.url, '/app');
     await self.registration.showNotification('Otto', {
       body: message.kind === 'test' ? 'Test notification · 测试通知已送达' :
         message.kind === 'health' ? 'Health check update · 自检状态有更新' :
@@ -24,16 +27,28 @@ self.addEventListener('push', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   event.waitUntil((async () => {
-    const rawUrl = event.notification?.data?.url;
-    const targetUrl =
-      typeof rawUrl === 'string' && /^\/app(?:\/threads\/[A-Za-z0-9_-]{1,64})?$/.test(rawUrl)
-        ? rawUrl
-        : '/app/';
+    const targetUrl = safeAppTarget(event.notification?.data?.url, '/app/');
     const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
-    const existing = windows.find((client) => new URL(client.url).origin === self.location.origin && new URL(client.url).pathname.startsWith('/app'));
+    const sameOrigin = windows.filter((client) => {
+      try { return new URL(client.url).origin === self.location.origin; } catch { return false; }
+    });
+    const existing =
+      sameOrigin.find((client) => new URL(client.url).pathname.startsWith('/app')) ??
+      sameOrigin.find((client) => new URL(client.url).pathname === '/');
     if (existing) {
-      if (targetUrl !== '/app' && targetUrl !== '/app/' && new URL(existing.url).pathname !== targetUrl && typeof existing.navigate === 'function') {
-        await existing.navigate(targetUrl).catch(() => {});
+      const currentPath = new URL(existing.url).pathname;
+      const needsNavigate =
+        currentPath === '/' ||
+        (targetUrl !== '/app' && targetUrl !== '/app/' && currentPath !== targetUrl);
+      if (needsNavigate) {
+        if (typeof existing.navigate !== 'function') {
+          return self.clients.openWindow(targetUrl);
+        }
+        try {
+          await existing.navigate(targetUrl);
+        } catch {
+          return self.clients.openWindow(targetUrl);
+        }
       }
       return existing.focus();
     }

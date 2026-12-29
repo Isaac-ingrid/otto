@@ -229,4 +229,12 @@ describe("the machines dialog: online state and revocation (protocol §5.1)", ()
     const snap = await ownerStub().debugSnapshot();
     expect(snap.machines.find((m) => m.deviceId === fake.deviceId)?.online).toBe(true);
   });
+
+  it("renders the sign-in page in place for expired-session deep links so post-login returns to the same thread", async () => {
+    const res = await SELF.fetch("https://example.com/app/threads/t_demo_return?project=otto", { redirect: "manual" });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain('id="password-form"');
+    expect(html).toContain('src="/login.js"');
+  });
 });

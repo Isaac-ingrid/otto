@@ -933,7 +933,10 @@ export const STRINGS = {
 
   agentModelSave: ["Save","保存"],
   agentModelReset: ['Restore agent default', '恢复跟随 agent 默认'],
-  agentModelSaved: ["Task default saved","已保存任务默认值"],
+  agentModelResetShort: ['Use default', '恢复默认'],
+  agentModelResetting: ['Resetting…', '恢复中…'],
+  agentModelResetDone: ['Reset to machine default', '已恢复跟随默认模型'],
+  agentModelSaved: ['Saved (provider access is verified on next dispatch)', '已保存（模型权限将在下次派工时验证）'],
   agentModelSaveFailed: ['Could not save. Check the target machine, agent capabilities and model ID.', '保存失败，请检查目标机器、agent 能力和模型标识。'],
   agentModelRequested: ['Requested: {model}', '请求模型：{model}'],
   agentModelObserved: ['Last observed: {model}', '最近观察模型：{model}'],

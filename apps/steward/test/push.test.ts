@@ -238,4 +238,22 @@ describe("opt-in Web Push", () => {
     expect(remainingMs).toBeLessThan(10 * 3_600_000);
     expect(scheduledDelays[0]).toBeGreaterThan(7 * 3_600);
   });
+
+  it("delivers role-scoped push notifications when threadId is null and roleId is set", async () => {
+    const { config, subscription } = await keys();
+    const sends = vi.fn(async () => new Response(null, { status: 201 }));
+    const delivered = await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance) as SqlExecutor;
+      const service = new PushService(sql, config, async () => {}, sends as typeof fetch);
+      expect(service.subscribe(subscription, "UTC", false)).toBe(true);
+      const now = Date.now();
+      sql`INSERT INTO sh_outbound (id, channel, kind, receiveId, threadId, roleId, payload, urgency, status, nextAttemptAt, createdAt, sentAt)
+        VALUES ('roleurgent:sug_1:100', 'local', 'card', 'ou_owner', NULL, 'r_ops', '{"card":{"text":"Role suggestion","buttons":[{"label":"Approve","action":"rolesug:sug_1:accept"}]}}', 'push', 'sent', ${now}, ${now}, ${now})`;
+      service.queue("roleurgent:sug_1:100", "attention");
+      await service.drain();
+      return sql<{ sentAt: number | null }>`SELECT sentAt FROM sh_push_job WHERE outboundId = 'roleurgent:sug_1:100'`[0]?.sentAt;
+    });
+    expect(delivered).toBeTypeOf("number");
+    expect(sends).toHaveBeenCalledTimes(1);
+  });
 });

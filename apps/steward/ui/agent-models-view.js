@@ -87,6 +87,9 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
           (pi || catalog?.refreshable) && h('button', { type: 'button', class: 'button quiet', disabled: !online || !catalog?.refreshable || !!busy,
             dataset: { action: 'agent-model-refresh', deviceId: entry.deviceId, agent: entry.agent, focus: id + '-refresh' } },
           t(busy === 'refresh' ? 'agentModelRefreshing' : 'agentModelRefresh')),
+          selectable && entry.model && h('button', { type: 'button', class: 'button quiet', disabled: !!busy,
+            dataset: { action: 'agent-model-reset', deviceId: entry.deviceId, agent: entry.agent, focus: id + '-reset' } },
+          t(busy === 'reset' ? 'agentModelResetting' : 'agentModelResetShort')),
           saveButton),
         inlineStatus(detail, row.notice?.endsWith('Failed')));
     }));
@@ -97,8 +100,11 @@ export async function updateAgentModel(form, operation, rows, request, reload, r
   const row = agentRow(rows, deviceId, agent);
   if (row.busy) return;
   const refreshing = operation === 'refresh';
+  const resetting = operation === 'reset';
   const payload = { deviceId, agent };
-  if (!refreshing) {
+  if (resetting) {
+    payload.model = null;
+  } else if (!refreshing) {
     const fields = form.elements;
     const value = fields.useCustomModel?.checked ? fields.customModel.value : fields.model.value;
     payload.model = fields.model.disabled ? null : value.trim() || null;
@@ -113,7 +119,7 @@ export async function updateAgentModel(form, operation, rows, request, reload, r
     const ok = status === 200 && (!refreshing || data?.ok);
     if (ok && !refreshing) row.draft = null;
     if (ok || refreshing) await reload();
-    row.notice = ok ? (refreshing ? 'agentModelRefreshed' : 'agentModelSaved') : failed;
+    row.notice = ok ? (refreshing ? 'agentModelRefreshed' : resetting ? 'agentModelResetDone' : 'agentModelSaved') : failed;
   } catch { row.notice = failed; }
   finally {
     row.busy = null;

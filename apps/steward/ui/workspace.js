@@ -1,5 +1,6 @@
 import { autoHandoffSection, continuationSection, quietPolicySection, quietValues } from './automation-view.js';
 import { agentModels, updateAgentModel } from './agent-models-view.js';
+import { createPushController } from './push-client.js';
 import { alertModal, confirmDiscard, confirmModal, helpButton, rememberPanel, restorePanel, settingsGroup, settingsTabs } from './ui-helpers.js';
 import { backupPanel } from './model-resilience-view.js';
 import { createFleet } from './machine-resources-view.js';
@@ -4477,17 +4478,7 @@ async function act(cardId, action, extra = {}) {
 }
 
 async function signOut() {
-  // Find the browser's subscription even when Settings was never opened in this session.
-  let subscription = state.pushSubscription;
-  if (!subscription && 'serviceWorker' in navigator) {
-    try { subscription = await withPushTimeout((await withPushTimeout(navigator.serviceWorker.getRegistration('/app/')))?.pushManager?.getSubscription()); }
-    catch { /* sign-out must still work */ }
-  }
-  if (subscription) {
-    try { localStorage.setItem('otto.push.disabled', 'true'); } catch { /* private mode */ }
-    try { await withPushTimeout(request('/app/api/push/unsubscribe', { endpoint: subscription.endpoint })); } catch { /* local unsubscribe still revokes the endpoint */ }
-    try { await withPushTimeout(subscription.unsubscribe()); } catch { /* sign-out must not wait forever for the push service */ }
-  }
+  await pushController.revokeOnSignOut();
   state.fatal = 'logged_out'; // set first: the logout response must not read as an expired session
   try {
     await request('/app/api/logout', {});
@@ -4503,151 +4494,12 @@ async function signOut() {
 
 // ---- settings, pairing, revoking ---------------------------------------------------------------------------
 
-function pushKeyBytes(value) {
-  const raw = atob(value.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - value.length % 4) % 4));
-  return Uint8Array.from(raw, (char) => char.charCodeAt(0));
-}
+const pushController = createPushController({ state, request, toast, t, bumpDialog });
+const { refreshPushSubscription, enablePush, disablePush, testPush, setPushQuiet } = pushController;
 
-function pushKeyMatches(subscription, publicKey) {
-  const existing = subscription.options?.applicationServerKey;
-  if (!existing) return true; // older browsers do not expose subscription options
-  const expected = pushKeyBytes(publicKey);
-  const actual = new Uint8Array(existing);
-  return actual.length === expected.length && actual.every((byte, index) => byte === expected[index]);
+function reauthHref() {
+  return `/?reauth=1&next=${encodeURIComponent(location.pathname + location.search)}`;
 }
-
-function pushDisabledLocally() {
-  try { return localStorage.getItem('otto.push.disabled') === 'true'; } catch { return false; }
-}
-
-function withPushTimeout(promise, ms = 10000) {
-  let timer;
-  return Promise.race([promise, new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error('push_timeout')), ms);
-  })]).finally(() => clearTimeout(timer));
-}
-
-async function refreshPushSubscription() {
-  if (!state.settings?.push?.available || !('serviceWorker' in navigator)) return;
-  try {
-    const registration = await withPushTimeout(navigator.serviceWorker.getRegistration('/app/'));
-    let subscription = await withPushTimeout(registration?.pushManager?.getSubscription());
-    if (pushDisabledLocally()) {
-      // A server-revoked endpoint is inert. Keep the browser subscription so a later
-      // explicit opt-in can reuse it without waiting for FCM to unsubscribe first.
-      // Never silently re-register a device the owner explicitly turned off.
-      state.pushSubscription = null;
-    } else {
-      if (subscription && !pushKeyMatches(subscription, state.settings.push.publicKey)) {
-        await withPushTimeout(request('/app/api/push/unsubscribe', { endpoint: subscription.endpoint }));
-        await withPushTimeout(subscription.unsubscribe());
-        subscription = null;
-      }
-      state.pushSubscription = subscription ?? null;
-      if (subscription) await withPushTimeout(request('/app/api/push/subscribe', {
-        subscription: subscription.toJSON(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', quiet: state.pushQuiet,
-      }));
-    }
-  } catch { /* In-app inbox remains available without push. */ }
-  if (state.dialog?.type === 'account') bumpDialog();
-}
-
-/** The result goes into the dialog (a toast paints under a modal backdrop) and out to the toast. */
-function pushResult(key) {
-  state.pushNotice = key;
-  toast(t(key));
-}
-
-async function enablePush() {
-  if (state.pushBusy || !state.settings?.push?.available || !isSecureContext) return;
-  state.pushBusy = true;
-  state.pushAction = 'push-enable';
-  state.pushNotice = null;
-  bumpDialog();
-  try {
-    // iOS requires permission in the direct tap gesture, before any async registration.
-    if (await withPushTimeout(Notification.requestPermission(), 30000) !== 'granted') throw new Error('permission');
-    const registration = await withPushTimeout(navigator.serviceWorker.register('/app/push-sw.js', { scope: '/app/' }));
-    let subscription = await withPushTimeout(registration.pushManager.getSubscription());
-    if (subscription && !pushKeyMatches(subscription, state.settings.push.publicKey)) {
-      await withPushTimeout(request('/app/api/push/unsubscribe', { endpoint: subscription.endpoint }));
-      await withPushTimeout(subscription.unsubscribe());
-      subscription = null;
-    }
-    subscription ??= await withPushTimeout(registration.pushManager.subscribe({
-      userVisibleOnly: true, applicationServerKey: pushKeyBytes(state.settings.push.publicKey),
-    }));
-    const { status } = await withPushTimeout(request('/app/api/push/subscribe', {
-      subscription: subscription.toJSON(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', quiet: state.pushQuiet,
-    }));
-    if (status !== 200) {
-      void subscription.unsubscribe().catch(() => {});
-      throw new Error('subscribe');
-    }
-    state.pushSubscription = subscription;
-    try { localStorage.removeItem('otto.push.disabled'); } catch { /* private mode */ }
-    pushResult('pushReady');
-  } catch {
-    pushResult(Notification.permission === 'denied' ? 'pushDenied' : 'pushFailed');
-  }
-  finally { state.pushBusy = false; state.pushAction = null; bumpDialog(); }
-}
-
-async function disablePush() {
-  if (state.pushBusy || !state.pushSubscription) return;
-  state.pushBusy = true;
-  state.pushAction = 'push-disable';
-  state.pushNotice = null;
-  bumpDialog();
-  try {
-    const subscription = state.pushSubscription;
-    const { status } = await withPushTimeout(request('/app/api/push/unsubscribe', { endpoint: subscription.endpoint }));
-    if (status !== 200) throw new Error('unsubscribe');
-    try { localStorage.setItem('otto.push.disabled', 'true'); } catch { /* private mode */ }
-    state.pushSubscription = null;
-    // The server has revoked this endpoint and local opt-out blocks auto-renewal.
-    // Chrome can stall indefinitely on unsubscribe(); do not start it at all.
-    // Re-enabling can reuse the browser subscription without contacting FCM.
-    pushResult('pushOff');
-  } catch { pushResult('pushFailed'); }
-  finally { state.pushBusy = false; state.pushAction = null; bumpDialog(); }
-}
-
-async function testPush() {
-  if (state.pushBusy || !state.pushSubscription) return;
-  state.pushBusy = true;
-  state.pushAction = 'push-test';
-  state.pushNotice = null;
-  bumpDialog();
-  try {
-    const subscription = state.pushSubscription;
-    const { status } = await withPushTimeout(request('/app/api/push/test', { endpoint: subscription.endpoint }));
-    // "Queued" is all the server can promise: the phone shows it only once its own push
-    // service hands the notification over, which may take a retry.
-    pushResult(status === 200 ? 'pushTestSent' : 'pushFailed');
-  } catch { pushResult('pushFailed'); }
-  finally { state.pushBusy = false; state.pushAction = null; bumpDialog(); }
-}
-
-async function setPushQuiet(quiet) {
-  if (state.pushBusy || !state.pushSubscription) return;
-  state.pushBusy = true;
-  state.pushAction = 'push-quiet';
-  state.pushNotice = null;
-  bumpDialog();
-  try {
-    const { status } = await withPushTimeout(request('/app/api/push/subscribe', {
-      subscription: state.pushSubscription.toJSON(), timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC', quiet,
-    }));
-    if (status !== 200) throw new Error('quiet');
-    state.pushQuiet = quiet;
-    try { localStorage.setItem('otto.push.quiet', String(quiet)); } catch { /* private mode */ }
-    pushResult('pushQuietSaved');
-  } catch { pushResult('pushFailed'); }
-  finally { state.pushBusy = false; state.pushAction = null; bumpDialog(); }
-}
-
-try { state.pushQuiet = localStorage.getItem('otto.push.quiet') !== 'false'; } catch { /* private mode */ }
 
 const REAUTH_RESUME_KEY = 'otto.reauth.resume';
 
@@ -5209,7 +5061,7 @@ async function addPasskey() {
   try {
     const { status, data } = await request('/app/api/settings/webauthn/register/options', {});
     if (status === 403) {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status !== 200 || !data) throw new Error('options_failed');
@@ -5239,7 +5091,7 @@ async function addPasskey() {
       label,
     });
     if (verifyStatus === 403) {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (verifyStatus !== 200) throw new Error('verify_failed');
@@ -5258,7 +5110,7 @@ async function removePasskey(credentialId) {
   try {
     const { status } = await request('/app/api/settings/webauthn/remove', { credentialId });
     if (status === 403) {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status !== 200 && status !== 401) toast(t('passkeyRemoveFailed'));
@@ -5274,7 +5126,7 @@ async function revokeSessionById(sessionId) {
   try {
     const { status, data } = await request('/app/api/sessions/revoke', { sessionId });
     if (status === 403 && data?.error === 'reauth_required') {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 200) {
@@ -5293,7 +5145,7 @@ async function revokeOtherSessions() {
   try {
     const { status, data } = await request('/app/api/sessions/revoke', { othersOnly: true });
     if (status === 403 && data?.error === 'reauth_required') {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 200) {
@@ -5316,7 +5168,7 @@ async function createApiToken(payload, { resetDraft = false } = {}) {
     const { status, data } = await request('/app/api/settings/api-tokens', { action: 'create', ...payload });
     if (status === 403 && data?.error === 'reauth_required') {
       saveReauthResume({ kind: 'api-token', draft: state.apiTokenDraft });
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if ((status === 200 || status === 201) && data?.ok && data?.token) {
@@ -5376,7 +5228,7 @@ async function revokeApiTokenById(tokenId) {
     const { status, data } = await request('/app/api/settings/api-tokens', { action: 'revoke', tokenId });
     if (status === 403 && data?.error === 'reauth_required') {
       saveReauthResume({ kind: 'api-token', draft: state.apiTokenDraft });
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 200 && data?.ok) {
@@ -5488,7 +5340,7 @@ async function createArtifactShare({ confirmHighRiskRedaction = false } = {}) {
         draft: modal.draft,
         flagged: modal.flagged,
       });
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 409 && data?.error === 'redaction_confirmation_required') {
@@ -5521,7 +5373,7 @@ async function revokeArtifactShareById(shareId) {
   try {
     const { status, data } = await request(`/app/api/artifacts/shares/${encodeURIComponent(shareId)}/revoke`, {});
     if (status === 403 && data?.error === 'reauth_required') {
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 200 && data?.ok) {
@@ -5579,7 +5431,7 @@ async function saveAutoSharePolicy(form) {
     const { status, data } = await request('/app/api/settings/auto-share', { enabled, kinds, ttl, targets }, 'PUT');
     if (status === 403 && data?.error === 'reauth_required') {
       saveReauthResume({ kind: 'auto-share', draft: { enabled, kinds, ttl, targets } });
-      location.assign(`/?reauth=1&next=${encodeURIComponent(location.pathname)}`);
+      location.assign(reauthHref());
       return;
     }
     if (status === 200 && data?.ok && data?.policy) {
@@ -6137,6 +5989,7 @@ document.addEventListener('click', async (event) => {
     case 'copy-upgrade-cmd': return void copyUpgradeCommand();
     case 'reconcile-worker': return void reconcileWorker(dataset.worker);
     case 'agent-model-refresh': return void changeAgentModel(button.form, 'refresh');
+    case 'agent-model-reset': return void changeAgentModel(button.form, 'reset');
     case 'directory-open': if (!isDialogBusy()) openDirectoryPicker(dataset.machine); return;
     case 'directory-navigate': return void browseDirectory(dataset.path);
     case 'directory-manual': {

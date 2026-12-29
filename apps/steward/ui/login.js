@@ -34,37 +34,40 @@ function locale() {
   return navigator.language?.startsWith('zh') ? 'zh' : 'en';
 }
 
-const language = locale();
-const t = (key) => STRINGS[key][language === 'zh' ? 1 : 0];
-document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
-for (const element of document.querySelectorAll('[data-copy]')) element.textContent = t(element.dataset.copy);
-const query = new URLSearchParams(location.search);
-document.getElementById('reauth-notice').hidden = query.get('reauth') !== '1';
-const requestedNext = query.get('next') ?? (location.pathname.startsWith('/app') ? location.pathname : null);
-const nextPath = requestedNext && /^\/app(?:\/|$)/.test(requestedNext) ? requestedNext : '/app';
-
-function b64urlToBuffer(value) {
-  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
-  const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
-  return Uint8Array.from(binary, (character) => character.charCodeAt(0)).buffer;
+export function safeNextPath(raw, origin = location.origin) {
+  if (typeof raw !== 'string' || !raw.startsWith('/') || raw.startsWith('//') || /[\r\n\\]/.test(raw)) return '/app';
+  try {
+    const parsed = new URL(raw, origin);
+    if (parsed.origin !== origin || !/^\/app(?:\/|$)/.test(parsed.pathname)) return '/app';
+    parsed.searchParams.delete('reauth');
+    parsed.searchParams.delete('next');
+    const search = parsed.searchParams.toString();
+    return search ? `${parsed.pathname}?${search}` : parsed.pathname;
+  } catch {
+    return '/app';
+  }
 }
 
-function bufferToB64url(buffer) {
-  let binary = '';
-  for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
-
-const passwordForm = document.getElementById('password-form');
-const passwordInput = document.getElementById('login-password');
-const passwordButton = document.getElementById('password-signin');
-const passwordStatus = document.getElementById('password-status');
-const passkeyButton = document.getElementById('passkey-signin');
-const passkeyStatus = document.getElementById('passkey-status');
-let retryAt = 0;
-let retryTimer;
-let passkeyRetryAt = 0;
-let passkeyRetryTimer;
+function initLoginPage() {
+  const passwordForm = document.getElementById('password-form');
+  if (!passwordForm) return;
+  const language = locale();
+  const t = (key) => STRINGS[key][language === 'zh' ? 1 : 0];
+  document.documentElement.lang = language === 'zh' ? 'zh-CN' : 'en';
+  for (const element of document.querySelectorAll('[data-copy]')) element.textContent = t(element.dataset.copy);
+  const query = new URLSearchParams(location.search);
+  document.getElementById('reauth-notice').hidden = query.get('reauth') !== '1';
+  const requestedNext = query.get('next') ?? (location.pathname.startsWith('/app') ? `${location.pathname}${location.search}` : null);
+  const nextPath = safeNextPath(requestedNext);
+  const passwordInput = document.getElementById('login-password');
+  const passwordButton = document.getElementById('password-signin');
+  const passwordStatus = document.getElementById('password-status');
+  const passkeyButton = document.getElementById('passkey-signin');
+  const passkeyStatus = document.getElementById('passkey-status');
+  let retryAt = 0;
+  let retryTimer;
+  let passkeyRetryAt = 0;
+  let passkeyRetryTimer;
 
 function showStatus(element, message) {
   element.textContent = message;
@@ -191,6 +194,18 @@ async function signInWithPasskey() {
 // (w3c/webauthn#1358) — so over https://<ip> the API is present but every ceremony throws
 // SecurityError. Say that, rather than offering a button that can only fail, or blaming the
 // browser for a limit of the address.
+function b64urlToBuffer(value) {
+  const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
+  const binary = atob(base64 + '='.repeat((4 - (base64.length % 4)) % 4));
+  return Uint8Array.from(binary, (character) => character.charCodeAt(0)).buffer;
+}
+
+function bufferToB64url(buffer) {
+  let binary = '';
+  for (const byte of new Uint8Array(buffer)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
 function isIpLiteralHost() {
   return /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname) || location.hostname.includes(':');
 }
@@ -204,3 +219,6 @@ if (isIpLiteralHost()) {
 } else {
   showStatus(passkeyStatus, t('unsupported'));
 }
+}
+
+if (typeof document !== 'undefined') initLoginPage();
