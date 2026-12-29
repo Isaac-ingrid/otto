@@ -383,6 +383,7 @@ describe("the tools (steward.md §4.3)", () => {
       fauxAssistantMessage([fauxText("（这行普通输出应该被丢弃）")]),
     );
     await fake.emit("report", workerId, { type: "report", status: "done", summary: "修好了" });
+    await fake.waitForEventsAck(workerId);
     await waitRunsSettled();
     await waitWhileOutboundPending();
 

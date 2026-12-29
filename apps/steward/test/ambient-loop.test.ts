@@ -293,6 +293,7 @@ describe("Ambient Memory & Skill Loop (Stage 1 -> Stage 3)", () => {
       git: { branch: "otto/t-1", base: "main", ahead: 1, dirty: 0, filesChanged: 1, insertions: 4, deletions: 1, pushed: true },
     });
     await connector.emit("settled", workerId, { type: "settled", outcome: "reported" });
+    await connector.waitForEventsAck(workerId);
 
     await waitRunsSettled();
     await waitWhileOutboundPending();

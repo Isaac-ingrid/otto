@@ -93,7 +93,7 @@ describe("workspace orchestration", () => {
     const swRes = await SELF.fetch(`${ORIGIN}/app/push-sw.js`, { headers: { cookie } });
     expect(swRes.status).toBe(200);
     const swSrc = await swRes.text();
-    expect(swSrc).toContain(String.raw`^\/app(?:\/threads\/[A-Za-z0-9_-]{1,64})?$`);
+    expect(swSrc).toContain(String.raw`^\/app(?:\/(?:threads|roles)\/[A-Za-z0-9_-]{1,64})?$`);
     expect(swSrc).toContain("existing.navigate(targetUrl)");
 
     const wsJsRes = await SELF.fetch(`${ORIGIN}/app/assets/workspace.js`, { headers: { cookie } });

@@ -55,6 +55,7 @@ async function oneIdleThread(title: string): Promise<{ fake: FakeConnector; thre
   await fake.emit("started", workerId, { sessionId: workerId, branch: `otto/${title}-1` });
   await fake.emit("report", workerId, { type: "report", status: "done", summary: `${title}完成` });
   await fake.emit("settled", workerId, { type: "settled", outcome: "reported" });
+  await fake.waitForEventsAck(workerId);
   await waitRunsSettled();
   // The done card is quiet now (issue #11) — settle the queue so tests can quote it.
   await waitWhileOutboundPending();
