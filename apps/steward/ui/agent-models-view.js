@@ -51,6 +51,9 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
         : h('input', { id, name: 'model', value, maxlength: 256, autocomplete: 'off',
           placeholder: t('agentModelFollow'), list: id + '-suggestions', disabled });
       const badge = h('span', { class: 'custom-active', hidden: !using }, t('customActive'));
+      const saveButton = h('button', { type: 'submit', class: 'button',
+        disabled: !!busy || (selectable && !draft), dataset: { focus: id + '-save' } },
+      t(selectable ? 'agentModelSave' : 'agentModelReset'));
       function edit(event) {
         const fields = event.currentTarget.elements;
         const next = { model: input.value, useCustomModel: !!fields.useCustomModel?.checked,
@@ -63,6 +66,7 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
         const initialCustom = models.some(m => m.id === original) ? '' : original;
         row.draft = next.model !== original || next.useCustomModel ||
           (fields.customModel && next.customModel !== initialCustom) ? next : null;
+        if (selectable) saveButton.disabled = !!busy || !row.draft;
       }
       return h('form', { class: 'model-form agent-row', oninput: edit, onchange: edit,
         dataset: { agentModel: entry.agent, deviceId: entry.deviceId } },
@@ -83,8 +87,7 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
           (pi || catalog?.refreshable) && h('button', { type: 'button', class: 'button quiet', disabled: !online || !catalog?.refreshable || !!busy,
             dataset: { action: 'agent-model-refresh', deviceId: entry.deviceId, agent: entry.agent, focus: id + '-refresh' } },
           t(busy === 'refresh' ? 'agentModelRefreshing' : 'agentModelRefresh')),
-          h('button', { type: 'submit', class: 'button', disabled: !!busy, dataset: { focus: id + '-save' } },
-            t(selectable ? 'agentModelSave' : 'agentModelReset'))),
+          saveButton),
         inlineStatus(detail, row.notice?.endsWith('Failed')));
     }));
 }

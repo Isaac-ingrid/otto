@@ -32,7 +32,12 @@ const FINDING_CATEGORY_I18N_KEYS = {
   high_entropy_assignment: 'artifactShareFinding_high_entropy_assignment',
 };
 
-function labelForArtifactKind(kind) {
+export function artifactDisplayName(art) {
+  const { kind, metadata } = art;
+  if (kind === 'blueprint') {
+    if (metadata?.blueprintSource === 'research') return t('artifactKindResearch');
+    if (metadata?.blueprintSource !== 'architect') return t('artifactKindLegacy');
+  }
   const key = ARTIFACT_KIND_KEYS[kind];
   return key ? t(key) : kind;
 }
@@ -241,6 +246,7 @@ export function renderArtifactShareDialog({
   return h(
     'div',
     { class: 'artifact-share-dialog' },
+    artifact?.kind ? h('strong', null, artifactDisplayName(artifact)) : null,
     h('p', { class: 'dialog-copy' }, t('artifactShareDialogHelp')),
     h('p', { class: 'share-boundary' }, t('shareBoundary')),
     h(
@@ -478,7 +484,7 @@ export function renderAutoShareSettingsPanel({
                 });
               },
             }),
-            h('span', null, labelForArtifactKind(kind)),
+            h('span', null, t(ARTIFACT_KIND_KEYS[kind])),
           ),
         ),
       ),

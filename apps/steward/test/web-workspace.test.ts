@@ -6,6 +6,8 @@ import { SELF, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import type { Steward } from "../src/steward.ts";
+import type { Ledger } from "../src/ledger.ts";
+import { cardOpen, cardView } from "../src/workspace.ts";
 import {
   MessageReader,
   configureAndBind,
@@ -75,6 +77,56 @@ async function oneThread(title = "Fix the login redirect loop") {
 }
 
 describe("the snapshot", () => {
+  it("projects the newest visible follow-up across pages, before and after the decision", async () => {
+    const { cookie, get } = await browser();
+    const threadId = "t_failure", questionId = "q_failed", id = "notify:settled:failure";
+    const at = Date.now() - 500;
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const { ledger } = raw as unknown as { ledger: Ledger };
+      ledger.threads.create({ threadId, title: "Failure", goal: "Retry" });
+      ledger.questions.insert({ threadId, qid: questionId, text: "Retry?" });
+      const card = { text: "Failure" };
+      const base = { threadId, questionId, kind: "card" as const, to: "owner", card };
+      ledger.outbound.enqueue({ ...base, id });
+      for (let i = 0; i < 7; i++) ledger.outbound.enqueue({ kind: "text", to: "owner", threadId, id: "gap:" + i, text: "gap" });
+      for (const ask of ["ask:b", "ask:a"]) ledger.outbound.enqueue({ ...base, id: ask });
+      ledger.outbound.enqueue({ ...base, id: "ask:private", private: true });
+      const sql = ledger.takeovers.sql;
+      sql`UPDATE sh_outbound SET status='sent', createdAt=${at} + CASE
+        WHEN id=${id} THEN 0 WHEN id LIKE 'gap:%' THEN 1 WHEN id IN ('ask:a','ask:b') THEN 2 ELSE 3 END`;
+      expect(cardOpen(ledger, { id, questionId }, cardView(card))).toBe(true);
+    });
+    const load = async (path: string) => {
+      const response = await SELF.fetch(BASE + "/app/api/messages/" + path, { headers: { cookie } });
+      expect(response.status).toBe(200);
+      return response.json() as Promise<{ messages: Workspace["messages"]; nextCursor: string }>;
+    };
+    const projection = { id, questionId, open: false, supersededBy: "ask:b" };
+    for (const open of [true, false]) {
+      const snap = await get();
+      expect(snap.messages.find(m => m.id === id)).toMatchObject(projection);
+      expect(snap.messages.find(m => m.id === "ask:a")).toMatchObject({ supersededBy: "ask:b", open: false });
+      expect(snap.messages.find(m => m.id === "ask:b")).toMatchObject({ open, questionId });
+      expect(snap.attention.map(c => c.id)).toEqual(open ? ["ask:b"] : []);
+      const around = await load("around?messageId=" + id + "&limit=5");
+      expect(around.messages.map(m => m.id)).not.toContain("ask:b");
+      expect(around.messages[0]).toMatchObject(projection);
+      let page = await load("page?limit=5&mode=all");
+      while (page.nextCursor) page = await load("page?limit=5&mode=all&before=" + encodeURIComponent(page.nextCursor));
+      expect(page.messages.map(m => m.id)).not.toContain("ask:b");
+      expect(page.messages[0]).toMatchObject(projection);
+      if (open) await runInDurableObject(ownerStub(), (raw: Steward) => {
+        const { ledger } = raw as unknown as { ledger: Ledger };
+        expect(ledger.questions.close(questionId, "Retry")).toBe(true);
+        const base = { threadId, questionId, kind: "card" as const, to: "owner", card: { text: "Later" } };
+        ledger.outbound.enqueue({ ...base, id: "ask:role", surfaceScope: "role" });
+        ledger.outbound.enqueue({ ...base, id: "ask:other", threadId: "t_other" });
+        ledger.outbound.enqueue({ ...base, id: "notify:settled:later" });
+      });
+    }
+    expect((await get()).messages.find(m => m.id === "notify:settled:later")).not.toHaveProperty("supersededBy");
+  });
+
   it("is empty but well-formed for a fresh deployment, and never cacheable", async () => {
     const { cookie } = await browser();
     const response = await SELF.fetch(`${BASE}/app/api/workspace`, { headers: { cookie } });

@@ -121,6 +121,17 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
   });
 
   const views = {
+    /** A historical slice can end before the decision, even outside the attention window. */
+    latestWorkspaceAsk(threadId: string, questionId: string, since: number) {
+      return sql<{ id: string; createdAt: number }>`
+        SELECT id, createdAt FROM sh_outbound
+        WHERE threadId = ${threadId} AND createdAt >= ${since} AND questionId = ${questionId}
+          AND kind = 'card' AND id GLOB 'ask:*' AND COALESCE(surfaceScope, 'both') != 'role'
+          AND json_valid(payload) AND COALESCE(json_extract(payload, '$.private'), 0) = 0
+        ORDER BY createdAt DESC, id DESC LIMIT 1
+      `[0];
+    },
+
     /** Owner-facing data only: internal wake/run text and worker transcripts stay out. */
     workspace(opts?: { includeArchived?: boolean }) {
       const machineList = machines.list();

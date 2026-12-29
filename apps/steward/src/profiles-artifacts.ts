@@ -1087,6 +1087,7 @@ export function createProfilesAndArtifacts(deps: {
         threadId: args.worker.threadId,
         workerId: args.worker.workerId,
         kind: "blueprint",
+        metadata: { blueprintSource: isArchitect ? "architect" : "research" },
         headSha: args.git?.commit ?? null,
         summary: args.summary.trim() || "架构与调研蓝图",
         content: bounded,

@@ -24,6 +24,22 @@ describe("Stage 1 (054): Agent Role Profiles & Cloud Blueprint / Patch Relay", (
     await configureAndBind();
   });
 
+  it("persists the source of readonly reports without reclassifying a repeated capture", async () => {
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const { ledger } = raw as unknown as InternalSteward;
+      const threadId = "t_research";
+      ledger.threads.create({ threadId, title: "Research", goal: "Compare" });
+      const worker = { workerId: "w_read", threadId, mode: "readonly" };
+      const report = { worker, status: "done", summary: "Findings", answer: "Evidence ".repeat(20) };
+      const first = ledger.artifacts.captureBlueprintFromReport(report);
+      expect(first?.metadata).toEqual({ blueprintSource: "research" });
+      ledger.artifacts.captureBlueprintFromReport({ ...report, worker: { ...worker, legRole: "architect" } });
+      expect(ledger.artifacts.listByThread(threadId, "blueprint")).toMatchObject([
+        { artifactId: first!.artifactId, metadata: { blueprintSource: "research" } },
+      ]);
+    });
+  });
+
   it("enforces readonly lock on architect/verifier/advisor, walks fallbackProfiles on cooldown, and serves /api/profiles", async () => {
     const mac = await pairFakeConnector("macbook", {
       autorun: false,
@@ -191,6 +207,7 @@ describe("Stage 1 (054): Agent Role Profiles & Cloud Blueprint / Patch Relay", (
       const instance = raw as unknown as InternalSteward;
       const blueprints = instance.ledger.artifacts.listByThread(threadId, "blueprint");
       expect(blueprints.length).toBe(1);
+      expect(blueprints[0]!.metadata).toMatchObject({ blueprintSource: "architect" });
       bpArtifactId = blueprints[0]!.artifactId;
 
       const artRes = instance.handleApiArtifacts(

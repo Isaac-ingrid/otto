@@ -1937,6 +1937,81 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     return { walk, doc, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
   }
 
+  it("keeps report sources distinct and groups only blueprints, newest first with stable ties", async () => {
+    const { groupThreadArtifacts, artifactDisplayName } = await import("../ui/thread-artifacts-view.js");
+    const prev = getLocale();
+    const report = (id: string, createdAt: number, blueprintSource?: string) => ({
+      id, kind: "blueprint", createdAt, metadata: { blueprintSource },
+    });
+    try {
+      const kinds = [report("a", 2, "architect"), report("b", 1, "research"), report("c", 3), { kind: "diagnosis" }];
+      setLocale("en");
+      expect(kinds.map(artifactDisplayName)).toEqual(["Blueprint", "Research report", "Research & design", "Diagnosis"]);
+      setLocale("zh");
+      expect(kinds.map(artifactDisplayName)).toEqual(["架构蓝图", "调研报告", "调研与设计报告", "诊断报告"]);
+      const list = [...kinds.slice(0, 3), report("d", 4, "research"), report("e", 4, "research"), report("f", 2, "research")];
+      const groups = groupThreadArtifacts(list);
+      expect(groups).toHaveLength(3);
+      expect(groups[1]).toMatchObject({ latest: { id: "e" }, history: [{ id: "d" }, { id: "f" }, { id: "b" }] });
+      for (const kind of ["patch", "diagnosis", "review_verdict", "html_decision", "html_report"]) {
+        expect(groupThreadArtifacts([{ kind, id: "one" }, { kind, id: "two" }])).toHaveLength(2);
+      }
+    } finally { setLocale(prev); }
+  });
+
+  it("retains separate current and previous previews through collapse and redraw, scoped to one thread", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { threadArtifactsSection } = await import("../ui/thread-artifacts-view.js");
+      const expanded = new Set<string>();
+      const artifacts = new Map();
+      const list = ["old", "new"].map((id, createdAt) => ({ id, createdAt, kind: "blueprint", summary: id, byteLength: 3380 }));
+      const render = (id = "one") => walk(threadArtifactsSection({ id, artifacts: list }, { artifacts, expanded, shares: 0, frames: {} }));
+      const ids = () => render().flatMap(el => el.dataset.artifact ?? []);
+      const disclosure = render().find(el => el.dataset.group)!;
+      expect(disclosure.props["aria-expanded"]).toBe("false");
+      expect(ids()).toEqual(["new", "new", "new"]);
+      expanded.add(disclosure.dataset.group!);
+      expect(ids()).toEqual(["new", "new", "new", "old", "old", "old"]);
+      expect(render().filter(el => el.dataset.artifact === "old").map(el => el.dataset.action))
+        .toEqual(["toggle-artifact", "copy-artifact", "open-artifact-share"]);
+      for (const id of ["old", "new"]) artifacts.set(id, { open: true, content: "preview " + id });
+      const previews = (id?: string) => render(id).filter(el => el.tag === "pre").flatMap(el => el.children);
+      expect(previews()).toEqual(["preview new", "preview old"]);
+      expect(previews("other")).toEqual(["preview new"]);
+      expanded.clear();
+      expect(previews()).toEqual(["preview new"]);
+      expanded.add(disclosure.dataset.group!);
+      expect(previews()).toEqual(["preview new", "preview old"]);
+      expect(render().filter(el => el.children.some(c => String(c).includes("3.3\u00a0KB")))).toHaveLength(2);
+    } finally { restore(); }
+  });
+
+  it("renders a superseded decision without actions and migrates a reply only to its live follow-up", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { supersededCard, migrateReply } = await import("../ui/activity-view.js");
+      const source = { id: "notify:settled:w", at: 1, threadId: "t", questionId: "q" };
+      const next = { ...source, at: 2, id: "ask:w" };
+      const snapshot = { messages: [{ ...source, supersededBy: next.id }], attention: [next], threads: [{ id: "t" }] };
+      expect(migrateReply(snapshot, source)).toBe(next.id);
+      expect(migrateReply({ ...snapshot, messages: [] }, source)).toBe(next.id);
+      for (const attention of [[], [{ ...next, threadId: "other" }], [{ ...next, questionId: "other" }]]) {
+        expect(migrateReply({ ...snapshot, attention }, source)).toBeNull();
+      }
+      const jumps: string[] = [];
+      const els = walk(supersededCard({ title: "Failure", body: ["Timeout\nstack"], buttons: [{ label: "retry" }] },
+        source, next.id, (id: string) => jumps.push(id)));
+      expect(els.find(el => el.tag === "summary")?.children).toContain(t("cardErrorDetails"));
+      expect(els.some(el => el.children.includes(t("cardSuperseded")))).toBe(true);
+      const buttons = els.filter(el => el.tag === "button");
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]!.children).toContain(t("cardViewFollowUp"));
+      buttons[0]!.listeners.click!();
+      expect(jumps).toEqual([next.id]);
+    } finally { restore(); }
+  });
+
   it("renders modal messages as text, isolates consent, handles Escape and restores focus", async () => {
     const { doc, walk, restore } = stubDom();
     try {
@@ -2106,6 +2181,24 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     } finally { restore(); }
   });
 
+  it("disables save on local agent model rows until the draft changes", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { agentModels, agentRow } = await import("../ui/agent-models-view.js");
+      const entry = (selection: string) => ({
+        agent: "codex", deviceId: "A", machineName: "Desktop", online: true, model: "local-one",
+        catalog: { source: "local-codex", status: "ready", capabilities: { selection, discovery: "enumerated", customModelInput: true },
+          models: [{ id: "local-one", name: "One" }, { id: "local-two", name: "Two" }] },
+      });
+      const saveBtn = (els: ReturnType<typeof walk>) => els.find(el => el.tag === "button" && el.props.type === "submit");
+      expect(saveBtn(walk(agentModels([entry("launch")], [], new Map(), String)))?.props).toHaveProperty("disabled");
+      const dirty = new Map();
+      agentRow(dirty, "A", "codex").draft = { model: "local-two" };
+      expect(saveBtn(walk(agentModels([entry("launch")], [], dirty, String)))?.props).not.toHaveProperty("disabled");
+      expect(saveBtn(walk(agentModels([entry("none")], [], new Map(), String)))?.props).not.toHaveProperty("disabled");
+    } finally { restore(); }
+  });
+
   it("isolates model drafts and notices by both device and agent", async () => {
     const { agentRow } = await import("../ui/agent-models-view.js");
     const rows = new Map();
@@ -2113,6 +2206,50 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     expect(agentRow(rows, "A", "pi")).toMatchObject({ busy: "refresh", draft: { model: "local/a" } });
     expect(agentRow(rows, "A", "codex")).not.toHaveProperty("busy");
     expect(agentRow(rows, "B", "pi")).not.toHaveProperty("draft");
+  });
+
+  it("folds long inspector status fields behind a collapsible preview while keeping worker status visible and goal selector unique", async () => {
+    const { walk, restore } = stubDom();
+    const prevMatchMedia = globalThis.matchMedia;
+    const doc = globalThis.document as unknown as { querySelector?: (s: string) => unknown };
+    const prevQS = doc.querySelector;
+    let openFold = false;
+    (globalThis as unknown as { matchMedia: () => { matches: boolean } }).matchMedia = () => ({ matches: false });
+    doc.querySelector = (sel: string) =>
+      sel.includes('data-field="resumeCurrent"') ? { dataset: { threadId: "t_1" }, open: openFold } : null;
+    try {
+      const { createThreadResumeView } = await import("../ui/thread-resume-view.js");
+      const view = createThreadResumeView({
+        state: { snapshot: { attention: [] } },
+        stateLabel: String,
+        cap: (s: string) => s.slice(0, 1).toUpperCase() + s.slice(1),
+        openDetails: () => {},
+      });
+      const longSummary = "tstock 自托管工作台只读核查完成：包含 Next.js 静态前端、FastAPI 后端、三条优先风险与依赖约束说明，超过六十字符应默认折叠为两行摘要，避免把右侧动态和产物挤出视野。";
+      const render = () => walk(view.resumeNode({
+        goal: "只读了解仓库：用途、技术栈、入口与结构，并完整核查前后端配置、依赖、启动脚本和风险清单，这段目标文案故意超过六十字符以验证目标折叠与现状折叠相互独立。",
+        summary: longSummary,
+        worker: { agent: "codex", state: "idle", lastOutcome: "reported:done", gateStatus: "none" },
+        artifacts: [],
+        waits: [],
+        next: "下一步行动说明超过六十字符时同样默认折叠为两行摘要，避免把右侧最近动态和产物与分享卡片挤出可视区域之外，点开后再查看全文。",
+        done: "简短已完成",
+      }, "t_1", false));
+      const closed = render();
+      const cls = (el: unknown) => (el as { className?: string }).className;
+      expect(closed.filter(el => el.tag === "details" && cls(el) === "resume-goal")).toHaveLength(1);
+      const folds = closed.filter(el => el.tag === "details" && cls(el) === "resume-fold");
+      expect(folds.map(el => el.dataset.field)).toEqual(["resumeCurrent", "activityNext"]);
+      expect(folds[0]!.props).not.toHaveProperty("open");
+      expect(closed.some(el => cls(el) === "resume-fold-meta" && el.children.join("").includes("Codex"))).toBe(true);
+      openFold = true;
+      const reopened = render();
+      expect(reopened.find(el => el.dataset.field === "resumeCurrent")?.props).toHaveProperty("open");
+    } finally {
+      doc.querySelector = prevQS;
+      (globalThis as unknown as { matchMedia?: typeof prevMatchMedia }).matchMedia = prevMatchMedia;
+      restore();
+    }
   });
 
   it("requires pixel opt-in, records exclusions and reuses the feedback inbox for a listed Account share", async () => {

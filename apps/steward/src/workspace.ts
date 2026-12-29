@@ -482,6 +482,8 @@ export interface WorkspaceMessage {
   sideAsk?: boolean;
   text?: string;
   card?: CardView & { kind: CardKind };
+  questionId?: string;
+  supersededBy?: string;
   hasDeferredAction?: boolean;
   readOnlyQuestion?: boolean;
   /** A card whose decision is still pending. */
@@ -612,6 +614,35 @@ function createHtmlDecisionMetaResolver(
   };
 }
 
+/** Snapshot inputs are both complete tails (the latest outbound rows and all recent
+ * decisions). For a bounded page or anchor, look beyond its end in the ledger. */
+function workspaceSupersessions(ledger: Ledger, rows: ReadonlyArray<Record<string, unknown>>, completeTail = false) {
+  const candidates = rows.filter(row => row.kind === "card" && row.surfaceScope !== "role" &&
+    row.threadId && typeof row.questionId === "string" && row.questionId.trim() &&
+    /^(notify:settled|ask):/.test(String(row.id)) && !parsePayload({ payload: String(row.payload) }).private);
+  const latest = new Map<string, { id: string; createdAt: number } | undefined>();
+  const result = new Map<string, string>();
+  const key = (row: Record<string, unknown>) => JSON.stringify([row.threadId, row.questionId]);
+  // Each tail and each history slice is chronological, but their union need not be.
+  const newer = (a: { id: string; createdAt: number }, b: Record<string, unknown>) =>
+    a.createdAt > Number(b.createdAt) || (a.createdAt === b.createdAt && a.id > String(b.id));
+  for (const row of candidates) {
+    const group = key(row);
+    if (!completeTail) {
+      if (!latest.has(group)) latest.set(group, ledger.views.latestWorkspaceAsk(
+        String(row.threadId), String(row.questionId), Number(row.createdAt)));
+    } else if (String(row.id).startsWith("ask:")) {
+      const prev = latest.get(group);
+      if (!prev || !newer(prev, row)) latest.set(group, { id: String(row.id), createdAt: Number(row.createdAt) });
+    }
+  }
+  for (const row of candidates) {
+    const ask = latest.get(key(row));
+    if (ask && newer(ask, row)) result.set(String(row.id), ask.id);
+  }
+  return result;
+}
+
 function formatWorkspaceMessages(
   ledger: Ledger,
   skillOfferMetaFor: (cardId: string) => WorkspaceSkillOfferMeta | undefined,
@@ -627,6 +658,7 @@ function formatWorkspaceMessages(
   outbound: ReadonlyArray<Record<string, unknown>>,
   projectAttrFor: (threadId: string | null | undefined) => ProjectAttribution | null = createProjectAttributionResolver(ledger),
   isDeviceOnline?: (deviceId: string) => boolean,
+  supersessions = workspaceSupersessions(ledger, outbound),
 ): WorkspaceMessage[] {
   const depReadyMetaFor = createDepReadyMetaResolver(ledger, isDeviceOnline);
   const htmlDecisionMetaFor = createHtmlDecisionMetaResolver(ledger);
@@ -671,12 +703,15 @@ function formatWorkspaceMessages(
           const kind = cardKind(ref, card);
           if (!DECISION_KINDS.has(kind)) return { ...base, text: messageText(payload.card, card) };
           const skillOffer = skillOfferMetaFor(id);
-          const isOpen = cardOpen(ledger, ref, card);
+          const supersededBy = supersessions.get(id);
+          const isOpen = !supersededBy && cardOpen(ledger, ref, card);
           const depReady = depReadyMetaFor(id, isOpen);
           const htmlDecision = htmlDecisionMetaFor(ref.questionId);
           return {
             ...base,
             card: { ...card, kind },
+            ...(ref.questionId ? { questionId: ref.questionId } : {}),
+            ...(supersededBy ? { supersededBy } : {}),
             open: isOpen,
             ...decisionMeta(ledger, ref, card),
             ...(skillOffer ? { skillOffer } : {}),
@@ -910,6 +945,7 @@ export function workspaceSnapshot(input: {
   const projectById = new Map(projectSummaries.map((p) => [p.projectId, p]));
   const projectAttrFor = createProjectAttributionResolver(ledger, projectById);
   const skillOfferMetaFor = createSkillOfferMetaResolver(ledger, repoName);
+  const supersessions = workspaceSupersessions(ledger, [...view.decisionCards, ...view.outbound], true);
   const messages = formatWorkspaceMessages(
     ledger,
     skillOfferMetaFor,
@@ -917,6 +953,7 @@ export function workspaceSnapshot(input: {
     view.outbound,
     projectAttrFor,
     input.isDeviceOnline,
+    supersessions,
   );
 
   const threadMetaById = new Map<string, { title: string; state: string; archived: boolean }>();
@@ -987,6 +1024,7 @@ export function workspaceSnapshot(input: {
   const depReadyMetaFor = createDepReadyMetaResolver(ledger, input.isDeviceOnline);
   const htmlDecisionMetaFor = createHtmlDecisionMetaResolver(ledger);
   const attention = (view.decisionCards as unknown as CardRow[])
+    .filter(row => !supersessions.has(row.id))
     .map((row) => {
       const card = cardView(parsePayload(row).card);
       return { row, card };

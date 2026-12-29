@@ -26,8 +26,8 @@ import { applyThreadState, lastTimelineId, mergeTimeline } from './thread-frames
 import { createSearchPalette } from './search-palette.js';
 import { externalPanel } from './external-view.js';
 import { renderApiTokensPanel } from './api-tokens-view.js';
+import { artifactDisplayName, threadArtifactsSection } from './thread-artifacts-view.js';
 import {
-  isShareableArtifactKind,
   renderArtifactShareDialog,
   renderAutoShareSettingsPanel,
 } from './artifact-share-view.js';
@@ -71,10 +71,10 @@ import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { createArtifactFrameController, isHtmlArtifactKind } from './artifact-frame.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, ARTIFACT_KIND_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
-import { isBlocking, activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton } from './activity-view.js';
+import { isBlocking, activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton, followUpId, migrateReply, supersededCard } from './activity-view.js';
 import { executionSections, replaceContext, workerOutcome } from './thread-inspector-view.js';
 import { createResumeTracker, resumeFacts } from './model.js';
 import { createDecisionDialog } from './decision-dialog.js';
@@ -171,6 +171,7 @@ const state = {
   stoppingThreadPlans: new Set(),
   workerDiffs: new Map(),
   artifacts: new Map(),
+  artifactHistory: new Set(),
   artifactFrameUrls: new Map(),
   artifactFrameRevs: new Map(),
   cardSelections: new Map(),
@@ -303,12 +304,12 @@ const undoWindow = createUndoWindow(window, document,
 
 function activityCard(item) {
   return item.takeover ? takeoverControls(threadById(item.threadId), true) :
-    cardNode(item, item.id, true, item.skillOffer, item, item.depReady, item.htmlDecision);
+    cardNode(item);
 }
 
 const decisionDialog = $('#decision-dialog');
 const { reviewDecision, syncDecision, currentDecision } = createDecisionDialog({
-  decisionDialog, state, request, go, toast, undoWindow, decideRoleSuggestion, preservingFocus, activityCard,
+  decisionDialog, state, request, go, toast, undoWindow, decideRoleSuggestion, preservingFocus, activityCard, viewFollowUp,
 });
 
 function drawActivity() {
@@ -424,7 +425,19 @@ async function decideCard(button, extra) {
   return commit();
 }
 
-function cardNode(card, cardId, open, skillOffer = null, projectAttr = null, depReady = null, htmlDecision = null) {
+function viewFollowUp(messageId, threadId) {
+  const target = document.getElementById(messageId);
+  if (target && !state.activity) return flashElement(target);
+  void activateSearchHit({ kind: 'message', threadId, anchor: { messageId } })
+    .catch(() => toast(t('historySliceNotFound')));
+}
+
+function cardNode(message, projectAttr = message) {
+  const { id: cardId, skillOffer, depReady, htmlDecision } = message;
+  const card = message.card ?? message;
+  const open = message.card ? message.open === true : true;
+  const replacement = message.card && followUpId(state.snapshot, message);
+  if (replacement) return supersededCard(card, message, replacement, viewFollowUp);
   const busy = state.busyCards.has(cardId);
   const decision = open ? liveDecision(state.snapshot, cardId) : null;
   if (open && !decision) return h('div', { class: 'card activity-stale' }, t('activityStale'));
@@ -703,7 +716,7 @@ function assistantMessage(message) {
       h('span', { class: 'message-time' }, formatClock(message.at))),
     h('div', { class: 'message-body' },
       state.selected ? null : threadReference(message.threadId, message),
-      message.card ? cardNode(message.card, message.id, message.open === true, message.skillOffer ?? null, projAttr, message.depReady ?? null, message.htmlDecision ?? null) : markup(message.text ?? '')));
+      message.card ? cardNode(message, projAttr) : markup(message.text ?? '')));
 }
 
 /** The reply being written, shown as it arrives; the finished message replaces it. */
@@ -1645,7 +1658,7 @@ function attentionNode(item) {
     projectName: thread?.projectName ?? item.projectName ?? null,
   };
   return h('div', null,
-    cardNode(item, item.id, true, item.skillOffer ?? null, projAttr, item.depReady ?? null, item.htmlDecision ?? null),
+    cardNode(item, projAttr),
     inFeed ? h('button', { type: 'button', class: 'context-link', dataset: { jump: item.id } }, t('showInChat')) : null);
 }
 
@@ -1900,25 +1913,27 @@ async function toggleThreadArtifact(artifactId, kind = '') {
     await artifactFrames.ensureArtifactFrameUrl(artifactId);
     return;
   }
-  if (cur?.content) {
+  if (cur?.loading || cur?.content != null) {
     cur.open = true;
     state.diffRev += 1;
     renderContext();
     return;
   }
-  state.artifacts.set(artifactId, { open: true, loading: true, content: null, error: false });
+  const entry = { open: true, loading: true, content: null, error: false };
+  state.artifacts.set(artifactId, entry);
   state.diffRev += 1;
   renderContext();
   try {
     const { status, data } = await request(`/app/api/artifacts?artifactId=${encodeURIComponent(artifactId)}`);
     if (status === 200 && typeof data?.artifact?.content === 'string') {
-      state.artifacts.set(artifactId, { open: true, loading: false, content: data.artifact.content, error: false });
+      entry.content = data.artifact.content;
     } else {
-      state.artifacts.set(artifactId, { open: true, loading: false, content: null, error: true });
+      entry.error = true;
     }
   } catch {
-    state.artifacts.set(artifactId, { open: true, loading: false, content: null, error: true });
+    entry.error = true;
   }
+  entry.loading = false;
   state.diffRev += 1;
   renderContext();
 }
@@ -1957,71 +1972,6 @@ function activeShares(thread) {
     !share.revokedAt && share.expiresAt > serverNow()).length;
 }
 
-function threadArtifactsSection(thread) {
-  const list = thread.artifacts ?? [];
-  if (!list.length) return null;
-  return h('section', { class: 'context-section' },
-    h('h3', { class: 'section-title' }, t('inspectorArtifacts')),
-    h('p', { class: 'artifact-counts' }, t('resumeArtifacts', { count: list.length }),
-      ' · ', t('inspectorShares', { count: activeShares(thread) })),
-    list.map((art) => {
-      const entry = state.artifacts.get(art.id);
-      const isOpen = Boolean(entry?.open);
-      const isHtml = isHtmlArtifactKind(art.kind);
-      const kindKey = ARTIFACT_KIND_KEYS[art.kind];
-      const kb = Math.max(0.1, art.byteLength / 1024).toFixed(1);
-      const meta = art.metadata && typeof art.metadata === 'object' ? art.metadata : null;
-      const metaPills = [];
-      if (isHtml && meta) {
-        if (Array.isArray(meta.relKeys) && meta.relKeys.length > 0) {
-          metaPills.push(h('span', { class: 'badge ok' }, t('artifactShotsCount', { count: meta.relKeys.length })));
-        }
-        if (Array.isArray(meta.omitted) && meta.omitted.length > 0) {
-          const omitTip = meta.omitted.map((o) => `${o.path ?? ''} (${o.reason ?? ''})`).join('\n');
-          metaPills.push(h('span', { class: 'badge warn', title: omitTip }, t('artifactOmittedCount', { count: meta.omitted.length })));
-        }
-        if (Array.isArray(meta.missing) && meta.missing.length > 0) {
-          const missTip = meta.missing.join('\n');
-          metaPills.push(h('span', { class: 'badge warn', title: missTip }, t('artifactMissingCount', { count: meta.missing.length })));
-        }
-      }
-      return h('div', { class: 'thread-plan-card' },
-        h('div', { class: 'thread-plan-top' },
-          h('span', null, icon(art.kind === 'patch' ? 'diff' : 'layers'), ' ', kindKey ? t(kindKey) : art.kind, ` · ${kb} KB`),
-          h('div', { class: 'thread-plan-actions' },
-            h('button', {
-              type: 'button',
-              class: 'button quiet',
-              'aria-expanded': String(isOpen),
-              dataset: { action: 'toggle-artifact', artifact: art.id, artifactKind: art.kind, focus: `art-view:${art.id}` },
-            }, t(isHtml ? (isOpen ? 'artifactHidePreviewBtn' : 'artifactPreviewBtn') : (isOpen ? 'artifactHideBtn' : 'artifactViewBtn'))),
-            !isHtml
-              ? h('button', {
-                  type: 'button',
-                  class: 'button quiet',
-                  dataset: { action: 'copy-artifact', artifact: art.id, focus: `art-copy:${art.id}` },
-                }, t('cpSkillCopy'))
-              : null,
-            isShareableArtifactKind(art.kind)
-              ? h('button', {
-                  type: 'button',
-                  class: 'button quiet',
-                  dataset: { action: 'open-artifact-share', artifact: art.id, focus: `art-share:${art.id}` },
-                }, t('artifactShareBtn'))
-              : null)),
-        h('p', { class: 'thread-plan-body' }, art.summary),
-        metaPills.length ? h('div', { class: 'artifact-meta-pills' }, metaPills) : null,
-        isOpen
-          ? isHtml
-            ? artifactFrames.renderSandboxedFrameBox({ h, icon, artifactId: art.id, title: art.summary || art.id })
-            : entry?.loading
-              ? h('p', { class: 'muted-copy' }, t('cpLoading'))
-              : entry?.error
-                ? h('p', { class: 'muted-copy' }, t('cpLoadFailed'))
-                : h('pre', { class: 'diff-patch' }, entry?.content ?? '')
-          : null);
-    }));
-}
 
 async function archiveThread(threadId, archived, cleanupPolicy = 'auto') {
   if (!threadId || state.archivingThreads.has(threadId)) return;
@@ -2237,6 +2187,7 @@ function renderContext({ revealId } = {}) {
     }),
   ];
   const signature = [getLocale(), thread && activeShares(thread), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.rotatingSessions], state.councilDrafts.get(thread?.id)?.busy, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
+    [...state.artifactHistory],
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
@@ -2313,7 +2264,9 @@ function renderContext({ revealId } = {}) {
         ...executionSections({
           thread, state, ago, badge: threadContextBadge(thread), ...threadRunControls(thread),
           workers: workers.map(worker => workerNode(thread, worker)),
-          artifacts: threadArtifactsSection(thread), takeover: takeoverControls(thread), plans: threadPlansSection(thread),
+          artifacts: threadArtifactsSection(thread, { artifacts: state.artifacts, expanded: state.artifactHistory,
+            shares: activeShares(thread), frames: artifactFrames }),
+          takeover: takeoverControls(thread), plans: threadPlansSection(thread),
           council: !thread.archived && !thread.frozen ? renderCouncilForm(thread, submitCouncil, state.councilDrafts, renderContext) : null,
           dependencies: renderThreadDependenciesSection({
             thread,
@@ -3304,7 +3257,8 @@ function dialogContent() {
       ? (snapshot?.messages?.find((m) => m.id === cid) ?? snapshot?.attention?.find((a) => a.id === cid) ?? null)
       : null;
     const matchedCard = matchedMsg ? (matchedMsg.card ?? matchedMsg) : null;
-    const title = matchedArt?.summary || (matchedCard ? cardTitle(matchedCard) : '') || aid;
+    const title = matchedArt ? [artifactDisplayName(matchedArt), matchedArt.summary].filter(Boolean).join(' · ')
+      : (matchedCard ? cardTitle(matchedCard) : '') || aid;
     return {
       title: t('artifactDialogTitle', { title }),
       body: artifactFrames.renderSandboxedFrameBox({
@@ -4033,6 +3987,9 @@ function accept(data) {
   const first = state.snapshot === null;
   state.csrf = data.csrf;
   addTakeoverReminders(data);
+  if (state.replyTo && !data.attention.some(item => item.id === state.replyTo)) {
+    state.replyTo = migrateReply(data, state.snapshot?.attention.find(item => item.id === state.replyTo));
+  }
   state.snapshot = data;
   state.skew = data.now - Date.now();
   for (const message of data.messages) {
@@ -6262,6 +6219,9 @@ document.addEventListener('click', async (event) => {
       return void refresh();
     case 'toggle-diff': return toggleWorkerDiff(dataset.worker);
     case 'refresh-diff': return void loadWorkerDiff(dataset.worker, true);
+    case 'toggle-artifact-history':
+      if (!state.artifactHistory.delete(dataset.group)) state.artifactHistory.add(dataset.group);
+      return renderContext();
     case 'toggle-artifact': return void toggleThreadArtifact(dataset.artifact, dataset.artifactKind ?? '');
     case 'reload-artifact-frame':
       if (dataset.artifact) void artifactFrames.ensureArtifactFrameUrl(dataset.artifact, { force: true });

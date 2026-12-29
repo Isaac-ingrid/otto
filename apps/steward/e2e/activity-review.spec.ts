@@ -1,4 +1,5 @@
 import { rejectNativeDialogs, respondToModal } from "./modal.ts";
+import { writeFile } from "node:fs/promises";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import WebSocket from "ws";
@@ -7,6 +8,156 @@ import { startBrowserTestServer } from "./server-fixture.ts";
 test.use({ launchOptions: { args: [] } });
 
 test.beforeEach(({ page }) => { rejectNativeDialogs(page); });
+
+test("a newer follow-up protects drafts, invalidates review and keeps artifact versions accessible", async ({ page }, testInfo) => {
+  const server = await startBrowserTestServer();
+  const { ledger, baseUrl } = server;
+  const faults: string[] = [];
+  const actions: string[] = [];
+  page.on("pageerror", error => faults.push(error.message));
+  await page.context().route("**/*", route => {
+    const url = new URL(route.request().url());
+    if (url.origin !== baseUrl) return route.abort();
+    if (url.pathname === "/app/api/actions") actions.push(route.request().postData()!);
+    return route.continue();
+  });
+  try {
+    const { threadId } = ledger.threads.create({ title: "订单服务 · 超时排查", goal: "定位结算接口超时原因，评估重试方案。" });
+    const questionId = "q_retry", failure = "notify:settled:orders", ask = "ask:orders";
+    const sql = ledger.takeovers.sql;
+    const now = Date.now();
+    const options = ["缩小范围重试", "暂停排查"];
+    ledger.questions.insert({ qid: questionId, threadId, text: "如何继续排查？", options });
+    function card(id: string, text: string, at: number) {
+      ledger.outbound.enqueue({ id, threadId, questionId, kind: "card", to: "owner", urgency: "push",
+        card: { text, buttons: options.map((label, i) => ({ action: "ask:" + questionId + ":" + i, label })) } });
+      sql`UPDATE sh_outbound SET status='sent',providerMsgId=id,sentAt=${at},createdAt=${at} WHERE id=${id}`;
+    }
+    card(failure, "❌ 运行出错，需要你决定下一步\n\n需要你：结算接口连续三次超时，已保留本次排查记录。\n" +
+      "TimeoutError: GET /orders/checkout exceeded 30000 ms.\n" +
+      "等待库存服务返回结果时连接中断。上一次请求已取消，未写入订单数据。请先核对库存查询耗时和连接池水位。", now - 180000);
+    const reports = [
+      ["依赖服务清单", "梳理库存、定价与支付服务的调用顺序，标记结算流程中的同步依赖。"],
+      ["采样结果", "对比高峰与低峰时段的请求，发现库存查询耗时随并发量升高。"],
+      ["超时原因", "结算请求的主要耗时集中在库存查询。建议先限制并发，再对慢查询进行分批验证。"],
+      ["隔离方案", "为库存查询设置独立连接池，并在入口限制并发，避免占满结算线程。"],
+    ];
+    const ids = reports.map(([title, summary], index) => {
+      const { artifactId } = ledger.artifacts.store({ threadId, kind: "blueprint", summary: summary!,
+        metadata: { blueprintSource: index === 3 ? "architect" : "research" },
+        content: "# " + title + "\n\n" + summary + "\n\n## 采样明细\n" +
+          Array.from({ length: 80 }, (_, i) => "样本 " + (i + 1) + " · 结算请求等待库存查询返回").join("\n") });
+      sql`UPDATE sh_artifact SET createdAt=${now - (5 - index) * 3600000} WHERE artifactId=${artifactId}`;
+      return artifactId;
+    });
+    await page.context().addInitScript(() => {
+      localStorage.setItem("otto.setup.securitySkipped", "true");
+      localStorage.setItem("pip.locale", "zh");
+    });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(baseUrl + "/");
+    await page.locator("#login-password").fill(server.loginSecret);
+    await page.locator("#password-signin").click();
+    await expect(page.locator("#connection")).toHaveAttribute("data-state", "live");
+    await page.locator('#thread-list a[href="/app/threads/' + threadId + '"]').click();
+    await page.locator('#feed [data-reply="' + failure + '"]').click();
+    const draft = "先保留日志，再按库存服务筛选。";
+    await page.locator("#message-input").fill(draft);
+
+    const reviewer = await page.context().newPage();
+    await reviewer.goto(baseUrl + "/app?view=activity&filter=needs");
+    await reviewer.locator('[data-decision="' + failure + '"] button').click();
+    const dialog = reviewer.locator("#decision-dialog");
+    await expect(dialog.locator("[data-reply]")).toBeEnabled();
+    const refresh = (p: Page) => p.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    card(ask, "❓ 如何继续排查？\n\n可以只重试库存查询，或先暂停，等连接池恢复后再继续。", now - 60000);
+    await refresh(reviewer);
+    await expect(dialog.locator("[data-reply]")).toBeDisabled();
+    await expect(dialog.getByRole("alert")).toContainText("已有新追问");
+    await dialog.getByRole("button", { name: "查看追问 →" }).click();
+    await expect(reviewer.locator('#feed [id="' + ask + '"]')).toBeInViewport();
+    await reviewer.close();
+    await refresh(page);
+    const old = page.locator("#feed .card-superseded");
+    await expect(old).toContainText("↓ 已由下方追问接管");
+    await expect(old.locator("[data-reply], [data-action]")).toHaveCount(0);
+    await expect(page.locator("#waiting-count")).toHaveText("1");
+    await expect(page.locator("#message-input")).toHaveValue(draft);
+    await expect(page.locator("#reply-chip")).toContainText("如何继续排查");
+    await old.locator("summary").click();
+    await expect(old.locator("pre")).toContainText("TimeoutError");
+    await old.locator("summary").click();
+    await old.getByRole("button").click();
+    await expect(page.locator('#feed [id="' + ask + '"].flash')).toBeInViewport();
+    await expect(page.locator("#feed .flash")).toHaveCount(0);
+
+    const panel = page.locator("#context-panel");
+    const reportsView = panel.locator(".thread-artifacts");
+    const history = reportsView.locator(".artifact-history");
+    const align = () => reportsView.evaluate(el => el.scrollIntoView({ block: "start" }));
+    async function capture(name: string, width: number, height: number) {
+      await align();
+      await expect(panel).toHaveCSS("width", width + "px");
+      const metrics = await reportsView.evaluate(root => {
+        const all = (selector: string) => [...root.querySelectorAll<HTMLElement>(selector)];
+        const meta = all(".artifact-meta");
+        const buttons = all(".artifact-actions button");
+        const overflows = [document.documentElement, root.parentElement!, root.closest("#context-panel")!, root,
+          ...all(".artifact-card, .artifact-meta, .artifact-actions, .artifact-content, button")]
+          .filter(el => el.scrollWidth > el.clientWidth).map(el => el.className || el.tagName);
+        return { overflows, sizes: meta.map(el => el.textContent), heights: buttons.map(el => el.offsetHeight),
+          nowrap: [...meta, ...buttons].every(el => getComputedStyle(el).whiteSpace === "nowrap") };
+      });
+      await writeFile(testInfo.outputPath(name + ".json"), JSON.stringify({ width, ...metrics }, null, 2) + "\n");
+      expect(metrics.overflows).toEqual([]);
+      expect(metrics.nowrap).toBe(true);
+      expect(metrics.sizes.every(text => /\d\.\d\u00a0KB$/.test(text!))).toBe(true);
+      expect([...new Set(metrics.heights)]).toEqual([height]);
+      await page.screenshot({ path: testInfo.outputPath(name + ".png") });
+    }
+    await expect(history).toHaveText("▸ 历史报告 (2)");
+    await expect(reportsView.locator(".artifact-latest")).toHaveCount(1);
+    await capture("desktop", 312, 34);
+    await page.setViewportSize({ width: 1280, height: 1000 });
+    const preview = (index: number) => reportsView.locator('[data-action="toggle-artifact"][data-artifact="' + ids[index] + '"]');
+    await history.click();
+    await preview(2).click();
+    await expect(reportsView.locator("pre")).toContainText("超时原因");
+    await preview(1).click();
+    await expect(reportsView.locator(".artifact-previous pre")).toContainText("采样结果");
+    await history.click();
+    await history.click();
+    await expect(reportsView.locator("pre")).toHaveCount(2);
+    await preview(1).click();
+    await reportsView.locator('[data-action="open-artifact-share"][data-artifact="' + ids[1] + '"]').click();
+    await expect(page.locator(".artifact-share-dialog")).toContainText("调研报告");
+    await expect(page.locator("#artifact-share-title")).toHaveAttribute("placeholder", reports[1]![1]!);
+    await page.keyboard.press("Escape");
+    ledger.timeline.add(threadId, "note", "排查记录已更新", null);
+    await refresh(page);
+    await expect(panel).toContainText("排查记录已更新");
+    await expect(history).toHaveAttribute("aria-expanded", "true");
+    await expect(reportsView.locator("pre")).toContainText("超时原因");
+    await capture("narrow", 280, 34);
+    await page.setViewportSize({ width: 360, height: 960 });
+    await old.evaluate(el => el.scrollIntoView({ block: "start" }));
+    expect(await page.locator("#feed").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath("mobile-chat.png") });
+    await page.locator(".conversation .detail-toggle").click();
+    await capture("mobile", 330, 44);
+    await page.keyboard.press("Escape");
+    expect(actions).toEqual([]);
+    ledger.questions.close(questionId, "暂停排查");
+    await page.reload();
+    await expect(old).toBeVisible();
+    await expect(page.locator("#feed .card-state")).toHaveText("已处理");
+    await expect(page.locator("#waiting-count")).toHaveText("0");
+    expect(faults).toEqual([]);
+  } finally {
+    for (const tab of page.context().pages()) await tab.goto("about:blank").catch(() => {});
+    await server.close();
+  }
+});
 
 test("ADR-0024 locked mobile decisions, live invalidation and on-demand full-width review", async ({ page }, testInfo) => {
   const server = await startBrowserTestServer();

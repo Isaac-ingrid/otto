@@ -1,15 +1,15 @@
 import { confirmModal } from './ui-helpers.js';
 import { h, icon } from './dom.js';
 import { getLocale, t } from './i18n.js';
-import { decisionVersion, liveDecision } from './activity-view.js';
+import { decisionVersion, followUpId, liveDecision } from './activity-view.js';
 import { renderRoleSuggestionsStrip } from './roles-view.js';
 
 export function createDecisionDialog({
-  decisionDialog, state, request, go, toast, undoWindow, decideRoleSuggestion, preservingFocus, activityCard,
+  decisionDialog, state, request, go, toast, undoWindow, decideRoleSuggestion, preservingFocus, activityCard, viewFollowUp,
 }) {
   let reviewed = null;
   function reviewDecision(item) {
-    reviewed = { id: item.id, version: decisionVersion(item) };
+    reviewed = { id: item.id, source: item, version: decisionVersion(item) };
     const close = h('button', { class: 'icon-button', 'aria-label': t('close'),
       onclick: () => decisionDialog.close() }, icon('close'));
     decisionDialog.replaceChildren(h('header', { class: 'dialog-header' },
@@ -92,7 +92,17 @@ export function createDecisionDialog({
     if (!item || reviewed.stale) {
       reviewed.stale = true;
       reviewed.controller?.abort();
-      decisionDialog.querySelector('.decision-warning').textContent = t('activityStale');
+      const warning = decisionDialog.querySelector('.decision-warning');
+      const target = followUpId(state.snapshot, reviewed.source);
+      if (target) {
+        const threadId = reviewed.source.threadId;
+        warning.replaceChildren(h('span', null, t('cardNewFollowUp')), h('button', {
+          type: 'button', class: 'button quiet', onclick: () => {
+            decisionDialog.close();
+            viewFollowUp(target, threadId);
+          },
+        }, t('cardViewFollowUp')));
+      } else warning.textContent = t('activityStale');
       for (const control of body.querySelectorAll('button, input, select, textarea')) control.disabled = true;
       body.inert = true;
       return;

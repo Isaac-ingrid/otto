@@ -28,10 +28,31 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
       h('div', null, goal));
   }
 
+  function inspectorFold(field, text, threadId) {
+    if (!text || (text.length <= 60 && !/[\r\n]/.test(text))) return text;
+    const prior = document.querySelector(`#context-panel .resume-fold[data-field="${field}"]`);
+    return h('details', {
+      class: 'resume-fold',
+      dataset: { threadId, field },
+      open: prior?.dataset.threadId === threadId && prior.open,
+    },
+    h('summary', { dataset: { focus: `resume-fold:${field}:${threadId}` } },
+      h('span', { class: 'activity-preview' }, text),
+      h('span', { class: 'when-closed' }, t('fieldExpand')),
+      h('span', { class: 'when-open' }, t('fieldCollapse'))),
+    h('div', { class: 'resume-fold-body' }, text));
+  }
+
   function resumeNode(facts, threadId, collapsible = false) {
     if (!facts) return null;
     const worker = facts.worker;
-    const current = [facts.summary, worker && `${agentName(worker.agent)} · ${workerStatus(worker)}`].filter(Boolean).join(' · ');
+    const workerTag = worker ? `${agentName(worker.agent)} · ${workerStatus(worker)}` : '';
+    const current = [facts.summary, workerTag].filter(Boolean).join(' · ');
+    const inspectorCurrent = !facts.summary
+      ? (workerTag || t('resumeUnknown'))
+      : facts.summary.length <= 60 && !/[\r\n]/.test(facts.summary)
+        ? current
+        : [inspectorFold('resumeCurrent', facts.summary, threadId), workerTag ? h('div', { class: 'resume-fold-meta' }, workerTag) : null];
     const evidence = [];
     if (facts.artifacts.length) evidence.push(t('resumeArtifacts', { count: facts.artifacts.length }));
     if (worker) {
@@ -41,9 +62,12 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
       evidence.push(`${agentName(worker.agent)} · ${scope}`);
     }
     const rows = [
-      ['goal', collapsible ? facts.goal : inspectorGoal(facts.goal, threadId)], ['resumeCurrent', current || t('resumeUnknown')],
+      ['goal', collapsible ? facts.goal : inspectorGoal(facts.goal, threadId)],
+      ['resumeCurrent', collapsible ? (current || t('resumeUnknown')) : inspectorCurrent],
       ['resumeEvidence', evidence.join(' · ') || t('resumeUnknown')],
-      ['activityOn', waitingLabels(facts.waits)], ['activityNext', facts.next], ['activityDone', facts.done],
+      ['activityOn', waitingLabels(facts.waits)],
+      ['activityNext', collapsible ? facts.next : inspectorFold('activityNext', facts.next, threadId)],
+      ['activityDone', collapsible ? facts.done : inspectorFold('activityDone', facts.done, threadId)],
     ];
     const list = h('dl', { class: 'resume-facts' }, rows.filter(([, value]) => value).map(([key, value]) =>
       [h('dt', null, t(key)), h('dd', null, value)]));

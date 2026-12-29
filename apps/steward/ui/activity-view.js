@@ -54,8 +54,45 @@ export function createUndoWindow(events, doc, online, display) {
 }
 
 export function decisionVersion(item) {
-  return JSON.stringify([item.at, item.threadId, item.kind, item.title, item.body, item.buttons,
+  return JSON.stringify([item.at, item.threadId, item.questionId, item.kind, item.title, item.body, item.buttons,
     item.note, item.takeover, item.projectId, item.roleId, item.hasDeferredAction, item.readOnlyQuestion, item.skillOffer, item.depReady, item.htmlDecision]);
+}
+
+// A page or open dialog may outlive the snapshot that contained its original card.
+export function followUpId(snapshot, source) {
+  if (!source?.threadId || !source.questionId?.trim() || !/^(notify:settled|ask):/.test(source.id)) return null;
+  if (source.surfaceScope === 'role') return null;
+  const current = snapshot.messages.find(m => m.id === source.id);
+  if (current) return current.supersededBy ?? source.supersededBy ?? null;
+  const newerAsk = item => item.id.startsWith('ask:') && !item.supersededBy &&
+    item.questionId === source.questionId && item.threadId === source.threadId &&
+    (item.at > source.at || (item.at === source.at && item.id > source.id));
+  const next = snapshot.messages.findLast(newerAsk) ?? snapshot.attention.find(newerAsk);
+  return next?.id ?? source.supersededBy ?? null;
+}
+
+export function migrateReply(snapshot, source) {
+  const id = followUpId(snapshot, source);
+  const target = id && liveDecision(snapshot, id);
+  return target && target.questionId === source.questionId && target.threadId === source.threadId ? id : null;
+}
+
+export function supersededCard(card, source, target, onJump) {
+  const failure = source.id.startsWith('notify:settled:');
+  const title = failure
+    ? card.title?.replace(/[，,]\s*需要你决定下一步.*$/, '') || t('cardRunFailed')
+    : t('cardEarlierQuestion');
+  const details = failure ? card.body.join('\n').replace(/^需要你[：:]\s*/, '')
+    .replace(/\n+Thread「[^\n]*引用回复可继续这个 Thread\s*$/, '').trim() : '';
+  const first = details.split('\n')[0];
+  const summary = first.length > 88 ? first.slice(0, 88) + '…' : first;
+  return h('div', { class: 'card card-superseded' },
+    h('h3', null, icon(failure ? 'alert' : 'help'), title),
+    summary ? h('p', null, summary) : null,
+    details && details !== summary ? h('details', null,
+      h('summary', null, t('cardErrorDetails')), h('pre', null, details)) : null,
+    h('footer', null, h('span', null, t('cardSuperseded')),
+      h('button', { type: 'button', onclick: () => onJump(target, source.threadId) }, t('cardViewFollowUp'))));
 }
 
 export function liveDecision(snapshot, id, version) {
