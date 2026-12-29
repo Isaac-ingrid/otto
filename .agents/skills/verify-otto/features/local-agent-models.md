@@ -8,7 +8,7 @@ OTTO_VERIFY_EVIDENCE=1 corepack pnpm --filter @isaac2ingrid/steward exec playwri
 
 Use a fresh evidence directory. Test 11 uses the existing isolated Node/SQLite fixture. Machine
 facts (including a generic fake adapter capability) are prerequisites, not a real-pairing claim.
-The browser saves a custom model through Settings, reloads, observes it in Machines, resets to
+The browser saves a custom model through Settings, reloads, expands the machine’s `[data-disclosure^="models:"] > summary` in Machines, resets to
 following the agent default and checks the authenticated public settings API. The steward model
 remains faux throughout. The same component serves both entry points. Preserve PNG/JSON/trace
 and logs; the direct Playwright command does not create a controller receipt automatically.
@@ -18,6 +18,13 @@ advanced input, explicit custom selection, refresh without default mutation, fai
 labels, disabled offline refresh and hiding legacy all-library suggestions. Case 12 pairs a
 scripted connector on a real loopback authenticated WebSocket. Its catalog replies substitute
 for the CLI boundary; this is not a real installed-pi or provider claim. No task is dispatched.
+
+The separate Chromium case `--grep "Settings keeps"` in workspace-smoke.spec.ts checks the
+fixed header, tab keyboard navigation, per-tab scroll, provider return, draft and focus recovery,
+cost-only updates, local refresh isolation and 320–1440px layouts. It uses scripted catalog and
+workspace responses. The account-slots case also checks that opening Machines does not sample
+resources and that the explicit sample reaches a scripted failure. It uses a directory listing
+fixture and a risky Worktree audit preview without executing deletion.
 
 Companion tests:
 

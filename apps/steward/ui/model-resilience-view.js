@@ -1,3 +1,4 @@
+import { helpButton, settingsGroup } from './ui-helpers.js';
 import { h, icon } from './dom.js';
 import { t } from './i18n.js';
 
@@ -95,14 +96,15 @@ export function backupPanel(settings, request, draft, onSaveState) {
     }
   }
 
-  return h('form', {
+  const summary = backup?.enabled ? t('backupSummary', { model: backup.modelId, budget: Number(backup.dailyBudgetUsd).toFixed(2) }) : t('uiDisabled');
+  return settingsGroup('backup', t('backupTitle'), summary, h('form', {
     class: 'backup-settings', tabindex: '-1', dataset: { focus: 'backup-form' }, 'aria-labelledby': 'backup-title',
     onsubmit: e => { e.preventDefault(); void save(false); },
   },
-    h('h3', { id: 'backup-title' }, icon('shield'), t('backupTitle')),
+    h('h3', { id: 'backup-title' }, icon('shield'), t('backupBrief'), helpButton([t('backupHint'), ' ', t('backupWorker')])),
     h('div', { class: 'backup-primary' }, t('backupPrimary'),
       h('code', null, model?.modelId ? [model.provider, model.modelId].join(' / ') : t('backupUnset'))),
-    h('p', null, t('backupHint')), fields,
-    h('div', { class: 'cp-card-actions' }, submit, remove, status),
-    h('p', { class: 'backup-worker' }, t('backupWorker')));
+    fields,
+    h('div', { class: 'cp-card-actions' }, submit, remove, status)),
+  { error: ['backupUnavailable', 'backupFailed'].includes(draft.notice) || !!(backup && !saved) });
 }

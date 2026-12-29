@@ -253,16 +253,22 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
       await signInToWorkspace(page, server);
       const dialog = page.locator("#dialog");
 
+      const samples: string[] = [];
+      page.on("request", req => { if (req.url().includes("/machine-stats?")) samples.push(req.url()); });
       // 1. Open Machines modal and verify existing default slots render.
       await page.locator('#threads-panel [data-action="machines"]').click();
       await expect(dialog).toBeVisible();
       const acctSection = dialog.locator(`[data-machine-accounts="${connector.deviceId}"]`);
+      await expect(dialog.locator(".fleet-card.machine-card")).toHaveCount(1);
+      await dialog.locator('[data-disclosure^="accounts:"] > summary').click();
       await expect(acctSection).toBeVisible();
       await expect(acctSection.locator('[data-slot-agent="codex"][data-slot-name="default"]'))
         .toHaveAttribute("data-slot-status", "ready");
 
       // 2. Add Codex slot `plus-b`: prereq hint is shown BEFORE clicking add; chains upsert -> login_start.
       const codexInput = acctSection.locator(`#acct-new-${connector.deviceId}-codex`);
+      await expect(codexInput).toBeHidden();
+      await acctSection.locator('[data-add-account="codex"]').click();
       await expect(codexInput).toBeVisible();
       await expect(acctSection.locator(".acct-prereq-hint").first()).toBeVisible();
       await codexInput.fill("plus-b");
@@ -290,6 +296,7 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
 
       // 4. Add Claude Code slot `work`: never starts remote login, renders copyable local CLI hint.
       const claudeInput = acctSection.locator(`#acct-new-${connector.deviceId}-claude-code`);
+      await acctSection.locator('[data-add-account="claude-code"]').click();
       await claudeInput.fill("work");
       await acctSection.locator(`button[data-action="account-add"][data-machine="${connector.deviceId}"][data-agent="claude-code"]`).click();
 
@@ -311,6 +318,26 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
       await claudeWorkRow.locator('button[data-action="account-remove-yes"]').click();
       await expect(claudeWorkRow).toHaveCount(0);
 
+      const directory = dialog.locator('[data-action="directory-open"]');
+      await page.route("**/directories/browse", route => route.fulfill({ json: {
+        path: "/home/test", home: "/home/test", directories: Array.from({length: 48}, (_, n) =>
+          ({ name: "folder-" + n, path: "/home/test/folder-" + n })),
+      } }));
+      await directory.click();
+      await expect(dialog.locator(".directory-entry")).toHaveCount(48);
+      const header = dialog.locator(".dialog-header");
+      const y = (await header.boundingBox())!.y;
+      await dialog.locator(".directory-entry").last().scrollIntoViewIfNeeded();
+      expect((await header.boundingBox())!.y).toBe(y);
+      expect(await dialog.evaluate(el => el.scrollTop)).toBe(0);
+      await page.keyboard.press("Escape");
+      await expect(directory).toBeFocused();
+      await expect(acctSection).toBeVisible();
+      expect(samples).toHaveLength(0);
+      await page.route("**/machine-stats?*", route => route.fulfill({ status: 503 }));
+      await dialog.locator('[data-focus^="sample:"]').click();
+      await expect(dialog.locator(".resource-report .dialog-error")).toBeVisible();
+      expect(samples).toHaveLength(1);
       await dialog.locator('button[data-action="close-dialog"]').click();
       await expect(dialog).toBeHidden();
       // Opening Machines, adding slots, Codex device-code login, async settlement, disable & remove emit 0 GET /accounts polls.
@@ -319,6 +346,26 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
       // 6. Open Control Plane -> Profiles tab -> create Codex profile bound to `plus-b`.
       await page.locator('#threads-panel [data-action="control-plane"]').click();
       await expect(dialog).toBeVisible();
+      // Inspect the deletion gate using a read-only audit fixture.
+      await page.route("**/worktrees/audit?*", route => route.fulfill({ json: {
+        repos: [], totals: { managedCount: 1, safeReclaimableCount: 0, orphanedCount: 0, prunableCount: 0,
+          dirtyCount: 1, staleUnmergedCount: 1, managedDiskBytes: 200, safeReclaimableBytes: 0 },
+        staleDays: 7, items: [{ itemKey: "risk", managedByOtto: true, selectable: true, cleanupTarget: { id: "risk" },
+          category: "stale_unmerged", dirty: true, modifiedCount: 3, untrackedCount: 2, unmerged: true, ahead: 5,
+          path: "/home/test/.otto/worktrees/risk", branch: "fix-branch", baseBranch: "main", repoName: "core" }],
+      } }));
+      await dialog.locator("#cp-tab-worktrees").click();
+      await dialog.locator(".wt-item-check input").check();
+      await dialog.locator(".wt-review-risk-btn").click();
+      const risk = dialog.getByRole("alertdialog");
+      await expect(risk.locator(".wt-path-code")).toHaveText("/home/test/.otto/worktrees/risk");
+      for (const value of ["fix-branch", "3 modified", "2 untracked", "5 commit(s) ahead of main", "permanent deletion"]) {
+        await expect(risk).toContainText(value);
+      }
+      await expect(risk.locator(".wt-danger-solid")).toBeDisabled();
+      await risk.getByRole("checkbox").check();
+      await expect(risk.locator(".wt-danger-solid")).toBeEnabled();
+      await risk.locator(".cp-mini-btn").click();
       await dialog.locator("#cp-tab-profiles").click();
       await dialog.locator(".cp-toolbar .cp-primary-btn").click();
 

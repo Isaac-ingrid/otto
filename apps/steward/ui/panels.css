@@ -1,0 +1,205 @@
+/* Fixed dialog chrome. The title, tabs and content are separate grid tracks. */
+:is(.settings-dialog, .provider-dialog, .directory-dialog, .search-dialog, :where(#dialog:has(.artifact-share-dialog, .shot-panel))) {
+  height: min(85dvh, 840px);
+  overflow: hidden;
+}
+.settings-dialog { width: min(860px, 100vw - 32px); }
+.search-dialog { height: min(85dvh, 620px); }
+:is(.settings-dialog, .provider-dialog, .directory-dialog, .search-dialog, :where(#dialog:has(.artifact-share-dialog, .shot-panel))) .dialog-shell {
+  height: 100%;
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  padding: 16px 20px;
+}
+:is(.settings-dialog, .provider-dialog, .directory-dialog, .search-dialog, :where(#dialog:has(.artifact-share-dialog, .shot-panel))) .dialog-header {
+  margin: 0 0 10px;
+  overflow-wrap: anywhere;
+}
+:is(.provider-dialog, .directory-dialog, :where(#dialog:has(.artifact-share-dialog, .shot-panel))) #dialog-body,
+.settings-scroll {
+  min-height: 0;
+  overflow: auto;
+  overflow-anchor: none;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  scrollbar-gutter: stable;
+  padding: 4px 8px 12px 4px;
+}
+.settings-dialog #dialog-body {
+  display: grid;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+  min-height: 0;
+}
+.settings-dialog .dialog-header h2 { font: 600 18px/1.45 var(--font); letter-spacing: -.02em; text-transform: none; }
+.account-preferences { display: flex; align-items: center; gap: 12px; margin-left: auto; }
+.settings-tabs { display: flex; gap: 6px; overflow-x: auto; padding: 3px 3px 10px; border-bottom: 1px solid var(--line-strong); scrollbar-width: thin; }
+.settings-tabs .cp-tab { flex: none; white-space: nowrap; }
+.settings-scroll { padding-top: 16px; }
+.settings-scroll > section { border: 0; margin: 0 0 16px; padding: 0; }
+.settings-scroll .section-heading, .agent-heading { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+.settings-scroll .section-heading :is(h3, .active-model), .agent-heading h3 { margin: 0; }
+.settings-scroll .active-model { margin-left: auto; }
+.settings-scroll .backup-settings { margin: 0; }
+.settings-scroll .settings-footer { margin-top: 16px; padding-top: 10px; justify-content: flex-end; }
+.settings-scroll .model-settings { margin: 0 0 18px; }
+.settings-scroll .model-settings > .settings-group { margin-top: 16px; }
+.settings-scroll .sessions-header:empty { display: none; }
+.settings-scroll :is(input, select, textarea, fieldset, button, .section-heading > *) { min-width: 0; max-width: 100%; }
+.settings-scroll :is(.button, .cp-mini-btn) { white-space: normal; }
+.settings-scroll .api-token-reveal, .share-risk { color: var(--amber); }
+.handoff-options { border: 0; min-width: 0; margin: 0; padding: 0; }
+.handoff-options:not([hidden]) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 12px; align-items: end; }
+.handoff-options :is(p, label:last-of-type, input:last-of-type) { grid-column: 1 / -1; }
+.handoff-options input:first-of-type { grid-area: 3 / 1; }
+.handoff-options input:nth-of-type(2) { grid-area: 3 / 2; }
+
+/* Shared disclosures and keyboard/touch help. */
+.settings-group { min-width: 0; border-bottom: 1px solid var(--line); }
+.settings-group > summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  min-height: 46px;
+  padding: 6px 2px;
+  font-size: var(--text-ui);
+  font-weight: 550;
+  color: var(--ink);
+}
+.settings-group > summary:hover, .settings-group[open] > summary, .ui-help button:hover { color: var(--green); }
+.settings-group > summary svg { width: 16px; height: 16px; flex-shrink: 0; }
+.settings-group[open] > summary svg { transform: rotate(90deg); }
+.group-summary, .agent-heading, .agent-state, .fleet-summary { color: var(--muted); font-size: var(--text-small); font-weight: 400; }
+.group-summary { margin-left: auto; text-align: right; font-variant-numeric: tabular-nums; }
+.group-content { padding: 4px 0 12px; min-width: 0; }
+.provider-form .group-content { display: grid; gap: 8px; }
+.ui-help { display: inline-flex; vertical-align: middle; }
+.ui-help button { display: grid; place-content: center; width: 30px; height: 30px; color: var(--muted); }
+.ui-help button svg { width: 17px; height: 17px; }
+.help-copy {
+  margin: auto;
+  padding: 18px;
+  font: 400 var(--text-ui)/1.65 var(--font);
+  max-width: min(420px, 90vw);
+  max-height: 75dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: 0 12px 50px #0008;
+}
+.help-copy::backdrop { background: #03060466; }
+
+.api-token-custom > summary { cursor: pointer; padding-block: 8px; }
+
+/* The disclosure's body spans the row, below the normal two-line controls. */
+.agent-model-settings .agent-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 6px 10px;
+  padding: 10px 0;
+  margin: 0;
+  border-top: 1px solid var(--line);
+  align-items: center;
+}
+.agent-row > label { font-size: var(--text-ui); font-weight: 550; overflow-wrap: anywhere; line-height: 22px; }
+.agent-state, .agent-model-advanced summary { font-size: var(--text-small); }
+.agent-model-advanced { display: contents; }
+.agent-model-advanced summary { grid-area: 1 / 3; display: flex; align-items: center; cursor: pointer; color: var(--green); }
+.agent-model-advanced summary::after { content: '›'; margin-left: 2px; width: 14px; line-height: 14px; text-align: center; }
+.agent-model-advanced::details-content { grid-area: 3 / 1 / 4 / -1; min-width: 0; }
+.agent-model-advanced:not([open])::details-content { display: none; }
+.agent-model-advanced[open] summary::after { transform: rotate(90deg); }
+.agent-controls { grid-area: 2 / 1 / 3 / -1; display: flex; align-items: center; gap: 6px; }
+.agent-controls :is(input, select) { flex: 1; width: 0; min-height: 36px; }
+.agent-controls .button { min-height: 36px; padding: 6px 10px; flex-shrink: 0; }
+.agent-fields, .agent-row > p { grid-column: 1 / -1; font-size: var(--text-small); color: var(--muted); margin: 0; }
+.agent-fields { grid-row: 3; }
+.agent-fields label { display: flex; align-items: center; gap: 6px; }
+.agent-fields input[name="customModel"] { width: 100%; margin: 6px 0; }
+.custom-active { color: var(--green); margin-right: 6px; }
+.agent-row .dialog-error { color: var(--red); }
+
+.fleet-dialog { overflow: hidden; }
+.fleet-dialog .pairing { margin: 0 0 10px; border: 0; padding: 0; }
+.fleet-dialog .pairing .dialog-actions { margin-top: 0; }
+.fleet-dialog .machine-card { padding: 12px; }
+.machine-tools { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; margin: 10px 0; }
+.machine-tools .button { padding: 7px 9px; }
+.machine-tools .button:last-child { margin-left: auto; }
+.machine-card .settings-group > summary { min-height: 38px; }
+.machine-card .group-summary { border-radius: var(--radius-sm); padding: 2px 7px; background: var(--inset); }
+.machine-card .machine-accounts-section, .machine-card .acct-slot-row { margin: 0; border: 0; padding: 0; }
+.machine-card .acct-slot-row { padding: 6px 0; }
+.machine-card .acct-slot-row-head, .machine-card .acct-slot-row-actions { gap: 4px; }
+.machine-card .acct-slot-row-actions .cp-mini-btn { padding: 5px; }
+.acct-add { width: 100%; }
+.acct-add summary, .resource-report summary { color: var(--green); cursor: pointer; padding: 6px 0; }
+.fleet-dialog .agent-row .button { padding-inline: 6px; }
+.fleet-dialog .machine-card p.dialog-error { color: var(--red); }
+.directory-machine { margin: 0 0 8px; }
+.directory-list { padding: 0; }
+@media (min-height: 720px) and (min-width: 651px) {
+  .directory-picker:has(.directory-list):not(:has(.directory-error, .directory-browse-error, .directory-result)) {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+  .directory-picker .directory-list { flex: 1 1 auto; min-height: 44px; overflow-y: auto; }
+}
+.cp-pane details.cp-trust-note { display: block; }
+.settings-scroll .passkey-input-row { flex-wrap: wrap; }
+.settings-scroll .passkey-input-row input { flex: 1 1 180px; }
+.sp-root, .sp-results { min-width: 0; }
+.sp-results > * { flex-shrink: 0; }
+.sp-filter-bar { max-height: 24dvh; overflow: auto; }
+
+.ops-metrics, .moderation-review { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ops-metrics { margin: 6px 0; gap: 8px 18px; }
+.ops-metrics dt { color: var(--muted); font-size: var(--text-small); }
+.ops-metrics dd { margin: 2px 0 0; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.moderation-review strong { margin-right: auto; }
+.moderation-row { border-top: 1px solid var(--line); }
+.moderation-row summary, .cp-pane details.cp-trust-note summary, .wt-cli-hint summary { cursor: pointer; padding: 8px 0; }
+.moderation-actions { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.moderation-actions .dialog-actions { margin: 0; }
+.moderation-actions label { display: block; }
+
+@media (max-width: 650px) {
+  .settings-dialog, .directory-dialog, .provider-dialog {
+    width: 100vw;
+    max-width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+  }
+  :is(.settings-dialog, .provider-dialog, .directory-dialog, .search-dialog) .dialog-shell {
+    padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
+  }
+  .settings-dialog .dialog-header { gap: 6px; flex-wrap: wrap; margin-bottom: 4px; }
+  .settings-dialog .dialog-header h2 { font-size: 16px; }
+  .account-preferences { gap: 4px; }
+  .account-preferences .spend { padding-inline: 3px; }
+  .settings-scroll { padding-inline: 3px; scrollbar-gutter: auto; }
+  .agent-row .agent-state { display: flex; flex-wrap: wrap; justify-content: end; }
+  :is(.settings-dialog, .fleet-dialog, .directory-dialog, .provider-dialog) :is(button, select, summary, input:not([type=checkbox])),
+  .machine-card .settings-group > summary, .ui-help button { min-height: 44px; }
+  .ui-help button { min-width: 44px; }
+  .agent-row .agent-controls .button { padding: 6px; }
+  .composer-toolbar { flex-wrap: wrap; }
+  .composer-status:not(:empty) { flex-basis: 100%; }
+}
+@media (max-width: 365px) {
+  .account-preferences { order: 3; flex-basis: 100%; justify-content: space-between; }
+}
+@media (max-height: 480px) {
+  .sp-footer { display: none; }
+  .sp-root { gap: 4px; }
+  .search-dialog .dialog-shell { padding-block: 6px; }
+  .search-dialog .dialog-header { margin-bottom: 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-tabs, .settings-scroll, .sp-results { scroll-behavior: auto; }
+}

@@ -1,5 +1,6 @@
+import { settingsGroup } from './ui-helpers.js';
 import { h } from './dom.js';
-import { t } from './i18n.js';
+import { applyStatic, t } from './i18n.js';
 
 const path = '/app/api/settings/external';
 const button = (label, onclick, danger = false) =>
@@ -12,7 +13,7 @@ const hint = text => h('p', { class: 'dialog-hint' }, text);
 
 function incoming(message) {
   const { external, draft } = JSON.parse(message.text);
-  return h('div', null, hint(t('extTrust')), h('strong', null, t('extMaterial')), hint(external),
+  return h('div', null, hint(copy('extTrust')), h('strong', null, t('extMaterial')), hint(external),
     draft ? [h('strong', null, t('extDraft')), hint(draft)] : null);
 }
 function diagnostic(d) {
@@ -21,7 +22,15 @@ function diagnostic(d) {
   return hint([kind, status, d.lastError].filter(Boolean).join(' · '));
 }
 
-export function externalPanel(request) {
+// Keep draft inputs and the single-use credential in their original nodes.
+// Relabel static controls even when this tab was detached during a locale change.
+const copy = key => h('span', { 'data-i18n': key }, t(key));
+
+export function externalPanel(request, owner, syncDismiss) {
+  if (owner.external) {
+    applyStatic(owner.external);
+    return owner.external;
+  }
   const pane = h('div', { class: 'external-panel' });
   const notice = h('div', { role: 'status' });
   let busy = false;
@@ -31,27 +40,29 @@ export function externalPanel(request) {
     const buttons=[...panel.querySelectorAll('button:enabled')];
     for (const b of buttons) b.disabled=true;
     panel.setAttribute('aria-busy','true');
+    syncDismiss();
     notice.replaceChildren();
     try {
       if (payload) {
         const res = await request(path, payload);
         if (res.status !== 200) {
-          notice.append(res.status === 403 ? t('extReauth') : t('extFailed'));
+          notice.append(res.status === 403 ? copy('extReauth') : copy('extFailed'));
           return;
         }
         if (res.data.credential) {
-          notice.append(h('div', { class: 'api-token-reveal' }, hint(t('extOnce')),
-            h('code', null, res.data.credential), button(t('extHide'), () => notice.replaceChildren())));
+          notice.append(h('div', { class: 'api-token-reveal' }, hint(copy('extOnce')),
+            h('code', null, res.data.credential), button(copy('extHide'), () => { notice.replaceChildren(); syncDismiss(); })));
         }
       }
       const res = await request(path);
       if (res.status !== 200) throw new Error();
       render(res.data);
     } catch {
-      notice.append(t('extFailed'));
+      notice.append(copy('extFailed'));
     } finally {
       busy=false;
       panel.removeAttribute('aria-busy');
+      syncDismiss();
       for (const b of buttons) b.disabled=false;
     }
   }
@@ -72,11 +83,11 @@ export function externalPanel(request) {
   function policy(bot) {
     const scope = bot ? JSON.parse(bot.scopeJson) : {};
     return [
-      field(t('extThread'), 'threadId', { required: false, value: scope.threadId ?? '' }),
-      field(t('extLimit'), 'dailyLimit', { type: 'number', min: 1, max: 1000,
+      field(copy('extThread'), 'threadId', { required: false, value: scope.threadId ?? '' }),
+      field(copy('extLimit'), 'dailyLimit', { type: 'number', min: 1, max: 1000,
         value: bot ? JSON.parse(bot.quotaPolicyJson).dailyLimit : 20 }),
       h('label', { class: 'api-token-scope-option' },
-        h('input', { type: 'checkbox', name: 'allowResults', checked: scope.allowResults }), t('extResults')),
+        h('input', { type: 'checkbox', name: 'allowResults', checked: scope.allowResults }), copy('extResults')),
     ];
   }
   function remove(label, payload) {
@@ -84,34 +95,38 @@ export function externalPanel(request) {
   }
   function render(data) {
     pane.replaceChildren(
-      h('h4', null, t('extBots')), hint(t('extScope')),
-      form('create_bot', t('extCreate'), [field(t('extLabel'), 'label', { maxlength: 80 }), ...policy()]),
+      h('h4', null, copy('extBots')),
+      settingsGroup('bot-create', copy('extCreate'), '', [
+        hint(copy('extScope')), form('create_bot', copy('extCreate'), [field(copy('extLabel'), 'label', { maxlength: 80 }), ...policy()]),
+      ]),
       ...data.bots.map(bot => h('details', null,
         h('summary', null, bot.label, ' · v', bot.revision, bot.revokedAt ? ' · ' + t('extRevoked') : ''),
-        bot.revokedAt ? null : [form('update_bot', t('extSave'), policy(bot), { botId: bot.botId }),
-          remove(t('extRevoke'), { action: 'revoke_bot', botId: bot.botId })])),
-      h('h4', null, t('extInbox')), hint(t('extTrust')),
+        bot.revokedAt ? null : [form('update_bot', copy('extSave'), policy(bot), { botId: bot.botId }),
+          remove(copy('extRevoke'), { action: 'revoke_bot', botId: bot.botId })])),
+      h('h4', null, copy('extInbox')), hint(copy('extTrust')),
       ...data.requests.map(r => h('details', null, h('summary', null, r.label, ' · ', r.requestId),
         hint(JSON.parse(r.requestJson).text || t('extQuery') + ' · ' + JSON.parse(r.requestJson).threadId), r.resultReceivedAt ? hint(t('extDigest') + r.resultDigest) :
-          button(t('extDismiss'), () => refresh({ action: 'dismiss', botId: r.botId, requestId: r.requestId })))),
-      h('h4', null, t('extSlack')), hint(t('extSlackHint')),
-      data.repos.length && data.roles.length ? form('install_slack', t('extInstall'), [
-        field(t('extTeam'), 'teamId'), field(t('extApp'), 'appId'), field(t('extUser'), 'botUserId'),
-        field(t('extChannel'), 'channelId'), select(t('extRole'), 'roleId', data.roles.map(r => [r.id, r.name])),
-        select(t('extRepo'), 'repoId', data.repos.map(id => [id, id])),
-        field(t('extToken'), 'token', { type: 'password' }), field(t('extSigning'), 'signingSecret', { type: 'password' }),
-      ]) : hint(t('extPrereq')),
+          button(copy('extDismiss'), () => refresh({ action: 'dismiss', botId: r.botId, requestId: r.requestId })))),
+      settingsGroup('slack-install', copy('extSlack'), '', [hint(copy('extSlackHint')),
+      data.repos.length && data.roles.length ? form('install_slack', copy('extInstall'), [
+        field(copy('extTeam'), 'teamId'), field(copy('extApp'), 'appId'), field(copy('extUser'), 'botUserId'),
+        field(copy('extChannel'), 'channelId'), select(copy('extRole'), 'roleId', data.roles.map(r => [r.id, r.name])),
+        select(copy('extRepo'), 'repoId', data.repos.map(id => [id, id])),
+        field(copy('extToken'), 'token', { type: 'password' }), field(copy('extSigning'), 'signingSecret', { type: 'password' }),
+      ]) : hint(copy('extPrereq'))]),
       ...data.installations.map(i => h('div', null, h('strong', null, i.teamId, ' · ', i.channelId, ' · ', i.repoId),
-        i.revokedAt ? hint(t('extRevoked')) : [hint(t('extUrl')), h('code', null, location.origin + '/owner/in/slack/' + i.installationId),
-          remove(t('extRevoke'), { action: 'revoke_slack', installationId: i.installationId })])),
+        i.revokedAt ? hint(t('extRevoked')) : [hint(copy('extUrl')), h('code', null, location.origin + '/owner/in/slack/' + i.installationId),
+          remove(copy('extRevoke'), { action: 'revoke_slack', installationId: i.installationId })])),
       ...data.bindings.map(b => h('details', null,
         h('summary', null, b.channelId, ' · ', b.rootTs, b.disabledAt ? ' · ' + t('extDisabled') : ''),
-        h('a', { href: '/app/threads/' + encodeURIComponent(b.threadId) }, t('extOpen')),
-        b.disabledAt ? null : remove(t('extDisable'), { action: 'disable_binding', bindingId: b.bindingId }),
+        h('a', { href: '/app/threads/' + encodeURIComponent(b.threadId) }, copy('extOpen')),
+        b.disabledAt ? null : remove(copy('extDisable'), { action: 'disable_binding', bindingId: b.bindingId }),
         data.inbox.filter(m => m.threadId === b.threadId).map(incoming),
         data.deliveries.filter(d => d.bindingId === b.bindingId).map(diagnostic))));
   }
-  const panel=h('section', { class: 'sessions-panel' }, h('h4', null, t('extTitle')),
-    button(t('extRefresh'), () => refresh()), notice, pane);
+  const panel = settingsGroup('external', copy('extTitle'), '', [
+    button(copy('extRefresh'), () => refresh()), notice, pane,
+  ]);
+  owner.external = panel;
   return panel;
 }

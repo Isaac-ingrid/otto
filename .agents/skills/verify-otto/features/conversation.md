@@ -31,7 +31,7 @@ The dual-runtime `owner-handoff.test.ts` covers the session-bound preview, Owner
 draft downgrade, tool refusals, replay and recovery with a scripted model.
 
 The same ADR-0029 Chromium filter covers credential creation and revocation, rendering an untrusted
-label, and Slack installation and revocation through Account → Security → Manage integrations.
+label, and Slack installation and revocation through Account → Security → External bots and Slack → Manage integrations. Expand Create credential or Slack before filling the relevant form.
 `external-bots.test.ts` and `slack-loop.test.ts` run on both runtimes. They exercise independent
 authorization, signed ingress, transaction rollback, replay, isolated triage, tool denial, aggregate
 completion and leased delivery with a fake provider. From the root, run

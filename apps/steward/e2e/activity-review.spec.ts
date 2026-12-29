@@ -297,11 +297,12 @@ async function exerciseFleet(server: Awaited<ReturnType<typeof startBrowserTestS
     const active = drawer.locator('[data-device="' + pair.deviceId + '"]');
     const down = drawer.locator('[data-device="' + offline.deviceId + '"]');
     await expect(down).toContainText("Unknown pressure");
-    await expect(down.getByRole("button")).toBeDisabled();
+    await expect(down.getByRole("button", { name: "View resources" })).toBeDisabled();
     await expect(active).toContainText("High pressure");
-    await expect(active).toContainText("No snapshot sampled yet");
+    await expect(active.locator(".resource-report")).toHaveCount(0);
     expect(samples).toEqual([]);
-    const sample = active.getByRole("button");
+    const sample = active.locator('[data-focus^="sample:"]');
+    await expect(sample).toHaveText("View resources");
     await sample.dblclick();
     await expect(sample).toBeDisabled();
     await expect.poll(() => samples.length).toBe(1);
@@ -311,18 +312,21 @@ async function exerciseFleet(server: Awaited<ReturnType<typeof startBrowserTestS
       workers: [{ workerId: "codex", cpuPercent: 18, rssMB: 840 }, { workerId: "pi", cpuPercent: 11, rssMB: 510 }],
     }));
     reply(samples[0]!);
-    await expect(active.locator("time")).toHaveText(/Sampled \d\d:\d\d:\d\d \(on-demand\)/);
+    await expect(active.locator("time")).toHaveText(/Sampled \d\d:\d\d:\d\d$/);
     await expect(active.locator("progress")).toHaveCount(3);
+    await active.locator(".resource-report summary").click();
+    await expect(active.locator("tbody")).toBeVisible();
     await expect(active.locator("tbody")).toContainText("840 MB");
-    await expect(sample).toHaveText("Refresh snapshot");
-    await drawer.locator(".dialog-copy").first().scrollIntoViewIfNeeded();
+    await expect(sample).toHaveText("Refresh");
+    await drawer.locator('[data-action="create-pairing"]').scrollIntoViewIfNeeded();
     await expect(active.locator("time")).toBeInViewport();
     await page.screenshot({ path: info.outputPath("fleet.png") });
     await page.setViewportSize({ width: 390, height: 844 });
     expect(await drawer.locator("#dialog-body").evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
     await page.screenshot({ path: info.outputPath("fleet-mobile.png") });
-    for (const button of [drawer.getByRole("button", { name: "Restore agent default" }).first(),
-      drawer.getByRole("button", { name: "Create pairing command" })]) {
+    await active.locator('[data-disclosure^="models:"] > summary').click();
+    for (const button of [active.getByRole("button", { name: "Restore agent default" }).first(),
+      drawer.getByRole("button", { name: "Add a machine" })]) {
       await button.scrollIntoViewIfNeeded();
       await expect(button).toBeInViewport();
       if (await button.isEnabled()) {
@@ -340,7 +344,8 @@ async function exerciseFleet(server: Awaited<ReturnType<typeof startBrowserTestS
     await aborted;
     reply(samples[1]!);
     await open.click();
-    await expect(active).toContainText("No snapshot sampled yet");
+    await expect(sample).toHaveText("View resources");
+    await expect(active.locator(".resource-report")).toHaveCount(0);
     expect(samples).toHaveLength(2);
     await page.keyboard.press("Escape");
   } finally {

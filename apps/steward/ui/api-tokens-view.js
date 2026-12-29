@@ -1,3 +1,4 @@
+import { settingsGroup } from './ui-helpers.js';
 // ADR-0018 Decision 1 & 5: Pure h() DOM renderer for Settings → Security scoped Owner API tokens,
 // including the one-click "Automation token" preset (`read:status` + `write:control`, 90 days) and
 // one-time plaintext reveal banner. Zero HTML sinks.
@@ -183,16 +184,15 @@ export function renderApiTokensPanel({
     );
   };
 
-  return h(
+  return settingsGroup('tokens', t('apiTokensTitle', { count: activeTokens.length }), '', h(
     'div',
-    { class: 'sessions-panel api-tokens-panel' },
+    { class: 'api-tokens-panel' },
     h(
       'div',
       { class: 'sessions-header' },
       h(
         'div',
         null,
-        h('h4', null, t('apiTokensTitle', { count: activeTokens.length })),
         h('p', { class: 'dialog-hint' }, t('apiTokensHelp')),
       ),
       h(
@@ -200,7 +200,7 @@ export function renderApiTokensPanel({
         {
           type: 'button',
           class: 'button primary',
-          disabled: busy ? true : null,
+          disabled: busy || !!revealed,
           dataset: { action: 'api-token-create-automation', focus: 'api-token-create-automation' },
         },
         busy ? t('apiTokensCreatingBtn') : t('apiTokensAutomationBtn'),
@@ -252,7 +252,7 @@ export function renderApiTokensPanel({
     h(
       'details',
       {
-        class: 'agent-model-advanced api-token-custom',
+        class: 'api-token-custom',
         open: activeDraft.open ? true : null,
         ontoggle: (event) => {
           onDraftChange?.({ open: Boolean(event.currentTarget?.open) });
@@ -327,10 +327,10 @@ export function renderApiTokensPanel({
         ),
         h(
           'button',
-          { type: 'submit', class: 'button', disabled: busy ? true : null, dataset: { focus: 'api-token-submit' } },
+          { type: 'submit', class: 'button', disabled: busy || !!revealed, dataset: { focus: 'api-token-submit' } },
           busy ? t('apiTokensCreatingBtn') : t('apiTokensCreateBtn'),
         ),
       ),
     ),
-  );
+  ), { error: loadError || !!revealed });
 }

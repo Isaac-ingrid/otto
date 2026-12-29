@@ -83,18 +83,26 @@ test.describe("Workspace browser smoke suite", () => {
     await signInToWorkspace(page, server);
     await page.locator('[data-action="account"]').click();
     await page.locator('#dialog [data-tab="security"]').click();
+    await page.locator('[data-disclosure="external"] > summary').click();
     await page.getByRole("button", {name:"Manage integrations"}).click();
+    await page.locator('[data-disclosure="bot-create"] > summary').click();
     const panel = page.locator(".external-panel");
     const create = panel.locator('[data-external="create_bot"]');
     await create.locator('[name="label"]').fill("<b>CI</b>");
     await create.locator('[type="submit"]').click();
     await expect(page.locator(".api-token-reveal code")).toHaveText(/^eb1\./);
+    const secret = page.locator(".api-token-reveal code");
+    const value = await secret.textContent();
+    await page.locator('#dialog [data-tab="models"]').click();
+    await page.locator('#dialog [data-tab="security"]').click();
+    await expect(secret).toHaveText(value!);
     await panel.getByText("<b>CI</b>", {exact:false}).click();
     await expect(panel.locator("summary b")).toHaveCount(0);
     page.once("dialog", d => d.accept());
     await panel.getByRole("button", {name:"Revoke",exact:true}).click();
-    await expect(panel.locator("summary")).toContainText("Revoked");
+    await expect(panel.locator("summary").filter({ hasText: "<b>CI</b>" })).toContainText("Revoked");
     await expect(page.locator(".api-token-reveal code")).toHaveCount(0);
+    await panel.locator('[data-disclosure="slack-install"] > summary').click();
     const install = panel.locator('[data-external="install_slack"]');
     for (const [name,value] of Object.entries({ teamId:"T1", appId:"A1", botUserId:"U1", channelId:"D1",
       token:"xoxb-fake-test", signingSecret:"signing-secret-fixture" }))
@@ -418,6 +426,8 @@ test.describe("Workspace browser smoke suite", () => {
     await page.reload();
     await expect(page.locator('#workspace')).toBeVisible();
     await page.locator('#threads-panel [data-action="machines"]').click();
+    await expect(page.locator('#dialog .machine-card')).toHaveCount(1);
+    await page.locator('[data-disclosure="models:model-machine"] > summary').click();
     const machineForm = page.locator('#dialog form[data-agent-model="codex"]');
     await expect(machineForm.locator('[name="model"]')).toHaveValue('custom/model');
     await machineForm.locator('[name="model"]').fill('');
@@ -457,7 +467,11 @@ test.describe("Workspace browser smoke suite", () => {
       await page.locator('[data-action="account"]').click();
       const form = page.locator('#dialog form[data-agent-model="pi"]');
       await expect(form.locator('select[name="model"] option')).toHaveCount(2);
+      expect((await form.boundingBox())!.height).toBeLessThanOrEqual(105);
+      await form.locator('.agent-model-advanced summary').click();
+      await expect(form.locator('.agent-fields')).toBeVisible();
       await expect(form).toContainText('Pi default at discovery: mine/alpha');
+      await form.locator('.agent-model-advanced summary').click();
       await expect(form.locator('.agent-model-advanced')).not.toHaveAttribute('open');
       await form.locator('select[name="model"]').selectOption('mine/alpha');
       await form.locator('button[type="submit"]').click();
@@ -619,6 +633,8 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(dialog).toBeVisible(); // returned to Account modal
 
     await dialog.locator('[data-action="settings-tab"][data-tab="security"]').click();
+    await dialog.locator('[data-disclosure="passkeys"] > summary').click();
+    await dialog.locator('[data-focus="add-passkey"]').click();
     const passkeyInput = page.locator("#passkey-label");
     await passkeyInput.click();
     await passkeyInput.fill("My MacBook Touch ID");
@@ -1054,3 +1070,172 @@ for (const intent of ["return","abandon"] as const) {
     } finally { ws.close(); }
   });
 }
+
+test("Settings keeps the chrome fixed and isolates tab positions, drafts and machine actions", async () => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const machines = Array.from({ length: 10 }, (_, i) => ({
+    deviceId: "fixture-" + i, machineName: "Development machine " + i, agent: "pi", online: true,
+    catalog: { source: "local-pi", status: "ready", refreshable: true, discoveredAt: Date.now(),
+      capabilities: { selection: "launch", customModelInput: true }, models: [{ id: "local/a", name: "Alpha" }] },
+  }));
+  await page.route("**/app/api/settings", async route => {
+    const response = await route.fetch();
+    await route.fulfill({ response, json: { ...await response.json(), localAgentModels: machines } });
+  });
+  await signInToWorkspace(page, server);
+  await page.locator('[data-action="account"]').click();
+  const dialog = page.locator("#dialog");
+  const panel = dialog.locator(".settings-scroll");
+  const tabs = dialog.getByRole("tab");
+  const chrome = dialog.locator("#dialog-title, .account-preferences, #settings-cost, .settings-tabs");
+  const positions = () => chrome.evaluateAll(nodes => nodes.map(el => el.getBoundingClientRect().y));
+  const top = () => panel.evaluate(el => el.scrollTop);
+  const first = dialog.locator('form[data-device-id="fixture-0"]');
+  const second = dialog.locator('form[data-device-id="fixture-1"]');
+  await expect(first).toBeVisible();
+  await expect(dialog.locator(".backup-settings")).toBeHidden();
+  await expect(page.locator("#composer-status")).toBeEmpty();
+  await dialog.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
+  const height = (await first.boundingBox())!.height;
+  expect(height).toBeLessThanOrEqual(105);
+  const before = await positions();
+  expect(before).toHaveLength(4);
+  const bottom = await panel.evaluate(el => { el.scrollTop = el.scrollHeight; return el.scrollTop; });
+  expect(bottom).toBeGreaterThan(100);
+  expect(await positions()).toEqual(before);
+  expect(await dialog.evaluate(el => el.scrollTop)).toBe(0);
+  await tabs.first().press("ArrowRight");
+  await expect(tabs.nth(1)).toBeFocused();
+  expect(await top()).toBe(0);
+  await tabs.nth(1).press("End");
+  await expect(tabs.last()).toBeFocused();
+  await tabs.last().press("Home");
+  await expect(tabs.first()).toBeFocused();
+  expect(await top()).toBe(bottom);
+  await tabs.first().press("ArrowLeft");
+  await expect(tabs.last()).toBeFocused();
+  await tabs.last().press("ArrowRight");
+  await expect(tabs.first()).toBeFocused();
+  await dialog.locator(".more-providers > summary").click();
+  const provider = dialog.locator('.more-providers [data-provider="zai"]');
+  await provider.scrollIntoViewIfNeeded();
+  const saved = await top();
+  await provider.click();
+  await expect(dialog).toHaveClass(/provider-dialog/);
+  await page.keyboard.press("Escape");
+  await expect(provider).toBeFocused();
+  expect(await top()).toBe(saved);
+  await dialog.locator(".more-providers > summary").click();
+  const help = dialog.locator(".agent-heading .ui-help button");
+  await help.press("Enter");
+  await expect(dialog.locator(".help-copy:popover-open")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(help).toBeFocused();
+  await expect(dialog.locator(".help-copy:popover-open")).toHaveCount(0);
+  await second.locator("select").selectOption("local/a");
+  await second.locator("summary").click();
+  await second.getByRole("checkbox").check();
+  const custom = second.locator('[name="customModel"]');
+  await custom.fill("unsaved/custom");
+  const position = await top();
+  await dialog.locator('[data-locale="zh"]').click();
+  await expect(dialog.locator('[data-locale="zh"]')).toBeFocused();
+  expect(await top()).toBe(position);
+  await expect(custom).toHaveValue("unsaved/custom");
+  await dialog.locator('[data-locale="en"]').click();
+  await custom.focus();
+  const original = await custom.elementHandle();
+  let busy = false;
+  await page.route("**/app/api/workspace", async route => {
+    const response = await route.fetch();
+    const data = await response.json();
+    await route.fulfill({ response, json: { ...data, busy, budget: { ...data.budget, costUsd: 7.25 } } });
+  });
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect(dialog.locator("#settings-cost")).toContainText("7.25");
+  expect(await original.evaluate(el => el.isConnected)).toBe(true);
+  busy = true;
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await expect.poll(() => original.evaluate(el => el.isConnected)).toBe(false);
+  await expect(custom).toBeFocused();
+  await expect(custom).toHaveValue("unsaved/custom");
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/agent-model/refresh", async route => {
+    await gate;
+    await route.fulfill({ status: 200, json: { ok: true } });
+  }, { times: 1 });
+  const refresh = '[data-action="agent-model-refresh"]';
+  await first.locator(refresh).click();
+  try {
+    await expect(first.locator(refresh)).toBeDisabled();
+    await expect(second.locator(refresh)).toBeEnabled();
+    await expect(second.locator("select")).toHaveValue("local/a");
+    await expect(second.getByRole("checkbox")).toBeChecked();
+  } finally { release(); }
+  await expect(first).toContainText("Local model list refreshed");
+  await expect(second).not.toContainText("Local model list refreshed");
+  await expect(custom).toHaveValue("unsaved/custom");
+  console.log("Agent row height (px)", height, "Settings scroll (px)", bottom);
+  for (const width of [1440, 840, 650, 390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const locale of ["zh", "en"]) {
+      await dialog.locator('[data-locale="' + locale + '"]').click();
+      await expect(dialog.locator("#settings-cost")).toBeInViewport();
+      await tabs.last().click();
+      await expect(tabs.last()).toBeInViewport();
+      await tabs.last().press("Home");
+      await expect(tabs.first()).toBeInViewport();
+      expect(await page.evaluate(() => [document.documentElement, document.querySelector("#dialog")!,
+        document.querySelector(".settings-scroll")!].map(el => el.scrollWidth - el.clientWidth))).toEqual([0,0,0]);
+      if (width <= 650) expect((await tabs.first().boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    await page.screenshot({ path: test.info().outputPath("models-" + width + ".png") });
+  }
+  page.once("dialog", prompt => prompt.dismiss());
+  await page.keyboard.press("Escape");
+  await expect(custom).toHaveValue("unsaved/custom");
+  page.once("dialog", prompt => prompt.accept());
+  await dialog.locator('[data-action="close-dialog"]').click();
+  await expect(dialog).toBeHidden();
+  const input = page.locator("#message-input");
+  await input.fill("/btw Check the last answer");
+  await expect(page.locator("#composer-status")).toBeVisible();
+  await input.fill("");
+  await expect(page.locator("#composer-status")).toBeEmpty();
+  await page.unroute("**/app/api/settings");
+  await page.unroute("**/app/api/workspace");
+  await page.setViewportSize({ width: 1280, height: 720 });
+});
+
+test("Owner token survives redraws and low-height search scrolls internally", async () => {
+  await signInToWorkspace(page, server);
+  await page.locator('[data-action="account"]').click();
+  const dialog = page.locator("#dialog");
+  await dialog.locator('[data-tab="security"]').click();
+  const group = dialog.locator('[data-disclosure="tokens"]');
+  await group.locator(":scope > summary").click();
+  await expect(group).toContainText("read:status + write:control");
+  await group.locator('[data-action="api-token-create-automation"]').click();
+  const secret = group.locator(".api-token-secret");
+  await expect(secret).toBeVisible();
+  const token = await secret.textContent();
+  expect(token!.length).toBeGreaterThan(20);
+  await group.locator(":scope > summary").click();
+  await dialog.locator('[data-locale="zh"]').click();
+  await expect(secret).toHaveText(token!);
+  await expect(group).toContainText("仅显示一次，请立即复制保存");
+  await dialog.locator('[data-tab="sharing"]').click();
+  await dialog.locator('[data-tab="security"]').click();
+  await expect(secret).toBeVisible();
+  await expect(secret).toHaveText(token!);
+  await group.locator('[data-action="api-token-dismiss"]').click();
+  await dialog.locator('[data-locale="en"]').click();
+  await expect(secret).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 840, height: 340 });
+  await page.locator('[data-action="global-search"]').click();
+  await expect(dialog.locator(".sp-results")).toBeVisible();
+  expect(await dialog.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+});

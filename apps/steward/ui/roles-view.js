@@ -55,7 +55,6 @@ export const ROLE_VIEW_I18N_KEYS = [
   'roleTodayUsageTitle',
   'roleTodayTokensCap',
   'roleTodayTokensNoCap',
-  'roleDirectHint',
   'roleScopedRoute',
   'rolePlaceholder',
   'roleMentionRoute',

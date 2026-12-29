@@ -147,6 +147,8 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     const store = (server.steward as unknown as { modelConfigStore: import("../src/model-config.ts").ModelConfigStore }).modelConfigStore;
     const hash = await store.modelCredentialHash("fixture-key");
     server.db.prepare("INSERT INTO sh_verified_model VALUES(?,?,?,?,?)").run("openai", "gpt-4o", "", hash, Date.now());
+    await server.steward.setModelConfig("openai", "fixture-key", "gpt-4o-mini");
+    server.db.prepare("INSERT INTO sh_verified_model VALUES(?,?,?,?,?)").run("openai", "gpt-4o-mini", "", hash, Date.now());
     await server.steward.setModelConfig("deepseek", "fixture-primary", "deepseek-flash");
     await page.route("**/*", route => new URL(route.request().url()).origin === server.baseUrl ? route.continue() : route.abort());
     await page.addInitScript(() => localStorage.setItem("otto.setup.securitySkipped", "true"));
@@ -216,6 +218,7 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     page.once("dialog", d => d.accept());
     await resilience.click();
     const form = dialog.locator(".backup-settings");
+    await expect(form).toBeFocused();
     await expect(form).toBeInViewport();
     await expect(form).toContainText("deepseek-flash");
     await form.getByRole("spinbutton").fill("2.50");
@@ -230,6 +233,13 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     await expect(form.getByRole("spinbutton")).toHaveValue("2.50");
     await form.getByRole("button", { name: "Save backup settings" }).click();
     await expect(form.getByRole("checkbox")).toBeFocused();
+    await form.getByRole("checkbox").check();
+    const candidate = form.locator('[data-focus="backup-model"]');
+    const initial = await candidate.inputValue();
+    await candidate.selectOption(initial === "0" ? "1" : "0");
+    await expect(form.getByRole("checkbox")).not.toBeChecked();
+    await candidate.selectOption(initial);
+    await expect(form.getByRole("checkbox")).not.toBeChecked();
     await form.getByRole("checkbox").check();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

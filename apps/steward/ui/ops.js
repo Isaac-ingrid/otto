@@ -4,12 +4,16 @@ import { h, icon } from './dom.js';
 import { formatClock } from './format.js';
 import { t } from './i18n.js';
 
+function metrics(...pairs) {
+  return h('dl', { class: 'ops-metrics' }, pairs.map(([label, value]) =>
+    h('div', null, h('dt', null, t(label)), h('dd', null, value))));
+}
+
 export const OPS_I18N_KEYS = [
   'cpTabOps',
   'opsLoading',
   'opsLoadFailed',
   'opsStorageTitle',
-  'opsStorageSummary',
   'opsFtsHealthy',
   'opsFtsDegraded',
   'opsPruneDryRunBtn',
@@ -18,7 +22,6 @@ export const OPS_I18N_KEYS = [
   'opsRebuildFtsBtn',
   'opsPrunedToast',
   'opsPruneDryRunSummary',
-  'opsPruneResultSummary',
   'opsFtsCheckedOk',
   'opsFtsCheckedErr',
   'opsFtsRebuiltToast',
@@ -34,7 +37,6 @@ export const OPS_I18N_KEYS = [
   'opsHopsResetToast',
   'opsRunsTitle',
   'opsRunsEmpty',
-  'opsRunMeta',
 ];
 
 export function formatCompactBytes(bytes) {
@@ -138,11 +140,8 @@ export function createOpsPane(deps) {
       h('div', { class: 'cp-section-head' },
         h('div', null,
           h('h4', null, icon('layers'), ' ', t('opsStorageTitle')),
-          h('p', { class: 'dialog-hint' }, t('opsStorageSummary', {
-            rows: storage.totalRows,
-            bytes: formatCompactBytes(storage.totalEstimatedBytes),
-            inbox: storage.unprocessedInbox,
-          }))),
+          metrics(['opsRowsCol', storage.totalRows], ['opsBytesCol', formatCompactBytes(storage.totalEstimatedBytes)],
+            ['opsPendingEvents', storage.unprocessedInbox])),
         h('span', { class: `badge ${fts.ok ? 'ok' : 'warn'}` },
           fts.ok
             ? t('opsFtsHealthy', { fts: fts.ftsRows, threads: fts.threadRows })
@@ -173,8 +172,9 @@ export function createOpsPane(deps) {
           onclick: () => void runAction('rebuild_fts'),
         }, t('opsRebuildFtsBtn'))),
       st.lastPrune
-        ? h('p', { class: 'dialog-hint ops-prune-preview' },
-          t(st.lastPrune.dryRun ? 'opsPruneDryRunSummary' : 'opsPruneResultSummary', st.lastPrune))
+        ? metrics([st.lastPrune.dryRun ? 'opsEligible' : 'opsPruned', st.lastPrune.total],
+          ['opsArchived', st.lastPrune.assets], ['opsStaging', st.lastPrune.staging],
+          ['opsEvents', st.lastPrune.events], ['opsLinks', st.lastPrune.shares])
         : null,
       h('div', { class: 'ops-table-wrap' },
         h('table', { class: 'ops-table' },
@@ -230,12 +230,8 @@ export function createOpsPane(deps) {
               h('code', null, run.operationId),
               h('span', { class: `badge ${run.status === 'open' ? 'warn' : run.resultStatus === 'ok' ? 'ok' : ''}` },
                 `${run.kind} / ${run.status}${run.resultStatus ? `:${run.resultStatus}` : ''}`)),
-            h('p', { class: 'dialog-hint' }, t('opsRunMeta', {
-              dispatches: run.dispatchCount,
-              hops: run.autoHops,
-              at: formatClock(run.createdAt),
-              reason: run.resultReason ?? '-',
-            })),
+            metrics(['opsDispatches', run.dispatchCount], ['opsHops', run.autoHops],
+              ['opsTime', formatClock(run.createdAt)], ['opsReason', run.resultReason ?? '-']),
             run.routedThreadId
               ? h('button', {
                 type: 'button',

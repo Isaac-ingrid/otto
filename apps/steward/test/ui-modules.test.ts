@@ -1906,6 +1906,36 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     return { walk, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
   }
 
+  it("links every Settings tab to its panel and reveals errors without opening other groups", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { settingsGroup, settingsTabs } = await import("../ui/ui-helpers.js");
+      const groups = [
+        settingsGroup("one", "First", "Off", "Details"),
+        settingsGroup("two", "Second", "Error", "Invalid choice", { error: true }),
+      ];
+      const nodes = walk(settingsTabs(["models", "security"].map(id => ({ id, iconName: "shield", labelKey: "securityTitle" })), "security", groups));
+      const tabs = nodes.filter(el => el.props.role === "tab");
+      expect(tabs.map(tab => tab.props.tabindex)).toEqual(["-1", "0"]);
+      for (const tab of tabs) {
+        const panel = nodes.find(el => el.props.id === tab.props["aria-controls"]);
+        expect(panel?.props["aria-labelledby"]).toBe(tab.props.id);
+        expect(panel?.props.role).toBe("tabpanel");
+        expect("hidden" in panel!.props).toBe(tab.props["aria-selected"] === "false");
+      }
+      expect(nodes.filter(el => el.tag === "details" && "open" in el.props).map(el => el.dataset.disclosure)).toEqual(["two"]);
+    } finally { restore(); }
+  });
+
+  it("isolates model drafts and notices by both device and agent", async () => {
+    const { agentRow } = await import("../ui/agent-models-view.js");
+    const rows = new Map();
+    Object.assign(agentRow(rows, "A", "pi"), { busy: "refresh", draft: { model: "local/a" } });
+    expect(agentRow(rows, "A", "pi")).toMatchObject({ busy: "refresh", draft: { model: "local/a" } });
+    expect(agentRow(rows, "A", "codex")).not.toHaveProperty("busy");
+    expect(agentRow(rows, "B", "pi")).not.toHaveProperty("draft");
+  });
+
   it("requires pixel opt-in, records exclusions and reuses the feedback inbox for a listed Account share", async () => {
     const { walk, restore } = stubDom();
     try {
@@ -1940,7 +1970,7 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       };
       const rows = walk(renderSharePanel(populated));
       expect(rows.some(el => el.dataset.shareId === "s1")).toBe(true);
-      const inbox = rows.find(el => el.tag === "details" && walk(el).some(child => child.children.includes(t("feedbackInboxTitle"))));
+      const inbox = rows.find(el => el.tag === "details" && walk(el).some(child => child.tag === "summary" && el.children.includes(child) && child.children.includes(t("feedbackInboxTitle"))));
       expect(inbox).toBeDefined();
       expect(walk(renderSharePanel(populated)).some(el => el === inbox)).toBe(true);
     } finally {

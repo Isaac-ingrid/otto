@@ -1,3 +1,4 @@
+import { settingsGroup } from './ui-helpers.js';
 import { maskEditor } from './share-redaction-editor.js';
 import { feedbackInbox } from './feedback-inbox-view.js';
 // ADR-0019 Decisions 1, 2 & 4: Pure h() DOM renderer for per-artifact read-only share modal
@@ -424,24 +425,21 @@ export function renderAutoShareSettingsPanel({
   );
   const visibleShares = showAllShares ? sortedShares : sortedShares.slice(0, 12);
 
-  return h(
-    'div',
-    { class: 'sessions-panel auto-share-panel' },
-    h(
-      'div',
-      { class: 'sessions-header' },
-      h(
-        'div',
-        null,
-        h('h4', null, t('autoShareTitle')),
-        h('p', { class: 'dialog-hint' }, t('autoShareHelp')),
-      ),
-      h('span', { class: 'badge' }, t('autoShareActiveCap', { used: activeAutoCount, max: maxAutoActive })),
-    ),
+  const risk = h('p', { class: 'share-risk', role: 'status',
+    hidden: !effective.enabled || !selectedTargets.has('pr_comment') }, t('autoShareRisk'));
+  function showRisk(event) {
+    const form = event.currentTarget;
+    risk.hidden = !form.elements.enabled.checked || !form.querySelector('[value="pr_comment"]').checked;
+  }
+  return h('div', { class: 'auto-share-panel' },
+    settingsGroup('auto-share', t('autoShareTitle'), [
+      t(base.enabled ? 'uiEnabled' : 'uiDisabled'), ' · ', t('autoShareActiveCap', { used: activeAutoCount, max: maxAutoActive }),
+    ], [
+    h('p', { class: 'dialog-hint' }, t('autoShareHelp')),
     loadError ? h('p', { class: 'dialog-hint' }, t('autoShareLoadFailed')) : null,
     h(
       'form',
-      { id: 'auto-share-form', class: 'model-form' },
+      { id: 'auto-share-form', class: 'model-form', onchange: showRisk },
       h(
         'label',
         { class: 'api-token-scope-option' },
@@ -530,17 +528,17 @@ export function renderAutoShareSettingsPanel({
           ),
         ),
       ),
+      risk,
       h(
         'button',
         { type: 'submit', class: 'button', disabled: busy ? true : null, dataset: { focus: 'auto-share-save' } },
         busy ? t('autoShareSavingBtn') : t('autoShareSaveBtn'),
       ),
     ),
-    sortedShares.length > 0
-      ? h(
-          'div',
-          { class: 'artifact-share-list' },
-          h('h4', null, t('artifactShareListHeading', { count: sortedShares.length })),
+    ], { error: loadError }),
+    settingsGroup('share-links', t('artifactShareListHeading', { count: sortedShares.length }),
+      t('activeLinks', { count: sortedShares.filter(share => share.active).length }),
+      sortedShares.length > 0 ? h('div', { class: 'artifact-share-list' },
           visibleShares.map(s=>[shareRow(s,{busy,confirmRevokeId,formatDate,formatAgo}),request ? feedbackInbox(s, request, inboxes) : null]),
           sortedShares.length > 12
             ? h(
@@ -556,6 +554,6 @@ export function renderAutoShareSettingsPanel({
               )
             : null,
         )
-      : null,
+      : t('noLinks')),
   );
 }

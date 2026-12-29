@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // Pure form renderers and draft validators for Resident Roles Control Plane tab (ADR-0010 / ADR-0002).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h } from './dom.js';
@@ -483,12 +484,11 @@ export function renderRouteEditorForm({ ed, activeRoles, repos = [], busy, onSub
         : null,
       sourceKind !== 'linear'
         ? h('label', { class: 'subtopic-field' },
-          h('span', null, t('cpRolesRoutePatternLabel')),
+          h('span', null, t('cpRolesRoutePatternLabel'), sourceKind === 'generic' ? helpButton(t('cpRolesRouteGenericPatternHint')) : null),
           h('input', {
             type: 'text',
             value: ed.repoPattern,
             placeholder: 'owner/repo or *',
-            title: sourceKind === 'generic' ? t('cpRolesRouteGenericPatternHint') : null,
             disabled: busy ? true : null,
             dataset: { focus: 'route-ed-pattern' },
             oninput: (e) => { ed.repoPattern = e.target.value; },

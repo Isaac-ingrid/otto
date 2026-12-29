@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // Memory, Proactive Schedules, PR Watch & Controlled Repository Skills owner control plane (2A + 2B).
 // Built strictly with h() text nodes from dom.js — zero HTML sinks, zero inline styles, zero LLM calls.
 import { h, icon } from './dom.js';
@@ -1028,6 +1029,8 @@ export function createControlPlane(deps) {
         telemetryPane.ensureLoaded();
         touch();
       }),
+      !routinesShown.length && !followupsShown.length && !watchesShown.length
+        ? h('p', { class: 'cp-empty' }, t('schedulesEmpty')) : [
       h('section', { class: 'cp-section' },
         h('h3', { class: 'cp-section-title' }, icon('repeat'), t('cpRoutinesHeading')),
         routinesShown.length ? h('div', { class: 'cp-list' }, routinesShown.map(routineCard)) : h('p', { class: 'cp-empty' }, t('cpEmptyRoutines'))),
@@ -1036,7 +1039,7 @@ export function createControlPlane(deps) {
         followupsShown.length ? h('div', { class: 'cp-list' }, followupsShown.map(followupCard)) : h('p', { class: 'cp-empty' }, t('cpEmptyFollowups'))),
       h('section', { class: 'cp-section' },
         h('h3', { class: 'cp-section-title' }, icon('branch'), t('cpPrWatchesHeading')),
-        watchesShown.length ? h('div', { class: 'cp-list' }, watchesShown.map(prWatchCard)) : h('p', { class: 'cp-empty' }, t('cpEmptyPrWatches'))),
+        watchesShown.length ? h('div', { class: 'cp-list' }, watchesShown.map(prWatchCard)) : h('p', { class: 'cp-empty' }, t('cpEmptyPrWatches')))],
       pastTotal > 0
         ? h('div', { class: 'cp-history-bar' },
           h('button', {
@@ -1219,7 +1222,7 @@ export function createControlPlane(deps) {
     const repos = cp.memory.repos;
     if (!repos.length) {
       return h('section', { class: 'cp-sub-section', dataset: { repoSkillsSection: '1' } },
-        h('div', { class: 'cp-section-heading' }, h('h4', null, t('cpSkillsSectionRepo'))),
+        h('div', { class: 'cp-section-heading' }, h('h4', null, t('cpSkillsSectionRepo'), helpButton(t('repoSkillHelp')))),
         cp.memory.status === 'loading'
           ? h('p', { class: 'cp-empty' }, t('cpLoading'))
           : h('p', { class: 'cp-empty' }, t('cpSkillsNoRepos')));
@@ -1227,7 +1230,7 @@ export function createControlPlane(deps) {
     const currentRepo = selectedSkillRepo();
     const online = currentRepo?.online !== false;
     return h('section', { class: 'cp-sub-section', dataset: { repoSkillsSection: '1' } },
-      h('div', { class: 'cp-section-heading' }, h('h4', null, t('cpSkillsSectionRepo'))),
+      h('div', { class: 'cp-section-heading' }, h('h4', null, t('cpSkillsSectionRepo'), helpButton(t('repoSkillHelp')))),
       h('div', { class: 'cp-toolbar' },
         h('select', {
           class: 'cp-select',
@@ -1260,7 +1263,9 @@ export function createControlPlane(deps) {
       cp.skills.projectApproved === true
         ? h('p', { class: 'cp-trust-note ok' }, icon('check'), t('cpSkillsPiApproved'))
         : cp.skills.projectApproved === false
-          ? h('p', { class: 'cp-trust-note' }, icon('shield'), t('cpSkillsPiUnapproved'))
+          ? h('details', { class: 'cp-trust-note' },
+            h('summary', null, icon('shield'), t('piNotTrusted')),
+            h('p', null, t('piTrustHelp')), h('code', null, 'otto repo-config <path> --approve'))
           : null,
       renderSkillCreateForm(),
       cp.skills.status === 'offline' || !online

@@ -1,3 +1,6 @@
+import { autoHandoffSection, continuationSection, quietPolicySection, quietValues } from './automation-view.js';
+import { agentModels, updateAgentModel } from './agent-models-view.js';
+import { helpButton, rememberPanel, restorePanel, settingsGroup, settingsTabs } from './ui-helpers.js';
 import { backupPanel } from './model-resilience-view.js';
 import { createFleet } from './machine-resources-view.js';
 // The Otto web workspace: one continuous conversation, the threads behind it, and the decisions
@@ -156,9 +159,6 @@ const state = {
   shareModalFetchSeq: 0,
   rotatingSessions: new Set(),
   changingModel: false,
-  savingAgentModel: false,
-  agentModelNotice: null,
-  refreshingAgentModels: false,
   modelDraftNotice: null, // lifecycle feedback belongs inside the settings modal, not behind it
   stoppingScopes: new Set(), // stop requests in flight by scope ('home' | threadId)
   onboarding: null, // { step: 'model' | 'security', passkeyAdd, confirm }
@@ -264,9 +264,12 @@ function preservingFocus(container, render) {
   const inside = Boolean(active && container.contains(active));
   const key = inside ? active.dataset?.focus : null;
   const id = inside && !key ? active.id : '';
+  const selection = inside && active.selectionStart != null ? [active.selectionStart, active.selectionEnd] : null;
   render();
-  if (key) container.querySelector(`[data-focus="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
-  else if (id) container.querySelector(`#${CSS.escape(id)}`)?.focus({ preventScroll: true });
+  const next = key ? container.querySelector(`[data-focus="${CSS.escape(key)}"]`) :
+    id ? container.querySelector('#' + CSS.escape(id)) : inside && container.contains(active) ? active : null;
+  next?.focus({ preventScroll: true });
+  if (selection && next?.selectionStart != null) next.setSelectionRange(...selection);
 }
 
 function stateBadge(value) {
@@ -1543,11 +1546,7 @@ function renderComposer() {
     ? t('sideAskHint')
     : mention
       ? t('roleMentionHint', { slug: mention.role.slug })
-      : isScopeBusy()
-        ? t('queueHelp')
-        : activeRole
-          ? t('roleDirectHint')
-          : t(thread ? 'scopeHelp' : 'routeHelp');
+      : isScopeBusy() ? t('queueHelp') : '';
   const chip = $('#reply-chip');
   chip.hidden = !state.replyTo;
   chip.replaceChildren(...(target
@@ -2256,7 +2255,7 @@ function renderContext() {
                 Boolean(deriveProjectHomeOverview(snapshot, activeProject.projectId)?.hasProjectTodo),
                 () => setProjectFilter(null),
               )
-              : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')), h('p', null, t('allClearHelp')))),
+              : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')))),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t('running'), h('span', null, String(running.length))),
           running.length ? running.map((entry) => h('a', { class: 'running-item', href: urlFor(entry.id, null), dataset: { nav: entry.id } },
@@ -2478,7 +2477,7 @@ function openDirectoryPicker(deviceId) {
   const machine = state.snapshot.machines.find((entry) => entry.id === deviceId);
   if (!machine?.online || machine.revoked) return;
   state.directoryForms.set(deviceId, { state: 'editing', path: '' });
-  state.dialog = { type: 'directory', deviceId, rev: 0, returnTo: 'machines', returnFocus: `directory-open:${deviceId}`,
+  state.dialog = { type: 'directory', deviceId, rev: 0, parent: rememberPanel(state.dialog, $('#dialog-body')), returnTo: 'machines', returnFocus: `directory-open:${deviceId}`,
     browse: { state: 'loading', path: '~', listing: null }, pathDraft: '', showHidden: false, manual: false };
   drawn.delete('dialog');
   bumpDialog();
@@ -2521,14 +2520,19 @@ window.addEventListener('offline', fleet.cancel);
 window.addEventListener('pagehide', fleet.cancel);
 document.addEventListener('visibilitychange', () => { if (document.hidden) fleet.cancel(); });
 
-function machineCard(machine) {
+function machineCard(machine, resources) {
+  const { id, repos, revoked } = machine;
+  const accounts = !revoked && accountSlots.renderMachineSection(machine);
+  const models = !revoked && agentModelSection(id);
+  const slots = machine.accountGroups?.reduce((n, group) => n + (group.slots?.length ?? 0), 0);
+  const modelCount = state.settings?.localAgentModels?.filter(entry => entry.deviceId === id).length;
   const work = workOn(state.snapshot, machine);
   const status = machine.revoked ? t('revoked') : !machine.online ? t('offline') : machine.draining ? t('draining') : t('online');
   const detail = machine.revoked || machine.online ? ''
     : machine.lastSeen ? t('lastSeen', { time: ago(machine.lastSeen) }) : t('neverConnected');
   const confirming = state.dialog?.confirm === machine.id;
   const diag = machine.lastDiagnostic ?? null;
-  return h('section', { class: `machine-card${machine.revoked ? ' revoked' : ''}` },
+  return h('section', { class: revoked ? 'machine-card revoked' : 'machine-card fleet-card', dataset: { device: id } },
     h('h3', null, icon('laptop'), h('span', null, machine.name), h('span', { class: 'machine-availability' }, h('span', { class: `status-dot ${!machine.online ? 'gray' : machine.draining ? 'amber' : 'green'}` }), status)),
     detail ? h('p', null, detail) : null,
     machine.online && machine.draining && !machine.revoked
@@ -2548,36 +2552,45 @@ function machineCard(machine) {
             h('button', { type: 'button', class: 'button quiet', dataset: { action: 'copy-upgrade-cmd' } }, icon('check'), t('machineUpgradeCopy')))
           : null)
       : null,
-    h('dl', null,
-      h('div', null, h('dt', null, t('agents')), h('dd', null, machine.agents.join(', ') || t('noneListed'))),
-      h('div', null, h('dt', null, t('repositories')), h('dd', null, machine.repos.join(', ') || t('noneListed'))),
-      work.length ? h('div', null, h('dt', null, t('running')), h('dd', null, work.map((entry) => entry.title).join(' · '))) : null),
-    machine.revoked ? null : accountSlots.renderMachineSection(machine),
-    machine.revoked ? null : agentModelSection(machine.id),
-    machine.revoked ? null : directoryForm(machine),
-    machine.revoked ? null : confirming
+    resources?.status,
+    resources?.report,
+    revoked ? null : h('div', { class: 'machine-tools' },
+      resources.sample,
+      !['pending', 'retry'].includes(state.directoryForms.get(machine.id)?.state)
+          ? h('button', { type: 'button', class: 'button primary', disabled: !machine.online, dataset: { action: 'directory-open', machine: machine.id, focus: `directory-open:${machine.id}` } }, icon('plus'), t('addDirectory')) : null,
+      h('button', { type: 'button', class: 'button quiet', dataset: { focus: 'more:' + id },
+        'aria-expanded': String(state.dialog.moreMachine === id),
+        onclick: () => { state.dialog.moreMachine = state.dialog.moreMachine === id ? null : id; bumpDialog(); } }, t('machineMore'))),
+    (revoked || state.dialog.moreMachine === id || confirming) && h('div', { class: 'machine-more' },
+      h('dl', null,
+        h('div', null, h('dt', null, t('agents')), h('dd', null, machine.agents.join(', ') || t('noneListed'))),
+        work.length ? h('div', null, h('dt', null, t('running')), h('dd', null, work.map(entry => entry.title).join(' · '))) : null),
+      machine.revoked ? null : confirming
       ? h('div', { class: 'revoke-confirm' },
         h('p', null, t('revokeConfirm', { name: machine.name })),
         h('div', { class: 'dialog-actions' },
           h('button', { type: 'button', class: 'button danger', dataset: { action: 'revoke-yes', machine: machine.id, focus: `revoke-yes:${machine.id}` } }, t('revokeConfirmAction')),
           h('button', { type: 'button', class: 'button', dataset: { action: 'revoke-no', focus: `revoke-no:${machine.id}` } }, t('actionCancel'))))
       : h('div', { class: 'dialog-actions' },
-        !['pending', 'retry'].includes(state.directoryForms.get(machine.id)?.state)
-          ? h('button', { type: 'button', class: 'button primary', disabled: !machine.online, dataset: { action: 'directory-open', machine: machine.id, focus: `directory-open:${machine.id}` } }, icon('plus'), t('addDirectory')) : null,
         machine.repos.length > 0
           ? h('button', { type: 'button', class: 'button', dataset: { action: 'machine-skills', machine: machine.id, focus: `machine-skills:${machine.id}` } }, icon('sparkle'), t('machineRepoSkills')) : null,
         machine.repos.length > 0
           ? h('button', { type: 'button', class: 'button', dataset: { action: 'machine-worktrees', machine: machine.id, focus: `machine-worktrees:${machine.id}` } }, icon('branch'), t('machineWorktreesBtn')) : null,
-        h('button', { type: 'button', class: 'button danger', dataset: { action: 'revoke', machine: machine.id, focus: `revoke:${machine.id}` } }, t('revokeMachine'))));
+        h('button', { type: 'button', class: 'button danger', dataset: { action: 'revoke', machine: machine.id, focus: `revoke:${machine.id}` } }, t('revokeMachine')))),
+    settingsGroup('repos:' + id, t('repositories'), repos.length,
+      repos.length ? repos.map(repo => h('p', null, repo)) : t('directoryEmpty')),
+    !revoked && state.directoryForms.has(id) && directoryForm(machine),
+    accounts && settingsGroup('accounts:' + id, t('acctMachineSectionTitle'), slots, accounts,
+      { error: machine.accountLogins?.some(login => login.status === 'pending') }),
+    models && settingsGroup('models:' + id, t('agentModelsTitle'), modelCount, models));
 }
 
 function pairingSection() {
   const pairing = state.dialog.pairing;
   const ready = pairing && typeof pairing === 'object';
   return h('section', { class: 'pairing' },
-    h('h3', null, t('addMachine')),
-    h('p', { class: 'dialog-copy' }, t('pairingHelp')),
     ready ? [
+      h('p', { class: 'dialog-copy' }, t('pairingHelp')),
       h('code', { class: 'pairing-command', tabindex: '0' }, pairing.command),
       h('div', { class: 'dialog-actions' },
         h('button', { type: 'button', class: 'button primary', dataset: { action: 'copy-pairing' } }, icon('check'), t('pairingCopy')),
@@ -2585,7 +2598,7 @@ function pairingSection() {
     ] : null,
     pairing === 'failed' ? h('p', { class: 'dialog-error' }, t('pairingFailed')) : null,
     h('div', { class: 'dialog-actions' },
-      h('button', { type: 'button', class: 'button', dataset: { action: 'create-pairing', focus: 'create-pairing' }, disabled: pairing === 'creating' ? true : null }, t('pairingCreate'))));
+      h('button', { type: 'button', class: 'button', dataset: { action: 'create-pairing', focus: 'create-pairing' }, disabled: pairing === 'creating' ? true : null }, t(ready ? 'pairingCreate' : 'addMachine'))));
 }
 
 /** One row in the Security section. Mirrors machineCard()'s confirm-then-commit shape. */
@@ -2636,27 +2649,29 @@ function securitySection() {
   const otherSessions = sessions.filter((s) => !s.current);
   const security = securityState();
   return h('section', { class: 'security-settings settings-section' },
-    h('div', { class: 'section-heading' }, icon('shield'),
-      h('div', null, h('h3', null, t('securityTitle')), h('p', { class: 'dialog-copy' }, t('securityHelp')))),
-    passkeys.map(passkeyRow),
-    security.passkeyAdd === 'unsupported' ? h('p', { class: 'dialog-error', role: 'alert' }, t('passkeyUnsupported')) : null,
-    security.passkeyAdd === 'failed' ? h('p', { class: 'dialog-error', role: 'alert' }, t('passkeyAddFailed')) : null,
-    h('form', { id: 'passkey-form', class: 'passkey-form model-form' },
-      h('label', { for: 'passkey-label' }, t('passkeyLabelLabel')),
-      h('div', { class: 'passkey-input-row' },
-        h('input', { id: 'passkey-label', maxlength: '80', autocomplete: 'off', placeholder: t('passkeyLabelPlaceholder'), value: state.passkeyLabelDraft, dataset: { focus: 'passkey-label' } }),
-        h('button', { type: 'submit', class: 'button primary', disabled: security.passkeyAdd === 'creating' },
-          security.passkeyAdd === 'creating' ? t('passkeyAdding') : t('passkeyAdd')))),
+    state.onboarding ? h('div', { class: 'section-heading' }, icon('shield'),
+      h('div', null, h('h3', null, t('securityTitle')), h('p', { class: 'dialog-copy' }, t('securityHelp')))) : null,
+    settingsGroup('passkeys', t('passkeys'), passkeys.length, [
+      passkeys.map(passkeyRow),
+      security.passkeyAdd === 'unsupported' ? h('p', { class: 'dialog-error', role: 'alert' }, t('passkeyUnsupported')) : null,
+      security.passkeyAdd === 'failed' ? h('p', { class: 'dialog-error', role: 'alert' }, t('passkeyAddFailed')) : null,
+      !state.onboarding && !security.addingKey
+        ? h('button', { type: 'button', class: 'button', dataset: { focus: 'add-passkey' },
+          onclick: () => { security.addingKey = true; bumpDialog(); $('#passkey-label').focus(); } }, t('passkeyAdd'))
+        : h('form', { id: 'passkey-form', class: 'passkey-form model-form' },
+        h('label', { for: 'passkey-label' }, t('passkeyLabelLabel')),
+        h('div', { class: 'passkey-input-row' },
+          h('input', { id: 'passkey-label', maxlength: '80', autocomplete: 'off', placeholder: t('passkeyLabelPlaceholder'), value: state.passkeyLabelDraft, dataset: { focus: 'passkey-label' } }),
+          h('button', { type: 'submit', class: 'button primary', disabled: security.passkeyAdd === 'creating' },
+            security.passkeyAdd === 'creating' ? t('passkeyAdding') : t('passkeyAdd')))),
+    ], { open: !!state.onboarding, error: ['failed', 'unsupported'].includes(security.passkeyAdd) }),
     sessions.length > 0
-      ? h('div', { class: 'sessions-panel' },
+      ? settingsGroup('sessions', t('sessionsTitle', { count: sessions.length }), '', [
         h('div', { class: 'sessions-header' },
-          h('div', null,
-            h('h4', null, t('sessionsTitle', { count: sessions.length })),
-            h('p', { class: 'dialog-hint' }, t('sessionsHelp'))),
           otherSessions.length > 0
             ? h('button', { type: 'button', class: 'button danger', dataset: { action: 'session-revoke-others' } }, t('sessionRevokeOthers', { count: otherSessions.length }))
             : null),
-        sessions.map(sessionRow))
+        sessions.map(sessionRow)])
       : null,
     state.onboarding
       ? null
@@ -2676,7 +2691,7 @@ function securitySection() {
           formatAgo: ago,
           formatDate: (ts) => new Date(ts).toLocaleDateString(localeTag()),
         }),
-    state.onboarding ? null : externalPanel(request));
+    state.onboarding ? null : externalPanel(request, security, syncDialogDismissPolicy));
 }
 
 function sharingSettingsSection() {
@@ -2739,7 +2754,7 @@ function providerGrid() {
         active || saved ? h('span', { class: 'provider-saved-dot', title: t(status), 'aria-label': t(status) }) : null));
   };
   return h('div', null, h('div', { class: 'provider-grid' }, featured.map(tile)),
-    h('details', { class: 'more-providers' },
+    h('details', { class: 'more-providers', dataset: { disclosure: 'providers' } },
       h('summary', null, t('providersMore', { count: others.length })),
       h('div', { class: 'provider-grid' }, others.map(tile))),
     h('button', { type: 'button', class: 'provider-tile provider-custom', dataset: { action: 'provider', provider: MODEL_CUSTOM, focus: 'provider:custom' } },
@@ -2750,8 +2765,8 @@ function modelSection(owner) {
   const model = state.settings.model;
   return h('section', { class: 'model-settings settings-section' },
     h('div', { class: 'section-heading' }, icon('sparkle'),
-      h('div', null, h('h3', null, t('modelTitle')), h('p', { class: 'dialog-copy' }, t('providersHelp')))),
-    model?.apiKey ? h('p', { class: 'active-model' }, h('span', { class: `status-dot${(state.settings.verifiedModels ?? []).some((entry) => entry.provider === model.provider && entry.modelId === model.modelId) ? ' green' : ''}` }), t((state.settings.verifiedModels ?? []).some((entry) => entry.provider === model.provider && entry.modelId === model.modelId) ? 'providerActive' : 'providerUnverified'), h('strong', null, model.modelId)) : null,
+      h('h3', null, t('modelTitle')),
+    model?.apiKey ? h('p', { class: 'active-model' }, h('span', { class: `status-dot${(state.settings.verifiedModels ?? []).some((entry) => entry.provider === model.provider && entry.modelId === model.modelId) ? ' green' : ''}` }), t((state.settings.verifiedModels ?? []).some((entry) => entry.provider === model.provider && entry.modelId === model.modelId) ? 'providerActive' : 'providerUnverified'), h('strong', null, model.modelId)) : null),
     state.modelDraftNotice ? h('p', { class: 'dialog-error', role: 'alert' }, t(state.modelDraftNotice)) : null,
     working() && (state.settings.modelDrafts ?? []).some(draft => draft.status === 'verified')
       ? h('p', { class: 'dialog-hint', role: 'status' }, t('modelDraftReplyBusy')) : null,
@@ -2776,10 +2791,10 @@ function pushSection() {
   const toggleLabel = state.pushAction === toggleAction ? 'pushWorking' : enabled ? 'pushDisable' : 'pushEnable';
   const testLabel = state.pushAction === 'push-test' ? 'pushTesting' : 'pushTest';
   return h('section', { class: 'settings-section' },
-    h('div', { class: 'section-heading' }, icon('bell'),
-      h('div', null, h('h3', null, t('pushTitle')), h('p', { class: 'dialog-copy' }, t('pushHelp')))),
+    settingsGroup('push', t('pushTitle'), t(enabled ? 'uiEnabled' : 'uiDisabled'), [
     !available ? h('p', { class: 'dialog-hint' }, t('pushUnavailable')) :
       !supported ? h('p', { class: 'dialog-hint' }, t('pushNoSupport')) : [
+        !enabled && h('p', { class: 'dialog-hint' }, t('pushHelp')),
         Notification.permission === 'denied' ? h('p', { class: 'dialog-hint' }, t('pushDenied')) : null,
         h('button', { type: 'button', class: 'button quiet', disabled: state.pushBusy || Notification.permission === 'denied',
           dataset: { action: toggleAction } }, t(toggleLabel)),
@@ -2792,82 +2807,16 @@ function pushSection() {
         ] : null,
         // A toast paints under a modal dialog's backdrop, so the result belongs here too.
         state.pushNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.pushNotice)) : null,
-      ]);
+      ] ]));
 }
 
 function agentModelSection(deviceId = null) {
   const entries = (state.settings?.localAgentModels ?? []).filter(entry => deviceId === null || entry.deviceId === deviceId);
-  if (!entries.length) return null;
-  return h('section', { class: 'settings-section agent-model-settings' },
-    h('h3', null, t('agentModelsTitle')),
-    h('p', { class: 'dialog-hint' }, t('agentModelsHelp')),
-    state.agentModelNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.agentModelNotice)) : null,
-    entries.map(entry => {
-      const selectable = entry.catalog?.capabilities?.selection && entry.catalog.capabilities.selection !== 'none';
-      const online = state.snapshot?.machines.find(machine => machine.id === entry.deviceId)?.online ?? entry.online;
-      const localPi = entry.agent === 'pi';
-      const freshLocal = online && entry.catalog?.status === 'ready';
-      const enumerated = localPi || entry.catalog?.capabilities?.discovery === 'enumerated';
-      const id = `agent-model-${encodeURIComponent(JSON.stringify([entry.deviceId, entry.agent]))}`;
-      const models = localPi && entry.catalog?.source !== 'local-pi' ? [] : entry.catalog?.models ?? [];
-      const disabled = state.savingAgentModel || state.refreshingAgentModels || !selectable;
-      return h('form', { class: 'model-form', dataset: { agentModel: entry.agent, deviceId: entry.deviceId } },
-        h('label', { for: id }, `${entry.machineName} / ${agentName(entry.agent)}`),
-        h('p', { class: 'dialog-hint' }, t('agentModelCurrent', { model: entry.model ?? t('agentModelFollow') })),
-        !online ? h('p', { class: 'dialog-hint' }, t('agentModelOffline'), entry.lastSeen ? ` · ${ago(entry.lastSeen)}` : '') : null,
-        !selectable ? h('p', { class: 'dialog-hint' }, t('agentModelUpgrade')) : null,
-        entry.catalog?.status === 'unavailable' ? h('p', { class: 'dialog-hint' }, t('agentModelDiscoveryUnavailable')) : null,
-        localPi ? h('p', { class: 'dialog-hint' }, t(entry.catalog?.source === 'local-pi' ? 'agentModelLocalList' : 'agentModelLocalUpgrade')) : null,
-        localPi && entry.catalog?.source === 'local-pi' ? h('p', { class: 'dialog-hint' },
-          t('agentModelPiDefault', { model: entry.catalog.defaultModel ?? t('agentModelUnknown') }),
-          entry.catalog.discoveredAt !== undefined ? ` · ${t(freshLocal ? 'agentModelUpdated' : 'agentModelCached', { time: new Date(entry.catalog.discoveredAt).toLocaleString() })}` : '',
-          entry.catalog.truncated ? ` · ${t('agentModelTruncated')}` : '') : null,
-        localPi ? h('button', { type: 'button', class: 'button', disabled: !online || !entry.catalog?.refreshable || state.refreshingAgentModels || state.savingAgentModel,
-          dataset: { action: 'agent-model-refresh', deviceId: entry.deviceId, agent: entry.agent } }, t(state.refreshingAgentModels ? 'agentModelRefreshing' : 'agentModelRefresh')) : null,
-        enumerated ? h('select', { id, name: 'model', disabled },
-          h('option', { value: '', selected: !entry.model }, t('agentModelFollow')),
-          entry.model && !models.some(model => model.id === entry.model) ? h('option', { value: entry.model, selected: true }, `${entry.model} · ${t('agentModelNotListed')}`) : null,
-          models.map(model => h('option', { value: model.id, selected: model.id === entry.model }, localPi ? `${model.name} (${model.id})` : model.name)))
-          : [h('input', { id, name: 'model', value: entry.model ?? '', maxlength: 256, autocomplete: 'off', placeholder: t('agentModelFollow'), list: `${id}-suggestions`, disabled: state.savingAgentModel || !selectable }),
-            h('datalist', { id: `${id}-suggestions` }, models.map(model => h('option', { value: model.id }, model.name))),
-            selectable ? h('p', { class: 'dialog-hint' }, t('agentModelSuggestions')) : null],
-        localPi && selectable && entry.catalog?.capabilities.customModelInput ? h('details', { class: 'agent-model-advanced' },
-          h('summary', null, t('agentModelAdvanced')),
-          h('label', null, h('input', { type: 'checkbox', name: 'useCustomModel', disabled }), t('agentModelCustom')),
-          h('input', { name: 'customModel', value: entry.model && !models.some(model => model.id === entry.model) ? entry.model : '', maxlength: 256, autocomplete: 'off', placeholder: 'provider/id', disabled }),
-          h('p', { class: 'dialog-hint' }, t('agentModelSuggestions'))) : null,
-        h('button', { type: 'submit', class: 'button', disabled: state.savingAgentModel || state.refreshingAgentModels }, t(selectable ? 'agentModelSave' : 'agentModelReset')));
-    }));
+  return agentModels(entries, state.snapshot.machines, state.dialog.agentRows ??= new Map(), ago, deviceId !== null);
 }
 
-async function refreshAgentModels(button) {
-  if (state.refreshingAgentModels || state.savingAgentModel) return;
-  state.refreshingAgentModels = true;
-  state.agentModelNotice = null;
-  bumpDialog();
-  try {
-    const { status, data } = await request('/app/api/settings/agent-model/refresh', { deviceId: button.dataset.deviceId, agent: button.dataset.agent });
-    state.agentModelNotice = status === 200 && data?.ok ? 'agentModelRefreshed' : 'agentModelRefreshFailed';
-    await loadSettings();
-  } catch { state.agentModelNotice = 'agentModelRefreshFailed'; }
-  finally { state.refreshingAgentModels = false; bumpDialog(); }
-}
-
-async function saveAgentModel(form) {
-  if (state.savingAgentModel || state.refreshingAgentModels) return;
-  const input = form.elements.namedItem('model');
-  const custom = form.elements.namedItem('useCustomModel');
-  const value = custom?.checked ? form.elements.namedItem('customModel').value : input.value;
-  const body = { deviceId: form.dataset.deviceId, agent: form.dataset.agentModel, model: input.disabled ? null : value.trim() || null };
-  state.savingAgentModel = true;
-  state.agentModelNotice = null;
-  bumpDialog();
-  try {
-    const { status } = await request('/app/api/settings/agent-model', body);
-    state.agentModelNotice = status === 200 ? 'agentModelSaved' : 'agentModelSaveFailed';
-    if (status === 200) await loadSettings();
-  } catch { state.agentModelNotice = 'agentModelSaveFailed'; }
-  finally { state.savingAgentModel = false; bumpDialog(); }
+function changeAgentModel(form, operation) {
+  return updateAgentModel(form, operation, state.dialog.agentRows, request, loadSettings, bumpDialog);
 }
 
 function threadAutoHandoffSection(thread) {
@@ -2891,103 +2840,6 @@ function threadAutoHandoffSection(thread) {
       : null);
 }
 
-function continuationSection() {
-  const policy = state.snapshot?.continuationPolicy;
-  const modes = ['on_demand', 'idle_prepare', 'idle_smart'];
-  const mode = h('select', { id: 'context-mode' }, modes.map(m => h('option', { value: m }, t(m))));
-  mode.value = policy?.mode ?? 'idle_prepare';
-  const fresh = h('input', { type: 'checkbox', checked: policy?.preferFresh || null });
-  const save = h('button', { type: 'button', class: 'button primary' }, t('activitySave'));
-  save.addEventListener('click', async () => {
-    save.disabled = true;
-    try {
-      const result = await request('/app/api/settings/continuation', { mode: mode.value, preferFresh: fresh.checked }, 'PUT');
-      if (result.status !== 200) return toast(t('actionFailed'));
-      await refresh();
-      toast(t('contextSaved'));
-    } catch { toast(t('actionFailed')); }
-    finally { save.disabled = false; }
-  });
-  return h('section', { class: 'model-form' },
-    h('h3', null, h('label', { for: 'context-mode' }, t('continuationTitle'))), mode,
-    h('p', { class: 'dialog-copy' }, t('contextCost')), h('label', null, fresh, t('contextFresh')), save);
-}
-
-function autoHandoffSection() {
-  const saved = state.autoHandoffPolicy ?? state.snapshot?.autoHandoffPolicy ?? {
-    enabled: true,
-    minWaitMinutes: 20,
-    maxEngineSwitchesPer24h: 2,
-    agentOrder: null,
-  };
-  const draft = state.autoHandoffDraft;
-  const enabled = draft ? draft.enabled : Boolean(saved.enabled);
-  const minWaitVal = draft ? draft.minWaitMinutes : String(saved.minWaitMinutes ?? 20);
-  const maxSwitchesVal = draft ? draft.maxEngineSwitchesPer24h : String(saved.maxEngineSwitchesPer24h ?? 2);
-  const orderText = draft
-    ? draft.agentOrderText
-    : (Array.isArray(saved.agentOrder) ? saved.agentOrder.join(', ') : '');
-  return h('section', { class: 'settings-section' },
-    h('div', { class: 'section-heading' }, icon('repeat'),
-      h('div', null, h('h3', null, t('autoHandoffTitle')), h('p', { class: 'dialog-copy' }, t('autoHandoffHelp')))),
-    h('form', { id: 'auto-handoff-form', class: 'model-form' },
-      h('label', null,
-        h('input', { type: 'checkbox', name: 'enabled', checked: enabled ? true : null, disabled: state.savingAutoHandoffPolicy ? true : null }),
-        ' ', t('autoHandoffEnabled')),
-      h('label', { for: 'auto-handoff-min-wait' }, t('autoHandoffMinWait')),
-      h('input', { id: 'auto-handoff-min-wait', name: 'minWaitMinutes', type: 'number', min: 1, max: 1440, step: 1, value: minWaitVal, disabled: state.savingAutoHandoffPolicy ? true : null }),
-      h('label', { for: 'auto-handoff-max-switches' }, t('autoHandoffMaxSwitches')),
-      h('input', { id: 'auto-handoff-max-switches', name: 'maxEngineSwitchesPer24h', type: 'number', min: 0, max: 20, step: 1, value: maxSwitchesVal, disabled: state.savingAutoHandoffPolicy ? true : null }),
-      h('label', { for: 'auto-handoff-agent-order' }, t('autoHandoffAgentOrder')),
-      h('input', { id: 'auto-handoff-agent-order', name: 'agentOrder', type: 'text', value: orderText, placeholder: t('autoHandoffAgentOrderPlaceholder'), maxlength: 256, autocomplete: 'off', disabled: state.savingAutoHandoffPolicy ? true : null }),
-      h('button', { type: 'submit', class: 'button', disabled: state.savingAutoHandoffPolicy ? true : null },
-        t(state.savingAutoHandoffPolicy ? 'autoHandoffSaving' : 'autoHandoffSave')),
-      state.autoHandoffPolicyNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.autoHandoffPolicyNotice)) : null));
-}
-
-function quietPolicySection() {
-  const browserTz = (() => {
-    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
-  })();
-  const p = state.quietPolicy ?? {
-    enabled: false,
-    timeZone: browserTz,
-    startHour: 22,
-    endHour: 8,
-    allowCriticalPush: true,
-    allowCriticalWebhook: true,
-    morningDigestEnabled: true,
-  };
-  const hours = Array.from({ length: 24 }, (_, idx) => idx);
-  return h('section', { class: 'settings-section' },
-    h('div', { class: 'section-heading' }, icon('bell'),
-      h('div', null, h('h3', null, t('quietPolicyTitle')), h('p', { class: 'dialog-copy' }, t('quietPolicyHelp')))),
-    h('form', { id: 'quiet-policy-form', class: 'model-form' },
-      h('label', null,
-        h('input', { type: 'checkbox', name: 'enabled', checked: p.enabled ? true : null, disabled: state.savingQuietPolicy ? true : null }),
-        ' ', t('quietPolicyEnabled')),
-      h('label', { for: 'quiet-policy-tz' }, t('quietPolicyTimeZone')),
-      h('input', { id: 'quiet-policy-tz', name: 'timeZone', type: 'text', value: p.timeZone || browserTz, maxlength: 100, autocomplete: 'off', disabled: state.savingQuietPolicy ? true : null }),
-      h('label', { for: 'quiet-policy-start' }, t('quietPolicyStartHour')),
-      h('select', { id: 'quiet-policy-start', name: 'startHour', disabled: state.savingQuietPolicy ? true : null },
-        hours.map((hr) => h('option', { value: String(hr), selected: hr === p.startHour ? true : null }, `${String(hr).padStart(2, '0')}:00`))),
-      h('label', { for: 'quiet-policy-end' }, t('quietPolicyEndHour')),
-      h('select', { id: 'quiet-policy-end', name: 'endHour', disabled: state.savingQuietPolicy ? true : null },
-        hours.map((hr) => h('option', { value: String(hr), selected: hr === p.endHour ? true : null }, `${String(hr).padStart(2, '0')}:00`))),
-      h('label', null,
-        h('input', { type: 'checkbox', name: 'allowCriticalPush', checked: p.allowCriticalPush ? true : null, disabled: state.savingQuietPolicy ? true : null }),
-        ' ', t('quietPolicyAllowCritPush')),
-      h('label', null,
-        h('input', { type: 'checkbox', name: 'allowCriticalWebhook', checked: p.allowCriticalWebhook ? true : null, disabled: state.savingQuietPolicy ? true : null }),
-        ' ', t('quietPolicyAllowCritWebhook')),
-      h('label', null,
-        h('input', { type: 'checkbox', name: 'morningDigestEnabled', checked: p.morningDigestEnabled ? true : null, disabled: state.savingQuietPolicy ? true : null }),
-        ' ', t('quietPolicyMorningDigest')),
-      h('button', { type: 'submit', class: 'button', disabled: state.savingQuietPolicy ? true : null },
-        t(state.savingQuietPolicy ? 'quietPolicySaving' : 'quietPolicySave')),
-      state.quietPolicyNotice ? h('p', { class: 'dialog-hint', role: 'status' }, t(state.quietPolicyNotice)) : null));
-}
-
 function accountSection() {
   if (!state.settings) return [h('p', { class: 'dialog-copy' }, t(state.settingsError ? 'settingsLoadFailed' : 'settingsLoading')),
     state.settingsError ? h('button', { class: 'button', dataset: { action: 'retry-settings' } }, t('settingsRetry')) : null];
@@ -3003,39 +2855,24 @@ function accountSection() {
     : activeTab === 'security'
       ? [securitySection()]
       : activeTab === 'sharing'
-        ? [sharingSettingsSection(), pushSection(), quietPolicySection()]
-        : [continuationSection(), autoHandoffSection()];
-  return [
-    h('div', { class: 'account-preferences' },
+        ? [sharingSettingsSection(), pushSection(), quietPolicySection(state)]
+        : [continuationSection(state, { request, refresh, toast, bumpDialog }), autoHandoffSection(state)];
+  return settingsTabs(tabs, activeTab, [
+    tabPanels,
+    h('div', { class: 'settings-footer' },
+      h('button', { type: 'button', class: 'button quiet', dataset: { action: 'sign-out' } }, t('signOut'))),
+  ]);
+}
+
+function preferences() {
+  return h('div', { class: 'account-preferences' },
       h('div', { class: 'language-switch', role: 'group', 'aria-label': t('language') },
         ['en', 'zh'].map(locale => h('button', {
-          type: 'button', dataset: { locale }, lang: locale === 'en' ? 'en' : 'zh-CN',
+          type: 'button', dataset: { locale, focus: 'locale:' + locale }, lang: locale === 'en' ? 'en' : 'zh-CN',
           'aria-label': locale === 'en' ? 'English' : '简体中文', 'aria-pressed': String(getLocale() === locale),
         }, locale === 'en' ? 'EN' : '中文'))),
-      h('button', { type: 'button', class: 'status-button spend', dataset: { action: 'telemetry' } },
-        t('today'), formatUsd(state.snapshot.budget.costUsd))),
-    h(
-      'div',
-      { class: 'settings-tabs', role: 'tablist', 'aria-label': t('accountTitle') },
-      tabs.map((entry) =>
-        h(
-          'button',
-          {
-            type: 'button',
-            role: 'tab',
-            class: `cp-tab${activeTab === entry.id ? ' active' : ''}`,
-            'aria-selected': String(activeTab === entry.id),
-            dataset: { action: 'settings-tab', tab: entry.id, focus: `settings-tab:${entry.id}` },
-          },
-          icon(entry.iconName),
-          t(entry.labelKey),
-        ),
-      ),
-    ),
-    ...tabPanels,
-    h('div', { class: 'settings-footer' }, h('p', { class: 'dialog-hint' }, t('accountBody')),
-      h('button', { type: 'button', class: 'button quiet', dataset: { action: 'sign-out' } }, t('signOut'))),
-  ];
+      h('button', { type: 'button', class: 'status-button spend', dataset: { action: 'telemetry', focus: 'preferences-spend' } },
+        t('today'), h('strong', { id: 'settings-cost' }, formatUsd(state.snapshot.budget.costUsd))));
 }
 
 function providerSection() {
@@ -3060,7 +2897,7 @@ function providerSection() {
   const hideKey = !state.dialog.showKey;
   return h('form', { id: 'model-form', class: 'model-form provider-form', autocomplete: 'off' },
     h('div', { class: 'provider-intro' },
-      h('p', { class: 'dialog-copy' }, t('providerConnectHelp')),
+      helpButton(t('modelHelp')),
       provider?.info ? link(provider.info.consoleUrl, t('providerConsole')) : null),
     variants.length > 1 ? [
       h('span', { id: 'provider-variant-label', class: 'field-label' }, t('providerVariant')),
@@ -3083,7 +2920,6 @@ function providerSection() {
         required: !keyed, placeholder: t(keyed ? 'modelKeyKeep' : 'modelKeyPlaceholder'), value: draft.apiKey, dataset: { focus: 'model-key' },
       }),
       h('button', { type: 'button', class: 'button quiet', dataset: { action: 'toggle-key' }, 'aria-pressed': String(Boolean(state.dialog.showKey)) }, t(state.dialog.showKey ? 'keyHide' : 'keyShow'))),
-    h('p', { class: 'dialog-hint' }, t('modelHelp')),
     !provider?.id?.endsWith('-compatible') ? h('div', { class: 'provider-endpoint' }, h('span', null, t('providerEndpoint')),
       h('code', { id: 'provider-endpoint' }, draft.baseUrl.trim() || selectedModel?.baseUrl || t('providerEndpointUnknown'))) : null,
     h('label', { for: provider && !draft.customModel && (known || !draft.baseUrl) ? 'model-picker-trigger' : 'model-id-custom' }, t('modelIdLabel')),
@@ -3108,13 +2944,17 @@ function providerSection() {
         h('option', { value: 'openai-compatible', selected: draft.provider === 'openai-compatible' }, 'openai-completions'),
         h('option', { value: 'anthropic-compatible', selected: draft.provider === 'anthropic-compatible' }, 'anthropic-messages'),
       ])] : null,
-    draft.provider.endsWith('-compatible') ? [h('label', { for: 'model-headers' }, t('modelHeadersLabel')),
+    draft.provider.endsWith('-compatible') ? settingsGroup('provider-advanced', t('advancedOptions'),
+      draft.headersJson || draft.thinkingJson ? t('configured') : '', [
+      h('label', { for: 'model-headers' }, t('modelHeadersLabel')),
       h('textarea', { id: 'model-headers', rows: 3, placeholder: '{"X-Custom-Header":"value"}' }, draft.headersJson ?? ''),
       h('p', { class: 'dialog-hint' }, t('modelHeadersHelp')),
-      h('button', { type: 'button', class: 'button quiet', disabled: busy, dataset: { action: 'import-models' } }, state.dialog.importing ? t('modelImporting') : t('modelImport')),
       h('label', { for: 'model-levels-json' }, t('modelLevelsLabel')),
       h('textarea', { id: 'model-levels-json', rows: 3, spellcheck: 'false', placeholder: '{"thinkingLevels":["minimal","low","medium","high"]}' }, draft.thinkingJson ?? ''),
-      declared === undefined ? h('p', { class: 'dialog-error' }, t('modelLevelsInvalid')) : h('p', { class: 'dialog-hint' }, t('modelLevelsHelp'))] : null,
+      declared === undefined ? h('p', { class: 'dialog-error' }, t('modelLevelsInvalid')) : h('p', { class: 'dialog-hint' }, t('modelLevelsHelp')),
+    ], { error: declared === undefined || !!state.dialog.saveError || !!state.dialog.importError }) : null,
+    draft.provider.endsWith('-compatible') ?
+      h('button', { type: 'button', class: 'button quiet', disabled: busy, dataset: { action: 'import-models' } }, state.dialog.importing ? t('modelImporting') : t('modelImport')) : null,
     state.dialog.importError ? h('p', { class: 'dialog-error' }, t('modelImportFailed')) : null,
     provider && (selectedModel || draft.provider === 'openai-compatible') ? [h('label', { for: 'provider-thinking-picker-trigger' }, t('thinkingTitle')),
       modelPicker(thinkingLevels.map((level) => ({ id: level, name: t(`thinking_${level}`) })), thinkingLevels.includes(draft.thinkingLevel) ? draft.thinkingLevel : thinkingLevels[0], (level) => {
@@ -3124,7 +2964,6 @@ function providerSection() {
         $('#provider-thinking-picker-trigger').focus();
       }, { name: 'provider-thinking', searchable: false, label: t('thinkingTitle'), disabled: busy || thinkingLevels.length < 2 }),
       draft.provider === 'openai-compatible' && !described ? h('p', { class: 'dialog-hint' }, t('thinkingUnverified')) : null,
-      h('p', { class: 'dialog-hint' }, t('thinkingHelp')),
     ] : null,
     provider && !known && !draft.baseUrl && !draft.customModel ? h('p', { class: 'dialog-hint' }, t('modelChooseKnown')) : null,
     h('div', { class: 'connection-test' },
@@ -3159,13 +2998,29 @@ function selectProviderVariant(provider) {
 }
 
 function draftHeaders() {
+  if (parseDeclaredLevels(state.modelDraft?.thinkingJson ?? '') === undefined) {
+    bumpDialog();
+    $('#model-levels-json')?.focus();
+    return null;
+  }
   const raw = state.modelDraft?.headersJson?.trim();
   if (!raw) return undefined;
   try {
     const headers = JSON.parse(raw);
     if (!headers || typeof headers !== 'object' || Array.isArray(headers)) throw new Error();
     return headers;
-  } catch { toast(t('modelHeadersInvalid')); return null; }
+  } catch {
+    const input = $('#model-headers');
+    if (input) {
+      input.closest('details').open = true;
+      input.focus();
+      input.setCustomValidity(t('modelHeadersInvalid'));
+      input.reportValidity();
+      input.setCustomValidity('');
+    }
+    toast(t('modelHeadersInvalid'));
+    return null;
+  }
 }
 
 async function importModels() {
@@ -3230,7 +3085,7 @@ function openProvider(id) {
   state.modelDraft = current?.provider === provider
     ? { provider, modelId: current.modelId, baseUrl: current.baseUrl ?? '', apiKey: '', thinkingJson: savedThinkingJson(provider, current.modelId) }
     : { provider, modelId: modelAfterProviderChange(state.settings.providers, provider, '') ?? '', baseUrl: '', apiKey: '', thinkingJson: '' };
-  state.dialog = { type: 'provider', rev: 0, returnTo: state.onboarding ? null : 'account', returnFocus: `provider:${id === MODEL_CUSTOM ? 'custom' : state.settings.providers.find((entry) => entry.id === id)?.info?.family ?? id}` };
+  state.dialog = { type: 'provider', rev: 0, parent: rememberPanel(state.dialog, $('#dialog-body')), returnTo: state.onboarding ? null : 'account', returnFocus: `provider:${id === MODEL_CUSTOM ? 'custom' : state.settings.providers.find((entry) => entry.id === id)?.info?.family ?? id}` };
   const selected = state.settings.providers.find((entry) => entry.id === provider)?.models.find((entry) => entry.id === state.modelDraft.modelId);
   state.modelDraft.customModel = provider.endsWith('-compatible') || Boolean(current?.provider === provider && !selected);
   state.modelDraft.thinkingLevel = provider === 'openai-compatible' ? (current?.provider === provider ? current.thinkingLevel : 'auto') : provider.endsWith('-compatible') ? 'off' : thinkingAfterModelChange(selected, current?.thinkingLevel);
@@ -3414,15 +3269,14 @@ function dialogContent() {
   }
   if (state.dialog.type === 'directory') return { title: t('directoryPickerTitle'), body: directoryPicker() };
   if (state.dialog.type === 'machines') {
-    const summary = summarize(snapshot);
+    const revoked = snapshot.machines.filter(machine => machine.revoked);
     return {
       title: t('resourceFleet'),
       body: [
-        h('p', { class: 'dialog-copy' }, t('machineSummary', { online: summary.machinesOnline, total: summary.machinesTotal, running: summary.running })),
-        fleet.panels(snapshot.machines),
-        h('h3', { class: 'fleet-manage' }, t('resourceManage')),
-        snapshot.machines.map(machineCard),
         pairingSection(),
+        fleet.panels(snapshot.machines, machineCard),
+        revoked.length ? settingsGroup('history', t('revoked'), revoked.length,
+          revoked.map(machine => machineCard(machine))) : null,
       ],
     };
   }
@@ -3778,17 +3632,20 @@ function focusBackup() {
   const section = $('#dialog .backup-settings');
   if (!section || !state.dialog?.focusBackup) return;
   state.dialog.focusBackup = false;
+  section.closest('details').open = true;
   section.focus({ preventScroll: true });
   section.scrollIntoView({ block: 'center' });
 }
 
 function renderDialog() {
   if (!state.dialog) return;
-  if (state.dialog.type !== 'machines') fleet.close();
+  if (!['machines', 'directory'].includes(state.dialog.type)) fleet.close();
   const { type, rev = 0, pairing = null, confirm = null } = state.dialog;
   const snapshot = state.snapshot;
+  const cost = $('#settings-cost');
+  if (type === 'account' && cost) cost.textContent = formatUsd(snapshot.budget.costUsd);
   const signature = [type, rev, getLocale(), pairing, confirm,
-    type === 'machines' ? [state.settings?.localAgentModels, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, accountSlots.dialogSignature(), snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
+    type === 'machines' ? [state.settings?.localAgentModels, accountSlots.dialogSignature(), snapshot.machines, snapshot.threads.map((entry) => [entry.id, entry.state, entry.workers.map((worker) => [worker.state, worker.machine])]), minuteBucket()] : null,
     type === 'directory' ? snapshot.machines : null,
     type === 'scope' ? [state.selected, state.selectedRole, (snapshot.roles ?? []).map((r) => [r.roleId, r.slug, r.name, r.status]), snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.repos])] : null,
     type === 'artifact-preview' ? [state.dialog.artifactId, state.artifactFrameRevs.get(state.dialog.artifactId) ?? 0] : null,
@@ -3800,29 +3657,43 @@ function renderDialog() {
     type === 'role-archive' ? [state.roleArchiveDraft?.roleId, state.roleArchiveDraft?.successorRoleId, state.roleArchiveDraft?.needsExpand, state.roleArchiveDraft?.expandScope, state.roleArchiveDraft?.saving, state.roleArchiveDraft?.error] : null,
     type === 'subtopic' ? [state.subtopicDraft?.mode, state.subtopicDraft?.threadId, state.subtopicDraft?.saving, state.subtopicDraft?.error, availableReposForPicker(snapshot?.machines)] : null,
     type === 'artifact-share' ? [state.artifactShareModal?.artifact?.id, state.artifactShareModal?.shares, state.artifactShareModal?.loading, state.artifactShareModal?.loadError, state.artifactShareModal?.showAllShares, state.artifactShareModal?.flagged, state.artifactShareBusy, state.confirmRevokeShareId] : null,
-    type === 'account' ? [state.settingsTab, state.settings, state.apiTokens, state.apiTokenBusy, state.apiTokensLoadError, state.apiTokensShowInactive, state.confirmRevokeApiTokenId, state.revealedApiToken, state.autoSharePolicy, state.autoShareDraft, state.autoShareLoadError, state.autoShareShowAll, state.activeAutoShareCount, state.artifactShares, state.artifactShareBusy, state.confirmRevokeShareId, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.savingAgentModel, state.refreshingAgentModels, state.agentModelNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.continuationPolicy, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online, machine.draining])] : null];
+    type === 'account' ? [state.settingsTab, state.settings, state.apiTokens, state.apiTokenBusy, state.apiTokensLoadError, state.apiTokensShowInactive, state.confirmRevokeApiTokenId, state.revealedApiToken?.tokenId, state.autoSharePolicy, state.autoShareDraft, state.autoShareLoadError, state.autoShareShowAll, state.activeAutoShareCount, state.artifactShares, state.artifactShareBusy, state.confirmRevokeShareId, state.dialog.passkeyAdd, state.changingModel, working(), state.modelDraftNotice, state.autoHandoffPolicy, state.autoHandoffDraft, state.savingAutoHandoffPolicy, state.autoHandoffPolicyNotice, state.snapshot?.continuationPolicy, state.snapshot?.autoHandoffPolicy, state.snapshot?.machines.map(machine => [machine.id, machine.online, machine.draining])] : null];
   if (type !== 'account' && state.revealedApiToken) state.revealedApiToken = null;
   redraw('dialog', signature, () => {
     const bodyNode = $('#dialog-body');
     const sameType = state.dialog.renderedType === type;
-    const bodyTop = sameType ? bodyNode.scrollTop : 0;
+    const layered = ['account', 'machines', 'directory', 'provider'].includes(type);
+    if (sameType && layered) rememberPanel(state.dialog, bodyNode);
+    const bodyTop = bodyNode.scrollTop;
     const pane = bodyNode.querySelector('.cp-tabpanel, .cp-pane');
     const paneTop = pane?.scrollTop ?? 0;
     const tabsLeft = bodyNode.querySelector('.cp-tabs')?.scrollLeft ?? 0;
     const railTop = bodyNode.querySelector('.cp-tabs-bar')?.scrollTop ?? 0;
-    const { title, body } = dialogContent();
-    $('#dialog').classList.toggle('fleet-dialog', type === 'machines');
-    $('#dialog').classList.toggle('settings-dialog', type === 'account');
-    $('#dialog').classList.toggle('directory-dialog', type === 'directory');
-    $('#dialog').classList.toggle('diff-dialog', type === 'artifact-preview');
-    $('#dialog').classList.toggle('search-dialog', type === 'search');
-    $('#dialog').classList.toggle('control-plane-dialog', type === 'control-plane');
-    $('#dialog').classList.toggle('control-dialog', type === 'control-plane' || type === 'checkpoint' || type === 'pr-diagnosis');
-    $('#dialog-title').replaceChildren(...(type === 'provider' ? [providerIcon(state.modelDraft.provider), document.createTextNode(title)] : [document.createTextNode(title)]));
-    preservingFocus(bodyNode, () => bodyNode.replaceChildren(...[body].flat(Infinity).filter(Boolean)));
+    preservingFocus($('#dialog'), () => {
+      const { title, body } = dialogContent();
+      const header = $('#dialog .dialog-header');
+      header.querySelector('.account-preferences, .fleet-summary')?.remove();
+      if (type === 'account') $('#dialog-title').after(preferences());
+      if (type === 'machines') {
+        const { machinesOnline, machinesTotal, running } = summarize(snapshot);
+        $('#dialog-title').after(h('span', { class: 'fleet-summary' },
+          t('machineSummary', { online: machinesOnline, total: machinesTotal, running })));
+      }
+      $('#dialog').classList.toggle('provider-dialog', type === 'provider');
+      $('#dialog').classList.toggle('fleet-dialog', type === 'machines');
+      $('#dialog').classList.toggle('settings-dialog', type === 'account');
+      $('#dialog').classList.toggle('directory-dialog', type === 'directory');
+      $('#dialog').classList.toggle('diff-dialog', type === 'artifact-preview');
+      $('#dialog').classList.toggle('search-dialog', type === 'search');
+      $('#dialog').classList.toggle('control-plane-dialog', type === 'control-plane');
+      $('#dialog').classList.toggle('control-dialog', type === 'control-plane' || type === 'checkpoint' || type === 'pr-diagnosis');
+      $('#dialog-title').replaceChildren(...(type === 'provider' ? [providerIcon(state.modelDraft.provider), document.createTextNode(title)] : [document.createTextNode(title)]));
+      bodyNode.replaceChildren(...[body].flat(Infinity).filter(Boolean));
+      if (layered) restorePanel(state.dialog, bodyNode);
+    });
     state.dialog.renderedType = type;
     if (sameType) {
-      bodyNode.scrollTop = bodyTop;
+      if (!layered) bodyNode.scrollTop = bodyTop;
       const nextPane = bodyNode.querySelector('.cp-tabpanel, .cp-pane');
       if (nextPane && nextPane.id === pane?.id) nextPane.scrollTop = paneTop;
       if (type === 'control-plane') {
@@ -3839,7 +3710,10 @@ function renderDialog() {
     else if (type === 'control-plane') $('#dialog .cp-tab.active')?.focus();
   }
   if (type === 'control-plane' && document.activeElement?.matches('.cp-tab')) $('#dialog .cp-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-  if (type === 'account') focusBackup();
+  if (type === 'account') {
+    $('#dialog .settings-tabs .active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    focusBackup();
+  }
 }
 
 /** A local change to the dialog's own state (a pairing command arrived, a confirmation opened). */
@@ -3881,11 +3755,14 @@ function isDialogBusy() {
     || state.dialog.backupDraft?.saving
     || state.dialog.testing
     || state.dialog.importing
+    || state.dialog.pairing === 'creating'
     || securityState()?.passkeyAdd === 'creating'
-    || state.savingAgentModel
-    || state.refreshingAgentModels
+    || (state.dialog.agentRows && [...state.dialog.agentRows.values()].some(row => row.busy))
     || state.savingAutoHandoffPolicy
     || state.apiTokenBusy
+    || state.dialog.external?.getAttribute('aria-busy') === 'true'
+    || state.savingQuietPolicy
+    || state.dialog.savingContinuation
     || state.artifactShareBusy
     || (state.dialog.type === 'archive-confirm' && state.archivingThreads.has(state.dialog.threadId))
     || (state.dialog.type === 'role-archive' && Boolean(state.roleArchiveDraft?.saving))
@@ -3898,11 +3775,12 @@ function isDialogBusy() {
 
 function hasUnsavedDialogDraft() {
   if (!state.dialog) return false;
+  if (state.dialog.agentRows && [...state.dialog.agentRows.values()].some(row => row.draft)) return true;
   switch (state.dialog.type) {
     case 'provider':
       return hasModelDraftChanges(state.dialog.initialDraft, state.modelDraft);
     case 'account':
-      return Boolean(state.dialog.backupDraft?.dirty) || Boolean(state.passkeyLabelDraft.trim()) || Boolean(state.revealedApiToken);
+      return Boolean(state.dialog.backupDraft?.dirty) || Boolean(state.passkeyLabelDraft.trim()) || Boolean(state.revealedApiToken) || Boolean(state.dialog.external?.querySelector('.api-token-reveal'));
     case 'directory': {
       if (!state.dialog.manual) return false;
       const form = state.directoryForms.get(state.dialog.deviceId);
@@ -3990,15 +3868,19 @@ function closeDialog(options = {}) {
   state.confirmRevokeApiTokenId = null;
   state.confirmRevokeShareId = null;
   state.artifactShareModal = null;
-  state.autoShareDraft = null;
-  state.autoShareShowAll = false;
+  if (!returnTo) {
+    state.autoShareDraft = null;
+    state.autoShareShowAll = false;
+  }
   if (returnTo) {
-    state.dialog = { type: returnTo, rev: 0, confirm: null, passkeyAdd: null };
+    state.dialog = state.dialog.parent ?? { type: returnTo, rev: 0, confirm: null, passkeyAdd: null };
+    state.dialog.renderedType = null;
     bumpDialog();
     const target = returnFocus ? document.querySelector(`[data-focus="${CSS.escape(returnFocus)}"]`) : null;
     const details = target?.closest('details');
     if (details) details.open = true;
-    target?.focus();
+    target?.focus({ preventScroll: true });
+    target?.scrollIntoView({ block: 'nearest' });
     return true;
   }
   fleet.close();
@@ -4871,11 +4753,13 @@ function restoreReauthResumeIfPending() {
       state.apiTokenDraft = { ...state.apiTokenDraft, ...resumed.draft };
     }
     openDialog('account');
+    $('#dialog [data-disclosure="tokens"]').open = true;
     return true;
   }
   if (resumed.kind === 'auto-share') {
     state.settingsTab = 'sharing';
     openDialog('account');
+    $('#dialog [data-disclosure="auto-share"]').open = true;
     if (resumed.draft && typeof resumed.draft === 'object') {
       state.autoShareDraft = resumed.draft;
       bumpDialog();
@@ -5034,9 +4918,10 @@ async function saveAutoHandoffPolicy(form) {
   // validation errors (400) or transient failures preserve their input instead of resetting it.
   const fd = new FormData(form);
   const enabled = fd.has('enabled');
-  const rawMinWait = String(fd.get('minWaitMinutes') ?? '').trim();
-  const rawMaxSwitches = String(fd.get('maxEngineSwitchesPer24h') ?? '').trim();
-  const rawOrder = String(fd.get('agentOrder') ?? '').trim();
+  const saved = state.autoHandoffPolicy ?? state.snapshot?.autoHandoffPolicy;
+  const rawMinWait = String(fd.get('minWaitMinutes') ?? saved?.minWaitMinutes ?? 20).trim();
+  const rawMaxSwitches = String(fd.get('maxEngineSwitchesPer24h') ?? saved?.maxEngineSwitchesPer24h ?? 2).trim();
+  const rawOrder = String(fd.get('agentOrder') ?? saved?.agentOrder?.join(', ') ?? '').trim();
   state.autoHandoffDraft = {
     enabled,
     minWaitMinutes: rawMinWait,
@@ -5080,18 +4965,10 @@ async function saveQuietPolicy(form) {
   state.quietPolicyNotice = null;
   bumpDialog();
   try {
-    const fd = new FormData(form);
-    const body = {
-      enabled: fd.has('enabled'),
-      timeZone: String(fd.get('timeZone') ?? '').trim(),
-      startHour: Number(fd.get('startHour')),
-      endHour: Number(fd.get('endHour')),
-      allowCriticalPush: fd.has('allowCriticalPush'),
-      allowCriticalWebhook: fd.has('allowCriticalWebhook'),
-      morningDigestEnabled: fd.has('morningDigestEnabled'),
-    };
+    const body = quietValues(form);
     const { status, data } = await request('/app/api/settings/quiet-policy', body, 'PUT');
     if (status === 200 && data?.policy) {
+      state.dialog.quietDraft = null;
       state.quietPolicy = data.policy;
       state.quietPolicyNotice = 'quietPolicySaved';
     } else if (status === 400 && data?.error === 'invalid_timezone') {
@@ -5180,8 +5057,6 @@ async function saveModel() {
   dialog.saveError = false;
   bumpDialog();
   try {
-    const declared = parseDeclaredLevels(draft.thinkingJson ?? '');
-    if (declared === undefined) { toast(t('modelLevelsInvalid')); return; }
     const autoTest = dialog.autoTest !== false;
     const { status, data } = await request('/app/api/settings/model', { provider, modelId, ...(apiKey ? { apiKey } : {}), ...(baseUrl ? { baseUrl } : {}), ...(headers ? { headers } : {}), thinkingJson: draft.thinkingJson ?? '', autoTest, ...(dialog.importedModels?.length ? { importedModelIds: dialog.importedModels.map((entry) => entry.id) } : {}), thinkingLevel: draft.thinkingLevel ?? 'off' });
     if (status === 200 && data?.activated === true) {
@@ -5226,7 +5101,7 @@ async function modelDraftAction(dataset) {
 }
 
 async function createPairing() {
-  if (state.dialog?.type !== 'machines') return;
+  if (state.dialog?.type !== 'machines' || state.dialog.pairing === 'creating') return;
   state.dialog.pairing = 'creating';
   bumpDialog();
   let pairing = 'failed';
@@ -5496,9 +5371,8 @@ async function revokeOtherSessions() {
 }
 
 async function createApiToken(payload, { resetDraft = false } = {}) {
-  if (state.apiTokenBusy) return;
+  if (state.apiTokenBusy || state.revealedApiToken) return;
   state.apiTokenBusy = true;
-  state.revealedApiToken = null;
   bumpDialog();
   try {
     const { status, data } = await request('/app/api/settings/api-tokens', { action: 'create', ...payload });
@@ -6040,6 +5914,7 @@ $('#dialog').addEventListener('close', () => {
     searchPalette.abort();
     accountSlots.onDialogClose();
     discardDialogDrafts();
+    $('#dialog-body').replaceChildren();
     fleet.close();
     state.dialog = null;
     state.modelDraft = null;
@@ -6218,7 +6093,7 @@ document.addEventListener('click', (event) => {
   switch (dataset.action) {
     case 'stop-turn': return void stopTurn();
     case 'provider':
-      if (state.dialog && !canSwitchDialog()) return;
+      if (isDialogBusy()) return;
       return openProvider(dataset.provider);
     case 'provider-variant': return selectProviderVariant(dataset.provider);
     case 'test-model': return void testModel();
@@ -6322,8 +6197,8 @@ document.addEventListener('click', (event) => {
     case 'copy-pairing': return void copyPairing();
     case 'copy-upgrade-cmd': return void copyUpgradeCommand();
     case 'reconcile-worker': return void reconcileWorker(dataset.worker);
-    case 'agent-model-refresh': return void refreshAgentModels(button);
-    case 'directory-open': return openDirectoryPicker(dataset.machine);
+    case 'agent-model-refresh': return void changeAgentModel(button.form, 'refresh');
+    case 'directory-open': if (!isDialogBusy()) openDirectoryPicker(dataset.machine); return;
     case 'directory-navigate': return void browseDirectory(dataset.path);
     case 'directory-manual': {
       const dialog = state.dialog;
@@ -6373,12 +6248,15 @@ document.addEventListener('click', (event) => {
     case 'session-revoke': return void revokeSessionById(dataset.session);
     case 'session-revoke-others': return void revokeOtherSessions();
     case 'settings-tab':
+      if (state.apiTokenBusy || state.dialog.external?.getAttribute('aria-busy') === 'true') return;
       if (dataset.tab) {
         state.settingsTab = dataset.tab;
         state.confirmRevokeApiTokenId = null;
         state.confirmRevokeShareId = null;
         if (state.dialog) state.dialog.confirm = null;
-        return bumpDialog();
+        bumpDialog();
+        $('#dialog .settings-tabs .active')?.focus({ preventScroll: true });
+        return;
       }
       return;
     case 'api-token-create-automation': return void createApiToken({ preset: 'automation' });
@@ -6529,6 +6407,10 @@ document.addEventListener('input', (event) => {
     state.modelDraft[field] = isSelect && event.target.value === MODEL_CUSTOM ? '' : event.target.value;
     if (field === 'baseUrl' || field === 'apiKey' || field === 'headersJson') state.dialog.importedModels = null;
     if (field === 'modelId' || field === 'provider' || field === 'baseUrl' || field === 'apiKey' || field === 'headersJson') state.dialog.acceptedThinkingLevels = null;
+    if (field === 'headersJson') {
+      const summary = event.target.closest('details').querySelector('.group-summary');
+      summary.textContent = state.modelDraft.headersJson || state.modelDraft.thinkingJson ? t('configured') : '';
+    }
     if (field === 'thinkingJson') {
       bumpDialog();
       return;
@@ -6561,7 +6443,7 @@ document.addEventListener('change', (event) => {
 document.addEventListener('submit', (event) => {
   if (event.target.dataset.agentModel) {
     event.preventDefault();
-    return void saveAgentModel(event.target);
+    return void changeAgentModel(event.target, 'save');
   }
   if (event.target.id === 'directory-browse-form') {
     event.preventDefault();

@@ -221,7 +221,7 @@ test.describe("ADR-0017 sandboxed HTML artifacts and decision page confirmation"
     // The private image loads, but owner shares default to excluding pixels.
     await page.locator('[data-action="open-artifact-share"][data-artifact="art_e2e_report"]').click();
     const form = page.locator("#artifact-share-form");
-    await expect(form).toContainText(/pixels are not automatically redacted|像素未自动脱敏/);
+    await expect(form).toContainText(/pixels are not automatically redacted|像素不会自动脱敏/);
     const include = form.locator('[name="includeAssets"]');
     await expect(include).toBeEnabled();
     await expect(include).not.toBeChecked();
@@ -447,12 +447,23 @@ test("masks a frozen copy, moderates a private pin and sends only an explicit dr
     await expect(inbox.locator(".feedback-queue button")).toHaveCount(2);
     const selected=inbox.locator(".feedback-queue [aria-pressed=true]");
     await expect(selected.locator(".feedback-chips span")).toHaveCount(3);
+    const repair = inbox.locator(".moderation-row > summary").filter({hasText:"返修"});
+    await repair.click();
     await expect(inbox.getByText("生成返修草稿")).toBeDisabled();
+    await repair.click();
     await inbox.getByText("采纳",{exact:true}).click();
     await expect(inbox).toContainText("已采纳");
+    await inbox.locator(".moderation-row > summary").filter({hasText:"公开"}).click();
+    const original = page.waitForEvent("dialog");
+    const publishing = inbox.getByText("发布说明").click();
+    const warning = await original;
+    expect(warning.message()).toMatch(/原文/);
+    await warning.dismiss();
+    await publishing;
+    await expect(selected.locator("[data-state=private]")).toBeVisible();
     await inbox.getByPlaceholder(/公开说明/).fill("<b>public-note</b>");
     await expect(selected.locator("[data-state=private]")).toBeVisible();
-    const merge=inbox.locator(".moderation-step details");
+    const merge=inbox.locator(".feedback-merge");
     await merge.locator("summary").click();
     await merge.getByRole("checkbox").check();
     await merge.locator("summary").click();
@@ -492,6 +503,7 @@ test("masks a frozen copy, moderates a private pin and sends only an explicit dr
     await inbox.getByText("撤回",{exact:true}).click();
     await expect(selected).toContainText("已撤回");
     expect((await view()).items).toEqual([]);
+    await repair.click();
     await inbox.getByText("生成返修草稿").click();
     expect(server.ledger.runs.rows()).toHaveLength(0);
     await server.scriptModel(fauxAssistantMessage([fauxText("Review proposal")]));
@@ -573,6 +585,12 @@ test("Account sharing lists existing links and retains the open feedback inbox",
   await page.locator('[data-action="account"]').click();
   const tab = (id: string) => page.locator(`#dialog [data-action="settings-tab"][data-tab="${id}"]`);
   await tab("sharing").click();
+  await page.locator('[data-disclosure="auto-share"] > summary').click();
+  await page.locator('#auto-share-form [name=enabled]').check();
+  await page.locator('#auto-share-form [value=pr_comment]').check();
+  await expect(page.locator(".share-risk")).toBeVisible();
+  await expect(page.locator(".share-risk")).toContainText(/公开分享链接.*不含截图|publicly.*No screenshots/);
+  await page.locator('[data-disclosure="share-links"] > summary').click();
   const share = page.locator(`#dialog .artifact-share-row[data-share-id="${shareId}"]`);
   await expect(share).toBeVisible();
   const inbox = share.locator("+ .feedback-inbox");

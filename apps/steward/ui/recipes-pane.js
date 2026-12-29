@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // ADR-0020 Decisions 2 & 3: Declarative Squad Recipes Control Plane tab (`recipes` tab).
 // Built strictly with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
@@ -505,7 +506,7 @@ export function createRecipesPane(deps) {
           h('div', { class: 'cp-section-head' },
             h('div', null,
               h('h4', null, icon('sparkle'), ' ', t('cpRecipesTitle')),
-              h('p', { class: 'dialog-hint' }, t('cpRecipesHint'))),
+              h('span', { class: 'cp-meta' }, t('recipesReauth')), helpButton(t('cpRecipesHint'))),
             h('button', {
               type: 'button',
               class: 'cp-mini-btn',

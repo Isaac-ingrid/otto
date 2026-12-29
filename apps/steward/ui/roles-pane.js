@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // Stage 3 Resident Roles Control Plane tab (`roles` tab):
 // Starter templates (`pr-gatekeeper`, `ci-sentinel`), Role CRUD, Inbound Routes CRUD, and read-only Dry-run.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
@@ -542,8 +543,7 @@ export function createRolesPane(deps) {
         h('section', { class: 'cp-section', dataset: { roleSection: 'inbound-sources' } },
           h('div', { class: 'cp-section-head' },
             h('div', null,
-              h('h4', null, icon('shield'), ' ', t('cpInboundSourcesTitle')),
-              h('p', { class: 'dialog-hint' }, t('cpInboundSourcesHint'))),
+              h('h4', null, icon('shield'), ' ', t('cpInboundSourcesTitle'))),
             h('div', { class: 'cp-card-actions' },
               st.skippedPending.length > 0
                 ? h('button', {
@@ -563,6 +563,7 @@ export function createRolesPane(deps) {
               }, icon('plus'), t('cpInboundSourcesNewBtn')))),
           st.sourceEditor
             ? h('form', { class: 'cp-create-form', onsubmit: submitSourceEditor },
+                h('p', { class: 'dialog-hint' }, t('cpInboundSourcesHint')),
                 h('div', { class: 'cp-form-grid' },
                   h('label', { class: 'subtopic-field' },
                     h('span', null, t('cpRolesRouteSourceLabel')),
@@ -736,7 +737,7 @@ export function createRolesPane(deps) {
         h('section', { class: 'cp-section', dataset: { roleSection: 'dryrun' } },
           h('div', { class: 'cp-section-head' },
             h('h4', null, icon('sparkle'), ' ', t('cpRolesDryRunTitle')),
-            h('span', { class: 'dialog-hint' }, t('cpRolesDryRunHint'))),
+            helpButton(t('cpRolesDryRunHint'))),
           h('form', { class: 'cp-create-form', onsubmit: runDryRun },
             st.roles.length > 0
               ? h('select', {

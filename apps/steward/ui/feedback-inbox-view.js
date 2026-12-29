@@ -40,13 +40,18 @@ function chips(item) {
 export function feedbackInbox(share, request, inboxes) {
   const cached = inboxes.get(share.shareId);
   if (cached && cached.active === share.active && cached.locale === getLocale()) return cached.node;
-  const selected = new Map(), edits = new Map();
+  const prior = cached?.active === share.active ? cached : null;
+  const selected = prior?.selected ?? new Map(), edits = prior?.edits ?? new Map();
   const panel = h('div');
   const status = h('p', { role: 'status' });
   const password = h('input', { type: 'password', placeholder: t('feedbackSecret'), 'aria-label': t('feedbackSecret'),
     maxlength: 128, autocomplete: 'new-password' });
   const ttl = h('select', { 'aria-label': t('feedbackExpiry') },
     ['24h','1h','7d','30d'].map(value => h('option', { value }, value)));
+  if (prior) {
+    password.value = prior.password.value;
+    ttl.value = prior.ttl.value;
+  }
   const controls = h('fieldset', { class: 'feedback-controls' },
     h('div', { class: 'dialog-actions' }, share.active ? [ttl, password,
       button(t('feedbackCreate'), () => manage('create', { ttl: ttl.value, ...(password.value ? { password: password.value } : {}) }), '')] : null,
@@ -99,7 +104,8 @@ export function feedbackInbox(share, request, inboxes) {
     const summary = h('textarea', { maxlength: 1500, placeholder: t('feedbackSummary'), 'aria-label': t('feedbackSummary'),
       oninput: e => { draft.summary = e.target.value; } }, draft.summary ?? item.publicSummary ?? '');
     const others = link.items.filter(row => row !== item);
-    const merge = others.length ? h('details', null, h('summary', null, t('feedbackMergeHelp')),
+    const merge = others.length ? h('details', { class: 'feedback-merge' }, h('summary', null, t('feedbackMerge')),
+      h('small', null, t('feedbackMergeHelp')),
       others.map(row => h('label', null, h('input', { type: 'checkbox', checked: draft.merge.has(row.itemId),
         onchange: e => e.target.checked ? draft.merge.add(row.itemId) : draft.merge.delete(row.itemId) }),
         row.nickname || t('feedbackAnonymous'), ' · ', row.note))) : null;
@@ -134,23 +140,29 @@ export function feedbackInbox(share, request, inboxes) {
       }, 'primary'));
     };
     const block = (label, ...children) => h('div', { class: 'moderation-step' }, h('h3', null, label), children);
+    const step = (key, label, value, ...content) => h('details', {
+      class: 'moderation-row', open: !!draft[key],
+      ontoggle: e => { draft[key] = e.currentTarget.open; },
+    }, h('summary', null, t(label), ' · ', t('feedbackState_' + value)),
+    h('div', { class: 'moderation-actions' }, content));
     return h('article', null,
       block(t('feedbackBoundary'), h('small', null, item.nickname || t('feedbackAnonymous'), ' · ', t('feedbackGuest'),
         ' · ', new Date(item.createdAt).toLocaleString()), h('p', null, item.note)),
-      block('1. ' + t('feedbackReview'), h('div', { class: 'dialog-actions' },
+      h('div', { class: 'moderation-review' },
+        h('strong', null, t('feedbackReview'), ' · ', t('feedbackState_' + item.reviewStatus)),
         button(t('feedbackAccept'), () => edit({ reviewStatus: 'accepted' }), '', accepted),
-        button(t('feedbackReject'), () => edit({ reviewStatus: 'rejected' }), 'danger', item.reviewStatus === 'rejected'))),
-      block('2. ' + t('feedbackVisibility'), h('small', null, t('feedbackPublicHelp')), summary, merge,
+        button(t('feedbackReject'), () => edit({ reviewStatus: 'rejected' }), 'danger', item.reviewStatus === 'rejected')),
+      step('publicOpen', 'feedbackVisibility', item.visibility, h('small', null, t('feedbackPublicHelp')), summary, merge,
         h('div', { class: 'dialog-actions' }, button(t('feedbackPublish'), publish, '', !link.url),
           button(t('feedbackWithdraw'), () => edit({ visibility: 'withdrawn' }), 'quiet', item.visibility !== 'published'))),
-      block('3. ' + t('feedbackRepair'), h('small', null, t('feedbackDraftHelp')),
+      step('repairOpen', 'feedbackRepair', item.repairStatus, h('small', null, t('feedbackDraftHelp')),
         h('label', null, t('feedbackInstruction'), instruction),
         h('div', { class: 'dialog-actions' }, button(t('feedbackDraft'), confirm, 'primary', !accepted),
           button(t('feedbackResolve'), () => edit({ repairStatus: 'resolved' }), 'quiet', item.repairStatus === 'resolved')), confirmation));
   }
 
-  const node = h('details', { class: 'feedback-inbox', ontoggle: e => { if (e.target.open) manage('list'); } },
+  const node = h('details', { class: 'feedback-inbox', open: prior?.node.open, ontoggle: e => { if (e.target.open) manage('list'); } },
     h('summary', null, t('feedbackInboxTitle')), controls);
-  inboxes.set(share.shareId, { node, active: share.active, locale: getLocale() });
+  inboxes.set(share.shareId, { node, selected, edits, password, ttl, active: share.active, locale: getLocale() });
   return node;
 }

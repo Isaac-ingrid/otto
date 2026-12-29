@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // ADR-0012 Stage 3: Owner Control Plane Managed Role Skills library pane (rendered inside the
 // existing `skills` tab alongside Repository Skills, keeping CONTROL_PLANE_TABS at 9).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
@@ -383,7 +384,7 @@ export function createManagedSkillsPane(deps) {
       h('div', { class: 'cp-toolbar' },
         h('div', { class: 'cp-section-heading' },
           h('h4', null, t('cpSkillsSectionManaged')),
-          h('p', { class: 'cp-meta' }, t('cpManagedSkillsHint'))),
+          helpButton(t('cpManagedSkillsHint'))),
         h('button', {
           type: 'button',
           class: 'cp-primary-btn',

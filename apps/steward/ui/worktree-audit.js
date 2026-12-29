@@ -1,3 +1,4 @@
+import { helpButton } from './ui-helpers.js';
 // Machine repository write policies, read-only Git worktree health audit, and two-tier
 // owner-confirmed cleanup control plane (Direction E, Stage 3).
 // Built strictly with h() and icon() from dom.js — zero HTML sinks, zero inline styles, zero auto-deletion.
@@ -422,7 +423,7 @@ export function createWorktreeAuditPane(deps) {
         footprintLabel ? h('span', { class: 'cp-meta' }, footprintLabel) : null),
       repo.path ? h('code', { class: 'wt-path-code' }, repo.path) : null,
       h('div', { class: 'wt-repo-foot' },
-        h('span', { class: 'wt-cli-hint' }, t('wtPolicyCliHint'), ' ', h('code', null, cliHint)),
+        h('details', { class: 'wt-cli-hint' }, h('summary', null, t('wtPolicyCliHint')), h('code', null, cliHint)),
         online && prunableCount > 0
           ? h('button', {
             type: 'button',
@@ -800,14 +801,13 @@ export function createWorktreeAuditPane(deps) {
                 filteredRepos.map((r) => renderRepoPolicyCard(r, data.maxWorkers, true))))
             : null,
           h('section', { class: 'cp-section' },
-            h('h3', { class: 'cp-section-title' }, icon('branch'), t('wtWorktreeListHeading')),
+            h('h3', { class: 'cp-section-title' }, icon('branch'), t('wtWorktreeListHeading'), helpButton(t('wtSafetyFootnote'))),
             renderCategoryAndActionBar(data, filteredItems, summary),
             renderRiskModal(summary),
             filteredItems.length === 0
               ? h('p', { class: 'cp-empty' }, t('wtEmptyWorktrees'))
               : h('div', { class: 'cp-list' }, filteredItems.map(renderWorktreeItem)),
             data.truncated ? h('p', { class: 'cp-empty' }, t('wtTruncatedHint')) : null),
-          h('p', { class: 'wt-safety-footnote' }, icon('shield'), t('wtSafetyFootnote')),
         ];
       }
 
