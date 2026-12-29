@@ -1,8 +1,13 @@
-import { HelloMessageSchema } from "@isaac2ingrid/protocol";
+import { DIRECTORY_COMPUTER_ROOT, HelloMessageSchema } from "@isaac2ingrid/protocol";
 import { describe, expect, it } from "vitest";
 import { browseDirectory, buildHello, registerRepository, scriptForStartWorker, workerEvent } from "../src/protocol.ts";
 
 describe("preview machine protocol", () => {
+  it("maps Computer to the filesystem root for browsing only", () => {
+    expect(browseDirectory({ path: DIRECTORY_COMPUTER_ROOT })).toEqual(browseDirectory({ path: "/" }));
+    expect(registerRepository(DIRECTORY_COMPUTER_ROOT)).toEqual({ ok: false, code: "invalid_directory" });
+  });
+
   it("sends a schema-valid hello with one repository", () => {
     const hello = buildHello({ deviceId: "dev_preview" }, "boot-preview", 3, []);
 

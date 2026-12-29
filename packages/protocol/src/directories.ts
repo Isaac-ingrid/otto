@@ -3,6 +3,8 @@ import { z } from "zod";
 export const DIRECTORY_MAX_ENTRIES = 500;
 export const DIRECTORY_MAX_BYTES = 128 * 1024;
 export const DIRECTORY_BROWSE_TIMEOUT_MS = 10_000;
+/** Browse-only location. Never pass this value to a filesystem or register it. */
+export const DIRECTORY_COMPUTER_ROOT = "otto:computer";
 
 const PathSchema = z.string().min(1).max(4096).regex(/^[^\0]+$/);
 
@@ -16,6 +18,7 @@ export const DirectoryListingSchema = z.object({
   path: PathSchema,
   home: PathSchema,
   parent: PathSchema.nullable(),
+  virtualRoot: z.boolean().optional(),
   directories: z.array(z.object({ name: z.string().min(1).max(1024), path: PathSchema })).max(DIRECTORY_MAX_ENTRIES),
   truncated: z.boolean(),
 }).refine((listing) => new TextEncoder().encode(JSON.stringify(listing)).byteLength <= DIRECTORY_MAX_BYTES);

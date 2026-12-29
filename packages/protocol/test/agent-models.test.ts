@@ -17,6 +17,13 @@ const catalog: AgentModelCatalog = {
 };
 
 describe('generic local-agent model capabilities', () => {
+  it('accepts Codex snapshots and legacy suggestions but rejects unknown sources', () => {
+    expect(AgentModelCatalogSchema.parse(catalog)).toEqual(catalog);
+    const local = { ...catalog, source: 'local-codex', defaultModel: 'gpt-local', refreshable: true };
+    expect(AgentModelCatalogSchema.parse(local)).toEqual(local);
+    expect(AgentModelCatalogSchema.safeParse({ ...local, source: 'remote' }).success).toBe(false);
+  });
+
   it('bounds discovery metadata and strips fields other than model metadata from replies', () => {
     const local = { ...catalog, source: 'local-pi', discoveredAt: 1, attemptedAt: 2, defaultModel: 'mine/a', refreshable: true, apiKey: 'synthetic-only' };
     const reply = AgentModelsResultSchema.parse({ t: 'agent_models_result', re: 'read-1', ok: true, catalog: local });

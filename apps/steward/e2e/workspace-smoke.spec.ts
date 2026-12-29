@@ -3,6 +3,7 @@ import { test, expect, chromium, type Browser, type BrowserContext, type Page } 
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import { writeFile } from "node:fs/promises";
 import WebSocket from 'ws';
+import { DIRECTORY_COMPUTER_ROOT } from '@isaac2ingrid/protocol';
 import { TURN_STOPPED_NOTICE } from "../src/owner-notices.ts";
 import type { ModelConfigStore } from '../src/model-config.ts';
 import { startBrowserTestServer, type BrowserTestServer } from "./server-fixture.ts";
@@ -438,12 +439,17 @@ test.describe("Workspace browser smoke suite", () => {
     expect(settings.model).toMatchObject({ provider: 'faux', modelId: 'faux-1' });
   });
 
-  test('12. pi picker discovers local models, refreshes without changing defaults, and labels offline cache', async () => {
+  for (const agent of ['pi', 'codex']) {
+    test('12. ' + agent + ' picker discovers local models, refreshes without changing defaults, and labels offline cache', () => checkLocalPicker(agent));
+  }
+
+  async function checkLocalPicker(agent: string) {
+    const label = agent === 'pi' ? 'pi' : 'Codex';
     const { code } = await server.steward.createPairing();
-    const paired = await server.steward.pair(code, 'Local pi discovery');
+    const paired = await server.steward.pair(code, 'Local ' + label + ' discovery');
     if (!paired.ok) throw new Error('Fixture pairing failed');
-    const local = { status: 'ready', source: 'local-pi', refreshable: true, discoveredAt: Date.now() - 60_000, defaultModel: 'mine/alpha',
-      capabilities: { selection: 'launch', discovery: 'suggested', customModelInput: true, actualModelObservation: true, thinkingSelection: false, idFormat: 'qualified' },
+    const local = { status: 'ready', source: 'local-' + agent, refreshable: true, discoveredAt: Date.now() - 60_000, defaultModel: 'mine/alpha',
+      capabilities: { selection: 'launch', discovery: 'suggested', customModelInput: true, actualModelObservation: true, thinkingSelection: false, idFormat: agent === 'pi' ? 'qualified' : 'opaque' },
       models: [{ id: 'mine/alpha', name: 'My Alpha' }] };
     let fail = false, requests = 0;
     const ws = new WebSocket(`${server.baseUrl.replace('http:', 'ws:')}/agents/steward/owner?role=connector`, { headers: { authorization: `Bearer ${paired.token}` } });
@@ -460,17 +466,18 @@ test.describe("Workspace browser smoke suite", () => {
           }
         });
         ws.on('open', () => ws.send(JSON.stringify({ t: 'hello', id: 'local-discovery', protocol: { min: 1, max: 1 }, deviceId: paired.deviceId, bootId: 'scripted-local-discovery', connEpoch: 1,
-          connector: { version: 'scripted', os: 'test', arch: 'test', node: 'test' }, machine: { name: 'Local pi discovery', memTotalMB: 1024, memFreeMB: 512 },
-          agents: [{ kind: 'pi', version: 'scripted', capabilities: {}, modelCatalog: local }], repos: [], workers: [], pendingAcks: [], limits: { maxWorkers: 1, running: 0 } })));
+          connector: { version: 'scripted', os: 'test', arch: 'test', node: 'test' }, machine: { name: 'Local ' + label + ' discovery', memTotalMB: 1024, memFreeMB: 512 },
+          agents: [{ kind: agent, version: 'scripted', capabilities: {}, modelCatalog: local }], repos: [], workers: [], pendingAcks: [], limits: { maxWorkers: 1, running: 0 } })));
       });
       await signInToWorkspace(page, server);
       await page.locator('[data-action="account"]').click();
-      const form = page.locator('#dialog form[data-agent-model="pi"]');
+      const form = page.locator('#dialog form[data-agent-model="' + agent + '"]');
       await expect(form.locator('select[name="model"] option')).toHaveCount(2);
       expect((await form.boundingBox())!.height).toBeLessThanOrEqual(105);
       await form.locator('.agent-model-advanced summary').click();
       await expect(form.locator('.agent-fields')).toBeVisible();
-      await expect(form).toContainText('Pi default at discovery: mine/alpha');
+      await expect(form).toContainText('Detected ' + label + ' default: mine/alpha');
+      await expect(form).toContainText('Discovered:');
       await form.locator('.agent-model-advanced summary').click();
       await expect(form.locator('.agent-model-advanced')).not.toHaveAttribute('open');
       await form.locator('select[name="model"]').selectOption('mine/alpha');
@@ -482,9 +489,10 @@ test.describe("Workspace browser smoke suite", () => {
       await expect(form.locator('select[name="model"] option[value="mine/beta"]')).toHaveCount(1);
       await form.locator('.agent-model-advanced summary').click();
       await form.locator('[name="useCustomModel"]').check();
-      await form.locator('[name="customModel"]').fill('mine/custom');
+      const custom = agent === 'pi' ? 'mine/custom' : 'gpt-custom';
+      await form.locator('[name="customModel"]').fill(custom);
       await form.locator('button[type="submit"]').click();
-      await expect(form.locator('select[name="model"]')).toHaveValue('mine/custom');
+      await expect(form.locator('select[name="model"]')).toHaveValue(custom);
       fail = true;
       await form.locator('[data-action="agent-model-refresh"]').click();
       await expect(page.locator('#dialog')).toContainText('Could not refresh');
@@ -495,9 +503,86 @@ test.describe("Workspace browser smoke suite", () => {
       await expect(form).toContainText('Machine offline');
       expect(requests).toBe(2);
       const settings = await (await context.request.get(`${server.baseUrl}/app/api/settings`)).json();
-      expect(settings.localAgentModels[0]).toMatchObject({ model: 'mine/custom', catalog: { status: 'unavailable', defaultModel: 'mine/beta' } });
+      expect(settings.localAgentModels[0]).toMatchObject({ agent, model: custom, catalog: { status: 'unavailable', defaultModel: 'mine/beta' } });
       expect(settings.model).toMatchObject({ provider: 'faux', modelId: 'faux-1' });
       expect((await (await context.request.get(`${server.baseUrl}/app/api/workspace`)).json()).threads).toHaveLength(0);
+    } finally { ws.close(); }
+  }
+
+  test('Windows Computer lists drives, supports Up and breadcrumbs, and falls back on legacy machines', async () => {
+    const { code } = await server.steward.createPairing();
+    const paired = await server.steward.pair(code, 'Windows drives');
+    if (!paired.ok) throw new Error('Fixture pairing failed');
+    const home = 'C:\\Users\\owner', c = 'C:\\', d = 'D:\\', project = d + 'project';
+    const paths: string[] = [];
+    let legacy = false;
+    const ws = new WebSocket(server.baseUrl.replace('http:', 'ws:') + '/agents/steward/owner?role=connector',
+      { headers: { authorization: 'Bearer ' + paired.token } });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        ws.on('error', reject);
+        ws.on('open', () => ws.send(JSON.stringify({ t: 'hello', id: 'drives', protocol: { min: 1, max: 1 },
+          deviceId: paired.deviceId, bootId: 'drive-test', connEpoch: 1, capabilities: { directoryBrowse: true },
+          connector: { version: 'scripted', os: 'win32', arch: 'test', node: 'test' },
+          machine: { name: 'Windows drives', memTotalMB: 1024, memFreeMB: 512 },
+          agents: [], repos: [], workers: [], pendingAcks: [], limits: { maxWorkers: 1, running: 0 } })));
+        ws.on('message', raw => {
+          const frame = JSON.parse(raw.toString());
+          if (frame.t === 'welcome') resolve();
+          if (frame.t !== 'directory_list') return;
+          paths.push(frame.path);
+          const path = frame.path === '~' ? home : frame.path;
+          const computer = path === DIRECTORY_COMPUTER_ROOT;
+          const reply = { t: 'directory_listing', re: frame.id };
+          if (legacy && computer) {
+            ws.send(JSON.stringify({ ...reply, ok: false, code: 'invalid_directory' }));
+            return;
+          }
+          const parent = computer ? null : path === project ? d : path === home ? 'C:\\Users' : DIRECTORY_COMPUTER_ROOT;
+          const directories = computer ? [c, d].map(root => ({ name: root, path: root })) :
+            path === d ? [{ name: 'project', path: project }] : [];
+          ws.send(JSON.stringify({ ...reply, ok: true, listing: { path, home, parent, directories, virtualRoot: computer, truncated: false } }));
+        });
+      });
+      await signInToWorkspace(page, server);
+      await page.locator('#threads-panel [data-action="machines"]').click();
+      await page.locator('#dialog [data-action="directory-open"]').click();
+      const picker = page.locator('.directory-picker');
+      const input = picker.locator('#directory-browse-path');
+      const computer = picker.locator('[data-focus="folder:root"]');
+      const drives = picker.locator('.directory-entry');
+      const add = picker.locator('[data-action="directory-add-current"]');
+      await expect(input).toHaveValue(home);
+      await computer.click();
+      await expect(drives).toHaveText([c, d]);
+      await expect(input).toHaveValue('');
+      await expect(picker).not.toContainText(DIRECTORY_COMPUTER_ROOT);
+      await expect(picker.locator('.directory-selection')).toContainText('Choose a drive');
+      await expect(add).toBeDisabled();
+      await drives.last().click();
+      await expect(input).toHaveValue(d);
+      await expect(add).toBeEnabled();
+      await picker.locator('[data-focus="folder:up"]').click();
+      await expect(drives).toHaveText([c, d]);
+      await input.fill('d:');
+      await input.press('Enter');
+      await expect(input).toHaveValue(d);
+      expect(paths.at(-1)).toBe(d);
+      await drives.first().click();
+      const crumbs = picker.locator('.directory-crumbs button');
+      await expect(crumbs).toHaveText(['Computer', d, 'project']);
+      await crumbs.first().click();
+      await expect(drives).toHaveText([c, d]);
+      await drives.last().click();
+      await expect(input).toHaveValue(d);
+      await drives.first().click();
+      await expect(input).toHaveValue(project);
+      legacy = true;
+      await computer.click();
+      await expect(input).toHaveValue(d);
+      expect(paths.slice(-2)).toEqual([DIRECTORY_COMPUTER_ROOT, d]);
+      await expect(add).toBeEnabled();
+      await expect(picker.locator('[role="alert"]')).toHaveCount(0);
     } finally { ws.close(); }
   });
 

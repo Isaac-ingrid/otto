@@ -1,9 +1,9 @@
-# Local coding-agent model defaults (pi-only pilot; local pi discovery)
+# Local coding-agent model defaults and discovery for pi and Codex
 
 This is separate from the steward model candidate flow. No real CLI/provider is invoked.
 
 ```sh
-OTTO_VERIFY_EVIDENCE=1 corepack pnpm --filter @isaac2ingrid/steward exec playwright test --project=chromium --grep '11\. local-agent|12\. pi picker|13\. legacy pi' --trace=on --retries=0 --output=../../.verification/evidence/<unique-run>/local-agent-models
+OTTO_VERIFY_EVIDENCE=1 corepack pnpm --filter @isaac2ingrid/steward exec playwright test --project=chromium --grep '11\. local-agent|12\. (pi|codex) picker|13\. legacy pi' --trace=on --retries=0 --output=../../.verification/evidence/<unique-run>/local-agent-models
 ```
 
 Use a fresh evidence directory. Test 11 uses the existing isolated Node/SQLite fixture. Machine
@@ -13,11 +13,11 @@ following the agent default and checks the authenticated public settings API. Th
 remains faux throughout. The same component serves both entry points. Preserve PNG/JSON/trace
 and logs; the direct Playwright command does not create a controller receipt automatically.
 
-Follow-up browser cases 12/13 verify the local pi dropdown, discovery-time default, collapsed
+Follow-up browser cases 12/13 verify the local pi and Codex dropdowns, discovery-time default, collapsed
 advanced input, explicit custom selection, refresh without default mutation, failure/offline cache
 labels, disabled offline refresh and hiding legacy all-library suggestions. Case 12 pairs a
 scripted connector on a real loopback authenticated WebSocket. Its catalog replies substitute
-for the CLI boundary; this is not a real installed-pi or provider claim. No task is dispatched.
+for the CLI boundary. Neither installed agents nor providers are exercised. No task is dispatched.
 
 The separate Chromium case `--grep "Settings keeps"` in workspace-smoke.spec.ts checks the
 fixed header, tab keyboard navigation, per-tab scroll, provider return, draft and focus recovery,
@@ -28,6 +28,8 @@ fixture and a risky Worktree audit preview without executing deletion.
 
 Companion tests:
 
+- Connector `codex-model-discovery.test.ts` reads temporary Codex cache and config files, checks
+  bounded metadata, refreshable fallback suggestions and recovery after invalid snapshots.
 - Connector `pi-model-discovery.test.ts`: real PiAdapter/PiProcess over the scripted CLI,
   startup hello and real socket refresh, coalescing/busy bounds, timeout, restart/cache,
   metadata-only field projection, truncation and no prompt/worker/command creation.

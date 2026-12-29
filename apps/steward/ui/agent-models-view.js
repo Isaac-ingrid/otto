@@ -24,13 +24,13 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
       const selectable = caps?.selection && caps.selection !== 'none';
       const online = machines.find(machine => machine.id === entry.deviceId)?.online ?? entry.online;
       const pi = entry.agent === 'pi';
-      const local = pi && catalog?.source === 'local-pi';
-      const enumerated = pi || caps?.discovery === 'enumerated';
+      const local = (pi && catalog?.source === 'local-pi') || (entry.agent === 'codex' && catalog?.source === 'local-codex');
+      const enumerated = pi || local || caps?.discovery === 'enumerated';
       const models = pi && !local ? [] : catalog?.models ?? [];
       const value = draft?.model ?? entry.model ?? '';
       const missing = value && !models.some(m => m.id === value);
       const disabled = !!busy || !selectable;
-      const custom = pi && selectable && caps.customModelInput;
+      const custom = (pi || local) && selectable && caps.customModelInput;
       const using = custom && draft?.useCustomModel;
       const time = local && catalog.discoveredAt != null ? new Date(catalog.discoveredAt).toLocaleString() : '';
       const cached = time && (!online || catalog.status !== 'ready');
@@ -47,7 +47,7 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
       const input = enumerated ? h('select', { id, name: 'model', disabled },
         h('option', { value: '', selected: !value }, t('agentModelFollow')),
         missing ? h('option', { value, selected: true }, value + ' · ' + t('agentModelNotListed')) : null,
-        models.map(m => h('option', { value: m.id, selected: m.id === value }, pi ? m.name + ' (' + m.id + ')' : m.name)))
+        models.map(m => h('option', { value: m.id, selected: m.id === value }, local && m.name !== m.id ? m.name + ' (' + m.id + ')' : m.name)))
         : h('input', { id, name: 'model', value, maxlength: 256, autocomplete: 'off',
           placeholder: t('agentModelFollow'), list: id + '-suggestions', disabled });
       const badge = h('span', { class: 'custom-active', hidden: !using }, t('customActive'));
@@ -69,15 +69,15 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
           h('summary', { dataset: { focus: id + '-expand' } }, t(custom ? 'agentModelAdvanced' : 'agentDetails')),
           h('div', { class: 'agent-fields' },
             custom ? [
-              h('label', null, h('input', { type: 'checkbox', name: 'useCustomModel', id: id + '-use', checked: using, disabled }), t('agentModelCustom')),
-              h('input', { name: 'customModel', id: id + '-custom', 'aria-label': t('agentModelCustom'),
-                value: draft?.customModel ?? (missing ? value : ''), maxlength: 256, autocomplete: 'off', placeholder: 'provider/id', disabled }),
+              h('label', null, h('input', { type: 'checkbox', name: 'useCustomModel', id: id + '-use', checked: using, disabled }), t(pi ? 'agentModelCustom' : 'agentModelCustomId')),
+              h('input', { name: 'customModel', id: id + '-custom', 'aria-label': t(pi ? 'agentModelCustom' : 'agentModelCustomId'),
+                value: draft?.customModel ?? (missing ? value : ''), maxlength: 256, autocomplete: 'off', placeholder: pi ? 'provider/id' : 'model-id', disabled }),
             ] : null,
-            local ? t('agentModelPiDefault', { model: catalog.defaultModel ?? t('agentModelUnknown') }) : null,
+            local ? t('agentModelDefault', { agent: agentName(entry.agent), model: catalog.defaultModel ?? t('agentModelUnknown') }) : null,
             time && !cached ? ' · ' + t('agentModelUpdated', { time }) : null)) : null,
         h('div', { class: 'agent-controls' }, input,
           !enumerated && h('datalist', { id: id + '-suggestions' }, models.map(m => h('option', { value: m.id }, m.name))),
-          pi && h('button', { type: 'button', class: 'button quiet', disabled: !online || !catalog?.refreshable || !!busy,
+          (pi || catalog?.refreshable) && h('button', { type: 'button', class: 'button quiet', disabled: !online || !catalog?.refreshable || !!busy,
             dataset: { action: 'agent-model-refresh', deviceId: entry.deviceId, agent: entry.agent, focus: id + '-refresh' } },
           t(busy === 'refresh' ? 'agentModelRefreshing' : 'agentModelRefresh')),
           h('button', { type: 'submit', class: 'button', disabled: !!busy, dataset: { focus: id + '-save' } },

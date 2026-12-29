@@ -1,4 +1,5 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
+import { DIRECTORY_COMPUTER_ROOT } from "@isaac2ingrid/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { Steward } from "../src/steward.ts";
 import { configureAndBind, ownerStub, pairFakeConnector, resetLedgerState, webLogin, type FakeConnector } from "./helpers.ts";
@@ -51,6 +52,39 @@ async function shortenBrowseTimeout(ms: number): Promise<void> {
 }
 
 describe("browsing machine directories from the owner web session", () => {
+  it("forwards virtual drive listings but refuses to register Computer before queuing any command", async () => {
+    const connector = await machine("windows");
+    const { post, cookie, csrf } = await browser();
+    const before = await outboxCount();
+    const input = { deviceId: connector.deviceId, path: DIRECTORY_COMPUTER_ROOT };
+    const pending = post(input);
+    const [request] = await connector.waitForDirectoryRequests(1);
+    expect(request?.path).toBe(DIRECTORY_COMPUTER_ROOT);
+    const listing = { path: DIRECTORY_COMPUTER_ROOT, home: "C:\\Users\\test", parent: null, virtualRoot: true,
+      directories: ["C:\\", "D:\\"].map(path => ({ name: path, path })), truncated: false };
+    connector.send({ t: "directory_listing", re: request!.id, ok: true, listing });
+    expect(await (await pending).json()).toEqual(listing);
+    const response = await SELF.fetch(BASE + "/app/api/machines/directories", {
+      method: "POST", headers: { cookie, origin: BASE, "x-csrf-token": csrf, "content-type": "application/json" },
+      body: JSON.stringify({ ...input, id: "virtual-root-add" }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_directory" });
+    expect(connector.cmds).toEqual([]);
+    expect(await outboxCount()).toBe(before);
+  });
+
+  it("preserves the legacy invalid_directory signal for browser fallback", async () => {
+    const connector = await machine("legacy-browser");
+    const { post } = await browser();
+    const pending = post({ deviceId: connector.deviceId, path: DIRECTORY_COMPUTER_ROOT });
+    const [request] = await connector.waitForDirectoryRequests(1);
+    connector.send({ t: "directory_listing", re: request!.id, ok: false, code: "invalid_directory" });
+    const response = await pending;
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "invalid_directory" });
+  });
+
   it("returns a transient listing without enqueueing a durable command", async () => {
     const connector = await machine();
     const { post } = await browser();

@@ -1927,6 +1927,30 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     } finally { restore(); }
   });
 
+  it("renders local Codex selection, refreshable fallback and legacy suggestions separately", async () => {
+    const { walk, restore } = stubDom();
+    try {
+      const { agentModels } = await import("../ui/agent-models-view.js");
+      const render = (agent: string, source?: string, refreshable?: boolean) => walk(agentModels([{
+        agent, deviceId: "A", machineName: "Desktop", online: true,
+        catalog: { source, refreshable, status: "ready", defaultModel: "local-default", discoveredAt: 100,
+          capabilities: { selection: "launch", discovery: "suggested", customModelInput: true },
+          models: [{ id: "local-one", name: "One" }] },
+      }], [], new Map(), String));
+      const local = render("codex", "local-codex", true);
+      expect(local.some(el => el.tag === "select" && el.props.name === "model")).toBe(true);
+      expect(local.some(el => el.props.name === "customModel")).toBe(true);
+      expect(local.find(el => el.dataset.action === "agent-model-refresh")?.props).not.toHaveProperty("disabled");
+      expect(local.flatMap(el => el.children)).toContain(t("agentModelDefault", { agent: "Codex", model: "local-default" }));
+      for (const refreshable of [true, false]) {
+        const legacy = render("codex", undefined, refreshable);
+        expect(legacy.some(el => el.tag === "datalist")).toBe(true);
+        expect(legacy.some(el => el.dataset.action === "agent-model-refresh")).toBe(refreshable);
+      }
+      expect(render("pi", "local-codex").some(el => el.props.value === "local-one")).toBe(false);
+    } finally { restore(); }
+  });
+
   it("isolates model drafts and notices by both device and agent", async () => {
     const { agentRow } = await import("../ui/agent-models-view.js");
     const rows = new Map();

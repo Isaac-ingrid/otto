@@ -2,12 +2,13 @@
 import { z } from "zod";
 export * from "./owner-takeover.ts";
 import { RepoSchema } from "./messages.ts";
+import { DIRECTORY_COMPUTER_ROOT } from "./directories.ts";
 
 // The wire key denotes follow-up text or its delivery result. It is never a Promise callback.
 export const INTERRUPT_THEN = "then";
 
 export const RegisterRepoArgsSchema = z.strictObject({
-  path: z.string().min(1).max(4096).regex(/^[^\0]+$/),
+  path: z.string().min(1).max(4096).regex(/^[^\0]+$/).refine(path => path !== DIRECTORY_COMPUTER_ROOT),
 });
 
 export const RegisterRepoResultSchema = z.object({

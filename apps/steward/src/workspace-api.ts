@@ -16,6 +16,7 @@ import {
   AgentModelIdSchema,
   CancelFanoutInputSchema,
   DirectoryBrowseArgsSchema,
+  DIRECTORY_COMPUTER_ROOT,
   isSafeRelativeGitPath,
   isValidInboundSource,
   isValidSkillSlug,
@@ -1281,6 +1282,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof deviceId !== "string" || !/^[\w-]{1,128}$/.test(deviceId)) {
         throw new WorkspaceError("bad_request");
       }
+      if (path === DIRECTORY_COMPUTER_ROOT) throw new WorkspaceError("invalid_directory", 400);
       const args = RegisterRepoArgsSchema.safeParse({ path });
       if (!args.success) throw new WorkspaceError("bad_request");
       const result = await deps.addDirectory({ id, deviceId, path: args.data.path });

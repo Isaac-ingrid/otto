@@ -11,7 +11,7 @@
 | Fan-out | [Committee](fanout-committee.test.ts), [guards](fanout-guards-grid.test.ts), [plan](fanout-plan-approval.test.ts) | Quotas, decision matrix and approval |
 | Execution | [Race](race-and-verifier-reuse.test.ts), [orchestration](workspace-orchestration.test.ts) | Worktree cleanup, verification and cancellation |
 | Model recovery | [Steward fallback](steward-model-resilience.test.ts) | Read-only replay boundary, authorization, attempt and spend limits |
-| Machines | [Resources](machine-resources.test.ts) | On-demand socket reads, stale pressure and routing priorities |
+| Machines | [Resources](machine-resources.test.ts), [directories](directory-browse.test.ts), [models](agent-model.test.ts), [Codex discovery](../../connector/test/codex-model-discovery.test.ts) | On-demand reads, pressure ranking, virtual drive navigation and registration guards, local cache projection and refresh |
 | Owner controls | [Sessions](session-revocation.test.ts), [storage](ops-storage-health.test.ts) | Revocation, alerts, index maintenance and retention |
 | Artifact evidence | [Shares](artifact-shares.test.ts), [feedback](external-artifact-feedback.test.ts), [media](bounded-media.test.ts) | Frozen copies, public isolation, review admission, upload bounds and retention |
 | Browser | [Shipped modules](ui-modules.test.ts), [workspace](web-workspace.test.ts), [review](review-repair.test.ts) | Asset graph, DOM safety, routes and review admission |

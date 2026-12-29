@@ -26,6 +26,7 @@ import { AdapterError } from "./agent.ts";
 import { ensureManagedAccountReady } from "./accounts.ts";
 import { adjudicate, REWRITE_REPORT_PROMPT, type Adjudication, type RunWindow } from "./adjudication.ts";
 import { codexSessionPath } from "./full-session-history.ts";
+import { CodexModelDiscovery } from "./codex-model-discovery.ts";
 import { installClaudeAssets, WORKER_SYSTEM_PROMPT } from "./install.ts";
 import { appendCapped } from "./logger.ts";
 import { childEnv, extractTarget, normalizeProposal, normalizeReport, RESUME_PROMPT } from "./pi-adapter.ts";
@@ -193,12 +194,7 @@ const CODEX_CAPABILITIES: AgentCapabilities = {
   readonly: true,
 };
 
-export const CODEX_SUGGESTED_MODELS = [
-  { id: "gpt-5.4", name: "gpt-5.4" },
-  { id: "gpt-5.3-codex", name: "gpt-5.3-codex" },
-  { id: "gpt-5.2-codex", name: "gpt-5.2-codex" },
-  { id: "o3", name: "o3" },
-] as const;
+export { CODEX_SUGGESTED_MODELS } from "./codex-model-discovery.ts";
 
 export interface CodexAdapterOptions {
   stateDir: string;
@@ -264,18 +260,11 @@ interface WorkerRuntime {
 export class CodexAdapter implements AgentAdapter {
   readonly kind = "codex" as const;
   readonly capabilities = CODEX_CAPABILITIES;
-  readonly modelCatalog = {
-    capabilities: {
-      selection: "launch",
-      discovery: "suggested",
-      customModelInput: true,
-      actualModelObservation: true,
-      thinkingSelection: false,
-      idFormat: "opaque",
-    },
-    status: "ready",
-    models: CODEX_SUGGESTED_MODELS.map((m) => ({ ...m })),
-  } satisfies AgentModelCatalog;
+  private readonly modelDiscovery = new CodexModelDiscovery();
+  get modelCatalog(): AgentModelCatalog { return this.modelDiscovery.catalog; }
+  refreshModels(): Promise<AgentModelCatalog> {
+    return this.modelDiscovery.refresh(this.codexHomeDir(), id => this.validateModel(id));
+  }
 
   validateModel(model: string): boolean {
     if (!AgentModelIdSchema.safeParse(model).success) return false;

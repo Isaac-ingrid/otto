@@ -33,7 +33,7 @@ async function browser() {
 
 describe('machine × agent model defaults', () => {
   it('refreshes metadata only through the owning live connection, retaining the chosen task default', async () => {
-    const local: AgentModelCatalog = { ...catalog, source: 'local-pi', refreshable: true, discoveredAt: 100, models: [{ id: 'mine/a', name: 'A' }] };
+    const local: AgentModelCatalog = { ...catalog, source: 'local-codex', refreshable: true, discoveredAt: 100, models: [{ id: 'mine/a', name: 'A' }] };
     const a = await machine('local-a', true, local), b = await machine('local-b', true, local);
     const { refresh, settings, set } = await browser();
     expect((await refresh(a.deviceId, 'wrong')).status).toBe(403);
@@ -49,7 +49,7 @@ describe('machine × agent model defaults', () => {
     a.ws.send(JSON.stringify({ t: 'agent_models_result', re: request.id, ok: true, catalog: fresh }));
     expect(await (await pending).json()).toEqual({ ok: true });
     const entries = (await settings()).localAgentModels;
-    expect(entries.find(e => e.deviceId === a.deviceId)).toMatchObject({ model: 'mine/a', catalog: { discoveredAt: 200, defaultModel: 'mine/b' } });
+    expect(entries.find(e => e.deviceId === a.deviceId)).toMatchObject({ model: 'mine/a', catalog: { source: 'local-codex', refreshable: true, discoveredAt: 200, defaultModel: 'mine/b' } });
     expect(entries.find(e => e.deviceId === b.deviceId)?.catalog?.discoveredAt).toBe(100);
     expect(JSON.stringify(entries)).not.toContain('synthetic-secret');
     expect((await ownerStub().debugSnapshot()).threads).toHaveLength(0);

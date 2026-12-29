@@ -19,7 +19,7 @@ export const AgentModelCatalogSchema = z.object({
   // Catalog availability is separate from whether the CLI is installed.
   status: z.enum(['ready', 'unavailable']),
   // Optional for old connectors; local snapshots are suggestions, not upstream verification.
-  source: z.literal('local-pi').optional(),
+  source: z.enum(['local-pi', 'local-codex']).optional(),
   refreshable: z.boolean().optional(),
   discoveredAt: z.number().int().nonnegative().max(8_640_000_000_000_000).optional(),
   attemptedAt: z.number().int().nonnegative().max(8_640_000_000_000_000).optional(),

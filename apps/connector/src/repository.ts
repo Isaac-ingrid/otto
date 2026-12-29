@@ -1,5 +1,5 @@
 import { basename } from "node:path";
-import type { RegisterRepoResult } from "@isaac2ingrid/protocol";
+import { DIRECTORY_COMPUTER_ROOT, type RegisterRepoResult } from "@isaac2ingrid/protocol";
 import { repoHookCapabilitySummary } from "./hooks.ts";
 import { scanRepoSkillBriefsSync } from "./repo-skills.ts";
 import type { LocalStore } from "./store.ts";
@@ -18,6 +18,7 @@ export async function registerRepository({
   path: string;
   stateDir?: string;
 }): Promise<RegisterRepoResult["repo"]> {
+  if (path === DIRECTORY_COMPUTER_ROOT) throw new DirectoryError("Choose a directory on a drive.");
   let identity: Awaited<ReturnType<typeof identifyWorkspace>>;
   try {
     identity = await identifyWorkspace(path);

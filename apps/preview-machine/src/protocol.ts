@@ -1,4 +1,4 @@
-import { PROTOCOL_VERSION } from "@isaac2ingrid/protocol";
+import { DIRECTORY_COMPUTER_ROOT, PROTOCOL_VERSION } from "@isaac2ingrid/protocol";
 import type { DirectoryBrowseResult, DirectoryListing } from "@isaac2ingrid/protocol";
 
 export type MachinePhase = "unpaired" | "connecting" | "welcomed" | "disconnected" | "error";
@@ -30,7 +30,7 @@ const DIRECTORIES: Record<string, string[]> = {
 export function browseDirectory(args: { path?: unknown; showHidden?: unknown }): DirectoryBrowseResult {
   if (args.path !== undefined && typeof args.path !== "string") return { ok: false, code: "invalid_directory" };
   if (args.showHidden !== undefined && typeof args.showHidden !== "boolean") return { ok: false, code: "invalid_directory" };
-  const requested = args.path ?? "~";
+  const requested = args.path === DIRECTORY_COMPUTER_ROOT ? "/" : args.path ?? "~";
   const expanded = requested === "~" || requested === "~/"
     ? HOME_PATH
     : requested.startsWith("~/")

@@ -2387,18 +2387,31 @@ function directoryForm(machine) {
       !busy ? h('button', { type: 'button', class: 'button', dataset: { action: 'directory-close', machine: machine.id } }, t('actionCancel')) : null));
 }
 
-function directoryCrumbs(path, home) {
+// Mirrors DIRECTORY_COMPUTER_ROOT in the protocol. UI modules ship directly to browsers.
+const DIRECTORY_COMPUTER_ROOT = 'otto:computer';
+const isComputer = listing => listing?.virtualRoot === true || listing?.path === DIRECTORY_COMPUTER_ROOT;
+const drivePath = path => /^[a-z]:$/i.test(path) ? path.toUpperCase() + '\\' : path;
+
+function directoryRoot(path) {
+  return path.startsWith('/') ? '/' : path.match(/^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\?)/)?.[0] ?? '\\';
+}
+
+function directoryCrumbs(listing) {
+  const computer = { name: t('directoryRoot'), path: DIRECTORY_COMPUTER_ROOT };
+  if (isComputer(listing)) return [computer];
+  const { path, home } = listing;
   const separator = path.startsWith('/') ? '/' : '\\';
-  const root = separator === '\\' ? path.match(/^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+\\?)/)?.[0] ?? '\\' : '/';
-  const underHome = path === home || path.startsWith(`${home.replace(/[\\/]$/, '')}${separator}`);
+  const root = directoryRoot(path);
+  const underHome = separator === '/' && (path === home || path.startsWith(`${home.replace(/[\\/]$/, '')}${separator}`));
   const start = underHome ? home : root;
-  const crumbs = [{ name: underHome ? '~' : root, path: start }];
+  const crumbs = separator === '/' ? [] : [computer];
+  crumbs.push({ name: underHome ? '~' : root, path: start });
   let current = start;
   for (const name of path.slice(start.length).split(separator).filter(Boolean)) {
     current = `${current.replace(/[\\/]$/, '')}${separator}${name}`;
     crumbs.push({ name, path: current });
   }
-  return { root, crumbs };
+  return crumbs;
 }
 
 function directoryPicker() {
@@ -2411,7 +2424,8 @@ function directoryPicker() {
   const registering = form?.state === 'pending' || form?.state === 'retry';
   const locked = !available || registering;
   const loading = browse.state === 'loading';
-  const { root, crumbs } = listing ? directoryCrumbs(listing.path, listing.home) : { root: '/', crumbs: [] };
+  const computer = isComputer(listing);
+  const crumbs = listing ? directoryCrumbs(listing) : [];
   const navButton = (label, path, symbol, disabled = false, focus = path) => h('button', {
     type: 'button', class: 'button', disabled: locked || disabled,
     dataset: { action: 'directory-navigate', path, focus: `folder:${focus}` },
@@ -2431,7 +2445,7 @@ function directoryPicker() {
     !available ? h('p', { class: 'directory-error', role: 'alert' }, t(machine?.revoked || !machine ? 'directoryUnavailable' : 'directoryOffline')) : null,
     h('div', { class: 'directory-toolbar' },
       navButton(t('directoryHome'), '~', 'folder', false, 'home'),
-      navButton(t('directoryRoot'), root, 'monitor', !listing, 'root'),
+      navButton(t('directoryRoot'), DIRECTORY_COMPUTER_ROOT, 'monitor', false, 'root'),
       navButton(t('directoryUp'), listing?.parent ?? '', 'arrow-up', !listing?.parent, 'up'),
       h('button', { type: 'button', class: 'button quiet', disabled: locked, dataset: { action: 'directory-manual', focus: 'folder:manual' }, 'aria-expanded': String(dialog.manual) }, t(dialog.manual ? 'directoryBrowse' : 'directoryManual'))),
     dialog.manual ? directoryForm(machine ?? { id: dialog.deviceId, online: false }) : [
@@ -2451,7 +2465,7 @@ function directoryPicker() {
         loading ? h('p', { class: 'directory-empty', role: 'status' }, t('directoryLoading')) : listing?.directories.length
           ? listing.directories.map((entry) => h('button', { type: 'button', class: 'directory-entry', disabled: locked,
             dataset: { action: 'directory-navigate', path: entry.path, focus: `entry:${entry.path}` } },
-            icon('folder'), h('span', null, entry.name), icon('chevron-right')))
+            icon(computer ? 'monitor' : 'folder'), h('span', null, entry.name), icon('chevron-right')))
           : h('p', { class: 'directory-empty', role: 'status' }, t(listing ? 'directoryNoFolders' : 'directoryBrowsePrompt'))),
       listing?.truncated && !loading ? h('p', { class: 'directory-help' }, t('directoryTruncated')) : null,
       h('label', { class: 'directory-hidden' }, h('input', { type: 'checkbox', checked: dialog.showHidden, disabled: locked,
@@ -2459,7 +2473,8 @@ function directoryPicker() {
           dialog.showHidden = event.target.checked;
           void browseDirectory(listing?.path ?? browse.path);
         } }), t('directoryShowHidden')),
-      h('div', { class: 'directory-selection' }, h('span', null, t('directorySelected')), h('code', null, listing?.path ?? '~')),
+      h('div', { class: 'directory-selection' }, computer ? t('directoryChooseDrive') :
+        [h('span', null, t('directorySelected')), h('code', null, listing?.path ?? '~')]),
       h('p', { class: 'directory-help' }, t('directoryGitHelp')),
       form?.state === 'failed' ? h('p', { class: 'directory-error', role: 'alert' }, t(registrationError)) : null,
       form?.state === 'retry' ? h('p', { class: 'directory-error', role: 'alert' }, t('directoryRetry')) : null,
@@ -2468,7 +2483,7 @@ function directoryPicker() {
       h('div', { class: 'directory-footer' },
         h('button', { type: 'button', class: 'button', dataset: { action: 'close-dialog', focus: 'folder:cancel' } }, t(closeLabel)),
         form?.state !== 'done' ? h('button', { type: 'button', class: 'button primary',
-          disabled: !available || form?.state === 'pending' || (form?.state !== 'retry' && (browse.state !== 'ready' || !listing)),
+          disabled: !available || computer || form?.state === 'pending' || (form?.state !== 'retry' && (browse.state !== 'ready' || !listing)),
           dataset: { action: 'directory-add-current', focus: 'folder:add' } }, t(form?.state === 'retry' ? 'directoryRetryAction' : 'directoryAddCurrent')) : null),
     ]);
 }
@@ -2491,7 +2506,7 @@ async function browseDirectory(path) {
   const form = state.directoryForms.get(dialog.deviceId);
   const machine = state.snapshot.machines.find((entry) => entry.id === dialog.deviceId);
   if (!machine?.online || machine.revoked || form?.state === 'pending' || form?.state === 'retry') return;
-  const browse = { state: 'loading', path: path || '~', listing: dialog.browse.listing };
+  const browse = { state: 'loading', path: drivePath(path || '~'), listing: dialog.browse.listing };
   dialog.browse = browse;
   if (form?.state === 'failed' || form?.state === 'done') state.directoryForms.set(dialog.deviceId, { state: 'editing', path: '' });
   bumpDialog();
@@ -2505,7 +2520,11 @@ async function browseDirectory(path) {
   const { status, data } = response;
   if (status === 200 && data && Array.isArray(data.directories)) {
     dialog.browse = { state: 'ready', path: data.path, listing: data };
-    dialog.pathDraft = data.path;
+    dialog.pathDraft = isComputer(data) ? '' : data.path;
+  } else if (browse.path === DIRECTORY_COMPUTER_ROOT && data?.error === 'invalid_directory') {
+    // Legacy connectors only accept filesystem paths. Retry once after the stale-response check.
+    const previous = browse.listing;
+    return browseDirectory(directoryRoot((isComputer(previous) ? previous.home : previous?.path) ?? '/'));
   } else {
     dialog.browse = { ...browse, state: 'failed', code: data?.error ?? 'browse_failed' };
   }
@@ -5121,7 +5140,7 @@ const directoryRequests = new Set();
 async function submitDirectory(deviceId, element) {
   const form = state.directoryForms.get(deviceId);
   if (!form || form.state === 'pending' || (element && !element.reportValidity())) return;
-  const requestBody = form.state === 'retry' ? form.request : { id: uuid(), deviceId, path: form.path };
+  const requestBody = form.state === 'retry' ? form.request : { id: uuid(), deviceId, path: drivePath(form.path) };
   const pending = { state: 'pending', path: form.path, request: requestBody, startedAt: Date.now() };
   state.directoryForms.set(deviceId, pending);
   bumpDialog();
@@ -6204,7 +6223,7 @@ document.addEventListener('click', (event) => {
       const dialog = state.dialog;
       dialog.manual = !dialog.manual;
       const form = state.directoryForms.get(dialog.deviceId);
-      if (form?.state === 'editing') form.path = dialog.browse.listing?.path ?? '';
+      if (form?.state === 'editing') form.path = isComputer(dialog.browse.listing) ? '' : dialog.browse.listing?.path ?? '';
       dialog.initialManualPath = form?.path ?? '';
       bumpDialog();
       if (dialog.manual) document.getElementById(`directory-path-${dialog.deviceId}`)?.focus();
@@ -6214,7 +6233,7 @@ document.addEventListener('click', (event) => {
       const dialog = state.dialog;
       const form = state.directoryForms.get(dialog.deviceId);
       if (form?.state !== 'retry') {
-        if (dialog.browse.state !== 'ready') return;
+        if (dialog.browse.state !== 'ready' || isComputer(dialog.browse.listing)) return;
         state.directoryForms.set(dialog.deviceId, { state: 'editing', path: dialog.browse.listing.path });
       }
       return void submitDirectory(dialog.deviceId);
