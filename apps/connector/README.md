@@ -55,21 +55,24 @@ otto connect https://otto.example.com <pairing-code> --proxy http://127.0.0.1:78
 
 With no `--proxy`, `connect` captures `HTTPS_PROXY` from the environment and stores it; the background service, git, and agent workers all inherit it. Check reachability any time with `otto doctor`, and inspect or change the stored proxy with `otto proxy`.
 
-After pairing, open **Machines** in the Otto web workspace. Choose **Add directory** on the online machine, then select an existing directory or enter its absolute path. Otto detects a Git repository automatically; a plain directory works too, with no branch, worktree isolation, or PR support. Wait for registration to succeed before starting work. Repeat for each directory that Otto may use. No connector restart is needed.
+After pairing, open **Machines** in the Otto web workspace. Choose **Add directory** on the online machine, then select an existing directory (on Windows, click **Computer** in the picker to list available drives such as `C:\` and `D:\`) or enter its absolute path. Otto detects a Git repository automatically; a plain directory works too, with no branch, worktree isolation, or PR support. Wait for registration to succeed before starting work. Repeat for each directory that Otto may use. No connector restart is needed. For Codex CLI, the connector discovers available models locally from `<CODEX_HOME>/models_cache.json` and `config.toml` (zero network, zero tokens, never reading `auth.json`) and pre-approves Otto’s read-only `report`/`propose` MCP tools.
 
 Keep repository paths explicit. Do not register an entire home directory.
 
 ## Manage the connector
 
 ```sh
+otto local                  # run a local-first Steward + paired Connector on loopback (Node 24)
 otto status                 # service, pairing, workers, agents, and registered repositories
 otto doctor                 # pairing, service, local agent binaries, proxy, and reachability check
+otto doctor --bundle        # preview a redacted diagnostic JSON bundle locally (never uploads)
+otto account list           # list, add, or log in isolated local Codex / Claude account slots
 otto logs -n 50             # recent connector logs
 otto stop                   # stop and disable start-at-login
 otto start                  # enable and start
 otto restart                # restart the background service
 otto install                # install (or repair) the service for a machine that is already paired
-otto upgrade                # install the latest package and restart
+otto upgrade --drain        # drain active workers, then install the latest package and restart
 otto uninstall              # remove the service, preserve local state
 otto repo-config <path>     # inspect or update local-only write isolation, concurrency, trust, hooks & --allow-verify prefixes
 otto probe list             # list or approve local SHA-256 zero-token scripts under ~/.otto/probes/
@@ -149,21 +152,24 @@ otto connect https://otto.example.com <pairing-code> --proxy http://127.0.0.1:78
 
 不传 `--proxy` 时，`connect` 会捕获环境变量 `HTTPS_PROXY` 并持久化；后台服务、git 和 agent worker 都会继承该代理。可随时用 `otto doctor` 检查连通性，用 `otto proxy` 查看或修改已存储的代理。
 
-配对后，在 Otto 工作台打开**机器**，找到在线机器并点击**添加目录**。选择一个已有目录或输入其绝对路径，Otto 会自动检测是否为 Git 仓库；普通目录也能添加，只是没有分支、worktree 隔离和 PR 支持。等待登记成功后再开始任务。逐个添加允许 Otto 使用的目录，无需重启 connector。
+配对后，在 Otto 工作台打开**机器**，找到在线机器并点击**添加目录**。选择一个已有目录（Windows 下点击选择器中的**电脑**可直接列出本机 `C:\`、`D:\` 等盘符）或输入其绝对路径，Otto 会自动检测是否为 Git 仓库；普通目录也能添加，只是没有分支、worktree 隔离和 PR 支持。等待登记成功后再开始任务。逐个添加允许 Otto 使用的目录，无需重启 connector。对 Codex CLI，连接器会从本机 `<CODEX_HOME>/models_cache.json` 与 `config.toml` 零网络、零 Token 探测可用模型（绝不读取 `auth.json`），并自动放行只读任务中 Otto 内置的 `report`/`propose` MCP 工具。
 
 请明确指定仓库路径，不要登记整个 home 目录。
 
 ## 管理 connector
 
 ```sh
+otto local                  # 在本机回环地址启动本地优先版 Steward + 自动配对连接器（Node 24）
 otto status                 # 查看服务、配对、worker、本地 agent 和已登记仓库
 otto doctor                 # 检查配对、服务、本机 agent 可执行性、代理与连通性
+otto doctor --bundle        # 本机预览脱敏诊断 JSON 包（不会自动上传）
+otto account list           # 管理隔离的本机 Codex / Claude 多账号槽位（list / add / login）
 otto logs -n 50             # 查看最近日志
 otto stop                   # 停止并取消开机自启
 otto start                  # 启用并启动
 otto restart                # 重启后台服务
 otto install                # 为已配对的机器安装（或修复）后台服务（不需要配对码）
-otto upgrade                # 安装最新包并重启
+otto upgrade --drain        # 排空在途任务后安装最新包并重启
 otto uninstall              # 移除服务，保留本地状态
 otto repo-config <path>     # 查看或设置仅限本机修改的写入隔离、并发、信任、钩子与 --allow-verify 命令白名单
 otto probe list             # 查看或审批 ~/.otto/probes/ 下的 SHA-256 零 Token 本地探针脚本

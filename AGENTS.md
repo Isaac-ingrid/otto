@@ -31,6 +31,7 @@ Read [the ADR index](docs/adr/README.md) before changing these boundaries.
 - ADR-0031 keeps on-demand machine snapshots out of SQLite. Recent pressure ranks eligible machines for new automatic dispatches.
 - ADR-0019 and ADR-0032 (`092_external_artifact_feedback`) freeze manually redacted screenshot copies. Keep `/s/` GET-only and `/f/:token` separate. Feedback starts private. Owner confirmation can request a draft only.
 - ADR-0033 (`093_bounded_media_annotations`) stores metadata and timeline annotations in SQLite. Video bytes stay in private local storage or an optional R2 bucket. Keep videos out of public links.
+- ADR-0034 defines the Graphite-Pine visual system, fixed-height Activity Decision Zone (with failure-to-follow-up takeover deduplication), 3-pane Review Studio, collapsible Thread overview/activity summaries, grouped Blueprint/Research artifact cards, and in-app confirmation dialogs (zero `window.confirm`/`window.alert` or inline styles).
 
 ### Test contracts
 

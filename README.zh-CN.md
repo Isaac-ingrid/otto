@@ -78,7 +78,7 @@ otto connect <url> <code>
 otto doctor
 ```
 
-`otto connect` 会安装用户服务。加上 `--foreground` 可在终端前台运行。只添加需要授权的目录。**完成标志**是机器显示在线，且只读检查返回报告。
+`otto connect` 会安装用户服务。加上 `--foreground` 可在终端前台运行。在「机器」里只添加需要授权的目录——Windows 端点击目录选择器中的「电脑」即可直接浏览各盘符（如 `C:\`、`D:\`）。**完成标志**是机器显示在线，且只读检查返回报告。
 
 ## 适用场景与运行环境
 
@@ -94,11 +94,11 @@ otto doctor
   <img src="./assets/readme/zh-CN/workspace-proof.svg" width="100%" alt="动态视图中的阻塞审批、双栏差异和绑定到具体版本的行级批注。">
 </p>
 
-「动态」从账本汇总待办。阻塞审批始终可见，不能折叠。手机上，本次浏览期间列表顺序固定，新到的阻塞项单独置顶，避免点错。部分低风险操作可在提交前撤销，高风险操作要再次确认。
+「动态」从账本汇总待办（[ADR-0034](docs/adr/0034-workspace-ui-redesign-and-visual-system.md)）。阻塞审批始终留在固定高度的决策区，不能折叠；当管家针对同一失败补发追问卡时，较早的原始报错卡自动弱化为「已由下方追问接管」，并在「动态」中去重计为 1 项。手机上，本次浏览期间列表顺序固定，新到的阻塞项单独置顶，避免点错。部分低风险操作可在提交前撤销，高风险操作统一使用站内确认弹窗（不弹出浏览器原生告警框）。
 
-打开「审阅变更」，选「单栏」或「双栏」。在完整、带版本的差异中点击行号写批注。直发原 Agent 返修前，管家和连接器都会核对版本。补丁有变动时保留草稿，等你重新核对。批注不会授予新的写权限。
+打开「审阅变更」进入三栏 Review Studio，选「单栏」或「双栏」。在完整、带版本的差异中点击行号写批注。直发原 Agent 返修前，管家和连接器都会核对版本。补丁有变动时保留草稿，等你重新核对。批注不会授予新的写权限。
 
-在沙箱里查看截图和 HTML 报告，决策仍由原审批卡处理。符合条件的证据经扫描、脱敏后可生成只读链接，支持到期失效和主动撤销。有效期内，拿到链接的人都能阅读。
+右侧面板默认将较长的**事项概览**（目标/现状/下一步）和**最近动态**折叠为 2 行摘要，按需点开全文（`Cmd/Ctrl+K` 搜索命中折叠动态会自动展开并高亮）。云端产物自动区分**架构蓝图**与**调研报告**，主卡突出最新版本并将同组旧版折叠到「历史报告」，旧版仍可独立预览、复制与分享。截图和 HTML 报告在沙箱中查看，决策仍由原审批卡处理；符合条件的证据经扫描、脱敏后可生成只读链接，支持到期失效和主动撤销。有效期内，拿到链接的人都能阅读。
 
 ### 请同事标注证据
 
@@ -112,7 +112,7 @@ otto doctor
 2. 提交、推送并停止编辑，点击「交回验收」。连接器检查原分支、工作树是否干净，并实时核对远端 SHA。验收锁定该提交，核验失败则继续保护现场。
 3. 从别的工具交入任务时，在工作台输入 `/to-otto`。命令后的内容只作不可信参考资料。另写自己的指令，预览目标后再确认。
 
-**外部 Bot** 使用限定权限的 `eb1.*` 凭据，可提交建议、查询指定事项状态，获准后才能回传结果。它们不会继承 Owner API 的 `ownerAuthorized = 1` 身份。收到已配置的 Slack @提及或私信后，Otto 快速确认收件，通过持久化发件箱回到原讨论串回复。涉及写入的审批必须回到工作台完成。
+**可选外部集成**（位于「设置 → 安全与令牌」）：如需让第三方脚本、CI 或 Slack 推送建议、查询进度，可签发受限的 `eb1.*` 凭据。它们不会继承所有者身份（`ownerAuthorized = 1`），凡涉及写入的审批都必须回到工作台由你亲自确认。
 
 ### 跨阶段保留约束
 
@@ -158,7 +158,7 @@ otto account list
 
 ### 模型限流与机器压力
 
-管家主脑的备用模型默认关闭。你可以批准一个已验证的备用模型并设每日预算。遇到符合条件的限流或服务故障，只有没用过工具或白名单只读工具全部成功的回合，才可补答一次文本。跨供应商需要另行同意。Worker 的额度接力独立处理，支持原地接力时可按画像的 `fallbackModels` 在同一引擎内降档。
+管家主脑的备用模型默认关闭。你可以批准一个已验证的备用模型并设每日预算。遇到符合条件的限流或服务故障，只有没用过工具或白名单只读工具全部成功的回合，才可补答一次文本。跨供应商需要另行同意。Worker 的额度接力独立处理，支持原地接力时可按画像的 `fallbackModels` 在同一引擎内降档；Codex 连接器会自动从本机 `<CODEX_HOME>/models_cache.json` 与 `config.toml` 发现可选模型（零网络、零 Token、绝不读取 `auth.json`），并为只读任务自动放行 Otto 内置 `report`/`propose` MCP 工具。
 
 在「机器」按需查看 CPU、内存、磁盘和 Worker 进程树用量。详细快照只留在内存里。自动新派工优先选择压力较低的合格机器，指定机器和原工作树接续优先。
 
@@ -178,7 +178,7 @@ otto account list
 
 **控制面有 10 个页签**，依次是三层记忆、常驻岗位、项目、角色画像、配方、调度与盯盘、预算与遥测、技能、机器与 Worktree、系统与运维。
 
-- **可信自动化**　为每个 Owner API 客户端授予最小权限。`/api/v1/events` 支持游标轮询和可续读的限时 SSE。不要把所有者令牌交给外部 Bot。
+- **可信自动化**　为每个 Owner API 客户端授予最小权限。`/api/v1/events` 支持游标轮询和可续读的限时 SSE。不要把所有者令牌交给第三方集成。
 
 - **PR 检查**　跟进 PR 不会触发合并。经确认的盲审可直接读取 Git 对象，无需在当前工作目录检出 PR。
 
@@ -202,7 +202,7 @@ otto account list
 | 证据与运维 | [ADR-0017 证据](docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) · [ADR-0019 分享](docs/adr/0019-redacted-artifact-share-links.md) · [ADR-0021 升级](docs/adr/0021-connector-graceful-drain-upgrade.md) |
 | 已采纳 · 日常操作 | [ADR-0022 接管](docs/adr/0022-owner-takeover.md) · [ADR-0023 本地运行](docs/adr/0023-local-first-onboarding-and-model-optional.md) · [ADR-0024 动态](docs/adr/0024-activity-surface-diff-review-and-decision-economy.md) · [ADR-0025 约束](docs/adr/0025-durable-thread-constraints-and-idle-context.md) |
 | 已采纳 · 协作 | [ADR-0026 会诊](docs/adr/0026-verified-team-council-and-living-playbook.md) · [ADR-0027 巡检](docs/adr/0027-intent-watches-and-look-around-inspection.md) · [ADR-0028 咨询](docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0029 委托](docs/adr/0029-external-delegation-scoped-bots-and-slack-loop.md) |
-| 容灾与证据 | [ADR-0030 模型容灾](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 资源压力](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 团队标注](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 时间轴](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) |
+| 容灾与证据 | [ADR-0030 模型容灾](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 资源压力](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 团队标注](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 时间轴](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) · [ADR-0034 工作区视觉](docs/adr/0034-workspace-ui-redesign-and-visual-system.md) |
 | 贡献者 | [架构](docs/design/steward.md) · [规格](docs/spec.md) · [质量门禁](docs/plan/archive/multi-agent-orchestration-and-gates.md) · [监督改进](docs/design/otto-improvement.md) · [路由评测](docs/routing-eval.md) · [记忆评测](docs/memory-eval.md) |
 
 ## 许可证

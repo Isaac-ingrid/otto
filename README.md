@@ -78,7 +78,7 @@ otto connect <url> <code>
 otto doctor
 ```
 
-`otto connect` installs a user service. Append `--foreground` to keep it in the terminal. Add only the intended directories. **Done when** the machine is online and a read-only check returns a report.
+`otto connect` installs a user service. Append `--foreground` to keep it in the terminal. In **Machines**, add only the intended directories — on Windows, select **Computer** in the directory picker to browse local drives (e.g. `C:\`, `D:\`). **Done when** the machine is online and a read-only check returns a report.
 
 ## When to use Otto
 
@@ -94,11 +94,11 @@ Supported agents include **pi**, **Claude Code**, **Codex CLI**, **OpenCode** an
   <img src="./assets/readme/en/workspace-proof.svg" width="100%" alt="Activity with a blocking approval, a Split diff and a comment attached to a specific revision.">
 </p>
 
-**Activity** derives its queue from the ledger. Blocking approvals stay visible and cannot be collapsed. On mobile, the list keeps its order for the visit. New blockers appear separately so a button stays under your thumb. Selected low-risk actions offer **Undo** before submission. Consequential actions require confirmation.
+**Activity** derives its queue from the ledger ([ADR-0034](docs/adr/0034-workspace-ui-redesign-and-visual-system.md)). Blocking approvals stay visible in a fixed-height Decision Zone and cannot be collapsed. When Steward posts a follow-up question for an open worker failure, the earlier failure alert steps down as superseded and Activity deduplicates it into one decision. On mobile, the list keeps its order for the visit. New blockers appear separately so a button stays under your thumb. Selected low-risk actions offer **Undo** before submission; consequential actions confirm through in-app modals rather than browser-native alerts.
 
-Open **Review changes** in **Unified** or **Split** view. Select a line in a complete, versioned diff. Steward and Connector check the revision before sending a repair to the original agent. If the patch changed, the draft stays for rechecking. A comment grants no new write access.
+Open **Review changes** in the 3-pane Review Studio (**Unified** or **Split** view). Select a line in a complete, versioned diff. Steward and Connector check the revision before sending a repair to the original agent. If the patch changed, the draft stays for rechecking. A comment grants no new write access.
 
-Inspect screenshots and HTML reports in a sandbox. Decisions still go through the original card. Share eligible evidence through scanned, redacted, read-only links that expire and can be revoked. Anyone holding a live link can read it.
+The right inspector keeps long **Thread overview** fields and **Recent activity** folded to 2-line previews with on-demand expansion (`Cmd/Ctrl+K` reveals and highlights collapsed hits). Cloud reports separate **Blueprint** and **Research report** outputs, keep the latest card prominent, and fold earlier revisions under **Previous reports** while preserving independent preview, copy, and `/s/` share links. Inspect screenshots and HTML reports in a sandbox; decisions still go through the original card. Share eligible evidence through scanned, redacted, read-only links that expire and can be revoked. Anyone holding a live link can read it.
 
 ### Ask someone to mark up evidence
 
@@ -112,7 +112,7 @@ Pause a private clip in Workspace, mark the problem and jump back to that timest
 2. Commit, push and stop editing. Choose **Return for review**. Connector verifies the original branch, clean worktree and live remote SHA. Review is pinned to that commit. A mismatch keeps protection in place.
 3. To bring work in from another tool, type `/to-otto` in Workspace. Text after the command is untrusted reference material. Write your own instruction separately, preview the target and confirm.
 
-**External bots** use scoped `eb1.*` credentials for suggestions, status and permitted result submissions. They never inherit the Owner API’s `ownerAuthorized = 1`. For configured Slack @mentions and DMs, Otto acknowledges events promptly and queues replies in a durable outbox for the original thread. Slack requests that need write approval must come back to Workspace.
+**Optional external integrations** (under **Settings → Security & API**) let third-party scripts, CI tools, or Slack submit suggestions and query status through scoped `eb1.*` credentials without inheriting owner authority (`ownerAuthorized = 1`). Any request that needs write approval must come back to Workspace.
 
 ### Durable constraints and phase rollover
 
@@ -158,7 +158,7 @@ otto account list
 
 ### Model limits and machine pressure
 
-Steward backup is off by default. Approve one verified model and set a daily budget. On eligible rate limits or outages, it can answer once in text if the turn used no tools or completed only allowlisted reads successfully. Switching providers requires separate consent. Worker quota handoff is independent. Connectors with in-place handoff can step down within the same engine using the profile’s `fallbackModels`.
+Steward backup is off by default. Approve one verified model and set a daily budget. On eligible rate limits or outages, it can answer once in text if the turn used no tools or completed only allowlisted reads successfully. Switching providers requires separate consent. Worker quota handoff is independent: Connectors with in-place handoff can step down within the same engine using the profile’s `fallbackModels`, and Codex Connectors discover available models locally from `<CODEX_HOME>/models_cache.json` and `config.toml` (zero network, zero tokens, never reading `auth.json`) while pre-approving Otto’s read-only `report`/`propose` MCP tools.
 
 Open Machines to request CPU, memory, disk and Worker process tree usage. Detailed snapshots stay in memory. New automatic dispatches prefer eligible machines under less pressure. Explicit placement and worktree continuity take priority.
 
@@ -178,7 +178,7 @@ Connectors initiate outbound WSS to a remote Steward. No inbound port is needed 
 
 The **10 Control Plane tabs** are Memory, Roles, Projects, Profiles, Recipes, Automations, Budget & Telemetry, Skills, Worktrees & Policy, and System & Ops.
 
-- **Trusted automation** — Give each Owner API client the smallest necessary scope. Read `/api/v1/events` by cursor or resumable, bounded SSE. Keep owner tokens away from external bots.
+- **Trusted automation** — Give each Owner API client the smallest necessary scope. Read `/api/v1/events` by cursor or resumable, bounded SSE. Keep owner tokens away from third-party integrations.
 
 - **PR checks** — Watching a PR never merges it. A confirmed blind review can read Git objects without checking out the PR over local work.
 
@@ -202,7 +202,7 @@ From the repository root, run `pnpm lint` to block Oxlint warnings, `pnpm lint:d
 | Evidence & operations | [ADR-0017 Evidence](docs/adr/0017-sandboxed-html-artifacts-and-visual-evidence.md) · [ADR-0019 Sharing](docs/adr/0019-redacted-artifact-share-links.md) · [ADR-0021 Upgrades](docs/adr/0021-connector-graceful-drain-upgrade.md) |
 | Accepted · owner workflows | [ADR-0022 Takeover](docs/adr/0022-owner-takeover.md) · [ADR-0023 Local-First](docs/adr/0023-local-first-onboarding-and-model-optional.md) · [ADR-0024 Activity](docs/adr/0024-activity-surface-diff-review-and-decision-economy.md) · [ADR-0025 Constraints](docs/adr/0025-durable-thread-constraints-and-idle-context.md) |
 | Accepted · collaboration | [ADR-0026 Council](docs/adr/0026-verified-team-council-and-living-playbook.md) · [ADR-0027 Watches](docs/adr/0027-intent-watches-and-look-around-inspection.md) · [ADR-0028 Consultation](docs/adr/0028-bounded-inter-agent-consultation-and-cross-role-review.md) · [ADR-0029 Delegation](docs/adr/0029-external-delegation-scoped-bots-and-slack-loop.md) |
-| Recovery & evidence | [ADR-0030 Recovery](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 Resources](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 Feedback](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 Timeline](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) |
+| Recovery & evidence | [ADR-0030 Recovery](docs/adr/0030-steward-model-resilience-and-safe-recovery.md) · [ADR-0031 Resources](docs/adr/0031-machine-resource-snapshots-and-pressure-dispatch.md) · [ADR-0032 Feedback](docs/adr/0032-moderated-external-artifact-feedback.md) · [ADR-0033 Timeline](docs/adr/0033-bounded-media-storage-and-temporal-annotations.md) · [ADR-0034 Workspace UI](docs/adr/0034-workspace-ui-redesign-and-visual-system.md) |
 | Contributors | [Architecture](docs/design/steward.md) · [Spec](docs/spec.md) · [Quality gates](docs/plan/archive/multi-agent-orchestration-and-gates.md) · [Supervised improvement](docs/design/otto-improvement.md) · [Routing eval](docs/routing-eval.md) · [Memory eval](docs/memory-eval.md) |
 
 ## License

@@ -1,13 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="460" viewBox="0 0 1200 460" role="img" aria-labelledby="title desc">
   <title id="title">The ledger and the working tree</title>
-  <desc id="desc">Workspace connects to Steward. Remote Connectors open outbound WSS. Slack and bots are separate from the owner.</desc>
+  <desc id="desc">Workspace connects to Steward. Remote Connectors open outbound WSS. External integrations cannot approve writes.</desc>
   <rect width="1200" height="460" rx="10" fill="#070A08"/>
   <path d="M60 1V459M120 1V459M180 1V459M240 1V459M300 1V459M360 1V459M420 1V459M480 1V459M540 1V459M600 1V459M660 1V459M720 1V459M780 1V459M840 1V459M900 1V459M960 1V459M1020 1V459M1080 1V459M1140 1V459M1 60H1199M1 120H1199M1 180H1199M1 240H1199M1 300H1199M1 360H1199M1 420H1199" fill="none" stroke="#111912" stroke-width="1"/>
   <rect x="1" y="1" width="1198" height="458" rx="10" fill="none" stroke="#243024"/>
   <path d="M18 36V18H36M1164 442H1182v-18" fill="none" stroke="#5ECB4A" stroke-width="2"/>
   <text x="48" y="50" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="17" font-weight="600" fill="#8DFF62">03  /  ARCHITECTURE</text>
   <text x="48" y="98" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="33" font-weight="650" fill="#F1F7EE">The ledger and the working tree</text>
-  <text x="839" y="53" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="16" font-weight="600" fill="#AAB7AC">SQLITE   /   050–089</text>
+  <text x="839" y="53" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="16" font-weight="600" fill="#AAB7AC">SQLITE   /   050–093</text>
   <rect x="45" y="137" width="294" height="220" rx="7" fill="#0B0F0C" stroke="#2B392D"/>
   <text x="68" y="177" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="17" font-weight="600" fill="#8DFF62">01  /  WORKSPACE</text>
   <text x="68" y="220" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="25" font-weight="650" fill="#F1F7EE">Owner decisions</text>
@@ -32,5 +32,5 @@
   <path d="M848 247H759l8 7m-8 -7 8 -7" fill="none" stroke="#5ECB4A" stroke-width="2"/>
   <text x="766" y="279" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="15" font-weight="600" fill="#AAB7AC">Outbound</text>
   <text x="46" y="408" font-family="Consolas, Menlo, Microsoft YaHei, monospace" font-size="17" font-weight="600" fill="#8DFF62">otto local  /  Docker  /  Linux VPS  /  Cloudflare Workers</text>
-  <text x="693" y="408" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600" fill="#F5B455">Slack &amp; bots cannot approve writes.</text>
+  <text x="645" y="408" font-family="Segoe UI, Arial, PingFang SC, Microsoft YaHei, sans-serif" font-size="19" font-weight="600" fill="#F5B455">External integrations cannot approve writes.</text>
 </svg>
