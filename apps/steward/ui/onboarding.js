@@ -84,12 +84,11 @@ export function localPanel({ machines, threadId, expanded, request, opened, sett
   };
   return h('details', { class: 'local-panel', open: expanded },
     h('summary', null, t('localTitle')),
-    h('p', null, t('localLayers')),
     h('p', null, online.map(m => m.name + ' · ' + m.agents.join(', ')).join(' / ') || t('localConnect')),
     h('div', { class: 'local-fields' }, field('localRepo', repo), field('localAgent', agent),
       field('localSlot', slot), field('localCheck', template)),
     task, notice,
     h('div', { class: 'local-actions' }, submit, button('machines', () => settings('machines')),
       button('setupModelAction', () => settings('account'))),
-    h('p', null, t('localSleep')), diagnostics(request));
+    diagnostics(request));
 }
