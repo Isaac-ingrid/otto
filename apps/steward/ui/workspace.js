@@ -79,6 +79,7 @@ import { createResumeTracker, resumeFacts, reportedDone } from './model.js';
 import { createDecisionDialog } from './decision-dialog.js';
 import { createReviewStudio } from './review-studio.js';
 import { agentName, createThreadResumeView } from './thread-resume-view.js';
+import { activityScrollAnchor, createActivityTimeline } from './activity-timeline-view.js';
 
 const $ = (selector) => document.querySelector(selector);
 const cap = (word) => word.charAt(0).toUpperCase() + word.slice(1);
@@ -1625,17 +1626,7 @@ async function changeComposerModel(input) {
 
 // ---- the context panel ----------------------------------------------------------------------------------
 
-function activityItem(entry) {
-  const label = tOr(`kind_${entry.kind}`, entry.kind);
-  const skillRow = Array.isArray(entry.skills) && entry.skills.length > 0
-    ? h('div', { class: 'skill-pill-row' },
-      entry.skills.map((sk) =>
-        h('code', { class: 'skill-sha-pill' }, `${sk.slug}@${String(sk.sha256 ?? '').slice(0, 7)}`)))
-    : null;
-  const body = h('div', { class: 'activity-item', ...(entry.id != null ? { dataset: { timelineId: String(entry.id) } } : {}) }, h('time', null, ago(entry.at)), h('p', null, h('span', { class: 'timeline-kind' }, label), entry.text), skillRow);
-  const thread = entry.threadId ? threadById(entry.threadId) : null;
-  return thread ? h('a', { class: 'activity-link', href: urlFor(thread.id, null), dataset: { nav: thread.id } }, body) : body;
-}
+const activityTimeline = createActivityTimeline({ ago, urlFor });
 
 function takeoverControls(thread, reminder = false) {
   return takeoverPanel(thread, { request, refresh, uuid, toast, select,
@@ -2201,7 +2192,7 @@ function workerNode(thread, worker) {
     diffOpen ? diffBodyNode(worker, false) : null);
 }
 
-function renderContext() {
+function renderContext({ revealId } = {}) {
   const snapshot = state.snapshot;
   const panel = $('#context-panel');
   const thread = state.selected ? threadById(state.selected) : null;
@@ -2221,7 +2212,11 @@ function renderContext() {
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
-    const top = panel.dataset.thread === (thread?.id ?? '') ? panel.scrollTop : 0;
+    activityTimeline.remember(panel);
+    const sameView = panel.dataset.thread === (thread?.id ?? '') && panel.dataset.project === (activeProject?.projectId ?? '');
+    const top = sameView ? panel.scrollTop : 0;
+    const restoreReading = sameView && !activeRole && revealId == null ? activityScrollAnchor(panel, flashElement) : null;
+    panel.dataset.project = activeProject?.projectId ?? '';
     panel.dataset.thread = thread?.id ?? '';
     const close = h('button', { type: 'button', class: 'icon-button close-context', dataset: { action: 'close-details', focus: 'close-details' }, 'aria-label': t('closeDetails') }, icon('close'));
     const sections = [];
@@ -2255,15 +2250,13 @@ function renderContext() {
                 Boolean(deriveProjectHomeOverview(snapshot, activeProject.projectId)?.hasProjectTodo),
                 () => setProjectFilter(null),
               )
-              : h('div', { class: 'empty-state compact' }, icon('check'), h('strong', null, t('allClear')))),
+              : h('div', { class: 'context-clear' }, icon('check'), t('allClear'))),
+        activityTimeline.render(snapshot, null, activeProject, panel, revealId),
         h('section', { class: 'context-section' },
           h('h3', { class: 'section-title' }, t('running'), h('span', null, String(running.length))),
           running.length ? running.map((entry) => h('a', { class: 'running-item', href: urlFor(entry.id, null), dataset: { nav: entry.id } },
             h('span', null, h('strong', null, entry.title), h('small', null, [...new Set(entry.workers.filter(isActiveWorker).map((worker) => worker.agent))].join(', '), entry.machine ? ` · ${entry.machine}` : '')),
-            h('span', { class: 'status-dot green' }))) : h('p', { class: 'muted-copy' }, t('noRunning'))),
-        h('section', { class: 'context-section' },
-          h('h3', { class: 'section-title' }, t('recentActivity')),
-          snapshot.activity.length ? snapshot.activity.slice(-5).reverse().map(activityItem) : h('p', { class: 'muted-copy' }, t('noActivity'))));
+            h('span', { class: 'status-dot green' }))) : h('p', { class: 'muted-copy' }, t('noRunning'))));
     } else {
       const waiting = attentionFor(snapshot, thread.id);
       const workers = [...thread.workers].reverse();
@@ -2292,6 +2285,7 @@ function renderContext() {
             stateBadge(thread.state),
             thread.archived ? stateBadge('archived') : null),
           thread.repos.length ? h('div', { class: 'repo-label' }, icon('folder'), thread.repos.join(', ')) : null),
+        activityTimeline.render(snapshot, thread, null, panel, revealId),
         h('section', { class: 'inspector-section' },
           h('h2', { class: 'section-title' }, t('inspectorWorkers'), threadContextBadge(thread)),
           workers.length ? workers.map(worker => workerNode(thread, worker)) : h('p', { class: 'muted-copy' }, t('noWorkers'))),
@@ -2345,13 +2339,11 @@ function renderContext() {
             onStartMergeWatch: ({ edgeId, prUrl }) => void startEdgeMergeWatchFromPanel(thread.id, edgeId, prUrl),
           }),
           threadPlansSection(thread),
-          threadAutoHandoffSection(thread),
-          h('section', { class: 'context-section' },
-            h('h3', { class: 'section-title' }, t('timeline')),
-            thread.timeline.length ? [...thread.timeline].reverse().map((entry) => activityItem({ ...entry, threadId: null })) : h('p', { class: 'muted-copy' }, t('noTimeline')))));
+          threadAutoHandoffSection(thread)));
     }
     preservingFocus(panel, () => panel.replaceChildren(...sections.filter(Boolean)));
     panel.scrollTop = top;
+    restoreReading?.();
     if (detailsOverlay && !$('#dialog').open && !panel.contains(document.activeElement)) focusDetails();
   });
 }
@@ -3546,13 +3538,16 @@ function openSearchPalette() {
   searchPalette.focusInput();
 }
 
-function flashElement(target) {
+function flashElement(target, duration = 1600) {
   if (!target) return;
-  target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+  const timeline = target.dataset.timelineId != null;
+  if (timeline) target.dataset.flashUntil = String(performance.now() + duration);
+  const block = timeline && target.offsetHeight > $('#context-panel').clientHeight ? 'start' : 'center';
+  target.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block });
   target.classList.remove('flash');
   void target.offsetWidth;
   target.classList.add('flash');
-  setTimeout(() => target.classList.remove('flash'), 1600);
+  setTimeout(() => target.classList.remove('flash'), duration);
 }
 
 async function activateSearchHit(hit) {
@@ -3611,15 +3606,15 @@ async function activateSearchHit(hit) {
     if (hit.threadId) go({ thread: hit.threadId });
     openDetails();
     drawn.delete('context');
-    renderContext();
+    const revealId = hit.anchor?.timelineId;
+    renderContext({ revealId });
     requestAnimationFrame(() => {
       const panel = $('#context-panel');
-      const target = (hit.anchor?.timelineId != null
-        ? panel?.querySelector(`[data-timeline-id="${CSS.escape(String(hit.anchor.timelineId))}"]`)
-        : null)
-        ?? (hit.anchor?.workerId
-          ? panel?.querySelector(`[data-worker-card="${CSS.escape(String(hit.anchor.workerId))}"]`)
-          : null);
+      const item = revealId != null ? panel.querySelector(`[data-timeline-id="${CSS.escape(String(revealId))}"]`) : null;
+      if (revealId != null && !item) toast(t('activityNotLoaded'));
+      const target = item ?? (hit.anchor?.workerId
+        ? panel.querySelector(`[data-worker-card="${CSS.escape(String(hit.anchor.workerId))}"]`) : null);
+      (item?.querySelector('summary') ?? item)?.focus({ preventScroll: true });
       flashElement(target);
     });
     return;

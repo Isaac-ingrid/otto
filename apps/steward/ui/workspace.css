@@ -166,7 +166,7 @@ h1 { font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0; letter-spac
 .scope-banner { margin: 0 32px 10px; border-left: 2px solid var(--green-dark); padding: 6px 10px; display: flex; justify-content: space-between; align-items: center; gap: 8px; color: var(--muted-dim); font-size: var(--text-small); background: var(--surface); }
 .scope-banner :where(button) { font-size: var(--text-small); color: var(--green); white-space: nowrap; padding: 0; }
 /* Keep closed disclosures out of layout, including their focus targets. */
-:is(#sidebar-roles, #context-strip, #thread-resume, .inspector-section, .settings-dialog, .control-plane-dialog) details:not([open]) > :not(summary),
+:is(#sidebar-roles, #context-strip, #thread-resume, .inspector-section, .activity-timeline, .settings-dialog, .control-plane-dialog) details:not([open]) > :not(summary),
 #context-strip:not([open]) > .context-drawer { display: none; }
 
 /* One disclosure for supporting context. Critical warnings remain outside it. */
@@ -262,15 +262,39 @@ code { font: var(--text-mono)/1.6 var(--mono); background: var(--page); padding:
 .running-item small { display: block; margin-top: 3px; font-size: var(--text-small); color: var(--muted-dim); }
 .running-item:hover strong { color: var(--green); }
 .muted-copy { font-size: var(--text-small); color: var(--muted-dim); margin: 0; }
-.activity-item { padding: 0 0 16px 16px; border-left: 1px solid var(--line); position: relative; margin-left: 3px; }
+.context-clear, .context-section > .empty-state.compact { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: var(--text-ui); }
+.context-section > .empty-state.compact { padding: 0; border: 0; background: none; text-align: left; flex-wrap: wrap; }
+.context-section > .empty-state.compact svg { margin: 0; }
+.context-clear svg { color: var(--green); width: 15px; height: 15px; }
+.activity-count { margin-left: auto; text-transform: none; letter-spacing: 0; color: var(--muted-dim); }
+.activity-item { padding: 0 0 10px 13px; border-left: 1px solid var(--line); position: relative; margin-left: 3px; font-size: var(--text-ui); overflow-wrap: anywhere; }
 .activity-item::before { content: ""; position: absolute; left: -4px; top: 5px; width: 5px; height: 5px; background: var(--color-unknown); border: 1px solid var(--page); border-radius: 50%; }
 .activity-item:last-child { padding-bottom: 0; border-left-color: transparent; }
 .activity-item time { font-size: var(--text-small); color: var(--muted-dim); }
-.activity-item p { font-size: var(--text-small); color: var(--muted); margin: 2px 0 0; line-height: 1.8; }
-.activity-link:not(.all-conversation) { display: block; }
-.activity-link .activity-item { padding-bottom: 16px; border-left-color: var(--line); }
-.activity-link:last-child .activity-item { padding-bottom: 0; border-left-color: transparent; }
-.activity-link:hover p { color: var(--green); }
+.activity-meta { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; font-size: var(--text-small); }
+.activity-skills { color: var(--muted); margin-left: auto; }
+.activity-preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; white-space: normal; line-height: 1.5; color: var(--ink); }
+.activity-full { margin-top: 6px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--inset); white-space: pre-wrap; }
+.timeline-thread-link { display: flex; align-items: center; gap: 6px; color: var(--green); min-height: 24px; }
+.timeline-thread-link > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.timeline-thread-link:hover > span:first-child { text-decoration: underline; }
+.activity-timeline summary, .resume-goal summary { cursor: pointer; border-radius: var(--radius-xs); }
+.activity-timeline summary:hover, .resume-goal summary:hover { background: var(--hover); }
+.activity-detail summary { display: block; list-style: none; }
+.activity-detail summary::-webkit-details-marker { display: none; }
+.activity-detail .activity-meta::before { content: '▸'; color: var(--muted); }
+.activity-detail[open] .activity-meta::before { content: '▾'; }
+.activity-detail[open] .activity-skills { display: none; }
+.activity-history > summary, .resume-goal summary { color: var(--green); font-size: var(--text-ui); padding-block: 5px; }
+.resume-goal summary { display: block; }
+:is(.resume-goal, .activity-history)[open] > summary .when-closed,
+:is(.resume-goal, .activity-history):not([open]) > summary .when-open,
+.resume-goal[open] .activity-preview { display: none; }
+@media (max-width: 1180px) {
+  .activity-timeline summary, .timeline-thread-link, .resume-goal summary { min-height: 44px; }
+  .activity-history > summary { padding-block: 12px; }
+  .activity-item, .activity-history > summary { font-size: var(--text-body); }
+}
 
 .thread-detail-title { font-size: 16px; font-weight: 550; margin: 0 0 9px; line-height: 1.6; }
 .state-badge { display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: var(--radius-xs); font: var(--text-mono)/1.6 var(--mono); letter-spacing: .02em; padding: 1px 6px; background: transparent; color: var(--muted); }
@@ -490,8 +514,7 @@ a.button { text-decoration: none; }
 .worker-pr { font-size: var(--text-small); color: var(--muted-dim); margin: 8px 0 0; overflow-wrap: anywhere; }
 .worker-pr.failed { color: var(--red); }
 .worker-pr a { color: var(--green); text-decoration: underline; }
-.timeline-kind { font: var(--text-mono)/1.6 var(--mono); letter-spacing: .06em; color: var(--green-deep); margin-right: 6px; }
-.activity-item p { overflow-wrap: anywhere; white-space: pre-wrap; }
+.timeline-kind { font: var(--text-mono)/1.6 var(--mono); letter-spacing: .04em; color: var(--green-deep); }
 .running-item span { min-width: 0; }
 .running-item strong { overflow-wrap: anywhere; }
 
@@ -895,8 +918,7 @@ h1 { font-size: 17px; letter-spacing: -.2px; color: var(--ink-strong); }
 .thread-detail-title { font-size: 15px; color: var(--ink-strong); }
 .repo-label { letter-spacing: .05em; }
 .detail-summary { font-size: var(--text-body); line-height: 1.6; color: var(--ink); }
-.activity-item p { font-size: var(--text-small); color: var(--muted); }
-.activity-item time { text-transform: uppercase; letter-spacing: .06em; }
+.activity-item time { letter-spacing: 0; }
 .running-item strong { color: var(--ink); }
 .running-item small { font-family: var(--mono); font-size: var(--text-mono); letter-spacing: .04em; }
 .muted-copy { font-size: var(--text-small); color: var(--muted-dim); }

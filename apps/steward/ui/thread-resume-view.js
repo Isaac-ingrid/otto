@@ -17,6 +17,17 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
     return [...new Set(waits.map(w => t(waitLabels[w.kind] ?? 'resumeUnknown')))].join(' · ');
   }
 
+  function inspectorGoal(goal, threadId) {
+    if (!goal || (goal.length <= 60 && !/[\r\n]/.test(goal))) return goal;
+    const prior = document.querySelector('#context-panel .resume-goal');
+    return h('details', { class: 'resume-goal', dataset: { threadId }, open: prior?.dataset.threadId === threadId && prior.open },
+      h('summary', { dataset: { focus: 'goal:' + threadId } },
+        h('span', { class: 'activity-preview' }, goal),
+        h('span', { class: 'when-closed' }, t('goalExpand')),
+        h('span', { class: 'when-open' }, t('goalCollapse'))),
+      h('div', null, goal));
+  }
+
   function resumeNode(facts, threadId, collapsible = false) {
     if (!facts) return null;
     const worker = facts.worker;
@@ -30,7 +41,7 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
       evidence.push(`${agentName(worker.agent)} · ${scope}`);
     }
     const rows = [
-      ['goal', facts.goal], ['resumeCurrent', current || t('resumeUnknown')],
+      ['goal', collapsible ? facts.goal : inspectorGoal(facts.goal, threadId)], ['resumeCurrent', current || t('resumeUnknown')],
       ['resumeEvidence', evidence.join(' · ') || t('resumeUnknown')],
       ['activityOn', waitingLabels(facts.waits)], ['activityNext', facts.next], ['activityDone', facts.done],
     ];

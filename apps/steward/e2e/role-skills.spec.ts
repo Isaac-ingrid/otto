@@ -220,7 +220,13 @@ test.describe("ADR-0012 Stage 3: Managed Role Skills browser E2E", () => {
       connector.completeReadonlyWorker(cmd, "All auth handlers verified.");
       await page.goto(`${server.baseUrl}/app/threads/${cmd.args.threadId}`);
       await expect(page.locator("#workspace")).toBeVisible();
-      await expect(page.locator("code.skill-sha-pill", { hasText: pillText }).first()).toBeVisible();
+      const dispatch = page.locator("#context-panel .activity-item").filter({
+        has: page.locator("code.skill-sha-pill", { hasText: pillText }),
+      }).first();
+      await expect(dispatch).toBeAttached();
+      if (!(await dispatch.isVisible())) await page.locator("#context-panel .activity-history > summary").click();
+      await dispatch.locator("summary").click();
+      await expect(dispatch.locator("code.skill-sha-pill", { hasText: pillText }).first()).toBeVisible();
     } finally {
       connector.close();
     }

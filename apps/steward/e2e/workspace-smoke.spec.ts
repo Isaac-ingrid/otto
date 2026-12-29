@@ -1324,3 +1324,137 @@ test("Owner token survives redraws and low-height search scrolls internally", as
   expect(await dialog.evaluate(el => el.scrollHeight - el.clientHeight)).toBe(0);
   await page.setViewportSize({ width: 1280, height: 720 });
 });
+
+function seedActivity() {
+  const goal = "Check the release notes and document the migration steps. ".repeat(12);
+  const { threadId } = server.ledger.threads.create({ title: "Release checklist", goal });
+  const events = [
+    "Awaiting signoff.\nNeedleArchive needs a decision.",
+    "Prepare the checklist.\n- Verify the documentation",
+    "Check the deployment.\n" + "A long line of review notes. ".repeat(50),
+    "Ready",
+    "**Confirm the release**\n" + "revision".repeat(50),
+  ];
+  events.forEach((text, i) => server.ledger.timeline.add(threadId, i === 0 ? "question" : "note", text, null));
+  return { threadId, goal, events, ids: server.ledger.timeline.list(threadId).slice(-5).map(row => row.id) };
+}
+
+test("Recent activity separates disclosure from navigation and preserves reading across live updates", async () => {
+  const { threadId, goal, events, ids } = seedActivity();
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await signInToWorkspace(page, server);
+  const panel = page.locator("#context-panel");
+  const timeline = panel.locator(".activity-timeline");
+  const history = timeline.locator(".activity-history");
+  const item = (index: number) => timeline.locator(`[data-timeline-id="${ids[index]}"]`);
+  const checkRecent = async () => {
+    await expect(timeline).toHaveCount(1);
+    await expect(timeline.locator(".activity-item:visible")).toHaveCount(3);
+    await expect(history).toHaveJSProperty("open", false);
+    expect(await timeline.locator(".activity-item:visible").evaluateAll(rows => rows.map(row => row.getAttribute("data-timeline-id"))))
+      .toEqual(ids.slice(-3).reverse().map(String));
+    await expect(item(3).locator("summary")).toHaveCount(0);
+    await expect(item(4).locator(".activity-full")).toBeHidden();
+  };
+  await checkRecent();
+  await expect(panel.locator(":scope > section > .section-title")).toHaveText([/Needs you/, /Recent activity/, /Running/]);
+  await history.locator(":scope > summary").click();
+  await expect(history.locator(".activity-full:visible")).toHaveCount(0);
+  await item(0).locator("summary").click();
+  await expect(item(0).locator(".activity-full")).toHaveText(events[0]!);
+  await history.locator(":scope > summary").click();
+  await item(4).locator("summary").click();
+  await expect(page).toHaveURL(/\/app$/);
+  await expect(item(4).locator(".activity-full")).toBeVisible();
+  await expect(timeline.locator("a details, a button")).toHaveCount(0);
+  const link = item(4).getByRole("link", { name: "Release checklist" });
+  await expect(link).toHaveAttribute("href", "/app/threads/" + threadId);
+  await link.click();
+  await checkRecent();
+  await expect(panel.locator(".inspector-section > .section-title")).toHaveText([/Recent activity/, /Workers/, /Evidence/]);
+  const goalFold = panel.locator(".resume-goal");
+  await expect(goalFold).toHaveJSProperty("open", false);
+  await goalFold.locator("summary").click();
+  await expect(goalFold.locator("div")).toHaveText(goal.trim());
+  await goalFold.locator("summary").click();
+  const reading = item(2).locator("summary");
+  await reading.press("Enter");
+  await expect(item(2).locator(".activity-full")).toBeVisible();
+  await reading.evaluate(el => el.scrollIntoView({ block: "center" }));
+  const y = (await reading.boundingBox())!.y;
+  server.ledger.timeline.add(threadId, "started", "New live event", null);
+  await expect(timeline.locator(".activity-item").first()).toContainText("New live event");
+  await expect(history).toHaveJSProperty("open", true);
+  await expect(reading).toBeFocused();
+  expect(Math.abs((await reading.boundingBox())!.y - y)).toBeLessThan(2);
+  expect(await item(2).locator(".activity-full").textContent()).toBe(events[2]);
+  await history.locator(":scope > summary").click();
+  server.ledger.timeline.add(threadId, "note", "Another live event", null);
+  await expect(timeline.locator(".activity-item").first()).toContainText("Another live event");
+  await expect(history).toHaveJSProperty("open", false);
+});
+
+test("Global search reveals and highlights a collapsed earlier timeline event", async () => {
+  const { events, ids } = seedActivity();
+  await signInToWorkspace(page, server);
+  await page.locator('[data-action="global-search"]').click();
+  await page.locator("#search-palette-input").fill("NeedleArchive");
+  await page.locator(".sp-item").filter({ hasText: "NeedleArchive" }).click();
+  const item = page.locator(`#context-panel .activity-history[open] [data-timeline-id="${ids[0]}"]`);
+  await expect(item).toHaveClass(/flash/);
+  await expect(item.locator("summary")).toBeFocused();
+  await expect(item.locator(".activity-full")).toBeInViewport();
+  expect(await item.locator(".activity-full").textContent()).toBe(events[0]);
+});
+
+test("Mobile recent activity keeps large touch targets and one scrollable overlay", async () => {
+  seedActivity();
+  const mobile = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  try {
+    await mobile.route("**/*", route => new URL(route.request().url()).origin === server.baseUrl
+      ? route.continue() : route.abort("blockedbyclient"));
+    await mobile.addInitScript(() => localStorage.setItem("otto.setup.securitySkipped", "true"));
+    const phone = await mobile.newPage();
+    await signInToWorkspace(phone, server);
+    const toggle = phone.locator(".detail-toggle:visible");
+    await toggle.tap();
+    const panel = phone.locator("#context-panel");
+    await expect(panel).toHaveAttribute("role", "dialog");
+    const summary = panel.locator(".activity-detail > summary").first();
+    await summary.tap();
+    await expect(panel.locator(".activity-full").first()).toBeVisible();
+    for (const target of [summary, panel.locator(".timeline-thread-link").first(), panel.locator(".activity-history > summary")]) {
+      expect((await target.boundingBox())!.height).toBeGreaterThanOrEqual(44);
+    }
+    expect(await panel.evaluate(el => ({
+      width: innerWidth, height: innerHeight,
+      overflow: el.scrollWidth > el.clientWidth || document.documentElement.scrollWidth > innerWidth,
+      nested: [...el.querySelectorAll("*")].some(child => /auto|scroll/.test(getComputedStyle(child).overflowY) && child.scrollHeight > child.clientHeight),
+      scrollable: el.scrollHeight > el.clientHeight,
+    }))).toEqual({ width: 390, height: 844, overflow: false, nested: false, scrollable: true });
+    await summary.focus();
+    await phone.keyboard.press("Tab");
+    await expect(panel.locator(".timeline-thread-link").first()).toBeFocused();
+    await phone.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+    await expect(toggle).toBeFocused();
+  } finally {
+    await mobile.close();
+  }
+});
+
+test("Global search falls back to the worker when an earlier event has left the loaded window", async () => {
+  const ledger = server.ledger;
+  const { threadId } = ledger.threads.create({ title: "Build status", goal: "" });
+  const workerId = "w_history";
+  ledger.workers.register({ workerId, threadId, deviceId: "dev", mode: "write", repoId: "repo", branch: "otto/build", agent: "pi" });
+  ledger.timeline.add(threadId, "stall", "WindowBoundaryCheck", { workerId });
+  for (let i = 0; i < 41; i++) ledger.timeline.add(threadId, "note", "Build step " + i, null);
+  await signInToWorkspace(page, server);
+  await page.locator('[data-action="global-search"]').click();
+  await page.locator("#search-palette-input").fill("WindowBoundaryCheck");
+  await page.locator(".sp-item").filter({ hasText: "WindowBoundaryCheck" }).click();
+  await expect(page.locator("#toast")).toContainText("outside the loaded history");
+  await expect(page.locator("#context-panel .activity-history")).toHaveJSProperty("open", false);
+  await expect(page.locator('[data-worker-card="w_history"]')).toBeInViewport();
+});

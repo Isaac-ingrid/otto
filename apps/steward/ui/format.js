@@ -60,6 +60,52 @@ export function plainText(text) {
     .trim();
 }
 
+// Budget roughly two narrow columns per wide grapheme. CSS handles the actual
+// font and panel width. Stop iterating as soon as the excerpt is full.
+const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
+function compactLine(line) {
+  let width = 0;
+  let boundary = 0;
+  for (const { segment, index } of graphemes.segment(line)) {
+    width += /\P{ASCII}|[MW]/u.test(segment) ? 2 : 1;
+    if (width > 64) return line.slice(0, boundary || index).trimEnd() + '…';
+    if (width >= 42 && /[\s,，、;；:：]/.test(segment)) boundary = index;
+  }
+  return line;
+}
+
+/** Deterministic excerpt only. Keep the original event intact for disclosure. */
+export function activityPreview(entry, codeLabel = 'includes code') {
+  const raw = String(entry.text ?? '');
+  const clean = plainText(raw
+    .replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, () => ' [' + codeLabel + '] ')
+    .replace(/^[ \t]*(?:>[ \t]*)?(?:[-+*•]|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/gm, '')
+    .replace(/!?\[([^\]\n]+)\]\([^()\n]*\)/g, '$1')
+    .replace(/(^|\s)(\*{1,2}|__?)([^*_\n]+?)\2(?=\s|\p{P}|$)/gu, '$1$3'));
+  let line = clean;
+  if (entry.kind === 'dispatch') {
+    line = line.replace(/^(?:已?派发给|dispatched to)\s+[^：]{1,400}?(?:：|: )\s*/i,
+      prefix => /离线|暂挂|offline|blocked/i.test(prefix) ? prefix : '');
+  } else if (entry.kind === 'report') {
+    line = line.replace(/^(?:(?:只读探针)?汇报|report)\s*[（(]([^）)]+)[）)]\s*[:：]\s*/i, '$1 · ');
+  }
+  // Prefer the sentence containing an important outcome, even after boilerplate.
+  // Quote its context rather than assigning a new status to the event.
+  line ||= clean || raw.trim();
+  const important = /阻塞|受阻|失败|未通过|待确认|待审批|离线|暂挂|\b(?:blocked|failed|failure|pending[_ ](?:review|approval|confirmation))\b/i;
+  const sentences = line.split(/(?<=[。！？])\s*|(?<=[.!?])\s+/);
+  const sentence = sentences.find(part => important.test(part)) || sentences[0];
+  const preview = compactLine(sentence);
+  const status = important.exec(sentence);
+  if (status && !important.test(preview)) {
+    const parts = graphemes.segment(sentence);
+    let start = status.index;
+    for (let i = 0; i < 8 && start; i++) start = parts.containing(start - 1).index;
+    return '…' + compactLine(sentence.slice(start));
+  }
+  return preview;
+}
+
 // ---- text with a little markup -----------------------------------------------------------------
 // Agents write plain text with the odd list, `code`, **bold** or link, and the card templates use
 // the same small subset. Parsing gives structure (never HTML); the DOM layer decides how to draw it.

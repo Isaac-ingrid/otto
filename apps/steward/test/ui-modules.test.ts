@@ -2,6 +2,8 @@
 import { WATCH_KEYS } from "../ui/intent-watches.js";
 import { createResumeTracker, reportedDone, resumeFacts } from "../ui/model.js";
 import { ACTIVITY_KEYS } from "../ui/activity-view.js";
+import { createActivityTimeline } from "../ui/activity-timeline-view.js";
+import { activityPreview } from "../ui/format.js";
 import { h, svg, renderMobileCount } from "../ui/dom.js";
 // The workspace's browser code, tested where it can be: the pure modules (format.js, model.js,
 // i18n.js) run here directly, and the files that need a DOM are checked as shipped — through
@@ -229,7 +231,7 @@ describe("interface copy", () => {
   });
 
   it("names every timeline event the ledger writes", () => {
-    for (const kind of ["user_instruction", "handoff_materials", "dispatch", "started", "progress", "report", "question", "settled", "lost", "resumed", "machine_status", "note", "stall", "routine", "followup"]) {
+    for (const kind of ["user_instruction", "handoff_materials", "dispatch", "started", "progress", "report", "question", "settled", "lost", "resumed", "machine_status", "note", "stall", "routine", "followup", "session_rotated", "answer", "intervention"]) {
       expect(`kind_${kind}` in STRINGS, kind).toBe(true);
     }
   });
@@ -1906,6 +1908,45 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     return { walk, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
   }
 
+  it("groups the latest three matching events and keeps skill details and expansion scoped", () => {
+    const { walk, restore } = stubDom();
+    const locale = getLocale();
+    try {
+      setLocale("zh");
+      const view = createActivityTimeline({ ago: () => "刚刚", urlFor: () => "/app/threads/a" });
+      const activity = [1, 2, 3, 4, 5, 6].map(id => ({
+        id, text: "OK", kind: id === 4 ? "session_rotated" : "dispatch",
+        projectId: id > 4 ? "other" : "p", threadId: "a",
+        skills: id === 3 ? [{ slug: "audit", sha256: "123456789" }] : [],
+      }));
+      const thread = { id: "a", title: "Review", timeline: activity };
+      const snapshot = { activity, threads: [thread] };
+      const project = { projectId: "p" };
+      const render = (id?: number) => walk(view.render(snapshot, null, project, null, id));
+      const nodes = render();
+      const items = nodes.filter(n => n.dataset.timelineId);
+      expect(items.map(n => n.dataset.timelineId)).toEqual(["4", "3", "2", "1"]);
+      const history = nodes.find(n => n.tag === "details" && n.children.includes(items[3]))!;
+      expect(history.props.open).toBeUndefined();
+      expect(walk(history).filter(n => n.dataset.timelineId)).toEqual([items[3]]);
+      expect(walk(items[0]).some(n => n.children.includes("会话已轮换"))).toBe(true);
+      expect(walk(items[0]).some(n => n.tag === "summary")).toBe(false);
+      expect(walk(items[1]).some(n => n.children.includes("含 1 个技能"))).toBe(true);
+      expect(walk(items[1]).find(n => n.tag === "code")?.children).toEqual(["audit@1234567"]);
+      expect(nodes.filter(n => n.tag === "a")).toHaveLength(4);
+      expect(nodes.some(n => n.children.includes("已加载 4 条"))).toBe(true);
+      const open = (rows: typeof nodes) => rows.filter(n => n.tag === "details" && n.props.open !== undefined);
+      expect(open(render(3))).toHaveLength(1);
+      expect(open(walk(view.render(snapshot, thread, null, null, null)))).toHaveLength(0);
+      expect(open(render())).toHaveLength(1);
+      view.render({ ...snapshot, activity: [] }, null, null, null, null);
+      expect(open(render())).toHaveLength(0);
+    } finally {
+      setLocale(locale);
+      restore();
+    }
+  });
+
   it("links every Settings tab to its panel and reveals errors without opening other groups", async () => {
     const { walk, restore } = stubDom();
     try {
@@ -2178,6 +2219,28 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     } finally {
       setLocale(locale);
     }
+  });
+});
+
+describe("activity excerpts", () => {
+  it("reduces markup and fenced code to readable text without changing short events", () => {
+    const preview = (text: string) => activityPreview({ kind: "note", text });
+    expect(preview("Ready")).toBe("Ready");
+    expect(preview("## Check\n- **Read**   [docs](https://example.test)\n1. *Verify*")).toBe("Check Read docs Verify");
+    expect(preview("Build\n```js\nthrow 42;\n```")).toBe("Build [includes code]");
+    expect(activityPreview({ kind: "user_instruction", text: "# 部署\n~~~sh\nsecret" }, "含代码片段")).toBe("部署 [含代码片段]");
+    expect(preview("First step. Another step.")).toBe("First step.");
+  });
+
+  it("keeps dispatch actions, report outcomes and late blockers, cutting only at grapheme boundaries", () => {
+    expect(activityPreview({ kind: "dispatch", text: "派发给 Windows-01（技能 audit）：检查登录。补充说明" })).toBe("检查登录。");
+    expect(activityPreview({ kind: "report", text: "汇报（blocked）：**测试未通过**。更多" })).toBe("blocked · 测试未通过。");
+    for (const issue of ["待确认", "失败", "阻塞", "failed", "pending review"]) {
+      expect(activityPreview({ kind: "note", text: "Setup done! " + "x".repeat(100) + " " + issue })).toContain(issue);
+    }
+    const family = "👩‍👩‍👧‍👦";
+    expect(activityPreview({ kind: "note", text: family.repeat(45) })).toBe(family.repeat(32) + "…");
+    expect(activityPreview({ kind: "note", text: "文".repeat(23) + "，" + "字".repeat(30) })).toBe("文".repeat(23) + "…");
   });
 });
 
