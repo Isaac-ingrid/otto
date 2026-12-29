@@ -72,9 +72,36 @@ describe("otto pi extension (connector-pi.md §7, ADR-0001)", () => {
       "labels",
       "htmlPath",
       "htmlKind",
+      "video",
+      "keyframes",
       "screenshots",
       "decisionOptions",
     ]);
+  });
+
+  it("keeps otto-pi.ts and MCP report-server.mjs report tool schemas aligned", async () => {
+    const { spawnSync } = await import("node:child_process");
+    const { join } = await import("node:path");
+    const pi = fresh();
+    const piTool = pi.tools.get("report")!;
+    const piKeys = Object.keys(piTool.parameters.properties as Record<string, unknown>).sort();
+    const piRequired = [...((piTool.parameters as { required?: string[] }).required ?? [])].sort();
+
+    const serverPath = join(import.meta.dirname, "../src/mcp/report-server.mjs");
+    const input = [
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "test", version: "1.0.0" } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    ].join("\n") + "\n";
+    const res = spawnSync(process.execPath, [serverPath], { input, encoding: "utf8" });
+    expect(res.status).toBe(0);
+    const replies = res.stdout.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { id?: number; result?: { tools?: Array<{ name: string; inputSchema: { properties: Record<string, unknown>; required?: string[] } }> } });
+    const mcpReport = replies.find((r) => r.id === 2)?.result?.tools?.find((t) => t.name === "report");
+    expect(mcpReport).toBeDefined();
+    const mcpKeys = Object.keys(mcpReport!.inputSchema.properties).sort();
+    const mcpRequired = [...(mcpReport!.inputSchema.required ?? [])].sort();
+
+    expect(mcpKeys).toEqual(piKeys);
+    expect(mcpRequired).toEqual(piRequired);
   });
 
   it("keeps unbundled otto-pi.ts and report-server.mjs label vocabularies locked to @isaac2ingrid/protocol", async () => {
