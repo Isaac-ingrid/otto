@@ -178,9 +178,124 @@ describe("CodexAdapter invocation and capabilities", () => {
     expect(argv).toContain("read-only");
     expect(argv).toContain('sandbox_mode="read-only"');
     expect(argv).toContain('approval_policy="never"');
+    expect(argv).toContain('mcp_servers.otto.tools.report.approval_mode="approve"');
+    expect(argv).toContain('mcp_servers.otto.tools.propose.approval_mode="approve"');
     expect(argv).not.toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(settledOf("w-codex-ro")[0]!.outcome).toBe("unreported");
     expect(settledOf("w-codex-ro")[0]!.lastText).toBe("Readonly review complete.");
+  });
+
+  it("keeps final post-tool assistant text, propagates failed report MCP errors, and approves only report on rewrite pass", async () => {
+    setup([
+      [
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "msg_1", type: "agent_message", text: "Early narration that should not drown final report." },
+          },
+        },
+        {
+          emit: {
+            type: "item.started",
+            item: { id: "cmd_1", type: "command_execution", command: "git status" },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "cmd_1", type: "command_execution", command: "git status", status: "completed" },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "msg_2", type: "agent_message", text: "Mid-run note: cross-process case still checking." },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: {
+              id: "rep_fail_1",
+              type: "mcp_tool_call",
+              server: "otto",
+              tool: "report",
+              status: "failed",
+              arguments: { status: "done", summary: "attempt 1" },
+              error: { message: "MCP tool call requires approval, but approval policy is never" },
+            },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "msg_3", type: "agent_message", text: "## Final Report\nAll 3 risks verified with line numbers." },
+          },
+        },
+      ],
+      [
+        {
+          emit: {
+            type: "item.completed",
+            item: {
+              id: "rep_fail_2",
+              type: "mcp_tool_call",
+              server: "otto",
+              tool: "report",
+              status: "failed",
+              arguments: { status: "done", summary: "attempt 2" },
+              error: { message: "MCP tool call requires approval, but approval policy is never" },
+            },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "msg_4", type: "agent_message", text: "Report rejected by approval policy." },
+          },
+        },
+      ],
+    ]);
+
+    await adapter.start(spec({ workerId: "w-codex-ro", mode: "readonly" }));
+    await waitFor(() => settledOf("w-codex-ro")[0], 10_000, "rewrite settle");
+
+    const argvs = readLog(ARGV_LOG()) as unknown as string[][];
+    expect(argvs).toHaveLength(2);
+    expect(argvs[0]).toContain('mcp_servers.otto.tools.report.approval_mode="approve"');
+    expect(argvs[0]).toContain('mcp_servers.otto.tools.propose.approval_mode="approve"');
+    expect(argvs[1]).toContain('mcp_servers.otto.tools.report.approval_mode="approve"');
+    expect(argvs[1]).not.toContain('mcp_servers.otto.tools.propose.approval_mode="approve"');
+
+    const settled = settledOf("w-codex-ro")[0]!;
+    expect(settled.outcome).toBe("unreported");
+    expect(settled.lastText).toBe("## Final Report\nAll 3 risks verified with line numbers.");
+    expect(settled.errorMessage).toBe("MCP tool call requires approval, but approval policy is never");
+  });
+
+  it("preserves pre-tool assistant text when a turn ends after a tool call without another assistant message", async () => {
+    setup([
+      [
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "msg_1", type: "agent_message", text: "Only message before tool." },
+          },
+        },
+        {
+          emit: {
+            type: "item.completed",
+            item: { id: "cmd_1", type: "command_execution", command: "ls", status: "completed" },
+          },
+        },
+      ],
+      [],
+    ]);
+
+    await adapter.start(spec({ workerId: "w-codex-ro", mode: "readonly" }));
+    await waitFor(() => settledOf("w-codex-ro")[0], 10_000, "pre-tool text settle");
+    expect(settledOf("w-codex-ro")[0]!.outcome).toBe("unreported");
+    expect(settledOf("w-codex-ro")[0]!.lastText).toBe("Only message before tool.");
   });
 
   it("writes image attachments to temp files and passes `-i <path>`", async () => {

@@ -134,6 +134,31 @@ function tomlStringArray(values: string[]): string {
   return `[${values.map((v) => tomlString(v)).join(", ")}]`;
 }
 
+/** Extracts a concise failure reason from a failed Codex `mcp_tool_call` item. */
+function extractCodexMcpError(item: Record<string, unknown>): string | null {
+  let raw: string | null = null;
+  if (typeof item.error === "string" && item.error.trim().length > 0) {
+    raw = item.error.trim();
+  } else {
+    const errObj = typeof item.error === "object" && item.error !== null ? (item.error as Record<string, unknown>) : null;
+    if (typeof errObj?.message === "string" && errObj.message.trim().length > 0) {
+      raw = errObj.message.trim();
+    } else {
+      const resultObj =
+        typeof item.result === "object" && item.result !== null ? (item.result as Record<string, unknown>) : null;
+      const content = Array.isArray(resultObj?.content) ? (resultObj.content as Array<Record<string, unknown>>) : null;
+      if (content) {
+        const text = content
+          .map((entry) => (typeof entry?.text === "string" ? entry.text.trim() : ""))
+          .filter(Boolean)
+          .join(" ");
+        if (text.length > 0) raw = text;
+      }
+    }
+  }
+  return raw ? redactText(raw) : null;
+}
+
 /** Matches Otto's MCP `report` tool across Codex `mcp_tool_call` shapes (`server: "otto", tool: "report"` or namespaced). */
 export function isCodexReportTool(server: unknown, tool: unknown): boolean {
   if (typeof tool !== "string") return false;
@@ -241,10 +266,13 @@ interface WorkerRuntime {
   isRewritePass: boolean;
   rewriteGuardAborted: boolean;
   savedLastText?: string;
+  savedReportError?: string | null;
   priorUsage?: SessionUsage;
   promptAcceptedNotified: boolean;
   /** Deferred `record.type === "error"` detail; cleared if `turn.completed` arrives later. */
   pendingStreamError: string | null;
+  /** Last failed Otto MCP `report` error message in the current turn (cleared on a successful report). */
+  lastReportError: string | null;
   interrupting: boolean;
   resultSeen: boolean;
   turn: number;
@@ -388,6 +416,11 @@ export class CodexAdapter implements AgentAdapter {
       "-c",
       "mcp_servers.otto.enabled=true",
       "-c",
+      `mcp_servers.otto.tools.report.approval_mode=${tomlString("approve")}`,
+      ...(!options?.rewriteSessionId
+        ? ["-c", `mcp_servers.otto.tools.propose.approval_mode=${tomlString("approve")}`]
+        : []),
+      "-c",
       `developer_instructions=${tomlString(WORKER_SYSTEM_PROMPT)}`,
     );
 
@@ -495,6 +528,7 @@ export class CodexAdapter implements AgentAdapter {
       rewriteGuardAborted: false,
       promptAcceptedNotified: false,
       pendingStreamError: null,
+      lastReportError: null,
       interrupting: false,
       resultSeen: false,
       turn: 0,
@@ -751,6 +785,7 @@ export class CodexAdapter implements AgentAdapter {
         }
         runtime.turn += 1;
         runtime.pendingText = "";
+        runtime.lastReportError = null;
         this.observeModel(runtime, spec, record.model);
         this.observeModelFromRollout(runtime, spec);
         this.emit({ type: "progress", workerId: runtime.workerId, phase: "thinking", turn: runtime.turn });
@@ -773,6 +808,7 @@ export class CodexAdapter implements AgentAdapter {
         }
         const telemetry = this.snapshotTelemetry(runtime);
         if (itemType === "command_execution") {
+          runtime.pendingText = "";
           runtime.window.hadWork = true;
           this.emit({
             type: "progress",
@@ -784,6 +820,7 @@ export class CodexAdapter implements AgentAdapter {
             ...(telemetry ? { telemetry } : {}),
           });
         } else if (itemType === "mcp_tool_call") {
+          runtime.pendingText = "";
           const toolName = typeof item.tool === "string" ? item.tool : "mcp";
           const displayTool = isCodexReportTool(item.server, item.tool)
             ? "report"
@@ -827,9 +864,11 @@ export class CodexAdapter implements AgentAdapter {
           runtime.lastToolMs = Math.max(0, Date.now() - startedAt);
         }
         if (itemType === "agent_message" && typeof item.text === "string") {
-          runtime.pendingText = runtime.pendingText ? `${runtime.pendingText}\n${item.text}` : item.text;
           runtime.liveEntries.push({ id: itemId, role: "assistant", text: item.text });
-          runtime.window.lastAssistant = { stopReason: "stop", text: runtime.pendingText };
+          if (item.text.trim().length > 0) {
+            runtime.pendingText = runtime.pendingText ? `${runtime.pendingText}\n${item.text}` : item.text;
+            runtime.window.lastAssistant = { stopReason: "stop", text: runtime.pendingText };
+          }
           const telemetry = this.snapshotTelemetry(runtime);
           this.emit({
             type: "progress",
@@ -841,6 +880,7 @@ export class CodexAdapter implements AgentAdapter {
           return;
         }
         if (itemType === "command_execution") {
+          runtime.pendingText = "";
           runtime.window.hadWork = true;
           const cmd = typeof item.command === "string" ? item.command : "";
           runtime.liveEntries.push({
@@ -852,6 +892,7 @@ export class CodexAdapter implements AgentAdapter {
           return;
         }
         if (itemType === "file_change") {
+          runtime.pendingText = "";
           runtime.window.hadWork = true;
           const changes = Array.isArray(item.changes) ? (item.changes as Array<Record<string, unknown>>) : [];
           const firstPath = typeof changes[0]?.path === "string" ? changes[0].path : undefined;
@@ -872,6 +913,7 @@ export class CodexAdapter implements AgentAdapter {
           return;
         }
         if (itemType === "web_search") {
+          runtime.pendingText = "";
           runtime.window.hadWork = true;
           const query = typeof item.query === "string" ? item.query : undefined;
           this.emit({
@@ -885,14 +927,22 @@ export class CodexAdapter implements AgentAdapter {
           return;
         }
         if (itemType === "mcp_tool_call") {
+          runtime.pendingText = "";
           const server = item.server;
           const tool = item.tool;
           const args = item.arguments;
           const failed = item.status === "failed";
           if (!failed && isCodexReportTool(server, tool)) {
             const report = normalizeReport(args);
-            if (report) runtime.window.report = report;
+            if (report) {
+              runtime.window.report = report;
+              runtime.lastReportError = null;
+            }
           } else {
+            if (failed && isCodexReportTool(server, tool)) {
+              const errMsg = extractCodexMcpError(item);
+              if (errMsg) runtime.lastReportError = errMsg;
+            }
             runtime.window.hadWork = true;
             if (!failed && isCodexProposalTool(server, tool)) {
               const proposal = normalizeProposal(args);
@@ -964,7 +1014,7 @@ export class CodexAdapter implements AgentAdapter {
         runtime.window.lastAssistant = {
           stopReason: "error",
           errorMessage: detail,
-          text: runtime.pendingText,
+          text: runtime.pendingText || runtime.window.lastAssistant?.text || "",
         };
         runtime.resultSeen = true;
         this.observeModelFromRollout(runtime, spec);
@@ -1075,9 +1125,11 @@ export class CodexAdapter implements AgentAdapter {
 
     if (runtime.isRewritePass) {
       if (adjudicated.outcome === "unreported" || adjudicated.outcome === "aborted") {
+        const reportError = runtime.lastReportError ?? runtime.savedReportError ?? undefined;
         adjudicated = {
           outcome: "unreported",
           lastText: runtime.savedLastText || adjudicated.lastText,
+          ...(reportError ? { errorMessage: reportError } : {}),
         };
       }
     } else {
@@ -1090,8 +1142,17 @@ export class CodexAdapter implements AgentAdapter {
         !runtime.stopping &&
         !runtime.interrupting;
       if (shouldRewrite && runtime.sessionId) {
-        const launched = await this.launchRewritePass(runtime, runtime.sessionId, adjudicated.lastText, combinedUsage);
+        const launched = await this.launchRewritePass(
+          runtime,
+          runtime.sessionId,
+          adjudicated.lastText,
+          combinedUsage,
+          runtime.lastReportError,
+        );
         if (launched) return;
+      }
+      if (adjudicated.outcome === "unreported" && runtime.lastReportError && !adjudicated.errorMessage) {
+        adjudicated = { ...adjudicated, errorMessage: runtime.lastReportError };
       }
     }
 
@@ -1118,6 +1179,7 @@ export class CodexAdapter implements AgentAdapter {
     sessionId: string,
     savedLastText: string | undefined,
     priorUsage: SessionUsage | undefined,
+    savedReportError: string | null = null,
   ): Promise<boolean> {
     const launch = this.launchResolution;
     if (launch.error) return false;
@@ -1148,8 +1210,10 @@ export class CodexAdapter implements AgentAdapter {
       isRewritePass: true,
       rewriteGuardAborted: false,
       savedLastText,
+      savedReportError,
       priorUsage,
       pendingStreamError: null,
+      lastReportError: null,
       interrupting: false,
       resultSeen: false,
       turn: 0,
@@ -1209,6 +1273,7 @@ export class CodexAdapter implements AgentAdapter {
         type: "settled",
         workerId: runtime.workerId,
         outcome: "unreported",
+        ...(runtime.savedReportError ? { errorMessage: runtime.savedReportError } : {}),
         lastText: runtime.savedLastText?.slice(0, 4000),
         ...(runtime.priorUsage ? { usage: runtime.priorUsage } : {}),
       });
@@ -1221,7 +1286,7 @@ export class CodexAdapter implements AgentAdapter {
       runtime.window.lastAssistant = {
         stopReason: "error",
         errorMessage: runtime.pendingStreamError,
-        text: runtime.pendingText,
+        text: runtime.pendingText || runtime.window.lastAssistant?.text || "",
       };
       runtime.pendingStreamError = null;
       runtime.resultSeen = true;

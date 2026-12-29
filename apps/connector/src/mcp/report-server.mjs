@@ -38,6 +38,12 @@ const REPORT_TOOL = {
     "Report the outcome of this task to the user via Otto. This must be your LAST " +
     "action when the task is finished, blocked, or needs a user decision. Put questions " +
     "for the user in `question` (with status needs_decision); do not ask in plain text.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: {
     type: "object",
     properties: {
@@ -121,6 +127,12 @@ const PROPOSE_TOOL = {
   name: "propose",
   description:
     "Submit a bounded `readonly_probe` (inspect a registered repository read-only) or `advisor_consult` (request a cross-model read-only second opinion, max 2 per worker) to Otto Steward. Asynchronous and non-blocking: never fabricate results.",
+  annotations: {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
   inputSchema: {
     type: "object",
     additionalProperties: false,

@@ -52,8 +52,16 @@ describe("otto MCP report + propose server (issue #17, ADR-0008 Stage 3)", () =>
     const replies = lines(stdout);
     expect(replies).toHaveLength(3); // the notification gets NO response
     expect(replies[0]).toMatchObject({ id: 1, result: { capabilities: { tools: {} } } });
-    const tools = replies[1]!.result as { tools: Array<{ name: string; inputSchema: Record<string, unknown> }> };
+    const tools = replies[1]!.result as { tools: Array<{ name: string; annotations?: Record<string, unknown>; inputSchema: Record<string, unknown> }> };
     expect(tools.tools.map((t) => t.name)).toEqual(["report", "propose"]);
+    for (const tool of tools.tools) {
+      expect(tool.annotations).toEqual({
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      });
+    }
     expect(tools.tools[0]!.inputSchema.required).toContain("status");
     expect(tools.tools[0]!.inputSchema.required).toContain("summary");
     expect(tools.tools[0]!.inputSchema.properties).toHaveProperty("answer");

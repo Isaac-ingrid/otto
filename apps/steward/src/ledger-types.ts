@@ -1090,7 +1090,13 @@ export function settledQuestionText(outcome: string, errorClass: string | null, 
     typeof event.errorMessage === "string" && event.errorMessage.length > 0 ? event.errorMessage : "";
   const detail = errorMessage || lastText ? `（${(errorMessage || lastText).slice(0, 160)}）` : "";
   if (outcome === "unreported") {
-    return `worker 结束时没有产出汇报。${lastText ? `最后说：${lastText.slice(0, 300)}` : ""}`;
+    const cause = errorMessage ? `汇报失败原因：${errorMessage.slice(0, 240)}。` : "";
+    const excerpt = lastText
+      ? lastText.length <= 1600
+        ? lastText
+        : `${lastText.slice(0, 1000)}\n…（已省略中间 ${lastText.length - 1500} 字）…\n${lastText.slice(-500)}`
+      : "";
+    return `worker 结束时没有产出汇报。${cause}${excerpt ? `最后说：${excerpt}` : ""}`;
   }
   switch (errorClass) {
     case "auth":

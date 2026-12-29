@@ -855,6 +855,32 @@ describe("settled outcomes and broken follow the rules table (steward.md §5.3, 
     fake.close();
   }, 30_000);
 
+  it("unreported preserves report failure errorMessage and both head and tail of long final output", async () => {
+    const { fake, workerId } = await runningWorker("长汇报截断核验");
+    const longReport = `HEAD_MARKER ${"分析正文。".repeat(420)} TAIL_MARKER_COMPLETE`;
+    await fake.emit("settled", workerId, {
+      type: "settled",
+      outcome: "unreported",
+      errorMessage: "MCP tool call requires approval, but approval policy is never",
+      lastText: longReport,
+    });
+    const snap = await waitFor(
+      () => ownerStub().debugSnapshot(),
+      (s) => s.questions.some((x) => x.workerId === workerId),
+      "unreported long question",
+    );
+    const q = snap.questions.find((x) => x.workerId === workerId)!;
+    expect(q).toMatchObject({ status: "open", kind: "unreported" });
+    expect(q.text).toContain("汇报失败原因：MCP tool call requires approval, but approval policy is never");
+    expect(q.text).toContain("HEAD_MARKER");
+    expect(q.text).toContain("TAIL_MARKER_COMPLETE");
+    expect(q.text).toContain("已省略中间");
+    const wake = snap.wakes.find((w) => w.dedupeKey === `settled:${workerId}:2`);
+    expect(wake?.text).toContain("汇报失败原因：MCP tool call requires approval");
+    expect(wake?.text).toContain("TAIL_MARKER_COMPLETE");
+    fake.close();
+  }, 30_000);
+
   it("the broken event opens a question, pushes, and wakes the steward", async () => {
     const { fake, workerId } = await runningWorker("自动恢复两次都失败");
     await fake.emit("settled", workerId, { type: "settled", outcome: "error", errorClass: "transient" });
