@@ -27,4 +27,11 @@ export class AgentModelConfig {
     else sql`INSERT INTO sh_agent_model_default (deviceId, agent, model, updatedAt) VALUES (${deviceId}, ${agent}, ${model}, ${Date.now()})
       ON CONFLICT(deviceId, agent) DO UPDATE SET model = excluded.model, updatedAt = excluded.updatedAt`;
   }
+
+  clear(deviceId: string, agent: string): string | null {
+    const previous = this.get(deviceId, agent);
+    if (previous === null) return null;
+    this.sql`DELETE FROM sh_agent_model_default WHERE deviceId = ${deviceId} AND agent = ${agent}`;
+    return previous;
+  }
 }

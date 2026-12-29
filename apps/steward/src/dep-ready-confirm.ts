@@ -284,7 +284,7 @@ export async function executeDepReadyRoleSuggestionAccept(opts: {
     const machineName = ledger.machines.get(priorWorker.deviceId)?.name ?? priorWorker.deviceId;
     const outcome: StartWorkerOutcome = {
       kind: "dispatched", workerId: priorWorker.workerId, threadId: priorWorker.threadId,
-      machineName, repoId: priorWorker.repoId, queued: false, created: false,
+      agent: priorWorker.agent, machineName, repoId: priorWorker.repoId, queued: false, created: false,
     };
     return opts.tx(() => {
       const updated = ledger.roleSuggestions.markAccepted(role.roleId, suggestion.suggestionId, priorWorker.threadId, expectedCreatedAt);

@@ -653,6 +653,7 @@ export class Steward extends Agent<Env> {
       rearmNoticeDrain: () => this.rearmNoticeDrain(),
       rearmDeliveryAlarm: () => this.rearmDeliveryAlarm(),
       schedule: (delaySeconds, callback) => this.schedule(delaySeconds, callback as never),
+      agentModelDefault: (deviceId, agent) => this.agentModelConfig.get(deviceId, agent),
       logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }
@@ -676,6 +677,16 @@ export class Steward extends Agent<Env> {
       handleRoleSuggestionCard: (input) =>
         handleRoleSuggestionCardAction(this.buildRolesApiDeps(), (out) => this.enqueueOutbound(out), OWNER_ID, input),
       handleDepCard: (input) => this.projectsRuntime.handleDepCardAction(input),
+      resetAgentModel: (deviceId, agent) => {
+        const previous = this.agentModelConfig.clear(deviceId, agent);
+        if (previous !== null) {
+          const frame = JSON.stringify({ t: 'model_changed' });
+          for (const connection of this.getConnections(WORKSPACE_TAG)) {
+            if (this.webConnectionAlive(connection)) connection.send(frame);
+          }
+        }
+        return previous;
+      },
       logChannel: (reason, detail) => this.logChannel(reason, detail),
     }));
   }

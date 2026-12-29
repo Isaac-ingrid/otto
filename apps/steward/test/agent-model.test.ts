@@ -2,7 +2,7 @@ import { SELF, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Steward } from '../src/steward.ts';
 import type { AgentModelCatalog } from '@isaac2ingrid/protocol';
-import { configureAndBind, connectAndHello, ownerStub, pairDevice, resetLedgerState, webLogin } from './helpers.ts';
+import { configureAndBind, connectAndHello, ownerStub, pairDevice, resetLedgerState, waitWhileOutboundPending, webLogin } from './helpers.ts';
 
 const catalog: AgentModelCatalog = { capabilities: { selection: 'launch', discovery: 'suggested', customModelInput: true, actualModelObservation: true, thinkingSelection: false }, models: [{ id: 'model-a', name: 'Model A' }], status: 'ready' };
 let sockets: WebSocket[];
@@ -218,5 +218,117 @@ describe('machine × agent model defaults', () => {
       model: 'sonnet[1m]',
       modelSource: 'task-default',
     });
+  });
+
+  it('offers one-click model reset on auth failure cards when a custom model override is saved and clears it idempotently', async () => {
+    const m = await machine('dev-auth-reset', true, {
+      ...catalog,
+      models: [
+        { id: 'ctaigw/deepseek-v4.1-flash', name: 'DeepSeek' },
+        { id: 'openai/gpt-5', name: 'GPT-5' },
+      ],
+    });
+    const cookie = await webLogin();
+    const getWorkspace = async () =>
+      (await (await SELF.fetch('https://example.com/app/api/workspace', { headers: { cookie } })).json()) as {
+        csrf: string;
+        messages: Array<{ id: string; text?: string; card?: { body: string[]; buttons: Array<{ action?: string; label: string }> }; open?: boolean }>;
+      };
+    const { csrf } = await getWorkspace();
+    expect(
+      (
+        await SELF.fetch('https://example.com/app/api/settings/agent-model', {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json', 'x-csrf-token': csrf },
+          body: JSON.stringify({ deviceId: m.deviceId, agent: 'codex', model: 'ctaigw/deepseek-v4.1-flash' }),
+        })
+      ).status,
+    ).toBe(200);
+
+    const dispatched = await ownerStub().dispatchForTest({
+      newTitle: '模型权限失败恢复',
+      prompt: '检查仓库',
+      repoRef: 'repo',
+      agent: 'codex',
+    });
+    expect(dispatched.kind).toBe('dispatched');
+    const workerId = (dispatched as { workerId: string }).workerId;
+    const cmd = await m.reader.nextWhere(f => f.t === 'cmd' && f.kind === 'start_worker');
+    m.ws.send(JSON.stringify({ t: 'cmd_ack', re: cmd.id, status: 'accepted' }));
+    m.ws.send(JSON.stringify({ t: 'cmd_result', re: cmd.id, ok: true, data: { sessionId: workerId } }));
+    m.ws.send(JSON.stringify({
+      t: 'events',
+      id: `evt-${workerId}-1`,
+      batch: [
+        { workerId, seq: 1, ts: Date.now(), type: 'started', sessionId: workerId },
+        { workerId, seq: 2, ts: Date.now(), type: 'settled', outcome: 'error', errorClass: 'auth', errorMessage: '403 model_not_activated' },
+      ],
+    }));
+    await m.reader.nextWhere(f => f.t === 'events_ack');
+    await waitWhileOutboundPending();
+
+    const ws1 = await getWorkspace();
+    const failCard = ws1.messages.find(msg => msg.id === `notify:settled:${workerId}:2`);
+    expect(failCard).toBeDefined();
+    expect(failCard!.card?.body.join('\n')).toContain('ctaigw/deepseek-v4.1-flash');
+    expect(failCard!.card?.buttons.some(b => b.action === 'reset_agent_model')).toBe(true);
+
+    // Click the one-click reset button on the failure card.
+    const act1 = await SELF.fetch('https://example.com/app/api/actions', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-csrf-token': csrf },
+      body: JSON.stringify({ id: 'act-reset-model-1', cardId: failCard!.id, action: 'reset_agent_model' }),
+    });
+    expect(act1.status).toBe(202);
+
+    // Wait for the reset reply and confirm sh_agent_model_default is cleared + question closed.
+    let resetReply: string | undefined;
+    for (let i = 0; i < 40; i++) {
+      const ws = await getWorkspace();
+      const found = ws.messages.find(msg => msg.text?.includes('已清除') && msg.text?.includes('ctaigw/deepseek-v4.1-flash'));
+      if (found) { resetReply = found.text; break; }
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    expect(resetReply).toContain('恢复跟随该机器默认模型');
+
+    const settings = (await (await SELF.fetch('https://example.com/app/api/settings', { headers: { cookie } })).json()) as {
+      localAgentModels: Array<{ deviceId: string; agent: string; model: string | null }>;
+    };
+    expect(settings.localAgentModels.find(e => e.deviceId === m.deviceId && e.agent === 'codex')?.model).toBeNull();
+
+    // Once the first click handles the card and closes its question, a duplicate click is rejected cleanly (409).
+    const act2 = await SELF.fetch('https://example.com/app/api/actions', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-csrf-token': csrf },
+      body: JSON.stringify({ id: 'act-reset-model-2', cardId: failCard!.id, action: 'reset_agent_model' }),
+    });
+    expect(act2.status).toBe(409);
+
+    // A subsequent auth failure with NO saved custom model must NOT show the reset button.
+    const dispatched2 = await ownerStub().dispatchForTest({
+      newTitle: '默认模型权限失败',
+      prompt: '检查仓库 2',
+      repoRef: 'repo',
+      agent: 'codex',
+    });
+    expect(dispatched2.kind).toBe('dispatched');
+    const workerId2 = (dispatched2 as { workerId: string }).workerId;
+    const cmd2 = await m.reader.nextWhere(f => f.t === 'cmd' && f.kind === 'start_worker');
+    m.ws.send(JSON.stringify({ t: 'cmd_ack', re: cmd2.id, status: 'accepted' }));
+    m.ws.send(JSON.stringify({ t: 'cmd_result', re: cmd2.id, ok: true, data: { sessionId: workerId2 } }));
+    m.ws.send(JSON.stringify({
+      t: 'events',
+      id: `evt-${workerId2}-1`,
+      batch: [
+        { workerId: workerId2, seq: 1, ts: Date.now(), type: 'started', sessionId: workerId2 },
+        { workerId: workerId2, seq: 2, ts: Date.now(), type: 'settled', outcome: 'error', errorClass: 'auth', errorMessage: '401 invalid_api_key' },
+      ],
+    }));
+    await m.reader.nextWhere(f => f.t === 'events_ack');
+    await waitWhileOutboundPending();
+    const ws2 = await getWorkspace();
+    const failCard2 = ws2.messages.find(msg => msg.id === `notify:settled:${workerId2}:2`);
+    expect(failCard2).toBeDefined();
+    expect(failCard2!.card?.buttons.some(b => b.action === 'reset_agent_model')).toBe(false);
   });
 });

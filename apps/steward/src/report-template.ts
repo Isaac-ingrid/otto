@@ -190,8 +190,24 @@ export function reportCardFor(
 }
 
 /** The deterministic failure message for settled error / start-failure pushes. */
-export function failureCard(conclusion: string, needsYou: string, threadTitle: string, footer: string, detailsUrl?: string): LocalMessage {
-  return renderReportCard({ tone: "failure", conclusion, did: [], needsYou, threadTitle, footer, detailsUrl });
+export function failureCard(
+  conclusion: string,
+  needsYou: string,
+  threadTitle: string,
+  footer: string,
+  detailsUrl?: string,
+  buttons?: ReportCardButton[],
+): LocalMessage {
+  return renderReportCard({
+    tone: "failure",
+    conclusion,
+    did: [],
+    needsYou,
+    threadTitle,
+    footer,
+    detailsUrl,
+    ...(buttons?.length ? { buttons } : {}),
+  });
 }
 
 /** The pr_created message (issue #21 AC2): the loop's closing message — the PR URL lands back

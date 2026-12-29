@@ -3,7 +3,10 @@
 // thread create/attach, refusal texts, and the offline ask card. The M1 phrases are gone
 // (natural language reaches the LLM); the two that remain (issue #22) and everything else
 // deterministic stay tested deterministically.
+import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
+import type { Ledger } from "../src/ledger.ts";
+import type { Steward } from "../src/steward.ts";
 import { isSpendQuery } from "../src/budget.ts";
 import { chooseMachine, parseOwnerCommand, type MachineCandidate } from "../src/dispatch.ts";
 import {
@@ -443,6 +446,124 @@ describe("the dispatch service: agent targeting (issue #17)", () => {
     const snap = await ownerStub().debugSnapshot();
     expect(snap.threads[0]!.workers).toHaveLength(2);
     expect(snap.threads[0]!.workers[1]!.agent).toBe("claude-code");
+    fake.close();
+  });
+
+  it("refuses explicit agent conflicts with a profile instead of silently switching engines, and reports launched agent", async () => {
+    const fake = await pairFakeConnector("mac-studio", {
+      run: null,
+      autorun: false,
+      agents: ["pi", "codex"],
+    });
+    await fake.connect();
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const { ledger } = raw as unknown as { ledger: Ledger };
+      ledger.profiles.upsert({
+        profileId: "pi-builder",
+        label: "Pi Builder",
+        roleKind: "builder",
+        notes: "Pi builder profile",
+        agent: "pi",
+        defaultMode: "write",
+        fallbackProfiles: [],
+        enabled: true,
+      });
+    });
+
+    const conflict = await ownerStub().dispatchForTest({
+      prompt: "点名 codex 但带了 pi 画像",
+      repoRef: "repo-a",
+      newTitle: "引擎冲突拦截",
+      agent: "codex",
+      profile: "pi-builder",
+    });
+    expect(conflict).toMatchObject({ kind: "refused" });
+    expect((conflict as { reason: string }).reason).toContain("codex");
+    expect((conflict as { reason: string }).reason).toContain("pi-builder");
+    expect((conflict as { reason: string }).reason).toContain("pi");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.cmds).toHaveLength(0);
+
+    const directCodex = await ownerStub().dispatchForTest({
+      prompt: "明确派给 codex",
+      repoRef: "repo-a",
+      newTitle: "直派 Codex",
+      agent: "codex",
+    });
+    expect(directCodex).toMatchObject({ kind: "dispatched", agent: "codex", machineName: "mac-studio" });
+
+    const matchedProfile = await ownerStub().dispatchForTest({
+      prompt: "显式点名与画像一致",
+      repoRef: "repo-a",
+      newTitle: "画像一致",
+      agent: "pi",
+      profile: "pi-builder",
+    });
+    expect(matchedProfile).toMatchObject({ kind: "dispatched", agent: "pi", machineName: "mac-studio" });
+    fake.close();
+  });
+
+  it("refuses when explicit agent lock disagrees with a profile fallback engine on cooldown, and refuses exhausted direct cooldown", async () => {
+    const fake = await pairFakeConnector("mac-studio", {
+      run: null,
+      autorun: false,
+      agents: ["pi", "codex"],
+    });
+    await fake.connect();
+    await runInDurableObject(ownerStub(), (raw: Steward) => {
+      const { ledger } = raw as unknown as { ledger: Ledger };
+      ledger.profiles.upsert({
+        profileId: "pi-backup",
+        label: "Pi Backup",
+        roleKind: "builder",
+        notes: "Fallback pi profile",
+        agent: "pi",
+        defaultMode: "write",
+        fallbackProfiles: [],
+        enabled: true,
+      });
+      ledger.profiles.upsert({
+        profileId: "codex-primary",
+        label: "Codex Primary",
+        roleKind: "builder",
+        notes: "Primary codex profile",
+        agent: "codex",
+        defaultMode: "write",
+        fallbackProfiles: ["pi-backup"],
+        enabled: true,
+      });
+      const scope = ledger.cooldowns.scopeFor({ agent: "codex", model: null });
+      ledger.cooldowns.record({
+        deviceId: fake.deviceId,
+        scopeKey: scope.scopeKey,
+        agent: "codex",
+        limitedUntil: Date.now() + 600_000,
+        reason: "429 quota exceeded",
+      });
+    });
+
+    // Profile falls back from codex-primary -> pi-backup, but explicit agent="codex" must block silent switch.
+    const fallbackConflict = await ownerStub().dispatchForTest({
+      prompt: "锁定 codex，冷却时也不能悄悄切 pi",
+      repoRef: "repo-a",
+      newTitle: "冷却回退引擎锁",
+      agent: "codex",
+      profile: "codex-primary",
+    });
+    expect(fallbackConflict).toMatchObject({ kind: "refused" });
+    expect((fallbackConflict as { reason: string }).reason).toContain("codex");
+    expect((fallbackConflict as { reason: string }).reason).toContain("pi");
+
+    // Direct dispatch on cooled-down codex without allowCooldownProbe is refused cleanly.
+    const directCooled = await ownerStub().dispatchForTest({
+      prompt: "直接派冷却中的 codex",
+      repoRef: "repo-a",
+      newTitle: "直派冷却拦截",
+      agent: "codex",
+    });
+    expect(directCooled).toMatchObject({ kind: "refused" });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(fake.cmds).toHaveLength(0);
     fake.close();
   });
 });

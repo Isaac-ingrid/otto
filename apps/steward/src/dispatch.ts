@@ -48,6 +48,15 @@ import {
   type SendToWorkerInFlight,
 } from "./dispatch-dep-gate.ts";
 import {
+  chooseMachine,
+  explicitAgentConflictReason,
+  filterRepoRowsForAgent,
+  pressureRank,
+  type MachineCandidate,
+  type MachineChoice,
+} from "./dispatch-engine.ts";
+export { chooseMachine, type MachineCandidate, type MachineChoice };
+import {
   diffSkillVersionRefs,
   formatSkillRefChanges,
   formatSkillRefsLabel,
@@ -97,94 +106,6 @@ export function parseOwnerCommand(text: string): OwnerCommand | null {
   if (STOP_RE.test(trimmed)) return { kind: "stop" };
   if (isSpendQuery(trimmed)) return { kind: "spend" };
   return null;
-}
-
-export interface MachineCandidate {
-  eligible?: boolean;
-  deviceId: string;
-  name: string;
-  online: boolean;
-  /** ADR-0021: machine is online but draining for maintenance/upgrade. */
-  pressure?: import("@isaac2ingrid/protocol").Pressure;
-  draining?: boolean;
-  /** maxWorkers minus running workers. */
-  freeSlots: number;
-}
-
-export type MachineChoice =
-  | { kind: "machine"; deviceId: string; queued: boolean }
-  | { kind: "draining"; deviceId: string }
-  | { kind: "ask_offline"; deviceId: string }
-  | { kind: "ask_which"; candidates: MachineCandidate[] }
-  | { kind: "no_match" };
-
-/**
- * ADR-0001 decision 6 + ADR-0021 decision 1: among machines that have the repo, prefer the
- * user-named machine > the Thread's last machine > online (non-draining) > most free worker slots.
- * While a machine drains, new work avoids it and picks another healthy machine if available;
- * otherwise returns `draining` so the command queues with `held = 1` and a quiet notice.
- */
-export function chooseMachine(input: {
-  candidates: MachineCandidate[];
-  machineHint: string | null;
-  lastMachine: string | null;
-  continuation: boolean;
-}): MachineChoice {
-  const { machineHint, lastMachine, continuation } = input;
-  const candidates = [...new Map(input.candidates.map((c) => [c.deviceId, c])).values()];
-  const selected = (c: MachineCandidate): MachineChoice =>
-    !c.online
-      ? { kind: "ask_offline", deviceId: c.deviceId }
-      : c.draining
-        ? { kind: "draining", deviceId: c.deviceId }
-        : { kind: "machine", deviceId: c.deviceId, queued: false };
-  if (candidates.length === 0) return { kind: "no_match" };
-
-  if (machineHint) {
-    const byId = candidates.find((c) => c.deviceId === machineHint);
-    if (byId) return selected(byId);
-    const named = candidates.filter((c) => c.name === machineHint);
-    if (named.length === 0) return { kind: "no_match" };
-    // One repo row per machine: a name hit can list the same machine twice (multi-repo
-    // rows), which is one machine — dedupe on deviceId before treating it as a tie.
-    const namedDevices = [...new Set(named.map((c) => c.deviceId))];
-    if (namedDevices.length > 1) return { kind: "ask_which", candidates: named };
-    return selected(named[0]!);
-  }
-
-  let rememberedDraining: MachineCandidate | undefined;
-  if (continuation && lastMachine) {
-    const remembered = candidates.find((c) => c.deviceId === lastMachine);
-    if (remembered) {
-      if (!remembered.online) return { kind: "ask_offline", deviceId: remembered.deviceId };
-      if (!remembered.draining) return { kind: "machine", deviceId: remembered.deviceId, queued: false };
-      // Remembered machine is draining: prefer another healthy online machine if one exists.
-      rememberedDraining = remembered;
-    }
-  }
-
-  const online = candidates.filter((c) => c.online && !c.draining);
-  const eligible = online.filter(c => c.eligible !== false);
-  // Keep downstream diagnostic refusals when no machine can serve the request.
-  const available = eligible.length ? eligible : online;
-  if (available.length === 0) {
-    const drainingOnline = candidates.filter((c) => c.online && c.draining);
-    if (drainingOnline.length > 0) {
-      const picked = rememberedDraining ?? drainingOnline[0]!;
-      return { kind: "draining", deviceId: picked.deviceId };
-    }
-    if (candidates.length === 1) return { kind: "ask_offline", deviceId: candidates[0]!.deviceId };
-    return { kind: "ask_which", candidates };
-  }
-  if (available.length === 1) return { kind: "machine", deviceId: available[0]!.deviceId, queued: false };
-
-  // Several online healthy machines: most free slots wins; a tie is a question, never a coin flip.
-  const bestRank=Math.min(...available.map(c=>pressureRank(c.pressure)));
-  const preferred=available.filter(c=>pressureRank(c.pressure)===bestRank);
-  const best = Math.max(...preferred.map((c) => c.freeSlots));
-  const winners = preferred.filter((c) => c.freeSlots === best);
-  if (winners.length === 1) return { kind: "machine", deviceId: winners[0]!.deviceId, queued: false };
-  return { kind: "ask_which", candidates: winners };
 }
 
 /** What the steward's start_worker tool asks the service to do. */
@@ -302,6 +223,7 @@ export type StartWorkerOutcome =
       kind: "dispatched";
       workerId: string;
       threadId: string;
+      agent: string;
       machineName: string;
       repoId: string;
       queued: boolean;
@@ -578,6 +500,7 @@ export class Dispatcher {
         kind: "dispatched",
         workerId: existing.workerId,
         threadId: existing.threadId,
+        agent: existing.agent,
         machineName,
         repoId: existing.repoId!,
         queued: !this.ledger.machines.get(existing.deviceId)?.online || existing.state === "queued" || Boolean(this.#deps.isDeviceDraining?.(existing.deviceId)),
@@ -604,6 +527,7 @@ export class Dispatcher {
           kind: "dispatched",
           workerId: planWorkerId,
           threadId: existingPlanGroup.threadId,
+          agent: planWorker?.agent ?? DEFAULT_AGENT,
           machineName: planMachineName,
           repoId: planWorker?.repoId ?? existingPlanGroup.integrationRepoId ?? input.repoRef,
           queued: planWorker ? planWorker.state === "queued" : false,
@@ -778,6 +702,10 @@ export class Dispatcher {
         return { kind: "refused", reason: profRes.reason };
       }
       resolvedProfileId = profRes.profile.profileId;
+      const conflictReason = explicitAgentConflictReason(input.agent, resolvedProfileId, profRes.agent);
+      if (conflictReason) {
+        return { kind: "refused", reason: conflictReason };
+      }
       if (profRes.fallbackTrail.length > 0) {
         fallbackFromProfileId = profRes.requestedProfileId;
         fallbackNotes = profRes.fallbackTrail
@@ -805,25 +733,15 @@ export class Dispatcher {
         };
       });
     } else {
-      // Issue #17: the steward can target an agent (hello.agents is the menu) — but only
-      // machines that actually have it are candidates; an honest refusal beats a command the
-      // connector would bounce with unknown_agent.
-      const agentRows = repoRows.filter((row) => {
-        const machine = this.ledger.machines.get(row.deviceId);
-        return (machine?.agents.length ? machine.agents : [DEFAULT_AGENT]).includes(agent);
-      });
-      if (agentRows.length === 0) {
-        const listing = repoRows
-          .map((row) => {
-            const machine = this.ledger.machines.get(row.deviceId);
-            const agents = machine?.agents.length ? machine.agents : [DEFAULT_AGENT];
-            return `${machine?.name ?? row.deviceId}（${agents.join("、")}）`;
-          })
-          .join("；");
-        return {
-          kind: "refused",
-          reason: `有仓库「${input.repoRef}」的机器都没安装 ${agent}：${listing}。请换回已装的 agent，或让用户先安装再重连。`,
-        };
+      const { matched: agentRows, refusedReason } = filterRepoRowsForAgent(
+        repoRows,
+        (deviceId) => this.ledger.machines.get(deviceId),
+        agent,
+        DEFAULT_AGENT,
+        input.repoRef,
+      );
+      if (refusedReason) {
+        return { kind: "refused", reason: refusedReason };
       }
       candidates = agentRows.map((row) => {
         const machine = this.ledger.machines.get(row.deviceId);
@@ -1262,6 +1180,7 @@ export class Dispatcher {
         kind: "dispatched",
         workerId: planOut.architectWorkerId ?? this.ledger.workers.latestOnThread(planOut.threadId)!.workerId,
         threadId: planOut.threadId,
+        agent: archWorker?.agent ?? agent,
         machineName: archMachineName,
         repoId: archWorker?.repoId ?? repoId,
         queued: false,
@@ -1365,6 +1284,7 @@ export class Dispatcher {
       kind: "dispatched",
       workerId: this.ledger.workers.latestOnThread(thread.threadId)!.workerId,
       threadId: thread.threadId,
+      agent,
       machineName: machine.name,
       repoId,
       queued: draining,
@@ -4356,5 +4276,3 @@ export function titleOf(prompt: string): string {
   const firstLine = prompt.trim().split("\n")[0]!;
   return firstLine.length <= 24 ? firstLine : `${firstLine.slice(0, 23)}…`;
 }
-
-function pressureRank(value?:string) { return value==="critical" ? 2 : value==="high" ? 1 : 0; }

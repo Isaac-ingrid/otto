@@ -53,6 +53,7 @@ export interface StewardCardActionsDeps {
     targetToken?: string;
     throwOnRefused?: boolean;
   }) => Promise<void>;
+  resetAgentModel?: (deviceId: string, agent: string) => string | null;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -264,6 +265,10 @@ export class StewardCardActionsService {
       await this.handleSkillOfferCard(input.msgId, action, input.cardMsgId);
       return;
     }
+    if (action === "reset_agent_model") {
+      await this.handleResetAgentModelCard(input.msgId, input.cardMsgId);
+      return;
+    }
     if (action === "pr_approve" || action === "pr_decline") {
       await this.handlePrConsentCard(action, input.cardMsgId);
       return;
@@ -463,6 +468,56 @@ export class StewardCardActionsService {
         urgency: "push",
         text: `⚠️ 仓库技能写入未完成（${hint}）`,
       });
+    }
+  }
+
+  private async handleResetAgentModelCard(msgId: string, cardMsgId: string): Promise<void> {
+    const inbound = this.deps.sql`SELECT 1 AS ok FROM sh_inbound WHERE channel = 'local' AND msgId = ${msgId} AND ownerAuthorized = 1 AND eventType = 'action'`;
+    if (inbound.length !== 1) return;
+    const row = this.deps.ledger.outbound.rowForProviderMsg(cardMsgId);
+    const parsed = row !== null && row.id.startsWith("notify:settled:") ? /^notify:settled:([^:]+):(\d+)$/.exec(row.id) : null;
+    const card = row ? this.deps.ledger.outbound.row(row.id) : null;
+    if (
+      !parsed ||
+      !row ||
+      card?.kind !== "card" ||
+      !cardView((JSON.parse(String(card.payload)) as { card?: unknown }).card).buttons.some((b) => b.action === "reset_agent_model")
+    ) {
+      return;
+    }
+    const worker = this.deps.ledger.workers.get(parsed[1]!);
+    if (!worker) {
+      await this.deps.dispatcher.replyToCard(cardMsgId, "找不到对应的任务记录；请到设置里调整该机器的模型配置。", row.threadId ?? undefined);
+      return;
+    }
+    this.deps.ledger.threads.markRead(worker.threadId);
+    const machineName = this.deps.ledger.machines.get(worker.deviceId)?.name ?? worker.deviceId;
+    const previousModel = this.deps.resetAgentModel?.(worker.deviceId, worker.agent) ?? null;
+    if (row.questionId) {
+      this.deps.ledger.questions.close(
+        row.questionId,
+        previousModel ? `已切回默认模型（清除自定义：${previousModel}）` : "已确认跟随默认模型",
+      );
+    }
+    this.deps.ledger.ownerInputs.record("local", msgId, "切回该机器默认模型", worker.threadId);
+    if (previousModel) {
+      this.deps.ledger.timeline.add(
+        worker.threadId,
+        "note",
+        `用户清除 ${machineName} 上 ${worker.agent} 的自定义模型「${previousModel}」，恢复跟随默认模型`,
+        { deviceId: worker.deviceId, agent: worker.agent, previousModel },
+      );
+      await this.deps.dispatcher.replyToCard(
+        cardMsgId,
+        `已清除 ${machineName} 上 ${worker.agent} 的自定义模型「${previousModel}」，恢复跟随该机器默认模型；现在重新派发即可。`,
+        worker.threadId,
+      );
+    } else {
+      await this.deps.dispatcher.replyToCard(
+        cardMsgId,
+        `${machineName} 上 ${worker.agent} 已跟随该机器默认模型，无需重复重置。`,
+        worker.threadId,
+      );
     }
   }
 
@@ -790,7 +845,7 @@ export class StewardCardActionsService {
         this.deps.ledger.ownerInputs.record("local", msgId, `选定「${chosenThread.title}」并直派发`, chosenThread.threadId);
         await this.deps.dispatcher.replyToCard(
           cardMsgId,
-          `已归属到「${chosenThread.title}」并直接派发任务（${outcome.workerId} @ ${outcome.machineName}）。`,
+          `已归属到「${chosenThread.title}」并直接派发任务（${outcome.workerId} · ${outcome.agent} @ ${outcome.machineName}）。`,
           chosenThread.threadId,
         );
         return { handled: true };

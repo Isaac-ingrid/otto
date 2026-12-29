@@ -57,6 +57,7 @@ export interface StewardNotificationDeps {
   rearmNoticeDrain: () => void;
   rearmDeliveryAlarm: () => void;
   schedule: (delaySeconds: number, callback: string) => Promise<unknown>;
+  agentModelDefault?: (deviceId: string, agent: string) => string | null;
   logChannel: (reason: string, detail: string) => void;
 }
 
@@ -412,6 +413,13 @@ export class StewardNotificationService {
         ),
       };
     }
+    const savedModel =
+      worker.lastOutcome === "error:auth"
+        ? (this.deps.agentModelDefault?.(worker.deviceId, worker.agent) ?? null)
+        : null;
+    const canResetModel =
+      savedModel !== null &&
+      (!worker.requestedModel || worker.requestedModel === savedModel || worker.modelSource === "task-default");
     return {
       card: failureCard(
         worker.lastOutcome === "unreported" ? "运行结束但没有汇报" : "运行出错，需要你决定下一步",
@@ -419,6 +427,7 @@ export class StewardNotificationService {
         thread.title,
         footer,
         detailsUrl ?? undefined,
+        canResetModel ? [{ label: "切回该机器默认模型", action: "reset_agent_model", primary: true }] : undefined,
       ),
     };
   }

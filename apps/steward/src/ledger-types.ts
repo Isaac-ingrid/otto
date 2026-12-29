@@ -1081,7 +1081,12 @@ export function lostResumedText(type: string, event: Record<string, unknown>): s
 }
 
 /** The deterministic question text for failure-class settled events (steward.md §5.3). */
-export function settledQuestionText(outcome: string, errorClass: string | null, event: Record<string, unknown>): string {
+export function settledQuestionText(
+  outcome: string,
+  errorClass: string | null,
+  event: Record<string, unknown>,
+  opts?: { requestedModel?: string | null; modelSource?: string | null },
+): string {
   const lastText = typeof event.lastText === "string" && event.lastText.length > 0 ? event.lastText : "";
   // The agent's own sentence outranks the connector's fallback text: for an `error` settle the
   // class (`unknown`) says nothing, and this is the only place the user can see the real cause
@@ -1099,12 +1104,16 @@ export function settledQuestionText(outcome: string, errorClass: string | null, 
     return `worker 结束时没有产出汇报。${cause}${excerpt ? `最后说：${excerpt}` : ""}`;
   }
   switch (errorClass) {
-    case "auth":
+    case "auth": {
       // §9.2: auth never auto-resumes — the detail says what the connector saw (e.g. a
       // failed resume), the base says what the user must do. Quota failures classify as auth
       // too (the fix is the same: repair credentials/quota on that machine, or pick a model
       // that has budget), so the sentence names both causes.
-      return `机器上的模型凭据或额度不可用（401/403 或额度用尽），需要你在那台机器上修复后重新派发。${detail}`;
+      const modelHint = opts?.requestedModel
+        ? `（当前使用${opts.modelSource === "task-default" || opts.modelSource === "override" ? "自定义" : ""}模型「${opts.requestedModel}」）`
+        : "";
+      return `机器上的模型凭据或额度不可用${modelHint}（401/403 或额度用尽），需要你在那台机器上修复或切回默认模型后重新派发。${detail}`;
+    }
     case "context":
       return "上下文超长，这个会话装不下了；建议开一个新会话，带上交接简报继续。";
     case "stall":

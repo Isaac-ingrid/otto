@@ -1062,13 +1062,14 @@ export function buildStewardExtension(ctx: StewardExtensionContext): Extension {
                 ? "注意：接力分支在另一台机器上——需先 push/存量 fetch，否则 start 会在那台机器上失败（worktree_failed）；回复里提醒用户。"
                 : "");
       const recipeSuffix = outcome.recipe ? `（配方：${outcome.recipe}）` : "";
+      const targetLabel = `${outcome.agent} @ ${outcome.machineName}`;
       const tail = outcome.blueprintPipelineGroupId
-        ? `已启动蓝图阶段（pipeline 组 ${outcome.blueprintPipelineGroupId}，${outcome.machineName}），产出 blueprint 后将自动扇出施工分片。`
+        ? `已启动蓝图阶段（pipeline 组 ${outcome.blueprintPipelineGroupId}，${targetLabel}），产出 blueprint 后将自动扇出施工分片。`
         : outcome.drainingHold
-          ? `${outcome.machineName} 正在排水维护中，已暂挂排队，维护完成后将自动开始。`
+          ? `${targetLabel} 正在排水维护中，已暂挂排队，维护完成后将自动开始。`
           : outcome.queued
-            ? `${outcome.machineName} 当前不在线，已排队，上线后自动开始。`
-            : `已派给 ${outcome.machineName}，完成后我会汇报。`;
+            ? `${targetLabel} 当前不在线，已排队，上线后自动开始。`
+            : `已派给 ${targetLabel}，完成后我会汇报。`;
       return ok(
         `${outcome.created ? `已创建「${outcome.threadId}」并派发` : `已续派到 ${outcome.threadId}`}${recipeSuffix}：${tail}${continuationNote}${idleNote ? `\n${idleNote}` : ""}`,
       );

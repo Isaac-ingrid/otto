@@ -1265,7 +1265,10 @@ export function createLedgerEventReducer(deps: LedgerEventReducerDeps) {
           const isAccountMissing = event.code === "account_missing";
           const text = isAccountMissing
             ? `会话绑定的本地账号槽位（${worker.agent} @ ${worker.account ?? "default"}）缺失或已停用，已拒绝回落至 default：${str(event.errorMessage) ?? str(event.lastText) ?? "account_missing"}`
-            : settledQuestionText(outcome, effectiveErrorClass, event);
+            : settledQuestionText(outcome, effectiveErrorClass, event, {
+                requestedModel: worker.requestedModel,
+                modelSource: worker.modelSource,
+              });
           const qid = `q_${workerId}_${seq}`;
           const unreported = outcome === 'unreported';
           const settledInCancelledFanout = isWorkerInCancelledFanout(worker.threadId, workerId);
