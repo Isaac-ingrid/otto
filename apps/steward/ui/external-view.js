@@ -1,4 +1,4 @@
-import { settingsGroup } from './ui-helpers.js';
+import { confirmModal, settingsGroup } from './ui-helpers.js';
 import { h } from './dom.js';
 import { applyStatic, t } from './i18n.js';
 
@@ -91,7 +91,7 @@ export function externalPanel(request, owner, syncDismiss) {
     ];
   }
   function remove(label, payload) {
-    return button(label, () => { if (window.confirm(t('extConfirm'))) void refresh(payload); }, true);
+    return button(label, async () => { if (await confirmModal(t('extConfirm'), { danger: true })) await refresh(payload); }, true);
   }
   function render(data) {
     pane.replaceChildren(

@@ -1,3 +1,4 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 // ADR-0013 Stage 4: End-to-end Chromium Playwright verification for Bounded Role Fan-out
 // (Role editor autoFanout + maxConcurrentWorkers + Steward/Worker token display, heterogeneous
 // readonly committee -> Thread Fan-out Command Card & severity-grouped Findings Board ->
@@ -35,6 +36,7 @@ test.beforeAll(async () => {
     }
   });
   page = await context.newPage();
+  rejectNativeDialogs(page);
 });
 
 test.afterAll(async () => {
@@ -380,20 +382,13 @@ test.describe("ADR-0013 Stage 4: Bounded Role Fan-out browser E2E", () => {
       const groupId = (await groupCard.getAttribute("data-fanout-group-id"))!;
       const groupStopBtn = groupCard.locator(`button[data-focus="fanout-stop:${groupId}"]`);
 
-      let seenConfirmMsg = "";
-      page.once("dialog", (d) => {
-        seenConfirmMsg = d.message();
-        void d.dismiss();
-      });
       await groupStopBtn.click();
-      expect(seenConfirmMsg).toMatch(/worktree/i);
+      await respondToModal(page, "cancel", /worktree/i);
       await expect(groupCard).toHaveAttribute("data-fanout-status", "running");
       expect(connector.interruptCmds).toHaveLength(0);
 
-      page.once("dialog", (d) => {
-        void d.accept();
-      });
       await groupStopBtn.click();
+      await respondToModal(page, "accept", /worktree/i);
       await expect(groupCard).toHaveAttribute("data-fanout-status", "cancelled");
       await expect.poll(() => connector.interruptCmds.length).toBeGreaterThanOrEqual(2);
       const interruptsAfterGroup = connector.interruptCmds.length;

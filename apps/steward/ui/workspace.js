@@ -1,6 +1,6 @@
 import { autoHandoffSection, continuationSection, quietPolicySection, quietValues } from './automation-view.js';
 import { agentModels, updateAgentModel } from './agent-models-view.js';
-import { helpButton, rememberPanel, restorePanel, settingsGroup, settingsTabs } from './ui-helpers.js';
+import { alertModal, confirmDiscard, confirmModal, helpButton, rememberPanel, restorePanel, settingsGroup, settingsTabs } from './ui-helpers.js';
 import { backupPanel } from './model-resilience-view.js';
 import { createFleet } from './machine-resources-view.js';
 // The Otto web workspace: one continuous conversation, the threads behind it, and the decisions
@@ -388,8 +388,8 @@ function editWorkflow(thread, showConstraints = false) {
           body.value = f.body;
           body.focus();
         }),
-        button('contextRemove', () => {
-          if (window.confirm(t('contextRemove') + '?')) void commit({ action: 'remove', constraintId: f.constraintId });
+        button('contextRemove', async () => {
+          if (await confirmModal(t('contextRemove') + '?', { danger: true })) await commit({ action: 'remove', constraintId: f.constraintId });
         })));
     }
     facts.append(kind, body, button('contextConfirm', () => commit({
@@ -400,7 +400,7 @@ function editWorkflow(thread, showConstraints = false) {
   dialog.showModal();
 }
 
-function decideCard(button, extra) {
+async function decideCard(button, extra) {
   const { card: id, action } = button.dataset;
   const review = decisionDialog.contains(button) ? currentDecision() : null;
   const item = liveDecision(state.snapshot, id, review?.version);
@@ -419,7 +419,7 @@ function decideCard(button, extra) {
   if (state.activity || state.review || matchMedia('(max-width: 650px)').matches ||
       item.hasDeferredAction || /^(depready:start|racepick:|gate:|skill_offer_accept|rolesug:|asknew:|pr_approve)/.test(action) ||
       (action.startsWith('ask:') && !item.htmlDecision)) {
-    if (!window.confirm(t('activityConfirm', { action: [item.title, button.textContent, action].join(' · ') }))) return;
+    if (!await confirmModal(t('activityConfirm', { action: [item.title, button.textContent, action].join(' · ') }))) return;
   }
   return commit();
 }
@@ -939,7 +939,7 @@ async function cancelFanoutAction(target) {
   const targetId = target?.committeeId ?? target?.groupId;
   const busyTag = targetId ? `cancel:${targetId}` : null;
   if (!busyTag || state.fanoutBusy.has(busyTag)) return;
-  if (target.confirmText && typeof window.confirm === 'function' && !window.confirm(target.confirmText)) return;
+  if (target.confirmText && !await confirmModal(target.confirmText, { danger: true })) return;
   state.fanoutBusy.add(busyTag);
   renderFeed(false);
   try {
@@ -982,7 +982,7 @@ function appendPlaybookHint(roleId, text) {
 async function submitPlaybook(payload) {
   try {
     const { status, data } = await request('/app/api/playbook', payload);
-    if (status === 409) window.alert([t('pbConflict'), data.category, data.appliesWhen, '− ' + (data.current || '—'), '+ ' + data.proposed].join('\n'));
+    if (status === 409) await alertModal([t('pbConflict'), data.category, data.appliesWhen, '− ' + (data.current || '—'), '+ ' + data.proposed].join('\n'));
     else if (status !== 200) toast(data?.error === 'policy_change_forbidden' ? t('pbForbidden') : t('cpActionFailed'));
     else if (data.once) return data.once;
     else if (data.adopted) toast(t('pbActive') + ' · v' + data.revision);
@@ -2334,7 +2334,7 @@ function renderContext({ revealId } = {}) {
     preservingFocus(panel, () => replaceContext(panel, sections, sameView && Boolean(thread)));
     panel.scrollTop = top;
     restoreReading?.();
-    if (detailsOverlay && !$('#dialog').open && !panel.contains(document.activeElement)) focusDetails();
+    if (detailsOverlay && !$('#dialog').open && !$('#confirm-dialog').open && !panel.contains(document.activeElement)) focusDetails();
   });
 }
 
@@ -3369,8 +3369,8 @@ compactNav.addEventListener('change', () => {
 
 const controlPlane = createControlPlane({
   compactNav,
-  openRelated(type) {
-    if (controlPlane.isSubmodalOpen() || !canSwitchDialog()) return;
+  async openRelated(type) {
+    if (controlPlane.isSubmodalOpen() || !await canSwitchDialog()) return;
     if (type === 'account') state.settingsTab = 'models';
     openDialog(type);
     if (type === 'account') {
@@ -3382,7 +3382,8 @@ const controlPlane = createControlPlane({
     if (payload.action !== 'once') return submitPlaybook(payload);
     const dialog = state.dialog;
     if (!roleById(payload.roleId) || isDialogBusy() || controlPlane.isSubmodalOpen()) return;
-    if (hasUnsavedDialogDraft() && !window.confirm(t('unsavedChangesConfirm'))) return;
+    if (hasUnsavedDialogDraft() && !await confirmDiscard()) return;
+    if (dialog !== state.dialog || isDialogBusy() || !roleById(payload.roleId)) return;
     dialog.saving = true;
     syncDialogDismissPolicy();
     const body = $('#dialog-body');
@@ -3398,7 +3399,7 @@ const controlPlane = createControlPlane({
     if (state.dialog !== dialog) return;
     if (!hint || !roleById(payload.roleId)) return;
     discardDialogDrafts();
-    if (!closeDialog()) return;
+    if (!await closeDialog()) return;
     go({ role: payload.roleId });
     appendPlaybookHint(payload.roleId, hint);
   },
@@ -3414,16 +3415,13 @@ const controlPlane = createControlPlane({
       renderSidebar();
       await refresh();
     }
-    closeDialog();
-    select(threadId);
+    if (await closeDialog({ confirmDirty: true })) select(threadId);
   },
-  openRole: (roleId) => {
-    closeDialog();
-    go({ role: roleId });
+  openRole: async (roleId) => {
+    if (await closeDialog({ confirmDirty: true })) go({ role: roleId });
   },
-  openProjectLens: (slug) => {
-    closeDialog();
-    setProjectFilter(slug);
+  openProjectLens: async (slug) => {
+    if (await closeDialog({ confirmDirty: true })) setProjectFilter(slug);
   },
   openPrDiagnosis: (watchId, opts) => openPrDiagnosisDialog(watchId, opts),
   getSnapshot: () => state.snapshot,
@@ -3488,11 +3486,10 @@ const searchPalette = createSearchPalette({
   serverNow,
 });
 
-function openSearchPalette() {
+async function openSearchPalette() {
   if (!state.snapshot || state.onboarding || state.fatal) return;
-  if (isDialogBusy()) return;
+  if (state.dialog && !await canSwitchDialog()) return;
   releaseDetailsOverlay({ restoreFocus: false });
-  discardDialogDrafts();
   state.modelDraft = null;
   state.revealedApiToken = null;
   state.confirmRevokeApiTokenId = null;
@@ -3816,19 +3813,22 @@ function syncDialogDismissPolicy() {
   dialogEl.setAttribute('closedby', isDialogLightDismissBlocked() ? 'closerequest' : 'any');
 }
 
-function canSwitchDialog() {
+async function mayDiscardDialog() {
+  const dialog = state.dialog;
+  return await confirmDiscard() && state.dialog === dialog && !isDialogBusy();
+}
+
+async function canSwitchDialog() {
   if (!state.dialog) return true;
-  if (isDialogBusy()) return false;
-  if (hasUnsavedDialogDraft()) {
-    if (typeof window.confirm === 'function' && !window.confirm(t('unsavedChangesConfirm'))) return false;
-  }
+  if (isDialogBusy() || (state.dialog.type === 'control-plane' && controlPlane.isSubmodalOpen())) return false;
+  if (hasUnsavedDialogDraft() && !await mayDiscardDialog()) return false;
   if (state.dialog.type === 'search') searchPalette.abort();
   if (state.dialog.type === 'machines') accountSlots.onDialogClose();
   discardDialogDrafts();
   return true;
 }
 
-function closeDialog(options = {}) {
+async function closeDialog(options = {}) {
   const force = options?.force === true;
   const confirmDirty = options?.confirmDirty === true;
   if (!force && isDialogBusy()) return false;
@@ -3837,9 +3837,7 @@ function closeDialog(options = {}) {
     syncDialogDismissPolicy();
     return false;
   }
-  if (!force && confirmDirty && hasUnsavedDialogDraft()) {
-    if (typeof window.confirm === 'function' && !window.confirm(t('unsavedChangesConfirm'))) return false;
-  }
+  if (!force && confirmDirty && hasUnsavedDialogDraft() && !await mayDiscardDialog()) return false;
   if (state.dialog?.type === 'search') searchPalette.abort();
   if (state.dialog?.type === 'machines') accountSlots.onDialogClose();
   if (state.dialog?.type === 'directory' && state.directoryForms.get(state.dialog.deviceId)?.state === 'editing') state.directoryForms.delete(state.dialog.deviceId);
@@ -4468,7 +4466,7 @@ async function stopTurn() {
       ...(targetRole ? { roleId: targetRole } : { threadId: targetThread }),
     });
     if (status === 409 && data?.error === 'stop_scope_conflict') {
-      if (typeof window.confirm === 'function' && window.confirm(t('stopScopeConflictConfirm'))) {
+      if (await confirmModal(t('stopScopeConflictConfirm'), { danger: true })) {
         ({ status, data } = await request('/app/api/turn/stop', {
           id: uuid(),
           threadId: targetThread,
@@ -5932,15 +5930,14 @@ $('#dialog').addEventListener('pointercancel', () => {
   backdropPointerDownOutside = false;
 });
 document.addEventListener('keydown', (event) => {
-  if ($('#owner-handoff')?.open || decisionDialog.open) return;
+  if ($('#confirm-dialog').open || $('#owner-handoff')?.open || decisionDialog.open) return;
   if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
     if (!state.onboarding && !state.fatal && !isDialogBusy()) {
       event.preventDefault();
       if ($('#dialog').open && state.dialog?.type === 'search') {
         closeDialog();
       } else {
-        if ($('#dialog').open && hasUnsavedDialogDraft() && typeof window.confirm === 'function' && !window.confirm(t('unsavedChangesConfirm'))) return;
-        openSearchPalette();
+        void openSearchPalette();
       }
     }
     return;
@@ -5971,21 +5968,21 @@ document.addEventListener('keydown', (event) => {
   }
 });
 document.addEventListener('focusin', (event) => {
-  if (detailsOverlay && !$('#dialog').open && !$('#context-panel').contains(event.target)) focusDetails();
+  if (detailsOverlay && !$('#dialog').open && !$('#confirm-dialog').open && !$('#context-panel').contains(event.target)) focusDetails();
 });
 
-document.addEventListener('click', (event) => {
+document.addEventListener('click', async (event) => {
   const roleLink = event.target.closest('a[data-nav-role]');
   if (roleLink && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
-    closeDialog();
+    if (state.dialog && !await closeDialog({ confirmDirty: true })) return;
     go({ role: roleLink.dataset.navRole });
     return;
   }
   const link = event.target.closest('a[data-nav]');
   if (link && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
-    closeDialog();
+    if (state.dialog && !await closeDialog({ confirmDirty: true })) return;
     if (link.dataset.nav === 'activity') return go({ activity: state.activity ?? 'needs' });
     go(link.dataset.nav === 'all' ? {} : { thread: link.dataset.nav, worker: link.dataset.worker ?? null });
     return;
@@ -5995,7 +5992,7 @@ document.addEventListener('click', (event) => {
   const { dataset } = button;
   if (dataset.locale) return changeLanguage(dataset.locale);
   if (['cold-handoff-worker', 'handoff-worker'].includes(dataset.action) && dataset.warm !== 'true' &&
-      !window.confirm(t('activityConfirm', { action: button.textContent + ' · ' + dataset.worker }))) return;
+      !await confirmModal(t('activityConfirm', { action: button.textContent + ' · ' + dataset.worker }))) return;
   if (dataset.mobileView === 'activity') return go({ activity: state.activity ?? 'needs' });
   if (dataset.mobileView === 'chat' && (state.review || state.activity)) return go({ thread: state.selected });
   if (dataset.mobileView) return setMobile(dataset.mobileView);
@@ -6121,39 +6118,41 @@ document.addEventListener('click', (event) => {
     case 'control-plane':
     case 'machines':
     case 'account':
-      if (state.dialog && !canSwitchDialog()) return;
+      if (state.dialog && !await canSwitchDialog()) return;
       return openDialog(dataset.action);
     case 'roles':
     case 'projects':
     case 'profiles':
     case 'telemetry':
-      if (state.dialog && !canSwitchDialog()) return;
+      if (state.dialog && !await canSwitchDialog()) return;
       return openControlPlaneTab(dataset.action);
     case 'repo-skills':
-      if (!canSwitchDialog()) return;
+      if (!await canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('skills');
       return renderDialog();
     case 'machine-skills':
-      if (!canSwitchDialog()) return;
+      if (!await canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('skills', { deviceId: dataset.machine });
       return renderDialog();
     case 'worktree-audit':
-      if (!canSwitchDialog()) return;
+      if (!await canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('worktrees');
       return renderDialog();
     case 'machine-worktrees':
-      if (!canSwitchDialog()) return;
+      if (!await canSwitchDialog()) return;
       state.dialog = { type: 'control-plane', rev: 0, pairing: null, confirm: null, passkeyAdd: null };
       drawn.delete('dialog');
       controlPlane.open('worktrees', { deviceId: dataset.machine });
       return renderDialog();
-    case 'scope': return openDialog('scope');
+    case 'scope':
+      if (state.dialog && !await canSwitchDialog()) return;
+      return openDialog('scope');
     case 'close-dialog': return closeDialog({ confirmDirty: true });
     case 'sidebar': return toggleSidebar();
     case 'details': return detailsOpen() ? closeDetails() : openDetails();

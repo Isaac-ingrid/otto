@@ -1255,7 +1255,7 @@ export function createControlPlane(deps) {
             cp.skills.newConfirmOverwrite = false;
             cp.skills.formError = null;
             if (cp.skills.createOpen && !cp.skills.newMarkdown) {
-              cp.skills.newMarkdown = t('cpSkillMarkdownPlaceholder');
+              cp.skills.initialMarkdown = cp.skills.newMarkdown = t('cpSkillMarkdownPlaceholder');
             }
             touch();
           },
@@ -1358,7 +1358,7 @@ export function createControlPlane(deps) {
     hasUnsavedChanges() {
       const newSkillDirty = cp.skills.createOpen && (
         Boolean(cp.skills.newSlug.trim())
-        || (Boolean(cp.skills.newMarkdown.trim()) && cp.skills.newMarkdown !== t('cpSkillMarkdownPlaceholder'))
+        || (Boolean(cp.skills.newMarkdown.trim()) && cp.skills.newMarkdown !== cp.skills.initialMarkdown)
       );
       const editSkillDirty = Boolean(cp.skills.editor && cp.skills.editor.markdown !== cp.skills.editor.initialMarkdown);
       const memoryDirty = (cp.memory.formOpen && Boolean(cp.memory.draftText.trim())) || Boolean(cp.memory.eviction);

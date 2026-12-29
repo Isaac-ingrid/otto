@@ -1,3 +1,4 @@
+import { confirmModal } from './ui-helpers.js';
 import { h, icon } from './dom.js';
 import { getLocale, t } from './i18n.js';
 import { decisionVersion, liveDecision } from './activity-view.js';
@@ -60,14 +61,15 @@ export function createDecisionDialog({
         },
         onRefresh: () => loadDecisionSuggestion(review, item),
         onOpenThread: thread => go({ thread }),
-        onDecide: (rid, sid, action, createdAt, extra) => {
+        onDecide: async (rid, sid, action, createdAt, extra) => {
           const current = () => !review.stale && liveDecision(state.snapshot, item.id, review.version);
           if (!current() || reviewed !== review) return;
           const lowRisk = action === 'dismiss' || action === 'snooze';
           if (!lowRisk) {
             const label = action === 'restamp' ? t('sugRestampBtn') : t('roleSugApproveBtn');
-            if (!window.confirm(t('activityConfirm', { action: suggestion.title + ' · ' + label }))) return;
+            if (!await confirmModal(t('activityConfirm', { action: suggestion.title + ' · ' + label }))) return;
           }
+          if (reviewed !== review) return;
           const commit = () => current() ? decideRoleSuggestion(rid, sid, action, createdAt, extra) : toast(t('activityStale'));
           decisionDialog.close();
           undoWindow.cancel();

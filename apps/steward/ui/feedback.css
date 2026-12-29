@@ -1,4 +1,5 @@
 :root {
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace;
   color-scheme: dark;
   --color-canvas: #0B0E0D;
   --color-surface: #111513;
@@ -32,9 +33,9 @@ small, label { font-size: 12px; }
 .card, .tools, .unlock { background: var(--color-surface); padding: 18px; border: 1px solid var(--color-border-strong); border-radius: 8px; }
 .unlock { max-width: 400px; margin: 12vh auto 12px; }
 summary { cursor: pointer; color: var(--color-text-muted); }
-pre { font: 13px/1.6 ui-monospace, monospace; white-space: pre-wrap; max-height: 60vh; overflow: auto; }
+pre { font: 13px/1.6 var(--mono); white-space: pre-wrap; max-height: 60vh; overflow: auto; }
 .tools { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 8px; }
-.tools span { margin-left: auto; color: var(--color-text-muted); font: 12px/1.5 ui-monospace, monospace; }
+.tools span { margin-left: auto; color: var(--color-text-muted); font: 12px/1.5 var(--mono); }
 .stage { background: var(--color-surface); border-radius: 8px; overflow: hidden; }
 canvas { display: block; width: 100%; cursor: crosshair; touch-action: none; }
 .published { max-height: 35dvh; overflow: auto; }
@@ -52,7 +53,7 @@ input::placeholder, textarea::placeholder { color: var(--color-text-subtle); opa
 button { cursor: pointer; font-size: 13px; font-weight: 600; background: transparent; border-color: transparent; }
 button:hover { background: var(--color-hover); }
 button:disabled { opacity: .6; cursor: default; }
-.attachment { font: 12px/1.5 ui-monospace, monospace; border-color: var(--color-border-strong); color: var(--color-text-muted); }
+.attachment { font: 12px/1.5 var(--mono); border-color: var(--color-border-strong); color: var(--color-text-muted); }
 .attachment.active, button[aria-pressed=true] { background: rgba(92,224,138,.11); color: var(--color-accent); border-color: var(--color-accent); }
 .submit { background: var(--color-accent); color: var(--color-on-accent); min-height: 44px; }
 .submit:hover { background: var(--color-accent-hover); }
@@ -64,4 +65,7 @@ button:disabled { opacity: .6; cursor: default; }
   input, button, summary { min-height: 44px; }
   .tools button { padding: 6px; min-width: 44px; }
   .tools span { flex: 1 1 60%; margin: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; }
 }

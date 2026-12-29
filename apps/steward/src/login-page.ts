@@ -1,6 +1,6 @@
 import { BRAND_HEAD, BRAND_LOCKUP, BRAND_STYLE } from "./brand.ts";
 
-const LOGIN_THEME = `:root{color-scheme:dark;accent-color:var(--green);--page:#0B0E0D;--surface:#111513;--inset:#171C19;--ink:#E5ECE7;--ink-strong:#F2F7F4;--muted:#A1ADA5;--muted-dim:#86958B;--line:#232B26;--line-strong:#344139;--color-control-outline:#64796C;--green:#5CE08A;--color-accent-hover:#76E9A0;--color-on-accent:#08140D;--green-wash:rgba(92,224,138,.11);--red:#F07167;--mono:ui-monospace,"SF Mono",SFMono-Regular,Menlo,Consolas,monospace}
+const LOGIN_THEME = `:root{color-scheme:dark;accent-color:var(--green);--page:#0B0E0D;--surface:#111513;--inset:#171C19;--ink:#E5ECE7;--ink-strong:#F2F7F4;--muted:#A1ADA5;--muted-dim:#86958B;--line:#232B26;--line-strong:#344139;--color-control-outline:#64796C;--green:#5CE08A;--color-accent-hover:#76E9A0;--color-on-accent:#08140D;--green-wash:rgba(92,224,138,.11);--red:#F07167;--mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Microsoft YaHei", monospace}
 .card{background:var(--surface);border:1px solid var(--line-strong);border-radius:8px;padding:26px}
 button.primary{min-height:44px;width:100%;padding:12px 16px;border-radius:6px;border:1px solid var(--green);background:var(--green);color:var(--color-on-accent);cursor:pointer;font-family:inherit;font-size:13px;line-height:1.5;font-weight:600}
 button.primary:hover{background:var(--color-accent-hover);border-color:var(--color-accent-hover);color:var(--color-on-accent)}`;

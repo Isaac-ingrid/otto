@@ -1,4 +1,5 @@
 /// <reference types="vite/client" />
+import { alertModal, confirmModal } from "../ui/ui-helpers.js";
 import { WATCH_KEYS } from "../ui/intent-watches.js";
 import { createResumeTracker, reportedDone, resumeFacts } from "../ui/model.js";
 import { ACTIVITY_KEYS } from "../ui/activity-view.js";
@@ -191,6 +192,19 @@ describe("the settings draft's provider switch (issue #74)", () => {
 });
 
 describe("interface copy", () => {
+  it("keeps static controls free of trailing ellipses and preserves progress feedback", () => {
+    for (const [key, pair] of Object.entries(STRINGS)) {
+      if (/Placeholder$|^(modelCustomOption|wtOpenRiskModalBtn|directoryGoPath|modelSearch|cpSearchNotes)$/.test(key)) {
+        for (const label of pair) expect(label, key).not.toMatch(/(?:…|\.\.\.)\s*$/);
+      }
+    }
+    expect(STRINGS.threadDepSelectPlaceholder).toEqual(["Select an upstream thread", "选择上游事项"]);
+    expect(STRINGS.cpProjectsDagDownstreamPlaceholder).toEqual(["Select downstream thread", "选择下游受阻事项"]);
+    expect(STRINGS.depReadySelectPlaceholder).toEqual(["Choose a repository", "选择目标仓库"]);
+    expect(STRINGS.modelCustomOption).toEqual(["Custom", "自定义"]);
+    expect(STRINGS.settingsLoading[1]).toBe("加载中…");
+  });
+
   it("is complete in both languages and keeps its placeholders", () => {
     const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((match) => match[1]).sort();
     for (const [key, pair] of Object.entries(STRINGS) as Array<[string, [string, string]]>) {
@@ -1189,6 +1203,16 @@ describe("Account slots and owner controls", () => {
 });
 
 describe("modern web UI P0 invariants (Top Layer, Dialog light-dismiss, IME Enter, CSS custom properties)", () => {
+  it("uses in-app prompts across all shipped modules and sans-serif Chinese UI labels", async () => {
+    for (const script of SCRIPTS) {
+      expect(await asset(script), script).not.toMatch(/\bwindow\s*\??\.\s*(?:confirm|alert)\s*\(/);
+    }
+    for (const file of ["workspace.css", "feedback.css"]) {
+      expect(await asset(file)).toMatch(/--mono:[^;}]*"PingFang SC",\s*"Microsoft YaHei",\s*monospace/);
+    }
+    expect(await asset("workspace.css")).toMatch(/\.section-title\s*\{[^}]*font:[^;]*var\(--font\)/);
+  });
+
   it("promotes #toast via manual Popover and keeps a non-inert live announcer inside #dialog", async () => {
     const html = await asset("workspace.html");
     expect(html).toMatch(/<div[^>]*id="toast"[^>]*popover="manual"[^>]*>/);
@@ -1873,6 +1897,7 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       children: unknown[];
       dataset: Record<string, string>;
       listeners: Record<string, (...args: unknown[]) => unknown>;
+      focus: () => void;
       setAttribute: (k: string, v: string) => void;
       append: (...args: unknown[]) => void;
       addEventListener: (type: string, fn: (...args: unknown[]) => unknown) => void;
@@ -1884,6 +1909,7 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
         children: [],
         dataset: {},
         listeners: {},
+        focus() { doc.activeElement = el; },
         setAttribute(k, v) { el.props[k] = v; },
         append(...args) { el.children.push(...args); },
         addEventListener(type, fn) { el.listeners[type] = fn; },
@@ -1891,7 +1917,8 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       return el;
     };
     const origDoc = (globalThis as { document?: unknown }).document;
-    (globalThis as { document: unknown }).document = {
+    const doc = {
+      activeElement: null as StubEl | null,
       createElement: (tag: string) => makeEl(tag),
       createElementNS: (_ns: string, tag: string) => makeEl(tag),
       createTextNode: (text: string) => String(text),
@@ -1906,8 +1933,52 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
       }
       return out;
     };
-    return { walk, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
+    (globalThis as { document: unknown }).document = doc;
+    return { walk, doc, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
   }
+
+  it("renders modal messages as text, isolates consent, handles Escape and restores focus", async () => {
+    const { doc, walk, restore } = stubDom();
+    try {
+      const trigger = Object.assign(doc.createElement("button"), { isConnected: true });
+      trigger.focus();
+      const dialog = doc.createElement("dialog");
+      Object.assign(doc, { getElementById: (id: string) => id === "confirm-dialog" ? dialog : null });
+      Object.assign(dialog, {
+        replaceChildren(...nodes: unknown[]) { dialog.children = nodes; },
+        showModal() { dialog.props.open = true; },
+        close(result: string) {
+          Object.assign(dialog, { returnValue: result });
+          dialog.props.open = false;
+          dialog.listeners.close!();
+        },
+      });
+      const buttons = () => walk(dialog).filter(el => el.tag === "button");
+      const text = "<b>literal</b>\n{ data: 1 }";
+      const first = confirmModal(text, { danger: true, title: "Discard?" });
+      expect(dialog.props.open).toBe(true);
+      expect(walk(dialog).find(el => el.tag === "h2")?.children).toEqual(["Discard?"]);
+      expect(walk(dialog).find(el => el.tag === "p")?.children).toEqual([text]);
+      expect(doc.activeElement).toBe(buttons()[0]);
+      expect(await confirmModal("different action")).toBe(false);
+      buttons()[1]!.listeners.click!();
+      expect(await first).toBe(true);
+      expect(doc.activeElement).toBe(trigger);
+      const second = confirmModal(text);
+      buttons()[0]!.listeners.click!();
+      expect(await second).toBe(false);
+      const escape = confirmModal(text);
+      dialog.listeners.cancel!({ preventDefault() {} });
+      expect(await escape).toBe(false);
+      expect(doc.activeElement).toBe(trigger);
+      const notice = alertModal(text);
+      expect(buttons()).toHaveLength(1);
+      expect(doc.activeElement).toBe(buttons()[0]);
+      buttons()[0]!.listeners.click!();
+      expect(await notice).toBeUndefined();
+      expect(doc.activeElement).toBe(trigger);
+    } finally { restore(); }
+  });
 
   it("localizes unreported work and hides internal outcome codes", () => {
     const locale = getLocale();

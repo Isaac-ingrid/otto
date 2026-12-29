@@ -1,9 +1,12 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 import { expect, test, type Page, type TestInfo } from "@playwright/test";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import WebSocket from "ws";
 import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
+
+test.beforeEach(({ page }) => { rejectNativeDialogs(page); });
 
 test("ADR-0024 locked mobile decisions, live invalidation and on-demand full-width review", async ({ page }, testInfo) => {
   const server = await startBrowserTestServer();
@@ -106,10 +109,8 @@ test("ADR-0024 locked mobile decisions, live invalidation and on-demand full-wid
     await expect(page).toHaveTitle(/^\(3\)/);
     expect((await plain.boundingBox())!.y).toBeCloseTo(top, 0);
     await expect(root.locator(".activity-new")).toContainText("1");
-    let prompted = false;
-    page.once("dialog", async d => { prompted = true; await d.dismiss(); });
     await approval.click();
-    expect(prompted).toBe(true);
+    await respondToModal(page, "cancel");
     await expect(page.locator(".decision-undo")).toBeHidden();
     await plain.click();
     await expect(page.locator(".decision-undo")).toBeVisible();
@@ -169,8 +170,8 @@ test("ADR-0024 locked mobile decisions, live invalidation and on-demand full-wid
     await expect(review).toContainText("Different bases");
     await expect(review).toContainText("Different machines");
     await expect(review.locator('[data-action^="racepick:"]')).toHaveCount(2);
-    page.once("dialog", d => d.dismiss());
     await review.locator('[data-action^="racepick:"]').first().click();
+    await respondToModal(page, "cancel");
     await review.locator('nav [data-group="split"]').click();
     await expect(review).toContainText("Overlapping files");
     await expect(review).toContainText("shared.ts");

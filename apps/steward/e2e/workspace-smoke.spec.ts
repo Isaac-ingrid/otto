@@ -1,3 +1,4 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 import { createHash } from "node:crypto";
 import { test, expect, chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
@@ -34,6 +35,7 @@ test.beforeAll(async () => {
     }
   });
   page = await context.newPage();
+  rejectNativeDialogs(page);
 });
 
 test.afterAll(async () => {
@@ -99,8 +101,8 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(secret).toHaveText(value!);
     await panel.getByText("<b>CI</b>", {exact:false}).click();
     await expect(panel.locator("summary b")).toHaveCount(0);
-    page.once("dialog", d => d.accept());
     await panel.getByRole("button", {name:"Revoke",exact:true}).click();
+    await respondToModal(page, "accept");
     await expect(panel.locator("summary").filter({ hasText: "<b>CI</b>" })).toContainText("Revoked");
     await expect(page.locator(".api-token-reveal code")).toHaveCount(0);
     await panel.locator('[data-disclosure="slack-install"] > summary').click();
@@ -110,8 +112,8 @@ test.describe("Workspace browser smoke suite", () => {
       await install.locator('[name="'+name+'"]').fill(value);
     await install.locator('[type="submit"]').click();
     await expect(panel.locator("code")).toContainText("/owner/in/slack/");
-    page.once("dialog", d => d.accept());
     await panel.getByRole("button", {name:"Revoke",exact:true}).click();
+    await respondToModal(page, "accept");
     await expect(panel.locator("code")).toHaveCount(0);
     expect(server.db.prepare("SELECT enabled FROM sh_slack_installation").get()?.enabled).toBe(0);
     expect(server.db.prepare("SELECT enabled FROM sh_external_bot").get()?.enabled).toBe(0);
@@ -473,6 +475,14 @@ test.describe("Workspace browser smoke suite", () => {
       await page.locator('[data-action="account"]').click();
       const form = page.locator('#dialog form[data-agent-model="' + agent + '"]');
       await expect(form.locator('select[name="model"] option')).toHaveCount(2);
+      const model = form.locator('select[name="model"]');
+      await model.selectOption('mine/alpha');
+      await model.selectOption('');
+      await page.keyboard.press("Escape");
+      await expect(page.locator('#dialog')).toBeHidden();
+      await expect(page.locator('#confirm-dialog')).toBeHidden();
+      await page.locator('[data-action="account"]').click();
+      await expect(model).toHaveValue('');
       expect((await form.boundingBox())!.height).toBeLessThanOrEqual(105);
       await form.locator('.agent-model-advanced summary').click();
       await expect(form.locator('.agent-fields')).toBeVisible();
@@ -730,24 +740,30 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(dialog).toBeVisible();
 
     // Escape prompts confirmation; cancelling keeps draft intact, accepting closes dialog.
-    let confirmSeen = 0;
-    page.once("dialog", (confirmDialog) => {
-      confirmSeen += 1;
-      void confirmDialog.dismiss();
-    });
+    await passkeyInput.focus();
+    const prompt = page.locator("#confirm-dialog");
+    const cancel = prompt.locator('[data-response="cancel"]');
     await page.keyboard.press("Escape");
-    expect(confirmSeen).toBe(1);
+    await expect(cancel).toBeFocused();
+    await expect(prompt.locator(".danger")).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(prompt.locator(".danger")).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(cancel).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(prompt).toBeHidden();
+    await expect(passkeyInput).toBeFocused();
     await expect(dialog).toBeVisible();
     await expect(passkeyInput).toHaveValue("My MacBook Touch ID");
 
-    // Re-establish user activation before the second Escape so CloseWatcher fires cancel cleanly.
+    await page.keyboard.press("Control+k");
+    await expect(cancel).toBeFocused();
+    await page.mouse.click(4, 4);
+    await expect(prompt).toBeHidden();
+    await expect(passkeyInput).toHaveValue("My MacBook Touch ID");
     await passkeyInput.click();
-    page.once("dialog", (confirmDialog) => {
-      confirmSeen += 1;
-      void confirmDialog.accept();
-    });
     await page.keyboard.press("Escape");
-    expect(confirmSeen).toBe(2);
+    await respondToModal(page, "accept", /Unsaved changes/);
     await expect(dialog).toBeHidden();
   });
 
@@ -1145,8 +1161,8 @@ for (const intent of ["return","abandon"] as const) {
       await expect(page.locator('[data-takeover-status="ACTIVE"]')).toBeVisible();
       expect(l.isThreadTakenOver("t_owner")).toBe(true);
       await expect(page.locator("#thread-alerts")).toContainText("Execution frozen");
-      page.once("dialog",dialog=>dialog.accept());
       await page.locator('[data-takeover="'+intent+'"]').click();
+      await respondToModal(page, "accept");
       const terminal = intent==="return" ? "RELEASED" : "ABANDONED";
       await expect(page.locator('[data-takeover-status="'+terminal+'"]')).toBeVisible();
       expect(l.takeovers.summary("t_owner")?.status).toBe(terminal);
@@ -1277,11 +1293,11 @@ test("Settings keeps the chrome fixed and isolates tab positions, drafts and mac
     }
     await page.screenshot({ path: test.info().outputPath("models-" + width + ".png") });
   }
-  page.once("dialog", prompt => prompt.dismiss());
   await page.keyboard.press("Escape");
+  await respondToModal(page, "cancel");
   await expect(custom).toHaveValue("unsaved/custom");
-  page.once("dialog", prompt => prompt.accept());
   await dialog.locator('[data-action="close-dialog"]').click();
+  await respondToModal(page, "accept");
   await expect(dialog).toBeHidden();
   const input = page.locator("#message-input");
   await input.fill("/btw Check the last answer");

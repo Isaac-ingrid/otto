@@ -1,4 +1,4 @@
-import { helpButton } from './ui-helpers.js';
+import { draftChanged, trackDraft, alertModal, confirmModal, helpButton } from './ui-helpers.js';
 // Stage 3 Resident Roles Control Plane tab (`roles` tab):
 // Starter templates (`pr-gatekeeper`, `ci-sentinel`), Role CRUD, Inbound Routes CRUD, and read-only Dry-run.
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
@@ -188,10 +188,10 @@ export function createRolesPane(deps) {
       const preview = await request('/app/api/playbook',{action:'preview',files});
       if (preview.status!==200) throw new Error();
       if (preview.data.conflicts.length) {
-        window.alert(t('pbCollision')+'\n'+JSON.stringify(preview.data.conflicts,null,2));
+        await alertModal(t('pbCollision')+'\n'+JSON.stringify(preview.data.conflicts,null,2));
         return;
       }
-      if (!window.confirm(t('pbPreview')+'\n'+JSON.stringify(files,null,2))) return;
+      if (!await confirmModal(t('pbPreview')+'\n'+JSON.stringify(files,null,2))) return;
       const result = await request('/app/api/playbook',{action:'import',files});
       if (!result.data?.applied) throw new Error();
       await Promise.all([load(),refreshWorkspace()]);
@@ -456,7 +456,7 @@ export function createRolesPane(deps) {
         if (opts.editRoleId) {
           const hit = st.roles.find((r) => r.roleId === opts.editRoleId && r.status !== 'archived');
           if (hit) {
-            st.editor = draftFromRole(hit);
+            st.editor = trackDraft(draftFromRole(hit));
             touch();
           }
         }
@@ -472,7 +472,7 @@ export function createRolesPane(deps) {
       return Boolean(st.busyKey || st.dryRun.running);
     },
     hasUnsavedChanges() {
-      return Boolean(st.editor || st.routeEditor || st.sourceEditor);
+      return draftChanged(st.editor) || draftChanged(st.routeEditor) || draftChanged(st.sourceEditor);
     },
     discardUnsavedChanges() {
       collapsedProposals.clear();
@@ -497,7 +497,7 @@ export function createRolesPane(deps) {
             class: 'cp-primary-btn',
             disabled: busy ? true : null,
             dataset: { focus: 'cp-roles-new' },
-            onclick: () => { st.editor = emptyRoleDraft(); touch(); },
+            onclick: () => { st.editor = trackDraft(emptyRoleDraft()); touch(); },
           }, icon('plus'), t('cpRolesNewBtn')),
           st.templates.map((tpl) => h('button', {
             type: 'button',
@@ -530,7 +530,7 @@ export function createRolesPane(deps) {
                 collapsedProposals,
                 busy,
                 onOpenRole: openRole,
-                onEditRole: (target) => { st.editor = draftFromRole(target); touch(); },
+                onEditRole: (target) => { st.editor = trackDraft(draftFromRole(target)); touch(); },
                 onToggleStatus: (target, nextStatus) => {
                   const toastKey = target.status === 'archived'
                     ? 'roleRestoredToast'
@@ -559,7 +559,7 @@ export function createRolesPane(deps) {
                 class: 'cp-mini-btn',
                 disabled: busy ? true : null,
                 dataset: { focus: 'cp-inb-new-source' },
-                onclick: () => { st.sourceEditor = { source: 'linear', genericSlug: '', secret: '', error: null }; touch(); },
+                onclick: () => { st.sourceEditor = trackDraft({ source: 'linear', genericSlug: '', secret: '', error: null }); touch(); },
               }, icon('plus'), t('cpInboundSourcesNewBtn')))),
           st.sourceEditor
             ? h('form', { class: 'cp-create-form', onsubmit: submitSourceEditor },
@@ -660,7 +660,7 @@ export function createRolesPane(deps) {
                 class: 'cp-mini-btn',
                 disabled: busy ? true : null,
                 dataset: { focus: 'cp-roles-new-route' },
-                onclick: () => { st.routeEditor = emptyRouteDraft(activeRoles[0].roleId); st.confirmDeleteRouteId = null; touch(); },
+                onclick: () => { st.routeEditor = trackDraft(emptyRouteDraft(activeRoles[0].roleId)); st.confirmDeleteRouteId = null; touch(); },
               }, icon('plus'), t('cpRolesNewRouteBtn'))
               : null),
           renderRouteEditorForm({
@@ -699,7 +699,7 @@ export function createRolesPane(deps) {
                         class: 'cp-mini-btn',
                         disabled: busy ? true : null,
                         dataset: { focus: `route-edit:${rt.routeId}` },
-                        onclick: () => { st.routeEditor = routeDraftFromRow(rt); st.confirmDeleteRouteId = null; touch(); },
+                        onclick: () => { st.routeEditor = trackDraft(routeDraftFromRow(rt)); st.confirmDeleteRouteId = null; touch(); },
                       }, t('cpEdit')),
                       h('button', {
                         type: 'button',

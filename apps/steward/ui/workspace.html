@@ -70,7 +70,7 @@
         <form id="composer-form" class="composer">
           <div class="composer-toolbar"><button type="button" class="scope-chip" id="scope-chip" data-action="scope"><span data-icon="route"></span><span id="scope-label">Auto</span><span data-icon="chevron-down"></span></button><span class="composer-status" id="composer-status"></span></div>
           <div class="reply-chip" id="reply-chip" hidden></div>
-          <label class="sr-only" for="message-input" data-i18n="inputLabel">Message Otto</label><textarea id="message-input" rows="2" placeholder="Message Otto…" maxlength="16000"></textarea>
+          <label class="sr-only" for="message-input" data-i18n="inputLabel">Message Otto</label><textarea id="message-input" rows="2" placeholder="Message Otto" maxlength="16000"></textarea>
           <div class="composer-bottom"><span class="composer-shortcuts"><kbd>↵</kbd> <span data-i18n="send">Send</span><span class="keyboard-separator">·</span><kbd>Shift ↵</kbd> <span data-i18n="newline">New line</span></span><div id="composer-model-controls" class="composer-model-controls"></div><button type="submit" class="send-button" id="send-button" data-i18n-label="send" aria-label="Send" disabled data-icon="arrow-up"></button></div>
         </form>
       </div>
@@ -101,6 +101,7 @@
   <main id="onboarding" class="onboarding"><div class="onboarding-content"><p data-i18n="settingsLoading" role="status">Loading…</p></div></main>
   <dialog id="dialog" aria-labelledby="dialog-title"><div class="dialog-shell"><header class="dialog-header"><h2 id="dialog-title"></h2><button class="icon-button" data-action="close-dialog" data-i18n-label="close" aria-label="Close" data-icon="close"></button></header><div id="dialog-body"></div><div class="sr-only" id="dialog-announcer" role="status" aria-live="polite"></div></div></dialog>
   <div class="decision-undo" role="status" hidden><span data-i18n="activityPending"></span><button class="button" data-action="undo-decision" data-i18n="activityUndo"></button></div>
+  <dialog id="confirm-dialog" class="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message"></dialog>
   <dialog id="decision-dialog" data-i18n-label="activityDecide"></dialog>
   <dialog id="workflow-dialog" data-i18n-label="activityEdit"></dialog>
   <div class="toast" id="toast" popover="manual" role="status" aria-live="polite" hidden></div>

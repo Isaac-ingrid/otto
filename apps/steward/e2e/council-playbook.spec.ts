@@ -1,6 +1,9 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 import { expect, test } from "@playwright/test";
 import { startBrowserTestServer } from "./server-fixture.ts";
 test.use({ launchOptions: { args: [] } });
+
+test.beforeEach(({ page }) => { rejectNativeDialogs(page); });
 
 test("ADR-0026 Council Matrix keeps a minority warning visible and drafting locked until synthesis", async ({
   page,
@@ -210,13 +213,21 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     await page.setViewportSize({ width: 1440, height: 900 });
     await pane.locator('[data-focus="cp-roles-new"]').click();
     const name = pane.locator('[data-focus="role-ed-name"]');
+    await name.fill("Temporary");
+    await name.clear();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+    await expect(page.locator("#confirm-dialog")).toBeHidden();
+    await manage.click();
+    await page.locator("#cp-tab-roles").click();
+    await pane.locator('[data-focus="cp-roles-new"]').click();
     await name.fill("Unsaved");
     const resilience = dialog.locator('[data-focus="cp-backup"]');
-    page.once("dialog", d => d.dismiss());
     await resilience.click();
+    await respondToModal(page, "cancel");
     await expect(name).toHaveValue("Unsaved");
-    page.once("dialog", d => d.accept());
     await resilience.click();
+    await respondToModal(page, "accept");
     const form = dialog.locator(".backup-settings");
     await expect(form).toBeFocused();
     await expect(form).toBeInViewport();
@@ -228,8 +239,8 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     await expect(form.getByRole("spinbutton")).toHaveValue("2.50");
     await expect(form.getByRole("switch")).toBeChecked();
     await expect(form.locator('[data-focus="backup-thinking"] option')).toHaveText(["Auto (provider default)", "Off"]);
-    page.once("dialog", d => d.dismiss());
     await dialog.locator('[data-action="telemetry"]').click();
+    await respondToModal(page, "cancel");
     await expect(form.getByRole("spinbutton")).toHaveValue("2.50");
     await form.getByRole("button", { name: "Save backup settings" }).click();
     await expect(form.getByRole("checkbox")).toBeFocused();
@@ -299,12 +310,8 @@ test("Control Plane preserves drafts and routes Playbook decisions and backup se
     const once = proposal.getByRole("button", { name: "This session only" });
     await page.route("**/app/api/playbook", route => route.fulfill({ status: 409,
       json: { category: "workflow", current: original, proposed: "conflicting proposal" } }), { times: 1 });
-    const conflict = page.waitForEvent("dialog");
-    const clicking = once.click();
-    const alert = await conflict;
-    expect(alert.message()).toContain("conflicting proposal");
-    await alert.accept();
-    await clicking;
+    await once.click();
+    await respondToModal(page, "notice", "conflicting proposal");
     await expect(once).toBeVisible();
     await expect(page.locator("#message-input")).toHaveValue("");
     await once.click();

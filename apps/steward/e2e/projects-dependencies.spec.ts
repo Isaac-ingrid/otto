@@ -1,3 +1,4 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 // ADR-0011 Stage 4: End-to-end Chromium Playwright verification for sessionless multi-repo
 // Projects, `?project=<slug>` workspace lens, prioritized repo picker, deterministic Thread
 // dependency unlocking (`report_done` -> `#slug`-badged `depready:` card -> `Start now` write
@@ -34,6 +35,7 @@ test.beforeAll(async () => {
     }
   });
   page = await context.newPage();
+  rejectNativeDialogs(page);
 });
 
 test.afterAll(async () => {
@@ -357,14 +359,9 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await readyMsg.locator('select[data-focus^="depready-repo:"]').selectOption("repo-z-web");
       await expect(startNowBtn).toHaveText("Start in z-web");
       await expect(startNowBtn).toBeEnabled();
-      // A write dispatch requires the native confirmation in addition to repository selection.
-      const confirmation = page.waitForEvent("dialog").then(async dialog => {
-        const prompt = { type: dialog.type(), message: dialog.message() };
-        await dialog.accept();
-        return prompt;
-      });
+      // A write dispatch requires explicit confirmation in addition to repository selection.
       await startNowBtn.click();
-      expect(await confirmation).toMatchObject({ type: "confirm", message: expect.stringContaining("Start in z-web") });
+      await respondToModal(page, "accept", "Start in z-web");
       const downstreamCmd = await connector.waitForCmdCount(2);
       expect(downstreamCmd.args).toMatchObject({ threadId: stageBId, repoId: "repo-z-web", mode: "write" });
       expect(downstreamCmd.args.prompt).toContain("Published Ed25519 token signer and JWKS route");

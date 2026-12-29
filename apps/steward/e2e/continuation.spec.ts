@@ -1,7 +1,10 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 import { expect, test } from "@playwright/test";
 import { startBrowserTestServer } from "./server-fixture.ts";
 
 test.use({ launchOptions: { args: [] } });
+
+test.beforeEach(({ page }) => { rejectNativeDialogs(page); });
 
 test("ADR-0025 owner confirms and forgets acceptance and selects free preparation independently", async ({ page }) => {
   const server = await startBrowserTestServer();
@@ -52,8 +55,8 @@ test("ADR-0025 owner confirms and forgets acceptance and selects free preparatio
     await edit.click();
     await dialog.locator("summary").click();
     await expect(dialog.locator("textarea").first()).not.toBeEditable();
-    page.once("dialog", (prompt) => prompt.accept());
     await dialog.getByRole("button", { name: "Forget text" }).click();
+    await respondToModal(page, "accept");
     await expect(dialog).toBeHidden();
     expect(l.continuation.list(t.threadId)).toEqual([]);
     await expect(page.locator("#activity-view")).not.toContainText("All checks pass");

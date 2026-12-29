@@ -1,3 +1,4 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 import { fauxAssistantMessage, fauxText } from "@earendil-works/pi-ai/providers/faux";
 import { createHash } from "node:crypto";
 import { test, expect, chromium, type Browser, type BrowserContext, type Page } from "@playwright/test";
@@ -33,6 +34,7 @@ test.beforeAll(async () => {
     }
   });
   page = await context.newPage();
+  rejectNativeDialogs(page);
 });
 
 test.afterAll(async () => {
@@ -454,12 +456,8 @@ test("masks a frozen copy, moderates a private pin and sends only an explicit dr
     await inbox.getByText("采纳",{exact:true}).click();
     await expect(inbox).toContainText("已采纳");
     await inbox.locator(".moderation-row > summary").filter({hasText:"公开"}).click();
-    const original = page.waitForEvent("dialog");
-    const publishing = inbox.getByText("发布说明").click();
-    const warning = await original;
-    expect(warning.message()).toMatch(/原文/);
-    await warning.dismiss();
-    await publishing;
+    await inbox.getByText("发布说明").click();
+    await respondToModal(page, "cancel", /原文/);
     await expect(selected.locator("[data-state=private]")).toBeVisible();
     await inbox.getByPlaceholder(/公开说明/).fill("<b>public-note</b>");
     await expect(selected.locator("[data-state=private]")).toBeVisible();

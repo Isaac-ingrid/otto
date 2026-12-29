@@ -1,4 +1,4 @@
-import { helpButton } from './ui-helpers.js';
+import { draftChanged, trackDraft, helpButton } from './ui-helpers.js';
 // ADR-0020 Decisions 2 & 3: Declarative Squad Recipes Control Plane tab (`recipes` tab).
 // Built strictly with dom.js h() text nodes — zero HTML sinks, zero inline styles, stable dataset.focus keys.
 import { h, icon } from './dom.js';
@@ -302,7 +302,7 @@ export function createRecipesPane(deps) {
                 class: 'cp-mini-btn',
                 disabled: busy ? true : null,
                 dataset: { focus: `recipe-edit:${r.recipeId}` },
-                onclick: () => { st.editor = draftFromRecipe(r); st.confirmDeleteId = null; touch(); },
+                onclick: () => { st.editor = trackDraft(draftFromRecipe(r)); st.confirmDeleteId = null; touch(); },
               }, t('cpEdit')),
               h('button', {
                 type: 'button',
@@ -489,7 +489,7 @@ export function createRecipesPane(deps) {
     reload() { void load(); },
     open() { void load(); },
     isBusy() { return Boolean(st.busyKey); },
-    hasUnsavedChanges() { return Boolean(st.editor); },
+    hasUnsavedChanges() { return draftChanged(st.editor); },
     discardUnsavedChanges() { st.editor = null; st.confirmDeleteId = null; },
     render() {
       if (st.status === 'loading' && st.recipes.length === 0) {
@@ -512,7 +512,7 @@ export function createRecipesPane(deps) {
               class: 'cp-mini-btn',
               disabled: busy ? true : null,
               dataset: { focus: 'cp-recipes-new' },
-              onclick: () => { st.editor = emptyRecipeDraft(); st.confirmDeleteId = null; touch(); },
+              onclick: () => { st.editor = trackDraft(emptyRecipeDraft()); st.confirmDeleteId = null; touch(); },
             }, icon('plus'), t('cpRecipesNewBtn'))),
           renderEditor(busy)),
         h('section', { class: 'cp-section' },

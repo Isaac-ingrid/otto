@@ -1,3 +1,4 @@
+import { draftChanged, trackDraft } from './ui-helpers.js';
 // ADR-0011 Stage 3 Control Plane `projects` tab:
 // Project list & creation, `expectedUpdatedAt`-guarded spec editing, status transitions,
 // 7-day dual-ledger spend, `dailyTokenCap` skip alerts, and Thread dependency DAG table
@@ -284,7 +285,7 @@ export function createProjectsPane(deps) {
         } else if (opts?.threadId && !st.edgeEditor) {
           const targetThread = st.threads.find((th) => th.id === opts.threadId && !th.archived);
           if (targetThread) {
-            st.edgeEditor = emptyEdgeDraft(targetThread.id);
+            st.edgeEditor = trackDraft(emptyEdgeDraft(targetThread.id));
             touch();
           }
         }
@@ -301,8 +302,7 @@ export function createProjectsPane(deps) {
     },
     hasUnsavedChanges() {
       const specDirty = Boolean(st.specEditor && st.specEditor.specText !== st.specEditor.initialSpecText);
-      const edDirty = Boolean(st.editor && (st.editor.name.trim() || st.editor.slug.trim() || st.editor.specText.trim()));
-      return Boolean(specDirty || edDirty || st.edgeEditor);
+      return specDirty || draftChanged(st.editor) || draftChanged(st.edgeEditor);
     },
     discardUnsavedChanges() {
       openGen += 1;
@@ -327,7 +327,7 @@ export function createProjectsPane(deps) {
             class: 'cp-primary-btn',
             disabled: busy ? true : null,
             dataset: { focus: 'cp-projects-new' },
-            onclick: () => { st.editor = emptyProjectDraft(); st.specEditor = null; touch(); },
+            onclick: () => { st.editor = trackDraft(emptyProjectDraft()); st.specEditor = null; touch(); },
           }, icon('plus'), t('cpProjectsNewBtn')),
           h('select', {
             class: 'cp-select',
@@ -366,7 +366,7 @@ export function createProjectsPane(deps) {
                 reposById,
                 busy,
                 onOpenLens: openProjectLens,
-                onEditMeta: (target) => { st.editor = draftFromProject(target); st.specEditor = null; touch(); },
+                onEditMeta: (target) => { st.editor = trackDraft(draftFromProject(target)); st.specEditor = null; touch(); },
                 onEditSpec: (target) => { st.specEditor = specDraftFromProject(target); st.editor = null; touch(); },
                 onSetStatus: (target, nextStatus) => void mutateProjects(
                   { action: 'set_status', projectId: target.projectId, status: nextStatus, expectedUpdatedAt: target.updatedAt },

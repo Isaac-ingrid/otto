@@ -63,7 +63,6 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
       strip.dataset.scope = scope;
     }
     const waits = thread?.workflow?.waitingOn ?? [];
-    const homeMode = state.homeMode === 'focused' ? t('homeModeFocused') : t('homeModeAll');
     const fanout = (thread?.fanouts?.committees?.length ?? 0) + (thread?.fanouts?.parallelGroups?.length ?? 0);
     const brief = [
       waits.length && waitingLabels(waits),
@@ -71,7 +70,7 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
       role?.pendingSuggestions && `${t('roleSuggestionsTitle')} · ${role.pendingSuggestions}`,
       fanout && t('contextFanout', { count: fanout }),
       project && `#${project.slug}`,
-      thread ? stateLabel(thread.archived ? 'archived' : thread.state) : !role && homeMode,
+      thread && stateLabel(thread.archived ? 'archived' : thread.state),
       t('contextMore'),
     ].filter(Boolean).join(' · ');
     document.querySelector('#context-brief').textContent = brief;

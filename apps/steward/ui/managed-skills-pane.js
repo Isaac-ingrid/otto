@@ -1,4 +1,4 @@
-import { helpButton } from './ui-helpers.js';
+import { confirmDiscard, helpButton } from './ui-helpers.js';
 // ADR-0012 Stage 3: Owner Control Plane Managed Role Skills library pane (rendered inside the
 // existing `skills` tab alongside Repository Skills, keeping CONTROL_PLANE_TABS at 9).
 // Strictly built with dom.js h() text nodes — zero HTML sinks, zero inline styles.
@@ -130,17 +130,10 @@ export function createManagedSkillsPane(deps) {
     if (seq === loadSeq) touch();
   }
 
-  function confirmDiscardIfDirty() {
-    if (!hasUnsavedChanges()) return true;
-    if (typeof deps.confirm === 'function') return Boolean(deps.confirm(t('unsavedChangesConfirm')));
-    if (typeof globalThis.window?.confirm === 'function') return globalThis.window.confirm(t('unsavedChangesConfirm'));
-    return true;
-  }
-
   async function openEdit(skillId) {
     if (st.busyKey) return;
     if (st.editor?.isEdit && st.editor.skillId === skillId) return;
-    if (!confirmDiscardIfDirty()) return;
+    if (hasUnsavedChanges() && !await confirmDiscard()) return;
     const seq = ++editSeq;
     st.busyKey = `load:${skillId}`;
     st.error = null;
@@ -390,8 +383,8 @@ export function createManagedSkillsPane(deps) {
           class: 'cp-primary-btn',
           disabled: busy ? true : null,
           dataset: { focus: 'ms-new-btn' },
-          onclick: () => {
-            if (!confirmDiscardIfDirty()) return;
+          onclick: async () => {
+            if (hasUnsavedChanges() && !await confirmDiscard()) return;
             st.editor = st.editor && !st.editor.isEdit
               ? null
               : { isEdit: false, skillId: '', slug: '', name: '', description: '', markdown: '', expectedSha256: '', conflict: false, error: null };

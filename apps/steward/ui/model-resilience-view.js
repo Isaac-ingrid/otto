@@ -12,10 +12,11 @@ export function backupPanel(settings, request, draft, onSaveState) {
   const choices = savedModels.filter(m => verifiedModels.some(v => matches(m, v)));
   const saved = choices.find(m => sameChoice(m, backup));
   const initial = backup ? saved : choices.find(m => !matches(m, model));
-  const values = draft.values ?? {
+  const defaults = {
     choice: initial, thinkingLevel: backup?.thinkingLevel ?? 'auto', budget: backup?.dailyBudgetUsd ?? 1,
     enabled: backup?.enabled, cross: saved && backup.allowCrossProvider,
   };
+  const values = draft.values ?? defaults;
   const current = choices.find(m => sameChoice(m, values.choice));
   const select = h('select', { required: true, dataset: { focus: 'backup-model' } },
     h('option', { value: '', disabled: true, selected: !current }, t(choices.length ? 'backupChoice' : 'backupVerify')),
@@ -60,7 +61,11 @@ export function backupPanel(settings, request, draft, onSaveState) {
     }
     draft.values = { choice: selected(), thinkingLevel: thinking.value, budget: cap.value, enabled: enabled.checked, cross: cross.checked };
     draft.notice = null;
-    draft.dirty = true;
+    const choice = selected();
+    draft.dirty = (choice ? !sameChoice(choice, initial) : Boolean(initial)) ||
+      thinking.value !== defaults.thinkingLevel || cap.valueAsNumber !== Number(defaults.budget) ||
+      enabled.checked !== Boolean(defaults.enabled) || cross.checked !== Boolean(defaults.cross);
+    if (!draft.dirty) draft.values = null;
     validate();
   }
   fields.addEventListener('input', edit);

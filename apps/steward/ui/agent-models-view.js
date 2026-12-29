@@ -53,13 +53,16 @@ export function agentModels(entries, machines, rows, ago, compact = false) {
       const badge = h('span', { class: 'custom-active', hidden: !using }, t('customActive'));
       function edit(event) {
         const fields = event.currentTarget.elements;
-        row.draft = { model: input.value, useCustomModel: !!fields.useCustomModel?.checked,
+        const next = { model: input.value, useCustomModel: !!fields.useCustomModel?.checked,
           customModel: fields.customModel?.value };
-        badge.hidden = !row.draft.useCustomModel;
         if (event.target === input && fields.useCustomModel) {
-          fields.useCustomModel.checked = row.draft.useCustomModel = false;
-          badge.hidden = true;
+          fields.useCustomModel.checked = next.useCustomModel = false;
         }
+        badge.hidden = !next.useCustomModel;
+        const original = entry.model ?? '';
+        const initialCustom = models.some(m => m.id === original) ? '' : original;
+        row.draft = next.model !== original || next.useCustomModel ||
+          (fields.customModel && next.customModel !== initialCustom) ? next : null;
       }
       return h('form', { class: 'model-form agent-row', oninput: edit, onchange: edit,
         dataset: { agentModel: entry.agent, deviceId: entry.deviceId } },

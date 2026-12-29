@@ -1,3 +1,4 @@
+import { confirmModal } from './ui-helpers.js';
 import { h, svg } from './dom.js';
 import { getLocale, t } from './i18n.js';
 
@@ -109,10 +110,10 @@ export function feedbackInbox(share, request, inboxes) {
       others.map(row => h('label', null, h('input', { type: 'checkbox', checked: draft.merge.has(row.itemId),
         onchange: e => e.target.checked ? draft.merge.add(row.itemId) : draft.merge.delete(row.itemId) }),
         row.nickname || t('feedbackAnonymous'), ' · ', row.note))) : null;
-    const publish = () => {
+    const publish = async () => {
       const publicSummary = summary.value.trim();
       if (!publicSummary && draft.merge.size) { summary.required = true; summary.reportValidity(); return; }
-      if (!publicSummary && !window.confirm(t('feedbackPublishOriginal'))) return;
+      if (!publicSummary && !await confirmModal(t('feedbackPublishOriginal'), { danger: true })) return;
       edit({ visibility: 'published', publicSummary: publicSummary || null, merge: [...draft.merge] });
     };
     const confirmation = h('div');

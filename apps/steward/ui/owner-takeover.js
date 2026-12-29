@@ -1,3 +1,4 @@
+import { confirmModal } from './ui-helpers.js';
 import { h } from './dom.js';
 import { t } from './i18n.js';
 
@@ -27,8 +28,8 @@ export function takeoverPanel(thread, { request, refresh, uuid, toast, select, a
       const button = event.currentTarget;
       const releasing = name === 'return' || name === 'abandon';
       if (name === 'prepare' && matchMedia('(max-width: 650px)').matches &&
-          !window.confirm(t('activityConfirm', { action: label }))) return;
-      if (releasing && !window.confirm(t(name === 'return' ? 'takeConfirm' : 'takeDiscard'))) return;
+          !await confirmModal(t('activityConfirm', { action: label }))) return;
+      if (releasing && !await confirmModal(t(name === 'return' ? 'takeConfirm' : 'takeDiscard'), { danger: name === 'abandon' })) return;
       busy = true;
       button.disabled = true;
       try {

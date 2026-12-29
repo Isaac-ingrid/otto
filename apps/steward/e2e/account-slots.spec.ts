@@ -1,3 +1,4 @@
+import { rejectNativeDialogs, respondToModal } from "./modal.ts";
 // ADR-0014 Stage 4: End-to-end Chromium Playwright verification for Named Local Agent Account Slots
 // (Machines modal slot onboarding, Codex device-code prerequisite/URL/code card, async
 // `account_status` completion flipping slot badge to ready, Claude Code local CLI hint without
@@ -52,6 +53,7 @@ test.beforeAll(async () => {
     }
   });
   page = await context.newPage();
+  rejectNativeDialogs(page);
 });
 
 test.afterAll(async () => {
@@ -438,6 +440,7 @@ for (const mobile of [false, true]) {
         localStorage.setItem("pip.locale", "zh");
       });
       const view = await session.newPage();
+      rejectNativeDialogs(view);
       const ledger = server.ledger;
       const { threadId } = ledger.threads.create({ title: "检查登录流程", goal: "确认登录后能恢复上次会话" });
       const upstream = ledger.threads.create({ title: "更新接口文档", goal: "" });
@@ -463,7 +466,8 @@ for (const mobile of [false, true]) {
           width: innerWidth, height: innerHeight,
           overflow: el.scrollWidth > el.clientWidth || document.documentElement.scrollWidth > innerWidth,
           small: [...el.querySelectorAll("button, summary, select, input:not([type=checkbox]), a")]
-            .filter(node => node.getClientRects().length && node.getBoundingClientRect().height < 44)
+            .filter(node => node.getClientRects().length && node.getBoundingClientRect().height <
+              (node.matches("select") && innerWidth > 1180 && !matchMedia("(pointer: coarse)").matches ? 34 : 44))
             .map(node => node.outerHTML.slice(0, 80)),
         }))).toEqual({ ...viewport, overflow: false, small: [] });
       };
@@ -490,19 +494,26 @@ for (const mobile of [false, true]) {
       await expect(more.locator(".thread-dep-form")).toBeVisible();
       await expect(handoff.locator(".worker-handoff-controls")).toBeVisible();
       await checkLayout();
-      await more.scrollIntoViewIfNeeded();
+      const choices = more.locator(".thread-dep-form select");
+      await expect(choices).toHaveCount(2);
+      await expect(choices.first().locator("option:checked")).toHaveText("选择上游事项");
+      for (const choice of await choices.all()) {
+        await expect(choice).toHaveCSS("appearance", "none");
+        await expect(choice).toHaveCSS("font-size", mobile ? "16px" : "13px");
+        const height = (await choice.boundingBox())!.height;
+        if (mobile) expect(height).toBeGreaterThanOrEqual(44);
+        else expect(height).toBeLessThanOrEqual(36);
+      }
+      await more.locator(".thread-dep-form").evaluate(el => el.scrollIntoView({ block: "center" }));
       await view.screenshot({ path: info.outputPath(mode + "-actions.png") });
       const requests: string[] = [];
       view.on("request", request => {
         if (request.url().endsWith("/w_inspect/handoff")) requests.push(request.method());
       });
-      const confirmation = view.waitForEvent("dialog");
-      const click = handoff.locator('[data-action="handoff-worker"]').click();
-      const dialog = await confirmation;
-      expect(dialog.type()).toBe("confirm");
-      expect(dialog.message()).toContain("w_inspect");
-      await dialog.dismiss();
-      await click;
+      await handoff.locator('[data-action="handoff-worker"]').click();
+      await expect(view.locator('#confirm-dialog [data-response="cancel"]')).toBeFocused();
+      await view.screenshot({ path: info.outputPath(mode + "-confirm.png"), animations: "disabled" });
+      await respondToModal(view, "cancel", "w_inspect");
       await handoff.locator("input").fill("继续检查");
       await more.locator(".council-form > summary").click();
       const topic = more.getByPlaceholder("议题", { exact: true });
