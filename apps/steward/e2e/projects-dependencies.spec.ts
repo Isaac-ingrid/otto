@@ -247,9 +247,13 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
 
       // 5. Stage B Web right-rail details: add report_done edge on Stage A API -> blocked pill, reload durability & DAG two-step confirm.
       const depsSection = page.locator("#context-panel .thread-deps-section");
-      await depsSection.locator(`select[data-focus="dep-up:${stageBId}"]`).selectOption(stageAId);
-      await expect(depsSection.locator(`select[data-focus="dep-cond:${stageBId}"]`)).toHaveValue("report_done");
-      await depsSection.locator(`button[data-focus="dep-submit:${stageBId}"]`).click();
+      const more = page.locator("#context-panel .inspector-more");
+      await expect(depsSection).toHaveCount(0);
+      await expect(more.locator(".thread-dep-form")).toBeHidden();
+      await more.locator(":scope > summary").click();
+      await more.locator(`select[data-focus="dep-up:${stageBId}"]`).selectOption(stageAId);
+      await expect(more.locator(`select[data-focus="dep-cond:${stageBId}"]`)).toHaveValue("report_done");
+      await more.locator(`button[data-focus="dep-submit:${stageBId}"]`).click();
 
       const stageBRow = page.locator("#thread-list .thread-item", { hasText: "Stage B Web" });
       await expect(depsSection.locator(".section-title .dep-status-pill.is-blocked")).toHaveText("blocked");
@@ -266,6 +270,7 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(page.locator("#project-banner")).toContainText("blocked 1");
       await expect(stageBRow.locator(".dep-status-pill.is-blocked")).toHaveText("blocked");
 
+      await more.locator(":scope > summary").click();
       await page.locator(`#context-panel button[data-focus="dep-cp:${stageBId}"]`).click();
       const dagSection = dialog.locator('[data-project-section="dag"]');
       await expect(dagSection.locator('select[data-focus="cp-dag-down"]')).toHaveValue(stageBId);
@@ -310,6 +315,9 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
 
       const upstreamCmd = await connector.waitForCmdCount(1);
       expect(upstreamCmd.args).toMatchObject({ threadId: stageAId, repoId: "repo-m-api", mode: "write" });
+      const stop = page.locator('#context-panel .inspector-outputs [data-action="stop-thread-workers"]');
+      await expect(stop).toBeVisible();
+      await expect(more).toHaveJSProperty("open", false);
       connector.completeWriteWorker(upstreamCmd, {
         branch: "otto/stage-a-api", summary: "Published Ed25519 token signer and JWKS route",
         inputTokens: 1200, outputTokens: 300, costUsd: 0.02,
@@ -318,6 +326,11 @@ test.describe("ADR-0011 Stage 4: Projects & Thread dependencies browser E2E", ()
       await expect(stageBRow.locator(".dep-status-pill.is-ready")).toHaveText("ready");
       await expect(projBanner).toContainText("blocked 0");
       await expect(projBanner).toContainText("ready 1");
+      await expect(stop).toHaveCount(0);
+      await stageBRow.click();
+      await expect(page.locator("#context-panel .inspector-waiting + .activity-timeline")).toBeVisible();
+      await expect(page.locator("#context-panel .inspector-waiting")).toContainText("Stage A API");
+      await expect(more).toHaveJSProperty("open", false);
 
       await page.locator("#context-strip > summary").click();
       await page.locator('#scope-banner button[data-action="all"]').click();

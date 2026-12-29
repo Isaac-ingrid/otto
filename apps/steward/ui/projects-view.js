@@ -276,10 +276,30 @@ export function renderThreadDependenciesSection({
     }, t(isThreadBlocked ? 'depBadgeBlocked' : 'depBadgeReady'))
     : null;
 
-  return h('section', { class: 'context-section thread-deps-section' },
-    h('h3', { class: 'section-title' },
-      t('threadDepsTitle'),
-      depPill),
+  const group = (label, rows, observer) => rows.length ? h('div', { class: 'thread-deps-group' },
+    h('div', { class: 'overline' }, t(label) + ' (' + rows.length + ')'),
+    rows.map(dep => renderEdgeRow(dep, threadHrefFor, observer))) : null;
+  const summary = dependsOn.length || dependents.length
+    ? h('section', { class: 'context-section thread-deps-section' },
+      h('h3', { class: 'section-title' }, t('threadDepsTitle'), depPill),
+      group('threadDepsUpstreamTitle', dependsOn, {
+        nowMs,
+        watchingEdges,
+        onOpenWatch,
+        onStartMergeWatch: !thread.archived ? onStartMergeWatch : null,
+        onOpenManualManage: () => onOpenControlPlane?.(thread),
+      }),
+      group('threadDepsDownstreamTitle', dependents))
+    : null;
+
+  const manage = h('button', {
+    type: 'button',
+    class: 'button quiet',
+    dataset: { focus: `dep-cp:${thread.id}` },
+    onclick: () => onOpenControlPlane?.(thread),
+  }, t('threadDepsManageInCpBtn'));
+  const controls = h('section', { class: 'thread-deps-config' },
+    h('h3', { class: 'section-title' }, t('threadDepsTitle')),
     thread.projectSlug
       ? h('div', { class: 'thread-project-row' },
         h('span', { class: 'muted-copy' }, `${t('threadProjectLabel')}: `),
@@ -290,22 +310,6 @@ export function renderThreadDependenciesSection({
           onclick: () => onSelectProject?.(thread.projectSlug),
         }, h('code', { class: 'project-slug-pill' }, `#${thread.projectSlug}`), thread.projectName ? ` ${thread.projectName}` : ''))
       : null,
-    h('div', { class: 'thread-deps-group' },
-      h('div', { class: 'overline' }, `${t('threadDepsUpstreamTitle')} (${dependsOn.length})`),
-      dependsOn.length > 0
-        ? dependsOn.map((dep) => renderEdgeRow(dep, threadHrefFor, {
-          nowMs,
-          watchingEdges,
-          onOpenWatch,
-          onStartMergeWatch: !thread.archived ? onStartMergeWatch : null,
-          onOpenManualManage: () => onOpenControlPlane?.(thread),
-        }))
-        : h('p', { class: 'muted-copy' }, t('threadDepsNoUpstream'))),
-    h('div', { class: 'thread-deps-group' },
-      h('div', { class: 'overline' }, `${t('threadDepsDownstreamTitle')} (${dependents.length})`),
-      dependents.length > 0
-        ? dependents.map((dep) => renderEdgeRow(dep, threadHrefFor))
-        : h('p', { class: 'muted-copy' }, t('threadDepsNoDownstream'))),
     !thread.archived && candidates.length > 0
       ? h('form', {
         class: 'thread-dep-form',
@@ -358,21 +362,11 @@ export function renderThreadDependenciesSection({
       h('div', { class: 'thread-dep-form-actions' },
         h('button', {
           type: 'submit',
-          class: 'button primary',
+          class: 'button',
           disabled: formDraft.busy || !formDraft.dependsOnThreadId ? '' : null,
           dataset: { focus: `dep-submit:${thread.id}` },
         }, t(formDraft.busy ? 'threadDepAdding' : 'threadDepAddBtn')),
-        h('button', {
-          type: 'button',
-          class: 'link-btn',
-          dataset: { focus: `dep-cp:${thread.id}` },
-          onclick: () => onOpenControlPlane?.(thread),
-        }, t('threadDepsManageInCpBtn'))))
-      : h('div', { class: 'thread-dep-form-actions' },
-        h('button', {
-          type: 'button',
-          class: 'link-btn',
-          dataset: { focus: `dep-cp:${thread.id}` },
-          onclick: () => onOpenControlPlane?.(thread),
-        }, t('threadDepsManageInCpBtn'))));
+        manage))
+      : manage);
+  return { summary, controls };
 }

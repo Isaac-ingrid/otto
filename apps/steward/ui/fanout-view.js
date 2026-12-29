@@ -263,20 +263,46 @@ export function councilStatus(value) {
   return t(keys[value] || 'cUnknown');
 }
 
-export function renderCouncilForm(thread, submit) {
-  const field = (key, value = '') => h('input', { placeholder:t(key), 'aria-label':t(key), value });
+export function renderCouncilForm(thread, send, drafts, redraw) {
+  const key = 'council:' + thread.id;
+  const draft = drafts.get(thread.id) ?? { cStrict: true, cRepo: thread.repoIds?.[0] || '' };
+  const field = (label, name = label, checkbox = false) => h('input', {
+    type: checkbox ? 'checkbox' : 'text',
+    ...(checkbox ? { checked: draft[name] } : { placeholder: t(label), 'aria-label': t(label), value: draft[name] ?? '' }),
+    disabled: draft.busy,
+    dataset: { focus: key + ':' + name },
+    oninput: e => {
+      draft[name] = checkbox ? e.target.checked : e.target.value;
+      drafts.set(thread.id, draft);
+    },
+  });
+  async function submit(payload) {
+    if (draft.busy) return;
+    draft.busy = true;
+    drafts.set(thread.id, draft);
+    redraw();
+    try {
+      if (await send(payload) && payload.action === 'start') drafts.delete(thread.id);
+    } finally {
+      draft.busy = false;
+      redraw();
+    }
+  }
   const topic = field('cTopic');
-  const repo = field('cRepo', thread.repoIds?.[0] || '');
+  const repo = field('cRepo');
   const base = field('cBase');
   const digest = field('cSnap');
   const presetId = field('cPreset');
-  const strict = h('input', { type:'checkbox', checked:true });
-  const two = h('input', { type:'checkbox' });
-  const seats = Array.from({ length:4 }, () => ({ lens:field('cLens'), profile:field('cProfile') }));
+  const strict = field('cStrict', 'cStrict', true);
+  const two = field('cTwo', 'cTwo', true);
+  const seats = Array.from({ length: 4 }, (_, i) => ({
+    lens: field('cLens', 'lens' + i), profile: field('cProfile', 'profile' + i),
+  }));
   const preset = () => ({ label:topic.value || presetId.value, strict:strict.checked, rounds:two.checked ? 2 : 1,
     members:seats.filter(s => s.lens.value.trim()).map((s,i) => ({ memberId:'seat-'+(i+1), lens:s.lens.value,
       ...(s.profile.value ? {profile:s.profile.value.trim()} : {}) })) });
-  return h('details',{class:'context-section council-form'},h('summary',null,t('cStart')),
+  return h('details', { class: 'council-form', open: drafts.has(thread.id), dataset: { disclosure: key } },
+    h('summary', { dataset: { focus: key } }, t('cStart')),
     h('form',{onsubmit:e => {
       e.preventDefault();
       const snapshotDigest = digest.value.trim();
@@ -286,9 +312,9 @@ export function renderCouncilForm(thread, submit) {
     }},topic,repo,base,digest,presetId,
     seats.map((s,i)=>h('fieldset',null,h('legend',null,String(i+1)),s.lens,s.profile)),
     h('label',null,strict,t('cStrict')),h('label',null,two,t('cTwo')),
-    h('button',{type:'button',class:'cp-mini-btn',onclick:()=>submit({action:'savePreset',roleId:thread.ownerRoleId,
+    h('button',{type:'button',class:'button quiet',disabled:draft.busy,onclick:()=>submit({action:'savePreset',roleId:thread.ownerRoleId,
       preset:{...preset(),presetId:presetId.value.trim()}})},t('cSave')),
-    h('button',{type:'submit',class:'cp-primary-btn'},t('cStart'))));
+    h('button',{type:'submit',class:'button',disabled:draft.busy},t('cStart'))));
 }
 
 function renderCouncilMatrix(cmt, submit) {

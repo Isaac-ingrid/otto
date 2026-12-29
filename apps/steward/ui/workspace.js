@@ -15,7 +15,7 @@ import { localPanel } from './onboarding.js';
 import { addTakeoverReminders, takeoverPanel } from './owner-takeover.js';
 import { isOwnerHandoff, openOwnerHandoff } from './owner-handoff.js';
 import { h, icon, paintIcons, providerIcon, renderMobileCount } from './dom.js';
-import { applyStatic, getLocale, localeTag, setLocale, t, tOr } from './i18n.js';
+import { applyStatic, getLocale, localeTag, setLocale, t } from './i18n.js';
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, safeUrl, trimOpenMarkup } from './format.js';
 import { modelPicker } from './model-picker.js';
 import { markup } from './markup.js';
@@ -75,7 +75,8 @@ import {
 } from './model.js';
 
 import { isBlocking, activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton } from './activity-view.js';
-import { createResumeTracker, resumeFacts, reportedDone } from './model.js';
+import { executionSections, replaceContext, workerOutcome } from './thread-inspector-view.js';
+import { createResumeTracker, resumeFacts } from './model.js';
 import { createDecisionDialog } from './decision-dialog.js';
 import { createReviewStudio } from './review-studio.js';
 import { agentName, createThreadResumeView } from './thread-resume-view.js';
@@ -159,6 +160,7 @@ const state = {
   artifactShareModal: null,
   shareModalFetchSeq: 0,
   rotatingSessions: new Set(),
+  councilDrafts: new Map(),
   changingModel: false,
   modelDraftNotice: null, // lifecycle feedback belongs inside the settings modal, not behind it
   stoppingScopes: new Set(), // stop requests in flight by scope ('home' | threadId)
@@ -966,6 +968,7 @@ async function submitCouncil(payload) {
     if (status!==200) toast(data?.reason || data?.error || t('cpActionFailed'));
     else if (data.saved) toast(t('cSave')+' ✓');
     await refresh();
+    return status === 200 && data?.ok !== false;
   } catch { toast(t('cpActionFailed')); }
 }
 function appendPlaybookHint(roleId, text) {
@@ -2131,7 +2134,7 @@ function workerNode(thread, worker) {
     }
     facts.push(parts.join(' · '));
   }
-  const outcome = worker.outcome && !reportedDone(worker) ? tOr(`outcome_${worker.outcome}`, worker.outcome) : '';
+  const outcome = workerOutcome(worker);
   const pr = worker.pr;
   const worktreeKey = WORKTREE_STATUS_KEYS[worker.worktreeStatus];
   const canDiff = canInspectWorkerDiff(worker);
@@ -2145,16 +2148,15 @@ function workerNode(thread, worker) {
       h('span', { class: 'worker-state' }, h('span', { class: `status-dot ${active ? 'green' : 'gray'}` }), workerStatus(worker))),
     h('dl', { class: 'worker-meta' },
       h('dt', null, t('workerHost')), h('dd', null, worker.machine || t('resumeUnknown'), worker.unreachable && ` · ${t('unreachable')}`),
-      h('dt', null, t('branch')), h('dd', null, worker.branch || t('resumeUnknown'))),
+      worker.branch?.trim() && [h('dt', null, t('branch')), h('dd', null, worker.branch)]),
     worker.lastEventGap
       ? h('p', { class: 'dialog-error worker-gap-notice', role: 'status' }, t('workerEventGapNotice', { from: worker.lastEventGap.from, to: worker.lastEventGap.to }))
       : null,
-    h('div', { class: 'worker-facts' }, t('agentModelRequested', { model: worker.requestedModel ?? t('agentModelFollow') })),
-    h('div', { class: 'worker-facts' }, t('agentModelObserved', { model: worker.lastObservedModel?.id ?? t('agentModelUnknown') }),
-      worker.lastObservedModel ? h('small', { title: new Date(worker.lastObservedModel.observedAt).toISOString() }, ` · ${worker.lastObservedModel.source} · ${ago(worker.lastObservedModel.observedAt)}`) : null),
+    worker.requestedModel && h('div', { class: 'worker-facts' }, t('agentModelRequested', { model: worker.requestedModel })),
+    (worker.lastObservedModel || worker.requestedModel) && h('div', { class: 'worker-facts' }, t('agentModelObserved', { model: worker.lastObservedModel?.id ?? t('agentModelUnknown') }),
+      worker.lastObservedModel ? h('small', { title: new Date(worker.lastObservedModel.observedAt).toISOString() }, ` · ${ago(worker.lastObservedModel.observedAt)}`) : null),
     worker.launchObservedModel && worker.launchObservedModel.id !== worker.lastObservedModel?.id ? h('div', { class: 'worker-facts' }, t('agentModelLaunch', { model: worker.launchObservedModel.id })) : null,
-    (worker.account || worker.branch || worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
-      worker.account ? h('code', { class: 'worker-account-badge' }, `@${worker.account}`) : null,
+    (worktreeKey || worker.profileId || GATE_STATUS_KEYS[worker.gateStatus] || worker.repairRound > 0) ? h('div', { class: 'thread-badge-row' },
       worker.profileId ? h('code', null, worker.profileId) : null,
       GATE_STATUS_KEYS[worker.gateStatus] ? h('span', { class: `worktree-badge ${worker.gateStatus === 'passed' ? 'active' : 'cleanup_blocked'}` }, t(GATE_STATUS_KEYS[worker.gateStatus])) : null,
       worker.repairRound > 0 ? h('span', { class: 'worktree-badge' }, t('workerRepairRoundBadge', { round: worker.repairRound })) : null,
@@ -2168,8 +2170,7 @@ function workerNode(thread, worker) {
       ? h('p', { class: 'worker-facts worker-drain-note' }, t('workerHeldForDrain'))
       : null,
     accountSlots.renderCooldownHold(worker),
-    accountSlots.renderWorkerHandoff(worker),
-    outcome ? h('div', { class: 'worker-facts' }, outcome) : null,
+    outcome ? h('div', { class: 'worker-facts', title: /^(start|resume)_failed:/.test(worker.outcome) ? worker.outcome : null }, outcome) : null,
     facts.length ? h('div', { class: 'worker-facts' }, facts.join(' · ')) : null,
     pr?.url ? h('p', { class: 'worker-pr' }, `${t('prCreated')}: `, safeUrl(pr.url) ? h('a', { href: safeUrl(pr.url), target: '_blank', rel: 'noopener noreferrer' }, pr.url) : pr.url)
       : pr?.failure ? h('p', { class: 'worker-pr failed' }, `${t('prFailed')}: ${pr.failure}`)
@@ -2189,7 +2190,34 @@ function workerNode(thread, worker) {
       hasSession ? h('a', { href: urlFor(thread.id, worker.id), dataset: { nav: thread.id, worker: worker.id, focus: `session:${worker.id}` } }, t('rawHistory'), icon('chevron-right')) : null,
       canDiff ? h('button', { type: 'button', 'aria-expanded': String(diffOpen), dataset: { action: 'toggle-diff', worker: worker.id, focus: `diff:${worker.id}` } }, icon('diff'), t(diffOpen ? 'hideChanges' : 'workerReviewDiff')) : null,
       hasCheckpoint ? h('button', { type: 'button', dataset: { action: 'open-checkpoint', worker: worker.id, thread: thread.id, focus: `checkpoint:${worker.id}` } }, icon('sparkle'), t('checkpointOpen')) : null) : null,
-    diffOpen ? diffBodyNode(worker, false) : null);
+    diffOpen ? diffBodyNode(worker, false) : null,
+    accountSlots.renderWorkerHandoff(worker));
+}
+
+function threadRunControls(thread) {
+  const activeWorkers = thread.workers.filter(isActiveWorker);
+  const orch = thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 };
+  const hasActiveOrchestration = (orch.activeGates || 0) + (orch.activeParallelGroups || 0) + (orch.activeCommittees || 0) > 0;
+  const hasActive = thread.state === 'running' || activeWorkers.length > 0 || hasActiveOrchestration;
+  const stoppingThreadAgents = state.stoppingThreadPlans.has(`workers:${thread.id}`);
+  const cancellingOrch = state.stoppingThreadPlans.has(`orch:${thread.id}`);
+  const buttons = [
+    !thread.archived && activeWorkers.length > 0 ? h('button', {
+      type: 'button',
+      class: 'button danger quiet',
+      disabled: stoppingThreadAgents ? true : null,
+      dataset: { action: 'stop-thread-workers', thread: thread.id, focus: `stop-thread-workers:${thread.id}` },
+    }, icon('stop'), stoppingThreadAgents
+      ? t('stoppingThreadWorkers')
+      : (activeWorkers.length > 1 ? t('stopThreadWorkersMany', { count: activeWorkers.length }) : t('stopThreadWorkersOne'))) : null,
+    !thread.archived && hasActiveOrchestration ? h('button', {
+      type: 'button',
+      class: 'button danger quiet',
+      disabled: cancellingOrch ? true : null,
+      dataset: { action: 'cancel-thread-orchestration', thread: thread.id, focus: `cancel-orch:${thread.id}` },
+    }, icon('stop'), cancellingOrch ? t('cancellingOrchestration') : t('cancelOrchestrationBtn')) : null,
+  ].filter(Boolean);
+  return { hasActive, stops: buttons.length ? h('div', { class: 'thread-archive-actions' }, buttons) : null };
 }
 
 function renderContext({ revealId } = {}) {
@@ -2208,7 +2236,7 @@ function renderContext({ revealId } = {}) {
       return [cid, aid, state.artifactFrameRevs.get(aid) ?? 0];
     }),
   ];
-  const signature = [getLocale(), thread && activeShares(thread), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
+  const signature = [getLocale(), thread && activeShares(thread), state.selected, state.selectedRole, state.projectSlug, activeProject?.projectId ?? null, activeRole, state.rolesDetailRev, state.diffRev, state.depFormRev, [...state.rotatingSessions], state.councilDrafts.get(thread?.id)?.busy, ctxFrameSigs, [...state.openCardFrames], [...state.depReadySelections.entries()], [...state.watchingDepEdges], [...state.archivingThreads], [...state.stoppingWorkers], [...state.stoppingThreadPlans], accountSlots.contextSignature(),
     thread ?? snapshot.threads.map((entry) => [entry.id, entry.title, entry.state, entry.ownerRoleId, entry.projectId, entry.projectSlug, entry.depStatus, entry.machine, entry.workers.map((worker) => [worker.agent, worker.account, worker.state])]),
     snapshot.attention, snapshot.activity, snapshot.messages.map((message) => message.id), [...state.busyCards], minuteBucket()];
   redraw('context', signature, () => {
@@ -2260,13 +2288,6 @@ function renderContext({ revealId } = {}) {
     } else {
       const waiting = attentionFor(snapshot, thread.id);
       const workers = [...thread.workers].reverse();
-      const archiving = state.archivingThreads.has(thread.id);
-      const activeWorkers = thread.workers.filter(isActiveWorker);
-      const orch = thread.orchestration ?? { activeGates: 0, activeParallelGroups: 0, activeCommittees: 0 };
-      const hasActiveOrchestration = (orch.activeGates || 0) + (orch.activeParallelGroups || 0) + (orch.activeCommittees || 0) > 0;
-      const hasActive = thread.state === 'running' || activeWorkers.length > 0 || hasActiveOrchestration;
-      const stoppingThreadAgents = state.stoppingThreadPlans.has(`workers:${thread.id}`);
-      const cancellingOrch = state.stoppingThreadPlans.has(`orch:${thread.id}`);
       sections.push(
         h('section', { class: 'inspector-section' },
           h('header', { class: 'context-header' }, h('h2', null, t('inspectorContract')), close),
@@ -2285,46 +2306,16 @@ function renderContext({ revealId } = {}) {
             stateBadge(thread.state),
             thread.archived ? stateBadge('archived') : null),
           thread.repos.length ? h('div', { class: 'repo-label' }, icon('folder'), thread.repos.join(', ')) : null),
+        waiting.length ? h('section', { class: 'inspector-section context-section inspector-waiting' },
+          h('h2', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))),
+          waiting.map(attentionNode)) : null,
         activityTimeline.render(snapshot, thread, null, panel, revealId),
-        h('section', { class: 'inspector-section' },
-          h('h2', { class: 'section-title' }, t('inspectorWorkers'), threadContextBadge(thread)),
-          workers.length ? workers.map(worker => workerNode(thread, worker)) : h('p', { class: 'muted-copy' }, t('noWorkers'))),
-        h('section', { class: 'inspector-section' },
-          h('h2', { class: 'section-title' }, t('inspectorEvidence')),
-          threadArtifactsSection(thread),
-          takeoverControls(thread),
-          h('div', { class: 'thread-archive-actions' },
-            !thread.archived && activeWorkers.length > 0 ? h('button', {
-              type: 'button',
-              class: 'button danger quiet',
-              disabled: stoppingThreadAgents ? true : null,
-              dataset: { action: 'stop-thread-workers', thread: thread.id, focus: `stop-thread-workers:${thread.id}` },
-            }, icon('stop'), stoppingThreadAgents
-              ? t('stoppingThreadWorkers')
-              : (activeWorkers.length > 1 ? t('stopThreadWorkersMany', { count: activeWorkers.length }) : t('stopThreadWorkersOne'))) : null,
-            !thread.archived && hasActiveOrchestration ? h('button', {
-              type: 'button',
-              class: 'button danger quiet',
-              disabled: cancellingOrch ? true : null,
-              dataset: { action: 'cancel-thread-orchestration', thread: thread.id, focus: `cancel-orch:${thread.id}` },
-            }, icon('stop'), cancellingOrch ? t('cancellingOrchestration') : t('cancelOrchestrationBtn')) : null,
-            !thread.archived ? h('button', {
-              type: 'button',
-              class: 'button quiet',
-              disabled: state.rotatingSessions.has(`t:${thread.id}`) ? true : null,
-              dataset: { action: 'rotate-thread-session', thread: thread.id, focus: `rotate-session:${thread.id}` },
-            }, state.rotatingSessions.has(`t:${thread.id}`)
-              ? t('rotateSessionBusy')
-              : t('rotateSessionBtn', { gen: thread.sessionGeneration ?? 1 })) : null,
-            h('button', {
-              type: 'button', class: 'button quiet',
-              disabled: thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
-              title: !thread.archived && hasActive ? t('archiveActiveHint') : null,
-              dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
-            }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread')))),
-          !thread.archived && !thread.frozen ? renderCouncilForm(thread, submitCouncil) : null,
-          waiting.length ? h('section', { class: 'context-section' }, h('h3', { class: 'section-title' }, t('needsYou'), h('strong', null, t(waiting.length === 1 ? 'decisionCountOne' : 'decisionCount', { count: waiting.length }))), waiting.map(attentionNode)) : null,
-          renderThreadDependenciesSection({
+        ...executionSections({
+          thread, state, ago, badge: threadContextBadge(thread), ...threadRunControls(thread),
+          workers: workers.map(worker => workerNode(thread, worker)),
+          artifacts: threadArtifactsSection(thread), takeover: takeoverControls(thread), plans: threadPlansSection(thread),
+          council: !thread.archived && !thread.frozen ? renderCouncilForm(thread, submitCouncil, state.councilDrafts, renderContext) : null,
+          dependencies: renderThreadDependenciesSection({
             thread,
             allThreads: snapshot.threads,
             draft: state.threadDepDrafts.get(thread.id) ?? null,
@@ -2338,10 +2329,9 @@ function renderContext({ revealId } = {}) {
             onOpenWatch: (watchId) => openControlPlaneTab('schedules', watchId ? { watchId } : null),
             onStartMergeWatch: ({ edgeId, prUrl }) => void startEdgeMergeWatchFromPanel(thread.id, edgeId, prUrl),
           }),
-          threadPlansSection(thread),
-          threadAutoHandoffSection(thread)));
+        }));
     }
-    preservingFocus(panel, () => panel.replaceChildren(...sections.filter(Boolean)));
+    preservingFocus(panel, () => replaceContext(panel, sections, sameView && Boolean(thread)));
     panel.scrollTop = top;
     restoreReading?.();
     if (detailsOverlay && !$('#dialog').open && !panel.contains(document.activeElement)) focusDetails();
@@ -2828,27 +2818,6 @@ function agentModelSection(deviceId = null) {
 
 function changeAgentModel(form, operation) {
   return updateAgentModel(form, operation, state.dialog.agentRows, request, loadSettings, bumpDialog);
-}
-
-function threadAutoHandoffSection(thread) {
-  const entries = Array.isArray(thread?.autoHandoffs) ? thread.autoHandoffs : [];
-  const budget = thread?.autoHandoffBudget ?? null;
-  if (entries.length === 0 && (!budget || !thread?.workers?.length)) return null;
-  return h('section', { class: 'context-section' },
-    h('h3', { class: 'section-title' },
-      t('autoHandoffHistoryTitle'),
-      budget ? h('span', { class: 'worktree-badge' }, t('autoHandoffBudgetBadge', { remaining: budget.remaining24h, limit: budget.limit24h })) : null),
-    entries.length > 0
-      ? h('div', { class: 'auto-handoff-list' }, entries.map((entry) => {
-        const fromLabel = entry.fromAccount ? `${entry.fromAgent ?? '?'}@${entry.fromAccount}` : (entry.fromAgent ?? '?');
-        const toLabel = entry.toAccount ? `${entry.toAgent ?? '?'}@${entry.toAccount}` : (entry.toAgent ?? '?');
-        const tierLabel = entry.tier || 'A';
-        return h('div', { class: 'worker-facts' },
-          h('strong', null, t('autoHandoffLogItem', { tier: tierLabel, from: fromLabel, to: toLabel })),
-          entry.reasonText ? ` · ${entry.reasonText}` : '',
-          entry.ts ? h('small', null, ` · ${ago(entry.ts)}`) : null);
-      }))
-      : null);
 }
 
 function accountSection() {

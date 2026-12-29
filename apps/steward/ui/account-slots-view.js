@@ -385,7 +385,7 @@ export function renderWorkerCooldownHoldBox({
             : null,
           h('button', {
             type: 'button',
-            class: 'cp-action-btn primary',
+            class: 'button quiet',
             disabled: busy ? true : null,
             dataset: { action: 'cold-handoff-worker', worker: worker.id, focus: `cold-handoff:${worker.id}` },
           }, icon('repeat'), t(busy ? 'acctColdHandoffBusyBtn' : 'acctColdHandoffBtn')))
@@ -444,11 +444,14 @@ export function renderWorkerHandoffBox({
   const inputId = `handoff-instr-${worker.id}`;
   const btnKey = busy ? 'handoffBusyBtn' : (warm ? 'handoffWarmBtn' : 'handoffBtn');
 
-  return h('div', { class: 'worker-handoff-box', dataset: { workerHandoff: worker.id } },
-    h('div', { class: 'worker-handoff-head' },
-      icon('repeat'),
-      h('strong', null, t('handoffTitle'))),
-    h('div', { class: 'worker-handoff-controls' },
+  const key = 'handoff:' + worker.id;
+  return h('details', {
+    class: 'worker-handoff-disclosure',
+    dataset: { disclosure: key },
+    open: Boolean(worker.cooldownHold || (warm && warmConfirming) || busy || selectedTarget || instruction),
+  },
+    h('summary', { class: 'worker-handoff-head', dataset: { focus: key } }, t('handoffTitle')),
+    h('div', { class: 'worker-handoff-box worker-handoff-controls', dataset: { workerHandoff: worker.id } },
       h('select', {
         class: 'cp-select worker-handoff-select',
         disabled: busy ? true : null,
@@ -480,7 +483,7 @@ export function renderWorkerHandoffBox({
           h('div', { class: 'worker-handoff-confirm-actions' },
             h('button', {
               type: 'button',
-              class: 'cp-action-btn danger',
+              class: 'button quiet danger',
               disabled: busy ? true : null,
               dataset: {
                 action: 'handoff-worker-confirm',
@@ -491,7 +494,7 @@ export function renderWorkerHandoffBox({
             }, icon('stop'), t(busy ? 'handoffBusyBtn' : 'handoffWarmConfirmYes')),
             h('button', {
               type: 'button',
-              class: 'cp-mini-btn',
+              class: 'button quiet',
               disabled: busy ? true : null,
               dataset: {
                 action: 'handoff-worker-cancel',
@@ -501,7 +504,7 @@ export function renderWorkerHandoffBox({
             }, t('handoffWarmConfirmNo'))))
         : h('button', {
           type: 'button',
-          class: warm ? 'cp-action-btn danger' : 'cp-action-btn primary',
+          class: warm ? 'button quiet danger' : 'button quiet',
           disabled: busy ? true : null,
           dataset: {
             action: 'handoff-worker',

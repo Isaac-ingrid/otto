@@ -98,7 +98,7 @@ async function signInToWorkspace(p: Page, srv: BrowserTestServer): Promise<void>
   await expect(p.locator("#connection")).toHaveAttribute("data-state", "live");
 }
 
-async function pairAccountSlotsConnector(srv: BrowserTestServer) {
+async function pairAccountSlotsConnector(srv: BrowserTestServer, inPlaceHandoff = false) {
   const { code } = await srv.steward.createPairing();
   const paired = await srv.steward.pair(code, "Slots Box");
   if (!paired.ok) throw new Error("Fixture pairing failed");
@@ -185,7 +185,7 @@ async function pairAccountSlotsConnector(srv: BrowserTestServer) {
         deviceId: paired.deviceId,
         bootId: "boot-account-slots-e2e",
         connEpoch: 1,
-        capabilities: { accountOps: true },
+        capabilities: { accountOps: true, inPlaceHandoff },
         connector: { version: "1.0.0-e2e", os: "test", arch: "x64", node: "v24" },
         machine: { name: "Slots Box", memTotalMB: 16384, memFreeMB: 8192 },
         agents: [
@@ -423,3 +423,133 @@ test.describe("ADR-0014 Stage 4: Local Agent Account Slots browser E2E", () => {
     }
   });
 });
+
+for (const mobile of [false, true]) {
+  const mode = mobile ? "mobile" : "desktop";
+  test("Thread inspector keeps automatic work compact across live updates on " + mode, async ({}, info) => {
+    const connector = await pairAccountSlotsConnector(server, true);
+    const viewport = mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 };
+    const session = await browser.newContext({ viewport, isMobile: mobile, hasTouch: mobile });
+    try {
+      await session.route("**/*", route => new URL(route.request().url()).origin === server.baseUrl
+        ? route.continue() : route.abort("blockedbyclient"));
+      await session.addInitScript(() => {
+        localStorage.setItem("otto.setup.securitySkipped", "true");
+        localStorage.setItem("pip.locale", "zh");
+      });
+      const view = await session.newPage();
+      const ledger = server.ledger;
+      const { threadId } = ledger.threads.create({ title: "检查登录流程", goal: "确认登录后能恢复上次会话" });
+      const upstream = ledger.threads.create({ title: "更新接口文档", goal: "" });
+      ledger.workers.register({ workerId: "w_inspect", threadId, deviceId: connector.deviceId,
+        mode: "readonly", repoId: "repo-core", agent: "claude-code" });
+      server.db.prepare("UPDATE sh_worker SET state='idle', sessionId='s_inspect', lastOutcome='unreported', lastObservedModel=? WHERE workerId='w_inspect'")
+        .run(JSON.stringify({ id: "sonnet", source: "init", observedAt: Date.now() - 864000000 }));
+      ledger.recomputeThreadState(threadId);
+      ledger.timeline.add(threadId, "note", "登录验证已结束，等待汇报。", null);
+      await signInToWorkspace(view, server);
+      await view.goto(server.baseUrl + "/app/threads/" + threadId);
+      await expect(view.locator("#connection")).toHaveAttribute("data-state", "live");
+      const panel = view.locator("#context-panel");
+      if (mobile) {
+        await view.locator(".detail-toggle:visible").tap();
+        await expect(panel).toHaveAttribute("role", "dialog");
+      }
+      const more = panel.locator(".inspector-more");
+      const handoff = panel.locator(".worker-handoff-disclosure");
+      const card = panel.locator(".worker-card");
+      const checkLayout = async () => {
+        expect(await panel.evaluate(el => ({
+          width: innerWidth, height: innerHeight,
+          overflow: el.scrollWidth > el.clientWidth || document.documentElement.scrollWidth > innerWidth,
+          small: [...el.querySelectorAll("button, summary, select, input:not([type=checkbox]), a")]
+            .filter(node => node.getClientRects().length && node.getBoundingClientRect().height < 44)
+            .map(node => node.outerHTML.slice(0, 80)),
+        }))).toEqual({ ...viewport, overflow: false, small: [] });
+      };
+      await expect(panel.locator(".inspector-section > .section-title")).toHaveText([/最近动态/, /执行与产出/]);
+      await expect(panel.locator(".thread-deps-section, .auto-handoff-history, .auto-handoff-list")).toHaveCount(0);
+      await expect(panel.locator('[data-action="stop-thread-workers"], [data-action="cancel-thread-orchestration"]')).toHaveCount(0);
+      await expect(more).toHaveJSProperty("open", false);
+      await expect(more.locator(".thread-dep-form")).toBeHidden();
+      await expect(more.locator(".handoff-quota")).toBeHidden();
+      await expect(handoff).toHaveJSProperty("open", false);
+      await expect(handoff.locator(".worker-handoff-controls")).toBeHidden();
+      await expect(card).toContainText("未提交正式汇报");
+      await expect(card).toContainText("sonnet");
+      await expect(card).not.toContainText(/unreported|init|请求模型|分支/);
+      await expect(panel.locator(".inspector-more .primary, .worker-handoff-disclosure .primary")).toHaveCount(0);
+      await checkLayout();
+      await expect(more.locator(":scope > summary")).toBeInViewport({ ratio: 1 });
+      await view.screenshot({ path: info.outputPath(mode + "-overview.png") });
+      await handoff.locator("summary").click();
+      await more.locator(":scope > summary").click();
+      await expect(more.locator(".handoff-quota")).toHaveText(/24H 跨引擎额度：剩余 \d+\/\d+/);
+      ledger.timeline.add(threadId, "note", "完成状态同步", null);
+      await expect(panel.locator(".activity-item").first()).toContainText("完成状态同步");
+      await expect(more.locator(".thread-dep-form")).toBeVisible();
+      await expect(handoff.locator(".worker-handoff-controls")).toBeVisible();
+      await checkLayout();
+      await more.scrollIntoViewIfNeeded();
+      await view.screenshot({ path: info.outputPath(mode + "-actions.png") });
+      const requests: string[] = [];
+      view.on("request", request => {
+        if (request.url().endsWith("/w_inspect/handoff")) requests.push(request.method());
+      });
+      const confirmation = view.waitForEvent("dialog");
+      const click = handoff.locator('[data-action="handoff-worker"]').click();
+      const dialog = await confirmation;
+      expect(dialog.type()).toBe("confirm");
+      expect(dialog.message()).toContain("w_inspect");
+      await dialog.dismiss();
+      await click;
+      await handoff.locator("input").fill("继续检查");
+      await more.locator(".council-form > summary").click();
+      const topic = more.getByPlaceholder("议题", { exact: true });
+      await topic.fill("复核权限");
+      const select = more.locator('select[data-focus^="dep-up:"]');
+      await select.selectOption(upstream.threadId);
+      await more.locator(":scope > summary").click();
+      await handoff.locator("summary").click();
+      ledger.timeline.add(threadId, "dispatch", "自动接力完成", {
+        auto: true, handoffReason: "engine_handoff", fromAgent: "codex", agent: "claude-code", tier: "B",
+      });
+      const history = panel.locator(".auto-handoff-history");
+      await expect(history).toContainText("codex → claude-code");
+      await expect(history.locator(".section-title")).toHaveText("自动接力记录");
+      await expect(history.locator(".handoff-quota")).toContainText("24H 跨引擎额度");
+      await expect(more.locator(".handoff-quota")).toHaveCount(0);
+      await expect(handoff.locator("input")).toBeVisible();
+      await expect(handoff.locator("input")).toHaveValue("继续检查");
+      await expect(topic).toBeVisible();
+      await expect(topic).toHaveValue("复核权限");
+      await expect(select).toHaveValue(upstream.threadId);
+      await checkLayout();
+      await history.scrollIntoViewIfNeeded();
+      for (const label of [".section-title", ".handoff-quota"]) {
+        expect(await history.locator(label).evaluate(el => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return new Set([...range.getClientRects()].map(rect => rect.top)).size;
+        })).toBe(1);
+      }
+      await view.screenshot({ path: info.outputPath(mode + "-history.png") });
+      expect(requests).toEqual([]);
+      if (!mobile) {
+        const rotate = more.locator('[data-action="rotate-thread-session"]');
+        await expect(rotate).toContainText("Gen 1");
+        await rotate.click();
+        await expect(rotate).toContainText("Gen 2");
+        await more.locator('[data-action="archive-thread"]').click();
+        await expect.poll(() => ledger.threads.get(threadId)?.archived).toBe(true);
+      }
+      if (mobile) {
+        await view.keyboard.press("Escape");
+        await expect(panel).toBeHidden();
+      }
+    } finally {
+      connector.close();
+      await session.close();
+    }
+  });
+}

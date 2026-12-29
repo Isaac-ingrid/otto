@@ -1371,7 +1371,9 @@ test("Recent activity separates disclosure from navigation and preserves reading
   await expect(link).toHaveAttribute("href", "/app/threads/" + threadId);
   await link.click();
   await checkRecent();
-  await expect(panel.locator(".inspector-section > .section-title")).toHaveText([/Recent activity/, /Workers/, /Evidence/]);
+  await expect(panel.locator(".inspector-section > .section-title")).toHaveText([/Recent activity/]);
+  await expect(panel.locator(".inspector-outputs")).toHaveCount(0);
+  await expect(panel.locator(".inspector-more > summary")).toHaveText("More actions");
   const goalFold = panel.locator(".resume-goal");
   await expect(goalFold).toHaveJSProperty("open", false);
   await goalFold.locator("summary").click();

@@ -2,6 +2,7 @@
 import { WATCH_KEYS } from "../ui/intent-watches.js";
 import { createResumeTracker, reportedDone, resumeFacts } from "../ui/model.js";
 import { ACTIVITY_KEYS } from "../ui/activity-view.js";
+import { workerOutcome, threadAutoHandoffSection, executionSections } from "../ui/thread-inspector-view.js";
 import { createActivityTimeline } from "../ui/activity-timeline-view.js";
 import { activityPreview } from "../ui/format.js";
 import { h, svg, renderMobileCount } from "../ui/dom.js";
@@ -52,7 +53,7 @@ import { validateProjectDraft, validateProjectSpecDraft } from "../ui/projects-p
 import { DEP_OBSERVER_I18N_KEYS } from "../ui/dep-observer-view.js";
 import { DEP_READY_I18N_KEYS } from "../ui/dep-ready-view.js";
 import { PROJECT_ACTION_PANEL_I18N_KEYS } from "../ui/project-action-panel.js";
-import { PROJECT_VIEW_I18N_KEYS, buildWorkspaceHref, parseProjectQuerySlug, resolveActiveProjectLens } from "../ui/projects-view.js";
+import { PROJECT_VIEW_I18N_KEYS, renderThreadDependenciesSection, buildWorkspaceHref, parseProjectQuerySlug, resolveActiveProjectLens } from "../ui/projects-view.js";
 import { SEARCH_PALETTE_I18N_KEYS, SEARCH_PALETTE_SCOPES, buildLocalSuggestions, highlightSegments, normalizeHighlightRanges } from "../ui/search-palette.js";
 import { SUBTOPICS_I18N_KEYS, availableReposForPicker, canSubmitComposerText, createScopePager, extractSideAskQuestion, isSideAskInput, pageKeyFor } from "../ui/subtopics.js";
 import { TELEMETRY_CATEGORIES, TELEMETRY_I18N_KEYS, classifyWorkerContext, computeStackedChartGeometry, formatCompactTokens } from "../ui/telemetry.js";
@@ -1907,6 +1908,48 @@ describe("ADR-0017 UI artifact-frame postMessage validation and zero-auto-submit
     };
     return { walk, restore: () => { (globalThis as { document?: unknown }).document = origDoc; } };
   }
+
+  it("localizes unreported work and hides internal outcome codes", () => {
+    const locale = getLocale();
+    try {
+      setLocale("en");
+      expect(workerOutcome({ outcome: "unreported" })).toBe("Finished without structured report");
+      setLocale("zh");
+      expect(t("outcome_unreported")).toBe("未提交正式汇报");
+      expect(workerOutcome({ outcome: "settled:unreported" })).toBe("未提交正式汇报");
+      expect(workerOutcome({ outcome: "reported:needs_decision" })).toBe("待你拍板");
+      expect(workerOutcome({ outcome: "resume_failed:some_reason" })).toBe("恢复失败");
+      expect(workerOutcome({ outcome: "error:context" })).toBe("上下文已达上限");
+      expect(workerOutcome({ outcome: "new_code" })).toBe("结果未知");
+      expect(workerOutcome({ state: "idle", outcome: "reported:done" })).toBe("");
+    } finally { setLocale(locale); }
+  });
+
+  it("keeps empty dependencies and unused quota off the inspector surface while retaining controls", () => {
+    const { walk, restore } = stubDom();
+    try {
+      const thread = { id: "t", workers: [], dependsOn: [], dependents: [], autoHandoffs: [],
+        autoHandoffBudget: { remaining24h: 2, limit24h: 2 } };
+      const dependencies = renderThreadDependenciesSection({ thread, allThreads: [{ id: "u", title: "Upstream" }] } as never)!;
+      expect(dependencies.summary).toBeNull();
+      expect(threadAutoHandoffSection(thread, () => "")).toBeNull();
+      const state = { archivingThreads: new Set(), stoppingThreadPlans: new Set(), rotatingSessions: new Set(),
+        threadDepDrafts: new Map() };
+      const render = () => executionSections({ thread, state, dependencies, workers: [] } as never);
+      const [outputs, more] = render();
+      expect(outputs).toBeNull();
+      expect(walk(more)[0]?.props.open).toBeUndefined();
+      expect(walk(more).some(n => n.dataset.focus === "dep-up:t")).toBe(true);
+      expect(walk(more).some(n => n.children.includes(t("autoHandoffBudgetBadge", { remaining: 2, limit: 2 })))).toBe(true);
+      state.threadDepDrafts.set("t", { dependsOnThreadId: "u" });
+      expect(walk(render()[1])[0]?.props.open).toBe("");
+      const edge = { title: "Upstream", threadId: "u", satisfyOn: "manual" };
+      const linked = renderThreadDependenciesSection({ thread: { ...thread, dependsOn: [edge] },
+        threadHrefFor: () => "/app/threads/u" } as never)!;
+      expect(walk(linked.summary).filter(n => n.tag === "a").map(n => n.children)).toEqual([["Upstream"]]);
+      expect(walk(linked.summary).flatMap(n => n.children)).not.toContain(t("threadDepsNoDownstream"));
+    } finally { restore(); }
+  });
 
   it("groups the latest three matching events and keeps skill details and expansion scoped", () => {
     const { walk, restore } = stubDom();

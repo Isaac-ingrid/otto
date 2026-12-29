@@ -303,6 +303,18 @@ describe("account-slots-controller (ADR-0014)", () => {
 
       // WF-5: user picks target A, then snapshot drops target A -> controller prunes stale target and submits live fallback B with instruction.
       const rendered1 = h.ctrl.renderWorkerHandoff(upgradedWorker as never) as unknown as FakeNode;
+      expect(rendered1.tag).toBe("details");
+      expect(rendered1.attrs.open).toBe("");
+      const idle = { ...upgradedWorker, id: "idle", cooldownHold: null };
+      const renderIdle = () => h.ctrl.renderWorkerHandoff(idle as never) as unknown as FakeNode;
+      const folded = renderIdle();
+      expect(folded.dataset.disclosure).toBe("handoff:idle");
+      expect(folded.attrs.open).toBeUndefined();
+      expect(textOf(flatten(folded).find(n => n.tag === "summary"))).toBe(t("handoffTitle"));
+      const hint = flatten(folded).find(n => n.tag === "input")!;
+      hint.listeners.input![0]!({ target: { value: "Keep this hint" } });
+      expect(renderIdle().attrs.open).toBe("");
+      expect(flatten(renderIdle()).find(n => n.tag === "input")?.attrs.value).toBe("Keep this hint");
       const selectEl = flatten(rendered1).find((n) => n.tag === "select");
       const inputEl = flatten(rendered1).find((n) => n.tag === "input");
       for (const fn of selectEl?.listeners.change ?? []) fn({ target: { value: "agent:codex:plus-b" } });
@@ -342,14 +354,17 @@ describe("account-slots-controller (ADR-0014)", () => {
       const warmWorker = {
         ...refreshedWorker,
         id: "w-flip",
+        cooldownHold: null,
         handoff: { ...refreshedWorker.handoff, warmRequired: true },
       };
       h.ctrl.handleAction("handoff-worker", { worker: "w-flip", warm: "true", defaultTarget: "agent:claude-code:work-1" });
       const confirmTree = h.ctrl.renderWorkerHandoff(warmWorker as never) as unknown as FakeNode;
+      expect(confirmTree.attrs.open).toBe("");
       expect(flatten(confirmTree).some((n) => n.dataset.action === "handoff-worker-confirm")).toBe(true);
       const settledWorker = { ...warmWorker, handoff: { ...warmWorker.handoff, warmRequired: false } };
       h.ctrl.renderWorkerHandoff(settledWorker as never);
       const warmAgainTree = h.ctrl.renderWorkerHandoff(warmWorker as never) as unknown as FakeNode;
+      expect(warmAgainTree.attrs.open).toBeUndefined();
       expect(flatten(warmAgainTree).some((n) => n.dataset.action === "handoff-worker-confirm")).toBe(false);
     } finally {
       if (prevDoc === undefined) delete (globalThis as Record<string, unknown>).document;

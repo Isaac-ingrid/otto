@@ -47,7 +47,7 @@ export function createThreadResumeView({ state, stateLabel, cap, openDetails }) 
     ];
     const list = h('dl', { class: 'resume-facts' }, rows.filter(([, value]) => value).map(([key, value]) =>
       [h('dt', null, t(key)), h('dd', null, value)]));
-    if (!collapsible) return h('div', { class: 'resume-card' }, h('h3', null, t('threadResume')), list);
+    if (!collapsible) return h('div', { class: 'resume-card' }, list);
     const prior = document.querySelector('#thread-resume details[data-resume]');
     const open = prior?.dataset.resume === threadId ? prior.open : !phoneMedia.matches;
     return h('details', { class: 'resume-card', open, dataset: { resume: threadId } },

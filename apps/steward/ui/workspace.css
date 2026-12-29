@@ -167,6 +167,7 @@ h1 { font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0; letter-spac
 .scope-banner :where(button) { font-size: var(--text-small); color: var(--green); white-space: nowrap; padding: 0; }
 /* Keep closed disclosures out of layout, including their focus targets. */
 :is(#sidebar-roles, #context-strip, #thread-resume, .inspector-section, .activity-timeline, .settings-dialog, .control-plane-dialog) details:not([open]) > :not(summary),
+.inspector-more:not([open]) > :not(summary),
 #context-strip:not([open]) > .context-drawer { display: none; }
 
 /* One disclosure for supporting context. Critical warnings remain outside it. */
@@ -185,8 +186,7 @@ h1 { font-size: 18px; font-weight: 600; line-height: 1.5; margin: 0; letter-spac
 #thread-alerts .failed { color: var(--red); }
 .resume-card { background: var(--color-raised); border: 1px solid var(--line-strong); border-radius: var(--radius); overflow-wrap: anywhere; }
 #thread-resume { flex: none; width: min(740px, calc(100% - 38px)); max-height: 30dvh; overflow-y: auto; margin: 12px auto 0; scrollbar-width: thin; }
-.resume-card > summary, .resume-card > h3 { margin: 0; padding: 10px 14px; font-size: var(--text-ui); font-weight: 600; color: var(--ink); }
-.resume-card > summary { cursor: pointer; }
+.resume-card > summary { cursor: pointer; margin: 0; padding: 10px 14px; font-size: var(--text-ui); font-weight: 600; color: var(--ink); }
 .resume-card > summary span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 400; color: var(--muted); }
 .resume-card[open] > summary span { display: none; }
 .resume-facts, .worker-meta { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 6px 12px; }
@@ -898,14 +898,45 @@ h1 { font-size: 17px; letter-spacing: -.2px; color: var(--ink-strong); }
 .inspector-section { overflow-wrap: anywhere; }
 .inspector-section + .inspector-section { border-top: 1px solid var(--line-strong); margin-top: 18px; padding-top: 16px; }
 .inspector-section > .section-title, .inspector-section .context-header { margin: 0 0 12px; }
-.inspector-section > .section-title { font-weight: 550; color: var(--muted); }
-.inspector-section .resume-card { background: var(--surface); }
-.inspector-section .resume-facts { display: block; padding: 8px 12px; }
-.inspector-section .resume-facts dd + dt { margin-top: 6px; }
+.inspector-section > .section-title, .inspector-section .context-header h2 {
+  font: 600 var(--text-ui)/1.5 var(--font);
+  color: var(--ink-strong);
+  text-transform: none;
+  letter-spacing: normal;
+}
+.inspector-section :is(button, summary, select, input:not([type=checkbox]), .worker-actions a),
+.inspector-more .council-form label { min-height: 44px; }
+.inspector-more .council-form label { display: flex; align-items: center; gap: 6px; }
+.inspector-section :is(.button, select, input) { max-width: 100%; min-width: 0; }
+.inspector-section .button { white-space: normal; word-break: keep-all; }
+.inspector-section.inspector-more { padding-top: 4px; }
+.inspector-more > summary, .worker-handoff-head, .council-form > summary {
+  cursor: pointer;
+  font: 500 var(--text-ui)/1.5 var(--font);
+  color: var(--muted);
+  padding-block: 12px;
+}
+.inspector-more > summary { color: var(--ink); }
+.inspector-more .thread-archive-actions { margin-top: 0; }
+.inspector-more .thread-deps-config { margin-block: 12px; }
+.inspector-more .thread-dep-form-actions { justify-content: flex-start; }
+.inspector-more .thread-dep-form { border: 0; padding: 0; }
+.inspector-waiting .card { margin-block: 8px; }
+.inspector-section .worker-actions { padding-top: 2px; margin-top: 6px; gap: 2px 8px; }
+.inspector-section .worker-title { font: 600 var(--text-ui)/1.5 var(--font); letter-spacing: normal; }
+.inspector-section .worker-state { letter-spacing: normal; text-transform: none; }
+.inspector-section .worker-card { padding-bottom: 4px; }
+.inspector-section .thread-dep-row-top a { display: inline-flex; align-items: center; min-height: 44px; }
+.inspector-section .worker-facts { margin-block: 5px; color: var(--muted); }
+.inspector-section .thread-archive-actions { margin-bottom: 8px; }
+.inspector-more .thread-deps-config .section-title, .auto-handoff-history .section-title { color: var(--ink); }
+.inspector-section .resume-card { border: 0; background: transparent; }
+.inspector-section .resume-facts { grid-template-columns: fit-content(30%) minmax(0, 1fr); gap: 8px 12px; padding: 0; border: 0; }
+.inspector-section .resume-facts dt { word-break: keep-all; }
 .workflow-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
 .workflow-actions .button { font-size: var(--text-small); padding: 4px 7px; }
 .inspector-section .context-section { margin-block: 16px; }
-.inspector-section .worker-card { border-color: var(--line-strong); }
+
 .worker-card { margin-bottom: 10px; }
 .worker-title { font-family: var(--mono); font-size: var(--text-mono); letter-spacing: .04em; color: var(--ink); }
 .agent-icon { border-radius: var(--radius-xs); background: var(--inset); border: 1px solid var(--line); color: var(--green); }
@@ -1575,9 +1606,9 @@ mark.search-mark { background: rgba(242, 180, 79, 0.22); color: var(--amber); bo
 .project-spec-body { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
 .project-spec-pre { margin: 0; padding: 8px 10px; border-radius: var(--radius-xs); border: 1px solid var(--line); background: var(--page); font: var(--text-mono)/1.55 var(--mono); color: var(--ink); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 220px; overflow-y: auto; }
 .cp-badge.status-completed { color: var(--green); border-color: var(--green-border); background: var(--green-soft); }
-.thread-deps-section { display: flex; flex-direction: column; gap: 10px; border-block: 1px solid var(--line); padding-block: 14px; }
+.thread-deps-section { display: flex; flex-direction: column; gap: 10px; }
 .thread-deps-section .section-title { margin-bottom: 0; }
-.thread-deps-section :is(input, select, button) { max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
+:is(.thread-deps-section, .thread-deps-config) :is(input, select, button) { max-width: 100%; min-width: 0; overflow-wrap: anywhere; }
 .thread-deps-section .section-title, .thread-dep-row-top { flex-wrap: wrap; }
 .thread-project-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: var(--text-small); }
 .project-inline-link { display: inline-flex; align-items: center; gap: 5px; padding: 0; color: var(--ink); font-size: var(--text-small); }
@@ -1675,7 +1706,6 @@ mark.search-mark { background: rgba(242, 180, 79, 0.22); color: var(--amber); bo
 .acct-slot-badge.is-warn { border-color: var(--amber-border); color: var(--amber); background: var(--amber-soft); }
 .acct-slot-badge.is-muted { color: var(--muted); }
 .acct-slot-code { font: var(--text-mono) var(--mono); color: var(--ink-strong); }
-.worker-account-badge { border-color: var(--line-strong); }
 .worker-cooldown-box { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--amber-border); background: var(--amber-soft); }
 .worker-cooldown-head { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-small); color: var(--ink-strong); }
 .worker-cooldown-head svg { width: 14px; height: 14px; color: var(--amber); flex-shrink: 0; }
@@ -1683,9 +1713,11 @@ mark.search-mark { background: rgba(242, 180, 79, 0.22); color: var(--amber); bo
 .worker-cooldown-hint { color: var(--muted); }
 .worker-cooldown-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 2px; }
 .worker-cooldown-select { max-width: 100%; }
-.worker-handoff-box { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; padding: 8px 10px; border-radius: var(--radius); border: 1px solid var(--line-strong); background: var(--inset); }
-.worker-handoff-head { display: inline-flex; align-items: center; gap: 6px; font-size: var(--text-small); color: var(--ink-strong); }
-.worker-handoff-head svg { width: 14px; height: 14px; color: var(--green); flex-shrink: 0; }
+.worker-handoff-box { padding-bottom: 8px; }
+.worker-handoff-head { font-size: var(--text-small); }
+.worker-handoff-head:hover, .inspector-more summary:hover { color: var(--ink-strong); }
+.auto-handoff-history .section-title { margin-bottom: 4px; }
+.handoff-quota { font: var(--text-small)/1.6 var(--font); color: var(--muted); margin: 0; word-break: keep-all; }
 .worker-handoff-controls { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
 .worker-handoff-select { width: 100%; max-width: 100%; min-width: 0; }
 .worker-handoff-instruction { width: 100%; box-sizing: border-box; min-width: 0; padding: 6px 8px; border-radius: var(--radius-sm); border: 1px solid var(--color-control-outline); background: var(--page); color: var(--ink-strong); font-size: var(--text-small); line-height: 1.4; }
