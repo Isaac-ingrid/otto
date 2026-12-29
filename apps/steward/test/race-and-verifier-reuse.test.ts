@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import type { Dispatcher } from "../src/dispatch.ts";
 import type { Ledger } from "../src/ledger.ts";
 import type { Steward } from "../src/steward.ts";
-import { configureAndBind, ownerStub, pairFakeConnector, resetLedgerState } from "./helpers.ts";
+import { configureAndBind, ownerStub, pairFakeConnector, resetLedgerState, waitForCondition } from "./helpers.ts";
 
 interface InternalSteward {
   ledger: Ledger;
@@ -77,20 +77,25 @@ describe("race and verifier reuse", () => {
       });
       await mac.emit("settled", lid, { outcome: "reported" });
     }
-    await new Promise((r) => setTimeout(r, 80));
 
-    let cardMsgId = "";
-    await runInDurableObject(ownerStub(), (raw: Steward) => {
-      const instance = raw as unknown as InternalSteward;
-      const cardRow = instance.sql<{ id: string; providerMsgId: string | null; payload: string }>`
-        SELECT id, providerMsgId, payload FROM sh_outbound WHERE id = ${`race:${groupId}`} LIMIT 1
-      `[0];
-      expect(cardRow).toBeDefined();
-      expect(cardRow!.payload).toContain("3 文件 +42/-10");
-      expect(cardRow!.payload).toContain("门禁通过(1条)");
-      expect(cardRow!.payload).toContain("耗时");
-      cardMsgId = cardRow!.providerMsgId ?? cardRow!.id;
-    });
+    const cardRow = await waitForCondition(
+      () =>
+        runInDurableObject(ownerStub(), (raw: Steward) => {
+          const instance = raw as unknown as InternalSteward;
+          return (
+            instance.sql<{ id: string; providerMsgId: string | null; payload: string }>`
+              SELECT id, providerMsgId, payload FROM sh_outbound WHERE id = ${`race:${groupId}`} LIMIT 1
+            `[0] ?? null
+          );
+        }),
+      (row) => row !== null,
+      `race comparison card race:${groupId}`,
+    );
+    expect(cardRow).toBeDefined();
+    expect(cardRow!.payload).toContain("3 文件 +42/-10");
+    expect(cardRow!.payload).toContain("门禁通过(1条)");
+    expect(cardRow!.payload).toContain("耗时");
+    const cardMsgId = cardRow!.providerMsgId ?? cardRow!.id;
 
     // Pick winner legIds[0] -> losing legIds[1] gets automatic cleanup_worktree!
     await runInDurableObject(ownerStub(), async (raw: Steward) => {
@@ -281,13 +286,21 @@ describe("race and verifier reuse", () => {
       answer: JSON.stringify({ verdict: "pass", summary: "上轮 F1 已彻底修复，无新回归", findings: [] }),
     });
     await mac.emit("settled", v1Id, { outcome: "reported" });
-    await new Promise((r) => setTimeout(r, 80));
 
-    await runInDurableObject(ownerStub(), (raw: Steward) => {
-      const instance = raw as unknown as InternalSteward;
-      expect(instance.ledger.workers.get(builderId)?.gateStatus).toBe("passed");
-      expect(instance.ledger.threads.get(threadId)?.state).toBe("idle");
-    });
+    const finalState = await waitForCondition(
+      () =>
+        runInDurableObject(ownerStub(), (raw: Steward) => {
+          const instance = raw as unknown as InternalSteward;
+          return {
+            gateStatus: instance.ledger.workers.get(builderId)?.gateStatus ?? null,
+            threadState: instance.ledger.threads.get(threadId)?.state ?? null,
+          };
+        }),
+      (s) => s.gateStatus === "passed" && s.threadState === "idle",
+      "verifier reuse gate passed and thread idle",
+    );
+    expect(finalState.gateStatus).toBe("passed");
+    expect(finalState.threadState).toBe("idle");
 
     mac.close();
   });

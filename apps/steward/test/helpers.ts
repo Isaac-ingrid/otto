@@ -499,6 +499,7 @@ export class FakeConnector {
   readonly errors: Array<Record<string, unknown>> = [];
   private readonly seqs = new Map<string, number>();
   private readonly eventsAckUpTo = new Map<string, number>();
+  private readonly eventsAckWaiters: Array<() => void> = [];
   private readonly connEpochs = new Map<string, number>();
   private readonly runs: FakeWorkerRun[] = [];
   private readonly autorun: boolean;
@@ -604,95 +605,99 @@ export class FakeConnector {
     const reader = this.reader;
     const ws = this.ws;
     if (!reader || !ws) return;
-    while (this.ws === ws && this.reader === reader) {
-      let message: Record<string, unknown>;
-      try {
-        message = await reader.next(250);
-      } catch {
-        continue; // poll timeout: re-check liveness so close() ends the loop
-      }
-      if (message.t === "history_req") {
-        this.startHistory(message);
-        continue;
-      }
-      if (message.t === "directory_list") {
-        this.directoryRequests.push(message);
-        continue;
-      }
-      if (message.t === "worker_diff") {
-        this.workerDiffRequests.push(message);
-        continue;
-      }
-      if (message.t === "worker_checkpoint") {
-        this.workerCheckpointRequests.push(message);
-        continue;
-      }
-      if (message.t === "repo_skill_op") {
-        this.repoSkillRequests.push(message);
-        continue;
-      }
-      if (message.t === "worktree_audit") {
-        this.worktreeAuditRequests.push(message);
-        continue;
-      }
-      if (message.t === "worktree_cleanup") {
-        this.worktreeCleanupRequests.push(message);
-        continue;
-      }
-      if (message.t === "run_probe") {
-        this.probeRequests.push(message);
-        if (this.probeResponder) {
-          this.send({ t: "probe_result", re: message.id, ...this.probeResponder(message) });
-        }
-        continue;
-      }
-      if (message.t === "git_pr_diff") {
-        this.gitPrDiffRequests.push(message);
-        if (this.gitPrDiffResponder) {
-          this.send({ t: "git_pr_diff_result", re: message.id, ...this.gitPrDiffResponder(message) });
-        }
-        continue;
-      }
-      if (message.t === "export_worker_patch") {
-        this.exportPatchRequests.push(message);
-        if (this.exportPatchResponder) {
-          this.send({ t: "export_worker_patch_result", re: message.id, ...this.exportPatchResponder(message) });
-        }
-        continue;
-      }
-      if (message.t === "premerge_verify") {
-        this.premergeVerifyRequests.push(message);
-        if (this.premergeVerifyResponder) {
-          this.send({ t: "premerge_verify_result", re: message.id, ...this.premergeVerifyResponder(message) });
-        }
-        continue;
-      }
-      if (message.t === "error") {
-        this.errors.push(message);
-        continue;
-      }
-      if (message.t === "events_ack") {
-        const wid = typeof message.workerId === "string" ? message.workerId : "";
-        const upTo = Number(message.upTo);
-        if (wid && Number.isFinite(upTo)) {
-          this.eventsAckUpTo.set(wid, Math.max(this.eventsAckUpTo.get(wid) ?? 0, upTo));
-        }
-        continue;
-      }
-      if (message.t === "history_ack") {
-        this.onHistoryAck(message);
-        continue;
-      }
-      if (message.t !== "cmd") continue;
-      this.cmds.push(message);
-      if (this.autorun && message.kind === "start_worker") {
-        const run = this.runs.length > 1 ? this.runs.shift() : (this.runs[0] ?? {});
+    try {
+      while (this.ws === ws && this.reader === reader) {
+        let message: Record<string, unknown>;
         try {
-          await this.playRun(message, run ?? {});
+          message = await reader.next(250);
         } catch {
-          // socket closed mid-run; the reconnect test replays from there
+          continue; // poll timeout: re-check liveness so close() ends the loop
+        }
+        if (message.t === "history_req") {
+          this.startHistory(message);
+          continue;
+        }
+        if (message.t === "directory_list") {
+          this.directoryRequests.push(message);
+          continue;
+        }
+        if (message.t === "worker_diff") {
+          this.workerDiffRequests.push(message);
+          continue;
+        }
+        if (message.t === "worker_checkpoint") {
+          this.workerCheckpointRequests.push(message);
+          continue;
+        }
+        if (message.t === "repo_skill_op") {
+          this.repoSkillRequests.push(message);
+          continue;
+        }
+        if (message.t === "worktree_audit") {
+          this.worktreeAuditRequests.push(message);
+          continue;
+        }
+        if (message.t === "worktree_cleanup") {
+          this.worktreeCleanupRequests.push(message);
+          continue;
+        }
+        if (message.t === "run_probe") {
+          this.probeRequests.push(message);
+          if (this.probeResponder) {
+            this.send({ t: "probe_result", re: message.id, ...this.probeResponder(message) });
+          }
+          continue;
+        }
+        if (message.t === "git_pr_diff") {
+          this.gitPrDiffRequests.push(message);
+          if (this.gitPrDiffResponder) {
+            this.send({ t: "git_pr_diff_result", re: message.id, ...this.gitPrDiffResponder(message) });
+          }
+          continue;
+        }
+        if (message.t === "export_worker_patch") {
+          this.exportPatchRequests.push(message);
+          if (this.exportPatchResponder) {
+            this.send({ t: "export_worker_patch_result", re: message.id, ...this.exportPatchResponder(message) });
+          }
+          continue;
+        }
+        if (message.t === "premerge_verify") {
+          this.premergeVerifyRequests.push(message);
+          if (this.premergeVerifyResponder) {
+            this.send({ t: "premerge_verify_result", re: message.id, ...this.premergeVerifyResponder(message) });
+          }
+          continue;
+        }
+        if (message.t === "error") {
+          this.errors.push(message);
+          this.notifyEventsAckWaiters();
+          continue;
+        }
+        if (message.t === "events_ack") {
+          const wid = typeof message.workerId === "string" ? message.workerId : "";
+          const upTo = Number(message.upTo);
+          if (wid && Number.isFinite(upTo)) {
+            this.eventsAckUpTo.set(wid, Math.max(this.eventsAckUpTo.get(wid) ?? 0, upTo));
+          }
+          this.notifyEventsAckWaiters();
+          continue;
+        }
+        if (message.t === "history_ack") {
+          this.onHistoryAck(message);
+          continue;
+        }
+        if (message.t !== "cmd") continue;
+        this.cmds.push(message);
+        if (this.autorun && message.kind === "start_worker") {
+          const run = this.runs.length > 1 ? this.runs.shift() : (this.runs[0] ?? {});
+          void this.playRun(message, run ?? {}).catch(() => {
+            // socket closed mid-run; the reconnect test replays from there
+          });
         }
       }
+    } finally {
+      this.notifyEventsAckWaiters();
     }
   }
 
@@ -880,7 +885,7 @@ export class FakeConnector {
     });
   }
 
-  /** Sends one worker event with the next seq for that worker (connector-persisted seqs). */
+  /** Sends one worker event with the next seq for that worker and waits until Steward acks/reduces it. */
   async emit(
     kind:
       | "started"
@@ -900,7 +905,45 @@ export class FakeConnector {
   ): Promise<void> {
     const seq = (this.seqs.get(workerId) ?? 0) + 1;
     this.seqs.set(workerId, seq);
-    this.send({ t: "events", id: `evt-${workerId}-${seq}`, batch: [{ workerId, seq, ts: Date.now(), type: kind, ...fields }] });
+    const ws = this.ws;
+    const id = `evt-${workerId}-${seq}`;
+    this.send({ t: "events", id, batch: [{ workerId, seq, ts: Date.now(), type: kind, ...fields }] });
+    await this.waitForEmitSettled(workerId, seq, id, ws);
+  }
+
+  private notifyEventsAckWaiters(): void {
+    const waiters = this.eventsAckWaiters.splice(0);
+    for (const wake of waiters) wake();
+  }
+
+  private async waitForEmitSettled(
+    workerId: string,
+    seq: number,
+    id: string,
+    ws: WebSocket | null,
+    timeoutMs = 5000,
+  ): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      if ((this.eventsAckUpTo.get(workerId) ?? 0) >= seq) return;
+      if (this.ws !== ws || (ws && ws.readyState > 1)) return;
+      if (this.errors.some((e) => e.re === id)) return;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`worker ${workerId} events_ack only reached ${this.eventsAckUpTo.get(workerId) ?? 0}/${seq}`);
+      }
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.min(remaining, 25));
+        this.eventsAckWaiters.push(finish);
+      });
+    }
   }
 
   /** Waits until Steward acknowledges events for `workerId` up to `minSeq` (default: latest emitted seq). */
@@ -926,6 +969,7 @@ export class FakeConnector {
     const ws = this.ws;
     this.ws = null;
     this.reader = null;
+    this.notifyEventsAckWaiters();
     try {
       ws?.close(); // real close: the DO's onClose flips the machine offline
     } catch {
