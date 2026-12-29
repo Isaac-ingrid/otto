@@ -436,6 +436,7 @@ describe("the tools (steward.md §4.3)", () => {
       fauxAssistantMessage([fauxToolCall("no_action", { reason: "卡片已发，无需补充" })], { stopReason: "toolUse" }),
     );
     await fake.emit("report", workerId, { type: "report", status: "done", summary: "修好了" });
+    await fake.waitForEventsAck(workerId);
     await waitRunsSettled();
     const logs = await ownerStub().channelLogEntries(20);
     expect(logs.some((l) => l.reason === "no_action" && (l.detail ?? "").includes("卡片已发"))).toBe(true);

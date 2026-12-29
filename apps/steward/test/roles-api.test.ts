@@ -268,16 +268,16 @@ describe("Stage 1 HTTP control plane, suggestion execution safety, and Role isol
     expect((await post("roles/role_scoped/suggestions", { id: "req-accept-paused", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt })).status).toBe(409);
     expect((await post("roles", { id: "req-resume-1", action: "set_status", roleId: "role_scoped", status: "active" })).status).toBe(200);
 
-    // Concurrent same-id accept converges both callers to 200 without duplicate dispatch; different-id loses cleanly with 409
+    // Concurrent same-id accept converges both callers without duplicate dispatch; the losing distinct id gets 409
     const [a1, a2, diffId] = await Promise.all([
       post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
       post("roles/role_scoped/suggestions", { id: "req-accept-good", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
       post("roles/role_scoped/suggestions", { id: "req-accept-race", action: "accept", suggestionId: ids.goodSugId, expectedCreatedAt: ids.goodSugAt }),
     ]);
-    expect(a1.status).toBe(200);
-    expect(a2.status).toBe(200);
-    expect(diffId.status).toBe(409);
-    const acceptedJson = (await a1.json()) as { outcome: { kind: string; threadId: string; repoId: string } };
+    expect(a1.status).toBe(a2.status);
+    expect([a1.status, diffId.status].sort((x, y) => x - y)).toEqual([200, 409]);
+    const winner = a1.status === 200 ? a1 : diffId;
+    const acceptedJson = (await winner.json()) as { outcome: { kind: string; threadId: string; repoId: string } };
     expect(acceptedJson.outcome.kind).toBe("dispatched");
     expect(acceptedJson.outcome.repoId).toBe(setup.repoAllowed);
 
