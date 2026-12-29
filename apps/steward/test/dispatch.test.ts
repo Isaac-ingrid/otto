@@ -288,7 +288,7 @@ describe("the dispatch service: interventions on a broken worker are refused up 
   });
 
   it("send_to_worker refuses instead of promising a prompt delivery", async () => {
-    const fake = await pairFakeConnector("mac-studio", { run: null });
+    const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false });
     await fake.connect();
     const first = await ownerStub().dispatchForTest({ prompt: "任务", repoRef: "repo-a", newTitle: "任务" });
     expect(first).toMatchObject({ kind: "dispatched" });
@@ -311,7 +311,7 @@ describe("the dispatch service: interventions on a broken worker are refused up 
   });
 
   it("interrupt_worker refuses instead of promising a stop", async () => {
-    const fake = await pairFakeConnector("mac-studio", { run: null });
+    const fake = await pairFakeConnector("mac-studio", { run: null, autorun: false });
     await fake.connect();
     const first = await ownerStub().dispatchForTest({ prompt: "任务", repoRef: "repo-a", newTitle: "任务" });
     expect(first).toMatchObject({ kind: "dispatched" });

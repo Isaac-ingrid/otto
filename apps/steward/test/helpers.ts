@@ -903,8 +903,9 @@ export class FakeConnector {
     workerId: string,
     fields: Record<string, unknown>,
   ): Promise<void> {
-    const seq = (this.seqs.get(workerId) ?? 0) + 1;
-    this.seqs.set(workerId, seq);
+    const explicitSeq = typeof fields.seq === "number" ? fields.seq : undefined;
+    const seq = explicitSeq ?? (this.seqs.get(workerId) ?? 0) + 1;
+    this.seqs.set(workerId, Math.max(this.seqs.get(workerId) ?? 0, seq));
     const ws = this.ws;
     const id = `evt-${workerId}-${seq}`;
     this.send({ t: "events", id, batch: [{ workerId, seq, ts: Date.now(), type: kind, ...fields }] });
