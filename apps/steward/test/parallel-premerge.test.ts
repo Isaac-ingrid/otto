@@ -759,7 +759,10 @@ describe("Stage 4 (057): Multi-Topology Parallel Fan-Out & Pre-Merge Integration
                 ],
                 provenance: "user:msg_refused", cmdId: `tool:refused:${cooled}:${threadId}`,
               });
-              expect(result).toMatchObject({ kind: "refused", reason: expect.stringContaining(cooled ? "冷却" : "不支持模型") });
+              expect(result).toMatchObject({
+                kind: "refused",
+                reason: expect.stringContaining(threadId ? "thread_archived" : cooled ? "冷却" : "不支持模型"),
+              });
             }
           }
           ledger.cooldowns.clear(mac.deviceId, "pi:anthropic");

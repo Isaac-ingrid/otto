@@ -828,7 +828,7 @@ describe("ADR-0013 Stage 1: Heterogeneous committees, Solution A sibling quota, 
               members: members.map(m => ({ ...m, profile: "pinned" })),
             });
             expect(result.kind).toBe("refused");
-            expect(result).toMatchObject({ reason: expect.stringContaining(bad ? "不支持模型" : "冷却") });
+            expect(result).toMatchObject({ reason: expect.stringContaining(threadId ? "thread_archived" : bad ? "不支持模型" : "冷却") });
             expect(ledger.threads.list()).toEqual(before);
             expect(ledger.threads.get(archived.threadId)?.archived).toBe(true);
           }
