@@ -163,6 +163,9 @@ export function createLedgerViews(deps: LedgerViewsDeps) {
           SELECT threadId, qid, askedAt FROM sh_question WHERE status = 'open' AND threadId IS NOT NULL
           ORDER BY askedAt, qid`,
         archivedCount: threads.archivedCount(),
+        archivedCountsByProject: Object.fromEntries(sql<{ projectId: string; n: number }>`
+          SELECT projectId, COUNT(*) AS n FROM sh_thread WHERE archived = 1 AND projectId IS NOT NULL GROUP BY projectId
+        `.map(row => [row.projectId, row.n])),
         activePrWatches: sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_pr_watch WHERE status = 'active'`[0]!.n,
         threads: threads.list(opts).map((thread) => {
           const threadWorkers = workers.listByThread(thread.threadId).map((worker) => ({

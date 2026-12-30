@@ -488,7 +488,27 @@ function createCoreLedger(deps: LedgerDeps) {
       const row = sql<Record<string, unknown>>`SELECT * FROM sh_thread WHERE threadId = ${threadId}`[0];
       return row ? threadFromRow(row) : null;
     },
-    list(opts?: { includeArchived?: boolean }): ThreadRow[] {
+    list(opts?: { includeArchived?: boolean; forRouting?: boolean; now?: number }): ThreadRow[] {
+      if (opts?.forRouting) {
+        const cutoff = (opts.now ?? now()) - 7 * 86_400_000;
+        return sql<Record<string, unknown>>`
+          SELECT * FROM sh_thread WHERE archived = 0 AND archiving = 0 AND deleting = 0 AND (
+            lastActivityAt > ${cutoff} OR unread = 1 OR state <> 'idle'
+            OR threadId IN (SELECT threadId FROM sh_followup WHERE status = 'open')
+            OR threadId IN (SELECT threadId FROM sh_wake WHERE kind = 'followup' AND status = 'pending')
+            OR threadId IN (SELECT threadId FROM sh_pr_watch WHERE status = 'active')
+            OR threadId IN (SELECT threadId FROM sh_question WHERE status = 'open')
+            OR threadId IN (SELECT threadId FROM sh_proposal WHERE status = 'pending_owner')
+            OR threadId IN (SELECT threadId FROM sh_committee_run WHERE status = 'running')
+            OR threadId IN (SELECT threadId FROM sh_owner_takeover WHERE releasedAt IS NULL)
+            OR threadId IN (SELECT threadId FROM sh_parallel_group WHERE status IN ('running','premerging','awaiting_architect','pending_review'))
+            OR threadId IN (SELECT threadId FROM sh_worker WHERE state IN ('queued','starting','running','recovering')
+                OR gateStatus IN ('checking_local','pending_review','repairing','escalated'))
+            OR threadId IN (SELECT routedThreadId FROM sh_run WHERE status = 'open')
+            OR piSessionId IN (SELECT piSessionId FROM sh_run WHERE status = 'open')
+          ) ORDER BY lastActivityAt DESC, threadId
+        `.map(threadFromRow);
+      }
       const rows = opts?.includeArchived
         ? sql<Record<string, unknown>>`
             SELECT * FROM sh_thread ORDER BY lastActivityAt DESC, threadId
@@ -502,6 +522,7 @@ function createCoreLedger(deps: LedgerDeps) {
       return sql<{ n: number }>`SELECT COUNT(*) AS n FROM sh_thread WHERE archived = 1`[0]!.n;
     },
     setArchived(threadId: string, archived: boolean): boolean {
+      if (threads.get(threadId)?.deleting) return false;
       const flag = archived ? 1 : 0;
       if (!archived) {
         const before = threads.get(threadId);
@@ -536,13 +557,13 @@ function createCoreLedger(deps: LedgerDeps) {
       sql`
         UPDATE sh_thread
         SET archiving = ${flag}
-        WHERE threadId = ${threadId} AND archived = 0
+        WHERE threadId = ${threadId} AND archived = 0 AND deleting = 0
       `;
       return sql<{ changes: number }>`SELECT changes() AS changes`[0]!.changes > 0;
     },
     listArchiving(): ThreadRow[] {
       return sql<Record<string, unknown>>`
-        SELECT * FROM sh_thread WHERE archiving = 1 AND archived = 0 ORDER BY lastActivityAt, threadId
+        SELECT * FROM sh_thread WHERE archiving = 1 AND archived = 0 AND deleting = 0 ORDER BY lastActivityAt, threadId
       `.map(threadFromRow);
     },
     repoIds(threadId: string): string[] {
@@ -787,9 +808,7 @@ function createCoreLedger(deps: LedgerDeps) {
      *    the 5 most recent — deduped, capped at 12, each with a match reason.
      */
     findCandidates(input: { text: string; hints?: string[]; explicitThreadId?: string | null }): RouteCandidates {
-      const all = sql<Record<string, unknown>>`
-        SELECT * FROM sh_thread WHERE archived = 0 ORDER BY lastActivityAt DESC, threadId
-      `.map(threadFromRow);
+      const all = threads.list().filter(t => !t.archiving && !t.deleting);
       const reposOf = (threadId: string): string[] =>
         sql<{ repoId: string }>`SELECT repoId FROM sh_thread_repo WHERE threadId = ${threadId}`.map((r) => r.repoId);
       const toCandidate = (thread: ThreadRow, matchReason: string, weak = false): RouteCandidate => ({
@@ -819,16 +838,18 @@ function createCoreLedger(deps: LedgerDeps) {
       const lower = input.text.toLowerCase();
       const mentioned = all.filter((t) => t.title.length > 1 && lower.includes(t.title.toLowerCase()));
       const byId = all.filter((t) => lower.includes(t.threadId.toLowerCase()));
+      const proactive = threads.list({ forRouting: true });
+      const proactiveIds = new Set(proactive.map(t => t.threadId));
       // Hints (§3.1 signal 2): repo or machine names pin the thread set.
       const hintThreads = new Set<string>();
       for (const hint of input.hints ?? []) {
         for (const row of repos.machinesHaving(hint)) {
-          for (const t of all) if (reposOf(t.threadId).includes(row.repoId)) hintThreads.add(t.threadId);
+          for (const t of proactive) if (reposOf(t.threadId).includes(row.repoId)) hintThreads.add(t.threadId);
         }
         for (const machine of machines.list()) {
           if (machine.name === hint || machine.deviceId === hint) {
             for (const w of sql<{ threadId: string }>`SELECT DISTINCT threadId FROM sh_worker WHERE deviceId = ${machine.deviceId}`) {
-              hintThreads.add(w.threadId);
+              if (proactiveIds.has(w.threadId)) hintThreads.add(w.threadId);
             }
           }
         }
@@ -837,7 +858,7 @@ function createCoreLedger(deps: LedgerDeps) {
       const explicitUnique =
         explicitPicks.length === 1
           ? (all.find((t) => t.threadId === explicitPicks[0]) ?? null)
-          : hintThreads.size === 1
+          : !explicitPicks.length && hintThreads.size === 1
             ? (all.find((t) => t.threadId === [...hintThreads][0]) ?? null)
             : null;
       if (explicitUnique) {
@@ -850,8 +871,13 @@ function createCoreLedger(deps: LedgerDeps) {
         return { confidence: "explicit", explicitThread: candidate, candidates: [candidate] };
       }
 
+      if (explicitPicks.length > 1) {
+        const candidates = all.filter(t => explicitPicks.includes(t.threadId))
+          .map(t => toCandidate(t, "消息里点名了它的标题或 id"));
+        return { confidence: "candidates", explicitThread: null, candidates };
+      }
       // ---- assembly (§3.2 step 2) ----
-      const active = all.filter((t) => t.state === "running" || t.state === "waiting_you");
+      const active = proactive.filter((t) => t.state === "running" || t.state === "waiting_you");
       const picked = new Set<string>(active.map((t) => t.threadId));
       const candidates: RouteCandidate[] = active
         .sort((a, b) => (a.state === b.state ? b.lastActivityAt - a.lastActivityAt : a.state === "running" ? -1 : 1))
@@ -860,7 +886,7 @@ function createCoreLedger(deps: LedgerDeps) {
       // Recall: FTS over the text (trigram index), ranked by the bigram scorer; the scorer
       // alone stands in when the index has no ≥3-char segment to match (or the runtime's
       // SQLite lacks FTS5 — findCandidates must never throw over recall).
-      const scored = all
+      const scored = proactive
         .map((thread) => {
           const report = sql<{ summary: string | null }>`
             SELECT summary FROM sh_report WHERE threadId = ${thread.threadId} ORDER BY receivedAt DESC, seq DESC LIMIT 1
@@ -900,7 +926,7 @@ function createCoreLedger(deps: LedgerDeps) {
         candidates.push(toCandidate(entry.thread, `关键词命中（${entry.score}）`, entry.score < RECALL_WEAK_BELOW));
       }
 
-      for (const thread of all.slice(0, RECENT_RECALL_LIMIT)) {
+      for (const thread of proactive.slice(0, RECENT_RECALL_LIMIT)) {
         if (picked.has(thread.threadId)) continue;
         if (candidates.length >= CANDIDATE_CAP) break;
         picked.add(thread.threadId);

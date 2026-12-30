@@ -48,6 +48,8 @@ import type {
 import { readRecipesControlPlane, mutateRecipesControlPlane } from "./recipes-api.ts";
 import type { InboundWebhookSource } from "./inbound-sources.ts";
 import { hasEmbeddedImages } from "./artifact-share-scan.ts";
+import type { ThreadDeletion } from "./thread-deletion.ts";
+import { archiveScope, archiveSelection, archiveTargets, cleanupImpact } from "./thread-cleanup.ts";
 import { checkReplay, saveReplay } from "./control-plane-replay.ts";
 import type { DistillMode, DistillResult } from "./distiller.ts";
 import {
@@ -199,6 +201,7 @@ export interface ThreadArchiveInput {
   threadId: string;
   archived: boolean;
   cleanupPolicy?: ThreadCleanupPolicy;
+  revision?: string;
 }
 
 export interface ThreadArchiveResult {
@@ -392,6 +395,7 @@ export interface WorkspaceApiDeps {
   spawnCouncil?: Parameters<typeof councilAction>[1];
   cancelFanout?(input: CancelFanoutRequest): Promise<CancelFanoutOutcome>;
   draftPlanFromCommittee?(input: { id: string; committeeId: string; phaseRevision?:number }): Promise<Record<string, unknown>>;
+  deletion?: ThreadDeletion;
   archiveThread?(input: ThreadArchiveInput): Promise<ThreadArchiveResult>;
   diagnosePrWatch?(input: PrWatchDiagnosisInput, signal: AbortSignal): Promise<PrWatchDiagnosisResponse>;
   githubToken?(): string | undefined;
@@ -694,6 +698,19 @@ function readWorkspaceTelemetry(
 }
 
 export async function handleWorkspaceApi(request: Request, url: URL, session: ApiSession, deps: WorkspaceApiDeps): Promise<Response> {
+  const job = /^\/app\/api\/thread-cleanups\/([\w-]{1,128})$/.exec(url.pathname);
+  if (job && request.method === "GET" && deps.deletion) {
+    try { return json(deps.deletion.status(job[1]!)); }
+    catch (error) {
+      if (error instanceof WorkspaceError) return json({error:error.code},error.status);
+      throw error;
+    }
+  }
+  const impactMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/cleanup-impact$/.exec(url.pathname);
+  if (impactMatch && request.method === "GET") {
+    const thread = deps.ledger.threads.get(impactMatch[1]!);
+    return thread ? json(cleanupImpact(deps.ledger, thread, deps.now(), deps.rolesApi?.isDeviceOnline)) : json({ error: "thread_not_found" }, 404);
+  }
   const constraints = /^\/app\/api\/threads\/([\w-]{1,128})\/constraints$/.exec(url.pathname);
   if (constraints && request.method === "GET") {
     const thread = deps.ledger.threads.get(constraints[1]!);
@@ -1043,6 +1060,10 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (request.method !== "POST" && request.method !== "PATCH" && request.method !== "PUT") return json({ error: "not_found" }, 404);
 
   const origin = request.headers.get("origin");
+  const archiveCollection = url.pathname === "/app/api/threads/archive-preview" ||
+    url.pathname === "/app/api/threads/archive-batch";
+  const threadMutation = archiveCollection ? null : /^\/app\/api\/threads\/([\w-]{1,128})(?:\/(?:archive|delete|stop|read|rotate-session|takeover|workflow|constraints))?$/.exec(url.pathname);
+  const threadAction = threadMutation?.[0].split("/")[5];
   const requireOrigin =
     deps.requireOrigin ||
     url.pathname === "/app/api/settings/external" ||
@@ -1081,7 +1102,8 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
     url.pathname.startsWith("/app/api/repos/skills/") ||
     url.pathname.startsWith("/app/api/workers/") ||
     /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/.test(url.pathname) ||
-    /^\/app\/api\/threads\/[\w-]{1,128}(?:\/(?:archive|stop|rotate-session|takeover|workflow|constraints))?$/.test(url.pathname) ||
+    archiveCollection ||
+    (threadMutation && threadAction !== "read") ||
     url.pathname === "/app/api/sessions/revoke" ||
     url.pathname.startsWith("/app/api/push/");
   if (!sameSecret(request.headers.get("x-csrf-token") ?? "", session.csrf) || (requireOrigin ? origin !== url.origin : origin !== null && origin !== url.origin)) {
@@ -1090,6 +1112,8 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) return json({ error: "json_required" }, 415);
 
   try {
+    if (threadMutation && threadAction !== "delete" && deps.ledger.threads.get(threadMutation[1]!)?.deleting)
+      throw new WorkspaceError("thread_deleting",409);
     if (url.pathname === "/app/api/delegations/readonly" && request.method === "POST" && deps.delegateReadonly) {
       const parsed = DirectReadonlyDelegationSchema.safeParse(await readJson(request));
       if (!parsed.success) return json({ error: "bad_request" }, 400);
@@ -1176,6 +1200,28 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       }
       deps.controlPlane?.onChanged?.();
       return json({ workflowRevision: workflowRevision + 1 });
+    }
+    if (request.method === "POST" && url.pathname === "/app/api/threads/archive-preview") {
+      const scope = archiveScope(await readJson(request), false);
+      return json(await archiveSelection(deps.ledger, scope, archiveTargets(deps.ledger, scope, deps.now()), deps.now));
+    }
+    if (request.method === "POST" && url.pathname === "/app/api/threads/archive-batch" && deps.archiveThread) {
+      const body = await readJson(request);
+      const id = body.id;
+      if (typeof id !== "string" || !REQUEST_ID.test(id)) throw new WorkspaceError("bad_request", 400);
+      const scope = archiveScope(body, true);
+      const key = "archive-batch:" + id;
+      const req = JSON.stringify(scope);
+      // Freeze even an implicit selection across a restart. A retry cannot pick up new targets.
+      if (!deps.ledger.webRequests.get(key)) {
+        deps.ledger.webRequests.start(key, JSON.stringify({ req, targets: archiveTargets(deps.ledger, scope, deps.now()) }));
+      }
+      const archive = deps.archiveThread;
+      return await runIdempotentFanoutRequest(deps, key, req, async () => {
+        const { targets } = JSON.parse(deps.ledger.webRequests.get(key)!.payload) as { targets: string[] };
+        const result = await archiveSelection(deps.ledger, scope, targets, deps.now, { id, archive });
+        return { status: 200, body: result };
+      });
     }
     const threadPatchMatch = /^\/app\/api\/threads\/([\w-]{1,128})$/.exec(url.pathname);
     if (request.method === "PATCH" && !threadPatchMatch) {
@@ -1539,9 +1585,23 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       if (body.action === "detail" || body.action === "reconcile") return json(await deps.ownerTakeovers.action(threadId,body));
       return json(await deps.ownerTakeovers.action(threadId,body),202);
     }
+    const deleteMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/delete$/.exec(url.pathname);
+    if (deleteMatch && request.method === "POST" && deps.deletion) {
+      const body = await readJson(request);
+      const { id, expectedRevision, confirmPermanent, revokeShares } = body;
+      if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof expectedRevision !== "string" ||
+          !expectedRevision || confirmPermanent !== true || (revokeShares !== undefined && typeof revokeShares !== "boolean") ||
+          Object.keys(body).some(key => !["id","expectedRevision","confirmPermanent","revokeShares"].includes(key)))
+        throw new WorkspaceError("bad_request",400);
+      const result = await deps.deletion.start(deleteMatch[1]!, id, expectedRevision, revokeShares);
+      return json(result, result.status === "completed" ? 200 : 202);
+    }
     const archiveMatch = /^\/app\/api\/threads\/([\w-]{1,128})\/archive$/.exec(url.pathname);
     if (archiveMatch && deps.archiveThread) {
-      const { id, archived, cleanupPolicy } = await readJson(request);
+      const { id, archived, cleanupPolicy, revision } = await readJson(request);
+      if (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision))) {
+        throw new WorkspaceError("bad_request", 400);
+      }
       if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof archived !== "boolean") {
         throw new WorkspaceError("bad_request", 400);
       }
@@ -1557,6 +1617,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
         await deps.archiveThread({
           id,
           threadId: archiveMatch[1]!,
+          ...(revision !== undefined ? { revision } : {}),
           archived,
           ...(cleanupPolicy !== undefined ? { cleanupPolicy } : {}),
         }),

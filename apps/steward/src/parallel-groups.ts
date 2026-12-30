@@ -1070,6 +1070,7 @@ export async function executeDispatchPlan(
   if (!attach && !input.newTitle) {
     return { kind: "refused", reason: "需要提供 threadId（挂靠已有事项）或 newTitle（新建事项）。" };
   }
+  if (attach?.archived) return { kind: "refused", reason: "事项已归档，请先手动恢复（thread_archived）" };
   if (attach?.archiving) {
     return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发派发（thread_archiving）。` };
   }
@@ -1294,8 +1295,6 @@ export async function executeDispatchPlan(
         input.goal ?? input.architectPrompt ?? input.legs.map((l) => `[${l.legId}] ${l.prompt}`).join("\n"),
         { provenance: input.provenance, topology: input.topology },
       );
-    } else if (thread.archived) {
-      ledger.threads.setArchived(thread.threadId, false);
     }
     return thread;
   };

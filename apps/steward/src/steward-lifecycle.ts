@@ -1,4 +1,5 @@
 // Thread archiving and three-way stop orchestration extracted from steward.ts (ADR-0001/0003).
+import { cleanupImpact } from "./thread-cleanup.ts";
 import type { Dispatcher } from "./dispatch.ts";
 import { ACTIVE_WORKER_STATES, type Ledger, type WorkerRow } from "./ledger.ts";
 import type { PrWatchService } from "./pr-watch.ts";
@@ -23,6 +24,7 @@ export interface ArchiveSessionAbortOptions {
 }
 
 export interface StewardLifecycleDeps {
+  isDeviceOnline(deviceId: string): boolean;
   ctx: DurableObjectState;
   ledger: Ledger;
   dispatcher: Dispatcher;
@@ -98,6 +100,11 @@ export class StewardLifecycleService {
     if (input.archived && this.deps.ledger.isThreadTakenOver(input.threadId)) throw new WorkspaceError("owner_takeover",409);
     const thread = this.deps.ledger.threads.get(input.threadId);
     if (!thread) throw new WorkspaceError("thread_not_found", 404);
+    if (thread.deleting) throw new WorkspaceError("thread_deleting", 409);
+    if (input.archived && input.revision && !savedPlan) {
+      const current = cleanupImpact(this.deps.ledger, thread, Date.now(), this.deps.isDeviceOnline);
+      if (!current.canArchive || input.revision !== current.revision) throw new WorkspaceError("impact_changed", 409);
+    }
     if (input.archived && thread.archiving && !savedPlan && this.pendingArchiveRequestsFor(thread.threadId, key).some((r) => r.hasPlan)) {
       throw new WorkspaceError("thread_archived", 409);
     }
@@ -182,7 +189,7 @@ export class StewardLifecycleService {
 
       for (const w of workers) {
         const repo = w.repoId ? this.deps.ledger.repos.get(w.repoId, w.deviceId) : null;
-        if (!w.repoId || repo?.capabilityKind === "plain") {
+        if (!w.repoId || repo?.capabilityKind === "plain" || repo?.writeIsolation === "in-place") {
           if (w.worktreeStatus !== "none") this.deps.ledger.workers.setWorktreeStatus(w.workerId, "none");
           continue;
         }

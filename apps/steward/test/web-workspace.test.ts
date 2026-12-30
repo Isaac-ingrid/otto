@@ -264,6 +264,32 @@ describe("deterministic health notices", () => {
 });
 
 describe("threadless question answers", () => {
+  it("rejects Home quotes into a deleting thread before recording the input", async () => {
+    const { post } = await browser();
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      s.ledger.threads.create({threadId:"deleting",title:"Private",goal:""});
+      s.sql`INSERT INTO sh_outbound(id,kind,receiveId,threadId,payload,status,nextAttemptAt,createdAt,providerMsgId)
+        VALUES('quoted-deleting','text','owner','deleting','{}','sent',1,1,'quoted-deleting')`;
+      s.sql`UPDATE sh_thread SET deleting=1,archiving=1 WHERE threadId='deleting'`;
+    });
+    const res = await post("messages",{id:"quote-deleting", text:"Continue", replyTo:"quoted-deleting"});
+    expect(res.status).toBe(409);
+    expect(await res.json()).toMatchObject({error:"thread_deleting"});
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      expect(s.sql`SELECT 1 FROM sh_inbound WHERE msgId='web:quote-deleting'`).toEqual([]);
+    });
+  });
+
+  it("requires an origin for both archive routes and caps explicit batches at 200", async () => {
+    const { post } = await browser();
+    for (const endpoint of ["archive-preview","archive-batch"]) {
+      expect((await post("threads/"+endpoint,{olderThanDays:7,id:"archive-test"})).status).toBe(403);
+    }
+    expect((await post("threads/archive-batch",{olderThanDays:7,id:"archive-test",threadIds:Array(201).fill("same")},
+      {headers:{origin:BASE}})).status).toBe(400);
+  });
+
   it("settles the exact ask_user decision when Answer submits a quoted message", async () => {
     const { get, post } = await browser();
     await scriptModel(fauxAssistantMessage([fauxToolCall("ask_user", { question: "Which repo?", options: ["A", "B"] })], { stopReason: "toolUse" }));

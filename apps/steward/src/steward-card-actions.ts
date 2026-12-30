@@ -541,10 +541,16 @@ export class StewardCardActionsService {
       await reply("这张汇报卡片已经失效（找不到对应的汇报）；直接回复文字说明想做什么即可。");
       return;
     }
+    const thread = this.deps.ledger.threads.get(row.threadId);
+    if (!thread || thread.archived || thread.archiving || thread.deleting) {
+      await this.deps.enqueueOutbound({ kind: "text", to: OWNER_ID, threadId: null, urgency: "push",
+        text: "事项已归档、正在清理或已不存在，不能使用这张汇报卡片。" });
+      return;
+    }
     const workerId = parsed[1]!;
     const seq = Number(parsed[2]);
     const worker = this.deps.ledger.workers.get(workerId);
-    if (!worker) {
+    if (!worker || worker.threadId !== thread.threadId) {
       await reply("这个 worker 已经不在了；重新描述一下要做什么即可。");
       return;
     }
@@ -594,8 +600,7 @@ export class StewardCardActionsService {
     const attempt = (consent?.attempts ?? 0) + 1;
     const cmdId = `pr:${workerId}:${seq}:${attempt}`;
     const report = (this.deps.ledger.workers.reportsForWorker(workerId) ?? []).find((r) => r.seq === seq) ?? null;
-    const thread = this.deps.ledger.threads.get(worker.threadId);
-    const { title, body } = prCommandArgs({ report, threadTitle: thread?.title ?? worker.threadId, branch: worker.branch });
+    const { title, body } = prCommandArgs({ report, threadTitle: thread.title, branch: worker.branch });
     // notAfter null: an offline machine gets the command at its next hello — the user's tap
     // is the same "queue until online" consent as the offline-ask card's 排队等上线.
     // Record BEFORE enqueueing: the consent row is the event handlers' anchor (pr_created /
@@ -653,6 +658,14 @@ export class StewardCardActionsService {
       await this.deps.dispatcher.replyToCard(cardMsgId, "这张提问卡片关联的问题已不存在。");
       return;
     }
+    if (question.threadId) {
+      const source = this.deps.ledger.threads.get(question.threadId);
+      if (!source || source.archived || source.archiving || source.deleting) {
+        await this.deps.enqueueOutbound({ kind: "text", to: OWNER_ID, threadId: null, urgency: "push",
+          text: "原事项已归档、正在清理或已不存在，无法回答此问题。" });
+        return;
+      }
+    }
     const payload = this.deps.ledger.questions.payload(question.qid);
     const isNew = verb === "asknew";
     const idx = Number(idxRaw);
@@ -664,6 +677,10 @@ export class StewardCardActionsService {
     }
 
     const chosenThread = candidate ? this.deps.ledger.threads.get(candidate.threadId) : null;
+    if (candidate && (!chosenThread || chosenThread.archived || chosenThread.archiving || chosenThread.deleting)) {
+      await this.deps.dispatcher.replyToCard(cardMsgId, "这件事项已归档、正在归档或已不存在。请先在工作区恢复，或选择其他事项。");
+      return;
+    }
     // Answered already (a racing click or a quote-reply got here first): say so, no second run.
     if (question.status === "answered") {
       await this.deps.dispatcher.replyToCard(cardMsgId, "这个问题已经回答过了。", chosenThread?.threadId);
@@ -762,14 +779,14 @@ export class StewardCardActionsService {
     msgId: string;
     cardMsgId: string;
     question: QuestionRow;
-    chosenThread: { threadId: string; title: string; archived: boolean; archiving?: boolean; pinnedRepoId?: string | null; ownerRoleId?: string | null };
+    chosenThread: { threadId: string; title: string; archived: boolean; archiving?: boolean; deleting?: boolean; pinnedRepoId?: string | null; ownerRoleId?: string | null };
     cardRoleId: string | null;
   }): Promise<{ handled: true } | { handled: false; fallbackReason: string }> {
     const { msgId, cardMsgId, question, chosenThread, cardRoleId } = input;
     if (typeof question.deferredExpiresAt !== "number" || question.deferredExpiresAt <= Date.now()) {
       return { handled: false, fallbackReason: "预绑定动作已超过 30 分钟有效期" };
     }
-    if (chosenThread.archived || chosenThread.archiving) {
+    if (chosenThread.archived || chosenThread.archiving || chosenThread.deleting) {
       return { handled: false, fallbackReason: "目标事项已归档或正在归档" };
     }
     let raw: unknown;

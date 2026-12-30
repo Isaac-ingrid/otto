@@ -41,6 +41,8 @@ const WORKSPACE_API_GET_PATHS = new Set<string>([
 ]);
 
 const WORKSPACE_API_GET_PATTERNS: readonly RegExp[] = [
+  /^\/app\/api\/thread-cleanups\/[\w-]{1,128}$/,
+  /^\/app\/api\/threads\/[\w-]{1,128}\/cleanup-impact$/,
   /^\/app\/api\/threads\/[\w-]{1,128}\/constraints$/,
   /^\/app\/api\/threads\/[\w-]{1,128}\/messages$/,
   /^\/app\/api\/roles\/[\w-]{1,128}\/messages$/,
@@ -65,6 +67,8 @@ const WORKSPACE_API_PUT_PATHS = new Set<string>([
 const WORKSPACE_API_POST_PATHS = new Set<string>([
   "/app/api/delegations/readonly",
   "/app/api/threads",
+  "/app/api/threads/archive-preview",
+  "/app/api/threads/archive-batch",
   "/app/api/settings/webauthn/register/options",
   "/app/api/settings/webauthn/register/verify",
   "/app/api/settings/webauthn/remove",
@@ -115,7 +119,7 @@ const WORKSPACE_API_POST_PATHS = new Set<string>([
 
 const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
   /^\/app\/api\/workers\/[\w.-]{1,128}\/(?:diff|review|stop|reconcile|checkpoint|distill|cold-handoff|handoff)$/,
-  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|stop|read|rotate-session|takeover|constraints)$/,
+  /^\/app\/api\/threads\/[\w-]{1,128}\/(?:archive|delete|stop|read|rotate-session|takeover|constraints)$/,
   /^\/app\/api\/repos\/skills\/(?:list|read|write|delete)$/,
   /^\/app\/api\/pr-watches\/[A-Za-z0-9_-]{1,80}\/diagnosis$/,
   /^\/app\/api\/machines\/[\w-]{1,128}\/worktrees\/cleanup$/,
@@ -129,6 +133,9 @@ const WORKSPACE_API_POST_PATTERNS: readonly RegExp[] = [
 /** Canonical sample probes covering every static and dynamic route registered in `workspace-api.ts`. */
 export const WORKSPACE_API_ROUTE_PROBES: readonly WorkspaceApiRouteProbe[] = [
   ...[...WORKSPACE_API_GET_PATHS].map((path): WorkspaceApiRouteProbe => ({ method: "GET", path })),
+  { method: "GET", path: "/app/api/thread-cleanups/job_probe" },
+  { method: "POST", path: "/app/api/threads/t_probe/delete" },
+  { method: "GET", path: "/app/api/threads/t_probe/cleanup-impact" },
   { method: "GET", path: "/app/api/threads/t_probe/constraints" },
   { method: "POST", path: "/app/api/threads/t_probe/constraints" },
   { method: "GET", path: "/app/api/threads/t_probe/messages" },

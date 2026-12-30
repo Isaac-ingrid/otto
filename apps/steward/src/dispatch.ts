@@ -541,6 +541,7 @@ export class Dispatcher {
     if (!attach && !input.newTitle) {
       return { kind: "refused", reason: "需要 threadId（接续）或 newTitle（新开一件事）" };
     }
+    if (attach?.archived) return { kind: "refused", reason: "事项已归档，请先手动恢复（thread_archived）" };
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止派发新任务（thread_archiving）` };
     }
@@ -1163,13 +1164,6 @@ export class Dispatcher {
       if (planOut.kind === "refused") {
         return { kind: "refused", reason: planOut.reason };
       }
-      if (attach?.archived) {
-        this.ledger.threads.setArchived(attach.threadId, false);
-        this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
-          provenance: input.provenance,
-          unarchived: true,
-        });
-      }
       const archWorker = planOut.architectWorkerId
         ? this.ledger.workers.get(planOut.architectWorkerId)
         : null;
@@ -1188,15 +1182,6 @@ export class Dispatcher {
         ...(effectiveRecipe ? { recipe: effectiveRecipe } : {}),
         blueprintPipelineGroupId: planOut.groupId,
       };
-    }
-
-    // MF-15: Only unarchive an attached Thread AFTER all preflight/skill/role/blueprint guards succeed.
-    if (attach?.archived) {
-      this.ledger.threads.setArchived(attach.threadId, false);
-      this.ledger.timeline.add(attach.threadId, "note", "接续派发任务，Thread 已自动取消归档", {
-        provenance: input.provenance,
-        unarchived: true,
-      });
     }
 
     let created = false;
@@ -1317,6 +1302,9 @@ export class Dispatcher {
     if (worker.workerRelation === "sibling" && this.ledger.committees.listByThread(worker.threadId)
         .some(c => c.phase && c.memberWorkerIds.includes(worker.workerId))) return {kind:"refused",reason:"council_seat_sealed"};
     const thread = this.ledger.threads.get(worker.threadId);
+    if (thread?.archived && !this.#deps.commandExists(input.cmdId)) {
+      return { kind: "refused", reason: "事项已归档，请先手动恢复（thread_archived）" };
+    }
     if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
       return {
         kind: "refused",
@@ -1399,6 +1387,9 @@ export class Dispatcher {
         .some(c => c.phase && c.memberWorkerIds.includes(worker.workerId))) return {kind:"refused",reason:"council_seat_sealed"};
     if (input.then && this.ledger.isThreadTakenOver(worker.threadId)) return {kind:"refused",reason:"owner_takeover"};
     const thread = this.ledger.threads.get(worker.threadId);
+    if (input.then && thread?.archived && !this.#deps.commandExists(input.cmdId)) {
+      return { kind: "refused", reason: "事项已归档，请先手动恢复（thread_archived）" };
+    }
     if (thread?.archiving && !this.#deps.commandExists(input.cmdId)) {
       return {
         kind: "refused",
@@ -2608,6 +2599,7 @@ export class Dispatcher {
     if (!attach && !input.newTitle) {
       return { kind: "refused", reason: "需要 threadId（接续）或 newTitle（新开一件事）" };
     }
+    if (attach?.archived) return { kind: "refused", reason: "事项已归档，请先手动恢复（thread_archived）" };
     if (attach?.archiving) {
       return { kind: "refused", reason: `Thread ${attach.threadId} 正在归档清理中，禁止并发会诊（thread_archiving）` };
     }
@@ -2940,8 +2932,9 @@ export class Dispatcher {
     }
 
     const created = !attach;
-    if (attach?.archived && (fanoutOrigin === "route" || fanoutOrigin === "routine")) {
-      return { kind: "refused", reason: `Thread ${attach.threadId} 已归档，自动回合禁止复活归档事项发起会诊。` };
+    if (attach) {
+      const fresh = this.ledger.threads.get(attach.threadId);
+      if (!fresh || fresh.archived || fresh.archiving) return { kind: "refused", reason: "事项已失效或归档（thread_archived）" };
     }
     // Re-check single-active-committee & role concurrency right before synchronous registration.
     if (attach && !previous && this.ledger.committees.activeForThread(attach.threadId).length >= MAX_ACTIVE_COMMITTEES_PER_THREAD) {
@@ -3032,8 +3025,6 @@ export class Dispatcher {
           ...(input.ownerRoleId ? { ownerRoleId: input.ownerRoleId } : {}),
         });
         this.ledger.timeline.add(thread.threadId, "user_instruction", input.prompt, { provenance: input.provenance });
-      } else if (thread.archived) {
-        this.ledger.threads.setArchived(thread.threadId, false);
       }
       const registeredMembers: Array<{
         index: number;

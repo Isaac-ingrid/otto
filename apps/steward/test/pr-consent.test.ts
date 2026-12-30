@@ -8,7 +8,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { runInDurableObject } from "cloudflare:test";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import type { ShOutboundRow } from "../src/steward.ts";
+import type { ShOutboundRow, Steward } from "../src/steward.ts";
 import {
   configureAndBind,
   messageEvent,
@@ -216,6 +216,18 @@ describe("[同意] → pr_worker → PR URL back in the chat (AC2)", () => {
     expect(fake.cmds.filter((c) => c.kind === "pr_worker")).toHaveLength(1);
     const texts = await sentTexts();
     expect(texts.some((t) => t.includes("正在推送并创建 PR，稍等结果"))).toBe(true);
+  });
+
+  it.each(["archived","deleting"])("refuses PR consent on a %s report", async state => {
+    const { fake, threadId, card } = await doneReport();
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      s.sql`UPDATE sh_thread SET archived=${Number(state==="archived")},deleting=${Number(state==="deleting")},
+        archiving=${Number(state==="deleting")} WHERE threadId=${threadId}`;
+    });
+    await postEvent(cardActionEvent(card.providerMsgId!, "pr_approve"));
+    await waitWhileOutboundPending();
+    expect(fake.cmds.filter(c => c.kind==="pr_worker")).toHaveLength(0);
+    expect((await sentTexts()).some(text => text.includes("不能使用这张汇报卡片"))).toBe(true);
   });
 
   it("a click on a card whose report is gone (stale outbound id) is told so, nothing runs", async () => {

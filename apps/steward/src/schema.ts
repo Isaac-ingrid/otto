@@ -3126,4 +3126,117 @@ export const MIGRATIONS: readonly Migration[] = [
       sql`CREATE INDEX idx_media_artifact ON sh_artifact_media(artifactId,state)`;
     },
   },
+  {
+    id: "094_thread_deletion_and_usage_attribution",
+    up(sql) {
+      if (!hasTable(sql, "sh_artifact_media") || !hasTable(sql, "sh_model_recovery") ||
+          !sql`SELECT 1 FROM pragma_table_info('sh_inbound') WHERE name='threadId'`.length) return false;
+      sql`ALTER TABLE sh_thread ADD COLUMN deleting INTEGER NOT NULL DEFAULT 0`;
+      sql`CREATE TABLE sh_thread_deletion (
+        jobId TEXT PRIMARY KEY, requestId TEXT NOT NULL UNIQUE, threadId TEXT NOT NULL UNIQUE,
+        reqSig TEXT NOT NULL, revision TEXT, status TEXT NOT NULL, step TEXT NOT NULL,
+        pendingCleanupCmds TEXT NOT NULL, pendingMediaKeys TEXT NOT NULL, error TEXT,
+        createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL, completedAt INTEGER)`;
+      sql`CREATE INDEX idx_thread_deletion_pending ON sh_thread_deletion(status,updatedAt)`;
+      sql`CREATE TABLE sh_deleted_worker(workerId TEXT PRIMARY KEY, deviceId TEXT NOT NULL)`;
+      sql`CREATE TRIGGER guard_deleting_thread BEFORE UPDATE OF title,goal,projectId,archived,piSessionId,ownerRoleId ON sh_thread
+        WHEN old.deleting=1 BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_staging BEFORE INSERT ON sh_artifact_upload_staging
+        WHEN EXISTS (SELECT 1 FROM sh_deleted_worker WHERE workerId=new.workerId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_project BEFORE INSERT ON sh_project
+        WHEN EXISTS (SELECT 1 FROM sh_artifact a JOIN sh_thread_deletion d USING(threadId) WHERE a.artifactId=new.blueprintArtifactId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_dependency BEFORE INSERT ON sh_thread_dep
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId IN (new.threadId,new.dependsOnThreadId))
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_blueprint BEFORE UPDATE OF blueprintArtifactId ON sh_project
+        WHEN EXISTS (SELECT 1 FROM sh_artifact a JOIN sh_thread_deletion d USING(threadId) WHERE a.artifactId=new.blueprintArtifactId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_thread BEFORE INSERT ON sh_thread
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_worker BEFORE INSERT ON sh_worker
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_artifact_share BEFORE INSERT ON sh_artifact_share
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_artifact_media BEFORE INSERT ON sh_artifact_media
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_artifact BEFORE INSERT ON sh_artifact
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_routine BEFORE INSERT ON sh_routine
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_followup BEFORE INSERT ON sh_followup
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_owner_takeover BEFORE INSERT ON sh_owner_takeover
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_inbound BEFORE INSERT ON sh_inbound
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_run BEFORE INSERT ON sh_run
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.routedThreadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_pr_watch BEFORE INSERT ON sh_pr_watch
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_wake BEFORE INSERT ON sh_wake
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(IGNORE); END`;
+      sql`CREATE TRIGGER guard_deleted_sh_offline_dispatch BEFORE INSERT ON sh_offline_dispatch
+        WHEN EXISTS (SELECT 1 FROM sh_thread_deletion WHERE threadId=new.threadId)
+        BEGIN SELECT RAISE(ABORT,'thread_deleting'); END`;
+      sql`ALTER TABLE sh_usage_event ADD COLUMN projectId TEXT`;
+      sql`ALTER TABLE sh_usage_event ADD COLUMN roleId TEXT`;
+      sql`UPDATE sh_usage_event SET
+        projectId=(SELECT projectId FROM sh_thread WHERE threadId=COALESCE(sh_usage_event.threadId,
+          (SELECT routedThreadId FROM sh_run WHERE operationId=sh_usage_event.operationId))),
+        roleId=(SELECT roleId FROM sh_run WHERE operationId=sh_usage_event.operationId)`;
+      sql`ALTER TABLE sh_worker_usage RENAME TO sh_worker_usage_old`;
+      sql`CREATE TABLE sh_worker_usage (
+        workerId TEXT NOT NULL, seq INTEGER NOT NULL, day TEXT NOT NULL, at INTEGER NOT NULL,
+        threadId TEXT, deviceId TEXT NOT NULL, repoId TEXT, agent TEXT NOT NULL, outcome TEXT NOT NULL,
+        inputTokens INTEGER NOT NULL DEFAULT 0, outputTokens INTEGER NOT NULL DEFAULT 0,
+        totalTokens INTEGER NOT NULL DEFAULT 0, costUsd REAL, projectId TEXT, roleId TEXT,
+        PRIMARY KEY (workerId, seq))`;
+      sql`INSERT INTO sh_worker_usage SELECT w.*, t.projectId, t.ownerRoleId
+        FROM sh_worker_usage_old w LEFT JOIN sh_thread t ON t.threadId=w.threadId`;
+      sql`DROP TABLE sh_worker_usage_old`;
+      sql`CREATE INDEX idx_sh_worker_usage_day ON sh_worker_usage(day)`;
+      sql`CREATE INDEX idx_sh_worker_usage_thread ON sh_worker_usage(threadId, at DESC)`;
+      sql`CREATE INDEX idx_sh_worker_usage_repo ON sh_worker_usage(repoId, day) WHERE repoId IS NOT NULL`;
+      // Preserve live project moves and role changes until the thread is detached.
+      sql`CREATE TRIGGER sh_usage_move AFTER UPDATE OF projectId,ownerRoleId ON sh_thread BEGIN
+        UPDATE sh_worker_usage SET projectId=new.projectId,roleId=new.ownerRoleId WHERE threadId=new.threadId;
+        UPDATE sh_usage_event SET projectId=new.projectId WHERE threadId=new.threadId OR
+          (threadId IS NULL AND operationId IN (SELECT operationId FROM sh_run WHERE routedThreadId=new.threadId));
+      END`;
+      // Capture attribution in the same statement for every writer, including imported events.
+      sql`CREATE INDEX idx_usage_unrouted_operation ON sh_usage_event(operationId)
+        WHERE threadId IS NULL AND projectId IS NULL AND operationId IS NOT NULL`;
+      sql`CREATE TRIGGER sh_usage_run_route AFTER UPDATE OF routedThreadId ON sh_run
+        WHEN new.routedThreadId IS NOT NULL BEGIN
+        UPDATE sh_usage_event SET projectId=(SELECT projectId FROM sh_thread WHERE threadId=new.routedThreadId)
+          WHERE operationId=new.operationId AND threadId IS NULL AND projectId IS NULL;
+      END`;
+      sql`CREATE TRIGGER sh_usage_attribution AFTER INSERT ON sh_usage_event BEGIN
+        UPDATE sh_usage_event SET projectId=COALESCE(new.projectId,
+          (SELECT projectId FROM sh_thread WHERE threadId=COALESCE(new.threadId,
+            (SELECT routedThreadId FROM sh_run WHERE operationId=new.operationId)))),
+          roleId=COALESCE(new.roleId,(SELECT roleId FROM sh_run WHERE operationId=new.operationId))
+        WHERE rowid=new.rowid;
+      END`;
+      sql`CREATE TRIGGER sh_worker_attribution AFTER INSERT ON sh_worker_usage BEGIN
+        UPDATE sh_worker_usage SET projectId=COALESCE(new.projectId,(SELECT projectId FROM sh_thread WHERE threadId=new.threadId)),
+          roleId=COALESCE(new.roleId,(SELECT ownerRoleId FROM sh_thread WHERE threadId=new.threadId))
+        WHERE rowid=new.rowid;
+      END`;
+    },
+  },
 ];

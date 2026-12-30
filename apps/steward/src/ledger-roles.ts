@@ -352,10 +352,10 @@ export function createRoleStores(deps: RoleStoresDeps) {
 
         if (successor) {
           const ownedThreads = sql<{ threadId: string }>`
-            SELECT threadId FROM sh_thread WHERE ownerRoleId = ${role.roleId} AND archived = 0
+            SELECT threadId FROM sh_thread WHERE ownerRoleId = ${role.roleId} AND archived = 0 AND deleting = 0
           `;
           if (ownedThreads.length > 0) {
-            sql`UPDATE sh_thread SET ownerRoleId = ${successor.roleId} WHERE ownerRoleId = ${role.roleId} AND archived = 0`;
+            sql`UPDATE sh_thread SET ownerRoleId = ${successor.roleId} WHERE ownerRoleId = ${role.roleId} AND archived = 0 AND deleting = 0`;
             for (const t of ownedThreads) {
               transferredThreadIds.push(t.threadId);
               timelineAdd(t.threadId, "note", `角色「${role.name}」归档，Thread 归属交接给「${successor.name}」`, {
@@ -487,7 +487,7 @@ export function createRoleStores(deps: RoleStoresDeps) {
   function collectSuccessorRequiredRepos(roleId: string): Set<string> {
     const required = new Set<string>();
     for (const row of sql<{ pinnedRepoId: string | null; threadId: string }>`
-      SELECT threadId, pinnedRepoId FROM sh_thread WHERE ownerRoleId = ${roleId} AND archived = 0
+      SELECT threadId, pinnedRepoId FROM sh_thread WHERE ownerRoleId = ${roleId} AND archived = 0 AND deleting = 0
     `) {
       if (row.pinnedRepoId) required.add(row.pinnedRepoId);
       for (const tr of sql<{ repoId: string }>`SELECT repoId FROM sh_thread_repo WHERE threadId = ${row.threadId}`) {

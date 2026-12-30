@@ -337,12 +337,10 @@ export function createProjectStores(storeDeps: ProjectStoresDeps) {
       const out = new Map<string, ProjectSpendSummary>();
 
       const stewardRows = sql<{ projectId: string; costUsd: number; tokens: number }>`
-        SELECT t.projectId AS projectId, COALESCE(SUM(u.costUsd), 0) AS costUsd, COALESCE(SUM(u.tokens), 0) AS tokens
+        SELECT u.projectId AS projectId, COALESCE(SUM(u.costUsd), 0) AS costUsd, COALESCE(SUM(u.tokens), 0) AS tokens
         FROM sh_usage_event u
-        LEFT JOIN sh_run r ON r.operationId = u.operationId
-        INNER JOIN sh_thread t ON t.threadId = COALESCE(u.threadId, r.routedThreadId)
-        WHERE u.day >= ${startDay} AND u.day <= ${endDay} AND t.projectId IS NOT NULL
-        GROUP BY t.projectId
+        WHERE u.day >= ${startDay} AND u.day <= ${endDay} AND u.projectId IS NOT NULL
+        GROUP BY u.projectId
       `;
       for (const row of stewardRows) {
         out.set(row.projectId, {
@@ -354,11 +352,10 @@ export function createProjectStores(storeDeps: ProjectStoresDeps) {
       }
 
       const workerRows = sql<{ projectId: string; tokens: number; costUsd: number }>`
-        SELECT t.projectId AS projectId, COALESCE(SUM(w.totalTokens), 0) AS tokens, COALESCE(SUM(COALESCE(w.costUsd, 0)), 0) AS costUsd
+        SELECT w.projectId AS projectId, COALESCE(SUM(w.totalTokens), 0) AS tokens, COALESCE(SUM(COALESCE(w.costUsd, 0)), 0) AS costUsd
         FROM sh_worker_usage w
-        INNER JOIN sh_thread t ON t.threadId = w.threadId
-        WHERE w.day >= ${startDay} AND w.day <= ${endDay} AND t.projectId IS NOT NULL
-        GROUP BY t.projectId
+        WHERE w.day >= ${startDay} AND w.day <= ${endDay} AND w.projectId IS NOT NULL
+        GROUP BY w.projectId
       `;
       for (const row of workerRows) {
         const cur = out.get(row.projectId) ?? { stewardTokens: 0, stewardCostUsd: 0, workerTokens: 0, workerReportedCostUsd: 0 };

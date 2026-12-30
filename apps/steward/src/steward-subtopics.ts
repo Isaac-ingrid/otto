@@ -313,6 +313,7 @@ export class StewardSubtopicService {
     const role = roleId ? this.#deps.ledger.roles.get(roleId) : null;
     if (roleId && !role) throw new WorkspaceError("role_not_found", 404);
     if (role && role.status === "archived") throw new WorkspaceError("role_archived", 409);
+    if (thread?.deleting) throw new WorkspaceError("thread_deleting", 409);
     const question = input.question.trim();
     const key = `sideask:${input.id}`;
     const reqSig = JSON.stringify({ threadId, ...(roleId ? { roleId } : {}), question });

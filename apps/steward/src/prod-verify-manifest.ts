@@ -1,4 +1,4 @@
-// Zero-dependency production verification manifest (`050`–`093`) shared between
+// Zero-dependency production verification manifest (`050`–`094`) shared between
 // `scripts/verify-prod.mjs` and zero-credential drift tests in `test/ops-gates-manifest.test.ts`
 // across both `workerd` and Node runtimes.
 
@@ -23,9 +23,10 @@ export interface ProdLoopbackProbe {
 }
 
 export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
-  migrationRange: "050–093",
-  latestMigration: "093_bounded_media_annotations",
+  migrationRange: "050–094",
+  latestMigration: "094_thread_deletion_and_usage_attribution",
   tables: [
+    "sh_thread_deletion", "sh_deleted_worker",
     "sh_model_backup", "sh_model_recovery",
     "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox",
     "sh_consult_root", "sh_consult_request",
@@ -120,6 +121,11 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     { table: "sh_thread", column: "pinnedRepoId" },
     { table: "sh_thread", column: "piSessionId" },
     { table: "sh_thread", column: "archiving" },
+    { table: "sh_thread", column: "deleting" },
+    ...["sh_usage_event","sh_worker_usage"].flatMap(table => ["projectId","roleId"].map(column => ({ table, column }))),
+    ...["jobId","requestId","threadId","reqSig","revision","status","step","pendingCleanupCmds","pendingMediaKeys","error","createdAt","updatedAt","completedAt"]
+      .map(column => ({table:"sh_thread_deletion", column})),
+    ...["workerId","deviceId"].map(column => ({table:"sh_deleted_worker", column})),
     { table: "sh_thread", column: "ownerRoleId" },
     { table: "sh_thread", column: "externalRef" },
     { table: "sh_thread", column: "projectId" },
@@ -216,7 +222,7 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
     "idx_sh_api_event_ts",
     "idx_sh_timeline_kind_ts",
     // 081: ADR-0019 artifact share indexes
-    "idx_feedback_share", "idx_feedback_inbox", "idx_media_expiry", "idx_media_artifact",
+    "idx_feedback_share", "idx_feedback_inbox", "idx_thread_deletion_pending", "idx_usage_unrouted_operation", "idx_media_expiry", "idx_media_artifact",
     "idx_sh_artifact_share_artifact",
     "idx_sh_artifact_share_active_origin",
     // 082: ADR-0020 declarative squad recipe index
@@ -226,6 +232,11 @@ export const PROD_SCHEMA_EXPECTATIONS: ProdSchemaExpectations = {
 };
 
 export const PROD_LOOPBACK_PROBES: readonly ProdLoopbackProbe[] = [
+  { method: "GET", path: "/app/api/thread-cleanups/job_probe", expectedStatus: 401, gateDescription: "workspace session required" },
+  { method: "POST", path: "/app/api/threads/t_probe/delete", expectedStatus: 401, gateDescription: "workspace session required" },
+  { method: "GET", path: "/app/api/threads/t_probe/cleanup-impact", expectedStatus: 401, gateDescription: "workspace session required" },
+  { method: "POST", path: "/app/api/threads/archive-preview", expectedStatus: 401, gateDescription: "workspace session required" },
+  { method: "POST", path: "/app/api/threads/archive-batch", expectedStatus: 401, gateDescription: "workspace session required" },
   { method: "POST", path: "/api/external/submit_request", expectedStatus: 401, gateDescription: "external Bot only" },
   { method: "POST", path: "/owner/in/slack/probe", expectedStatus: 401, gateDescription: "Slack signature required" },
   { method: "GET", path: "/app/api/settings/external", expectedStatus: 401, gateDescription: "workspace session required" },

@@ -5,6 +5,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 import { MAX_DEPS_PER_THREAD } from "@isaac2ingrid/protocol";
+import { ThreadDeletion } from "../src/thread-deletion.ts";
+import { cleanupImpact } from "../src/thread-cleanup.ts";
 import { ProjectStoreError } from "../src/ledger.ts";
 import type { Steward } from "../src/steward.ts";
 import { configureAndBind, ownerStub, resetLedgerState } from "./helpers.ts";
@@ -215,11 +217,14 @@ describe("ADR-0011 Stage 1 ledger: sh_project lifecycle, leadRoleId archive rule
       const nowMs = Date.parse("2026-12-09T12:00:00Z");
       const today = "2026-12-09";
       sql`INSERT INTO sh_usage_event (day, at, category, kind, threadId, costUsd, tokens) VALUES (${today}, ${nowMs}, 'chat', 'user', ${t1.threadId}, 0.12, 1200)`;
-      sql`INSERT INTO sh_run (operationId, kind, routedThreadId, text, status, createdAt) VALUES ('user:msg_routed', 'user', ${t2.threadId}, 'hi', 'done', ${nowMs})`;
+      sql`INSERT INTO sh_run (operationId, kind, routedThreadId, text, status, createdAt) VALUES ('user:msg_routed', 'user', NULL, 'hi', 'done', ${nowMs})`;
       sql`INSERT INTO sh_usage_event (day, at, category, kind, operationId, threadId, costUsd, tokens) VALUES (${today}, ${nowMs}, 'chat', 'user', 'user:msg_routed', NULL, 0.08, 800)`;
       sql`INSERT INTO sh_usage_event (day, at, category, kind, threadId, costUsd, tokens) VALUES ('2026-11-20', ${nowMs - 20 * 86_400_000}, 'chat', 'user', ${t1.threadId}, 9.99, 99999)`;
       sql`INSERT INTO sh_worker_usage (workerId, seq, day, at, threadId, deviceId, agent, outcome, inputTokens, outputTokens, totalTokens, costUsd) VALUES ('w_1', 1, ${today}, ${nowMs}, ${t2.threadId}, 'dev_1', 'codex', 'reported', 3000, 1500, 4500, 0.35)`;
 
+      expect(sql`SELECT projectId FROM sh_usage_event WHERE operationId='user:msg_routed'`).toEqual([{projectId:null}]);
+      sql`UPDATE sh_run SET routedThreadId=${t2.threadId} WHERE operationId='user:msg_routed'`;
+      expect(sql`SELECT projectId FROM sh_usage_event WHERE operationId='user:msg_routed'`).toEqual([{projectId:pA.projectId}]);
       const spendBeforeMove = ledger.projects.spend7dByProject(nowMs);
       expect(spendBeforeMove.get(pA.projectId)).toEqual({ stewardTokens: 2000, stewardCostUsd: 0.2, workerTokens: 4500, workerReportedCostUsd: 0.35 });
       expect(spendBeforeMove.get(pB.projectId)).toBeUndefined();
@@ -228,6 +233,11 @@ describe("ADR-0011 Stage 1 ledger: sh_project lifecycle, leadRoleId archive rule
       const spendAfterMove = ledger.projects.spend7dByProject(nowMs);
       expect(spendAfterMove.get(pA.projectId)).toEqual({ stewardTokens: 1200, stewardCostUsd: 0.12, workerTokens: 0, workerReportedCostUsd: 0 });
       expect(spendAfterMove.get(pB.projectId)).toEqual({ stewardTokens: 800, stewardCostUsd: 0.08, workerTokens: 4500, workerReportedCostUsd: 0.35 });
+      const service=new ThreadDeletion({ledger,online:()=>true,media:()=>null,notify:()=>{},
+        enqueue:async()=>{},cancelFollowup:async()=>{},cancelWatch:()=>{},settleUsage:async()=>{}});
+      const {revision}=cleanupImpact(ledger,ledger.threads.get(t2.threadId)!,Date.now());
+      expect(await service.start(t2.threadId,"remove-moved",revision)).toMatchObject({status:"completed"});
+      expect(ledger.projects.spend7dByProject(nowMs)).toEqual(spendAfterMove);
     });
   });
 });

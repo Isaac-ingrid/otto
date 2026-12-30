@@ -82,14 +82,14 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
   // Open questions lead: they are the brief's most action-relevant content and must survive
   // any budget pressure (review #5).
   const questions: Array<{ threadId: string; text: string }> = [];
-  for (const thread of ledger.threads.list()) {
+  const allUnarchivedThreads = ledger.threads.list({ forRouting: true, now });
+  for (const thread of allUnarchivedThreads) {
     const q = ledger.questions.openForThread(thread.threadId);
     if (q) questions.push({ threadId: thread.threadId, text: q.text });
   }
 
   const slugByProjectId = resolveVisibleProjectSlugMap(ledger);
   const blockedSet = resolveBlockedThreadSet(ledger);
-  const allUnarchivedThreads = ledger.threads.list();
 
   // Threads sorted waiting_you > running > idle; summaries show for non-idle only.
   const threads: BriefThread[] = allUnarchivedThreads
@@ -197,7 +197,7 @@ export const FOCUSED_BRIEF_BUDGET = 2_400;
  */
 export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: number = Date.now()): string {
   const thread = ledger.threads.get(threadId);
-  if (!thread) return buildSituationBrief(ledger, now);
+  if (!thread || thread.archived || thread.archiving) return buildSituationBrief(ledger, now);
 
   const header = `当前时间：${new Date(now).toISOString().slice(0, 16).replace("T", " ")} UTC`;
   const machines = ledger.machines.list();
@@ -280,7 +280,7 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
   if (projExt.relatedThreadsLines) {
     tailLines = projExt.relatedThreadsLines;
   } else {
-    const others = ledger.threads.list().filter((t) => t.threadId !== thread.threadId);
+    const others = ledger.threads.list({ forRouting: true, now }).filter((t) => t.threadId !== thread.threadId);
     const runningCount = others.filter((t) => t.state === "running").length;
     const waitingCount = others.filter((t) => t.state === "waiting_you").length;
     const idleCount = others.length - runningCount - waitingCount;

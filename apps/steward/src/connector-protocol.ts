@@ -610,7 +610,8 @@ export class ConnectorProtocol {
         SELECT wa.workerId, wa.upTo
         FROM worker_ack wa
         LEFT JOIN sh_worker w ON w.workerId = wa.workerId
-        WHERE w.deviceId IS NULL OR w.deviceId = ${auth.deviceId}
+        LEFT JOIN sh_deleted_worker d ON d.workerId = wa.workerId
+        WHERE COALESCE(w.deviceId,d.deviceId,${auth.deviceId}) = ${auth.deviceId}
       `.map((row) => [row.workerId, row.upTo]),
     );
     // SERVER_KEY rotation (issue #27): the connection authenticated with a non-primary key —
@@ -1069,7 +1070,7 @@ export class ConnectorProtocol {
       return;
     }
     const worker = this.deps.ledger.workers.get(row.workerId);
-    if (!worker) return;
+    if (!worker || this.deps.ledger.threads.get(worker.threadId)?.deleting) return;
     const ticket=this.deps.ledger.consults.forWorker(worker.workerId);
     if (ticket || cmdId.startsWith("advisor-reply:")) {
       if (ticket) this.deps.ledger.consults.hold(ticket.requestId);
@@ -1113,6 +1114,22 @@ export class ConnectorProtocol {
     }
   }
 
+  // Deleted workers retain only device ownership and contiguous delivery watermarks.
+  // Represent an out-of-order tail by ranges, never by the discarded event body.
+  private acknowledgeDeleted(connection: Connection, workerId: string, from: number, to: number) {
+    const upTo = this.deps.tx(() => {
+      this.sql`INSERT OR IGNORE INTO worker_ack(workerId,upTo,processedUpTo) VALUES(${workerId},0,0)`;
+      this.sql`INSERT OR IGNORE INTO event_gap(workerId,fromSeq,toSeq,recordedAt)
+        VALUES(${workerId},${from},${to},${Date.now()})`;
+      const through = this.advanceWorkerAckUpTo(workerId);
+      this.sql`UPDATE worker_ack SET processedUpTo=${through} WHERE workerId=${workerId}`;
+      this.sql`DELETE FROM event_gap WHERE workerId=${workerId} AND toSeq<=${through}`;
+      return through;
+    });
+    connection.send(JSON.stringify({t:"events_ack",workerId,upTo} satisfies EventsAckMessage));
+    if (upTo < from) connection.send(JSON.stringify({t:"resync",workerId,from:upTo+1} satisfies ResyncMessage));
+  }
+
   handleEvents(connection: Connection, raw: unknown): void {
     const auth = connection.state as unknown as ConnState | null;
     if (!auth?.deviceId) {
@@ -1127,6 +1144,12 @@ export class ConnectorProtocol {
     const touched = new Set<string>();
     let rejectedCrossDevice = false;
     for (const event of parsed.data.batch) {
+      const deleted = this.sql<{deviceId:string}>`SELECT deviceId FROM sh_deleted_worker WHERE workerId=${event.workerId}`[0];
+      if (deleted) {
+        if (deleted.deviceId !== auth.deviceId) rejectedCrossDevice = true;
+        else this.acknowledgeDeleted(connection, event.workerId, event.seq, event.seq);
+        continue;
+      }
       const worker = this.deps.ledger.workers.get(event.workerId);
       if (worker && worker.deviceId !== auth.deviceId) {
         this.deps.logChannel(
@@ -1229,6 +1252,12 @@ export class ConnectorProtocol {
     const { workerId, from, to } = parsed.data;
     if (from < 1 || to < from) {
       this.deps.sendError(connection, "bad_request", "invalid events_gap range");
+      return;
+    }
+    const deleted = this.sql<{deviceId:string}>`SELECT deviceId FROM sh_deleted_worker WHERE workerId=${workerId}`[0];
+    if (deleted) {
+      if (deleted.deviceId !== auth.deviceId) this.deps.sendError(connection, "forbidden", "event worker belongs to another device");
+      else this.acknowledgeDeleted(connection, workerId, from, to);
       return;
     }
     const worker = this.deps.ledger.workers.get(workerId);

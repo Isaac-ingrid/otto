@@ -324,12 +324,15 @@ describe("Stage 1 ledger: Role lifecycle, suggestions cooldown/snooze, and notes
         { dedupeKey: "report:w_1:1", status: "pending" },
       ]);
 
+      const deleting = ledger.threads.create({title:"Deleting",goal:"",ownerRoleId:"role_a"});
+      sql`UPDATE sh_thread SET deleting=1,archiving=1 WHERE threadId=${deleting.threadId}`;
       const archived = ledger.roles.setStatus({
         roleId: "role_a",
         status: "archived",
         successorRoleId: "role_b",
         expandScope: true,
       });
+      expect(ledger.threads.get(deleting.threadId)?.ownerRoleId).toBe("role_a");
       expect(archived.transferredThreadIds).toEqual([t1.threadId]);
       expect(ledger.threads.get(t1.threadId)?.ownerRoleId).toBe("role_b");
       expect(ledger.roles.get("role_b")?.scopedRepoIds).toContain("repo-2");

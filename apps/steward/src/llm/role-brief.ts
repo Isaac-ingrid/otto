@@ -131,7 +131,7 @@ export function buildRoleSituationBrief(
           .join("、")}${scopedRepos.length > 8 ? ` 等 ${scopedRepos.length} 个` : ""}`;
 
   const pendingSuggestions = ledger.roleSuggestions.list(role.roleId, "pending");
-  const roleThreads = ledger.threads.list().filter((t) => t.ownerRoleId === role.roleId);
+  const roleThreads = ledger.threads.list({ forRouting: true, now }).filter((t) => t.ownerRoleId === role.roleId);
   const sortedThreads = [...roleThreads].sort((a, b) => {
     const rank = (s: string) => (s === "waiting_you" ? 0 : s === "running" ? 1 : 2);
     return rank(a.state) - rank(b.state) || b.lastActivityAt - a.lastActivityAt;

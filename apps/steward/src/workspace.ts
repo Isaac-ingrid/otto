@@ -23,6 +23,7 @@ import {
   createDepReadyMetaResolver,
   type DepReadyTargetView,
 } from "./dep-ready-target.ts";
+import { WORKSPACE_DECISION_WINDOW_MS } from "./ledger-types.ts";
 import type { Ledger, ResidentRoleRow, ThreadDepRef, ThreadRow } from "./ledger.ts";
 import { readProjectsControlPlane } from "./projects-api.ts";
 
@@ -101,6 +102,9 @@ export function resolveMessageTarget(
   if (input.replyTo && input.requireReplyTarget && !quoted) {
     throw new WorkspaceError("reply_target_not_found", 404);
   }
+  const source = typeof quoted?.threadId === "string" ? ledger.threads.get(quoted.threadId) : null;
+  if (thread?.deleting || source?.deleting) throw new WorkspaceError("thread_deleting", 409);
+  if (source?.archived || source?.archiving) throw new WorkspaceError("thread_archived", 409);
   const rawQS = quoted ? String(quoted.surfaceScope ?? "both") : null;
   const quotedSurface: SurfaceScope | null =
     rawQS === "role" ? "role" : rawQS === "thread" ? "thread" : rawQS ? "both" : null;
@@ -424,6 +428,19 @@ const parsePayload = (row: { payload: string }): { text?: string; card?: unknown
     return {};
   }
 };
+
+/** Include decisions such as PR consent and offline dispatch that have no open question row. */
+export function hasThreadDecision(ledger: Ledger, threadId: string, now: number): boolean {
+  const rows = ledger.evidenceSql<{ id: string; payload: string; questionId: string | null }>`
+    SELECT id, payload, questionId FROM sh_outbound
+    WHERE threadId = ${threadId} AND kind = 'card' AND createdAt > ${now - WORKSPACE_DECISION_WINDOW_MS}`;
+  return rows.some(row => {
+    const payload = parsePayload(row);
+    if (payload.private || row.id.startsWith("skilloffer:")) return false;
+    const card = cardView(payload.card);
+    return cardKind(row, card) !== "memory" && cardOpen(ledger, row, card);
+  });
+}
 
 // ---- the snapshot ---------------------------------------------------------------------------------
 
@@ -1113,6 +1130,7 @@ export function workspaceSnapshot(input: {
     busyScopes: view.busyScopes,
     runningAutoRoleIds: view.runningAutoRoleIds ?? [],
     archivedCount: view.archivedCount,
+    archivedCountsByProject: view.archivedCountsByProject,
     intentWatches: ledger.intentWatches.list(),
     ownerFindings: ledger.roleSuggestions.ownerPending(),
     controlPlaneSummary: buildControlPlaneSummary(ledger, view.activePrWatches),
@@ -1225,6 +1243,9 @@ export function workspaceSnapshot(input: {
         })),
       unread: thread.unread,
       archived: thread.archived,
+      archiving: Boolean(thread.archiving),
+      deletion: thread.deleting ? ledger.evidenceSql<{jobId:string; requestId:string; revision:string; status:string}>`SELECT jobId,requestId,revision,status
+        FROM sh_thread_deletion WHERE threadId=${thread.threadId}`[0] : undefined,
       createdAt: thread.createdAt,
       lastActivityAt: thread.lastActivityAt,
       machine: thread.lastMachine ? (machineName.get(thread.lastMachine) ?? thread.lastMachine) : null,

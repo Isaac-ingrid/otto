@@ -1,4 +1,4 @@
-// Focused regression suite for Operational Gates, 050–093 Prod Verification Manifest,
+// Focused regression suite for Operational Gates, 050–094 Prod Verification Manifest,
 // 070–082 Watermark-Safe Retention, and Bidirectional `/app/api/*` Route Registry parity.
 import { SELF, env, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -23,7 +23,7 @@ const ORIGIN = "https://example.com";
 const UI_API_CALLER_MODULES = Object.keys(import.meta.glob("../ui/*.js"))
   .map(path => path.split("/").pop()!).sort();
 
-describe("Ops gates, 050–093 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
+describe("Ops gates, 050–094 verify-prod manifest, 070–082 retention, and /app/api/* route parity", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind("ou_owner");
@@ -46,16 +46,16 @@ describe("Ops gates, 050–093 verify-prod manifest, 070–082 retention, and /a
     });
   });
 
-  it("verify-prod manifest (050–093) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
+  it("verify-prod manifest (050–094) stays in lockstep with fresh SQLite migrations and zero-credential loopback gates", async () => {
     const id = env.Steward.idFromName(`test-prod-manifest-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);
     await runInDurableObject(stub, async (instance: Steward) => {
       const sql = (instance as unknown as { sql: SqlExecutor }).sql.bind(instance);
       const tx = <T>(fn: () => T): T =>
         (instance as unknown as { ctx: DurableObjectState }).ctx.storage.transactionSync(fn);
-      expect(MIGRATIONS.at(-2)?.id).toBe("092_external_artifact_feedback");
-      expect(PROD_SCHEMA_EXPECTATIONS.migrationRange).toBe("050–093");
-      expect(MIGRATIONS.at(-1)?.id).toBe("093_bounded_media_annotations");
+      expect(MIGRATIONS.at(-2)?.id).toBe("093_bounded_media_annotations");
+      expect(PROD_SCHEMA_EXPECTATIONS.migrationRange).toBe("050–094");
+      expect(MIGRATIONS.at(-1)?.id).toBe("094_thread_deletion_and_usage_attribution");
       expect(PROD_SCHEMA_EXPECTATIONS.latestMigration).toBe(MIGRATIONS.at(-1)?.id);
       expect(PROD_SCHEMA_EXPECTATIONS.indexes).toContain("idx_role_suggestion_owner_dedup");
       expect(PROD_SCHEMA_EXPECTATIONS.tables).toEqual(expect.arrayContaining(["sh_watch_observation","sh_intent_watch"]));
@@ -69,7 +69,7 @@ describe("Ops gates, 050–093 verify-prod manifest, 070–082 retention, and /a
       expect(isKnownWorkspaceApiRoute("PATCH", "/app/api/threads/t_probe/workflow")).toBe(true);
       runMigrations(sql, MIGRATIONS, tx);
 
-      for (const table of ["sh_artifact_share_copy", "sh_artifact_feedback_link", "sh_artifact_feedback_item", "sh_artifact_media", "sh_model_backup", "sh_model_recovery", "sh_idle_maintenance", "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox", "sh_consult_root", "sh_consult_request"]) {
+      for (const table of ["sh_thread_deletion","sh_deleted_worker","sh_artifact_share_copy", "sh_artifact_feedback_link", "sh_artifact_feedback_item", "sh_artifact_media", "sh_model_backup", "sh_model_recovery", "sh_idle_maintenance", "sh_external_bot", "sh_external_request", "sh_slack_installation", "sh_slack_reply_binding", "sh_slack_reply_outbox", "sh_consult_root", "sh_consult_request"]) {
         const actual = sql<{ name: string }>`SELECT name FROM pragma_table_info(${table}) ORDER BY cid`;
         expect(PROD_SCHEMA_EXPECTATIONS.columns.filter(c => c.table === table).map(c => c.column))
           .toEqual(actual.map(c => c.name));
@@ -304,6 +304,14 @@ describe("Ops gates, 050–093 verify-prod manifest, 070–082 retention, and /a
   });
 
   it("keeps workspace-api-routes.ts in bidirectional lockstep with handleWorkspaceApi and shipped UI callers", async () => {
+    for (const probe of [
+      { method: "GET", path: "/app/api/threads/t_probe/cleanup-impact" },
+      { method: "POST", path: "/app/api/threads/archive-preview" },
+      { method: "POST", path: "/app/api/threads/archive-batch" },
+    ]) {
+      expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual(probe);
+      expect(PROD_LOOPBACK_PROBES).toContainEqual(expect.objectContaining({ ...probe, expectedStatus: 401 }));
+    }
     expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method: "POST", path: "/app/api/handoff" });
     for (const method of ["GET","POST"]) expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method, path: "/app/api/settings/external" });
     expect(WORKSPACE_API_ROUTE_PROBES).toContainEqual({ method: "POST", path: "/app/api/workers/w_probe/review" });

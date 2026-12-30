@@ -5,6 +5,26 @@ import { MIGRATIONS, runMigrations } from "../src/schema.ts";
 import type { Steward } from "../src/steward.ts";
 
 describe("runMigrations", () => {
+  it("backfills both ledgers from migration 093 and permits detaching deleted threads", async () => {
+    const stub = env.Steward.get(env.Steward.idFromName("test-attribution-" + crypto.randomUUID()));
+    await runInDurableObject(stub, async (instance: Steward) => {
+      const sql = instance.sql.bind(instance);
+      runMigrations(sql, MIGRATIONS.slice(0,-1));
+      sql`INSERT INTO sh_thread(threadId,title,goal,state,lastActivityAt,createdAt,projectId,ownerRoleId)
+        VALUES('old','old','','idle',0,0,'project','owner')`;
+      sql`INSERT INTO sh_run(operationId,kind,routedThreadId,text,status,createdAt,roleId)
+        VALUES('op','user','old','','done',0,'speaker')`;
+      sql`INSERT INTO sh_usage_event(day,at,category,kind,operationId,tokens) VALUES('2026-11-01',0,'chat','user','op',41)`;
+      sql`INSERT INTO sh_worker_usage(workerId,seq,day,at,threadId,deviceId,agent,outcome,totalTokens)
+        VALUES('w',1,'2026-11-01',0,'old','d','pi','reported',42)`;
+      runMigrations(sql,MIGRATIONS);
+      runMigrations(sql,MIGRATIONS);
+      sql`UPDATE sh_worker_usage SET threadId=NULL`;
+      expect(sql`SELECT projectId,roleId,tokens FROM sh_usage_event`).toEqual([{projectId:"project",roleId:"speaker",tokens:41}]);
+      expect(sql`SELECT projectId,roleId,totalTokens FROM sh_worker_usage`).toEqual([{projectId:"project",roleId:"owner",totalTokens:42}]);
+    });
+  });
+
   it("adds a column via ALTER without losing existing data, and a full re-apply is a no-op (spike bug 2 regression)", async () => {
     const id = env.Steward.idFromName(`test-migrations-${crypto.randomUUID()}`);
     const stub = env.Steward.get(id);

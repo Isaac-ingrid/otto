@@ -135,6 +135,19 @@ describe("ADR-0011 Stage 2 Step 1: Dispatcher write gate, inFlight verification,
         mode: "write", provenance: "user:m3", cmdId: "test:arch-blocked",
       });
       expect(archRes.kind).toBe("refused");
+      const isolated = ledger.threads.create({ title: "Archived without dependencies", goal: "" }).threadId;
+      ledger.threads.setArchived(isolated, true);
+      const refused = { kind: "refused", reason: expect.stringContaining("thread_archived") };
+      expect(await dispatcher.startWorker({ prompt: "Continue", repoRef: "core", threadId: isolated,
+        mode: "readonly", provenance: "user:m3", cmdId: "test:archived-worker" })).toMatchObject(refused);
+      expect(await dispatcher.spawnCommittee({ topic: "Arch", prompt: "Compare", repoRef: "core", threadId: isolated,
+        provenance: "user:m3", cmdId: "test:archived-committee" })).toMatchObject(refused);
+      expect(await dispatcher.dispatchPlan({ topology: "split", repoRef: "core", threadId: isolated,
+        legs: [
+          { legId: "l1", prompt: "Part 1", contract: { inScope: ["src/a/**"] } },
+          { legId: "l2", prompt: "Part 2", contract: { inScope: ["src/b/**"] } },
+        ], provenance: "user:m3", cmdId: "test:archived-plan" })).toMatchObject(refused);
+      expect(ledger.threads.get(isolated)?.archived).toBe(true);
       expect(ledger.threads.get(archBlockedId)?.archived).toBe(true);
 
       // Refuses all 3 dispatchPlan topologies (`split`, `pipeline`, `race`)

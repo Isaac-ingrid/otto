@@ -54,6 +54,31 @@ async function setup(password?: string, confirmHighRiskRedaction=false) {
   return { manage, link, url, cookie: session.cookie };
 }
 
+it("revokes live share and feedback URLs and erases private feedback on thread deletion",async()=>{
+  const {url,link}=await setup();
+  const session=await openBrowserSession();
+  await ledger(l=>{
+    l.evidenceSql`UPDATE sh_worker SET state='idle',worktreeStatus='cleaned' WHERE threadId='t_evidence'`;
+    l.evidenceSql`UPDATE sh_thread SET state='idle' WHERE threadId='t_evidence'`;
+    l.evidenceSql`INSERT INTO sh_artifact_feedback_item(itemId,linkId,note,createdAt) VALUES('pin',${link.linkId},'private',1)`;
+  });
+  const path="/app/api/threads/t_evidence/";
+  const {data}=await session.getJson(path+"cleanup-impact");
+  expect(data).toMatchObject({canDelete:true,impact:{shares:1,feedback:1,feedbackItems:1}});
+  const body={id:"delete-share",expectedRevision:data.revision,confirmPermanent:true};
+  expect((await session.postJson(path+"delete",body)).status).toBe(409);
+  expect((await session.postJson(path+"delete",{...body,revokeShares:true})).data).toMatchObject({status:"completed"});
+  expect((await session.postJson(path+"delete",body)).data).toMatchObject({error:"id_conflict"});
+  for(const base of [url,link.url]) {
+    expect((await SELF.fetch(base)).status).toBe(404);
+    expect((await SELF.fetch(base+"/assets/"+relKey)).status).toBe(404);
+  }
+  await ledger(l=>{
+    expect(l.evidenceSql`SELECT * FROM sh_artifact_feedback_item`).toEqual([]);
+    expect(l.evidenceSql`SELECT * FROM sh_artifact_share_copy`).toEqual([]);
+  });
+});
+
 it("freezes a separate masked raster, moderates pins and separates untrusted repair text", async () => {
   const { manage, link, url, cookie } = await setup();
   expect((await SELF.fetch(url, { method: "POST", headers: { cookie } })).status).toBe(404);

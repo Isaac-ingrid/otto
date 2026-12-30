@@ -31,6 +31,7 @@ import { isTakeoverCommand } from "@isaac2ingrid/protocol";
 // with no LLM, instruction fires submit ⟦routine⟧ inputs whose operationId
 // (routine:<id>:<fireTime>) dedups duplicate fires; every row traces back to a user message.
 import { Agent, type Connection, type ConnectionContext, type WSMessage } from "agents";
+import { ThreadDeletion } from "./thread-deletion.ts";
 import { PiHarness } from "agents/harness/pi";
 import { CompactionEntry, LiveDoc, Harness, UsageDoc, createRegistry, type ConversationId, type Cursor, type EntryId, type Extension, type Registry } from "@earendil-works/pi-durable";
 import type { Api, AssistantMessage, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
@@ -508,9 +509,27 @@ export class Steward extends Agent<Env> {
   }
 
 
+  private deletionSvc_?: ThreadDeletion;
+  private get deletionSvc() {
+    return (this.deletionSvc_ ??= new ThreadDeletion({
+      ledger: this.ledger,
+      online: id => this.isMachineLive(id),
+      enqueue: ({deviceId, workerId, cmdId, kind}) => this.enqueue(deviceId, kind ?? "cleanup_worktree", {workerId},
+        {workerId,cmdId,notAfter:null}),
+      redeliver: cmdId => this.deliver(cmdId),
+      armTimeout: () => { void this.schedule(61, "recoverThreadDeletions"); },
+      cancelFollowup: id => this.routineService.cancel(id),
+      cancelWatch: id => this.prWatches.cancel(id),
+      media: () => mediaStore(this.env),
+      settleUsage: (sessions, purge) => this.syncUsage(undefined, { sessions, purge }),
+      notify: () => this.notifyWorkspaces(),
+    }));
+  }
+
   private lifecycleSvc_?: StewardLifecycleService;
   private get lifecycleSvc(): StewardLifecycleService {
     return (this.lifecycleSvc_ ??= new StewardLifecycleService({
+      isDeviceOnline: id => this.isMachineLive(id),
       ctx: this.ctx,
       ledger: this.ledger,
       dispatcher: this.dispatcher,
@@ -912,6 +931,7 @@ export class Steward extends Agent<Env> {
     if (this.prWatches.hasWork() || this.ledger.intentWatches.active()) {
       void this.armPrWatches().catch(() => this.logChannel("pr_watch_schedule", "rearm_failed"));
     }
+    void this.deletionSvc.recover();
     void this.lifecycleSvc.recoverPendingArchives().then(() => this.recoverWorkspaceInputs());
   }
 
@@ -976,11 +996,14 @@ export class Steward extends Agent<Env> {
    * counter is brought current exactly where a decision reads it: the wake drain (before the
    * gate), run settlement (before the over-budget note), and the spend readout.
    */
-  private syncUsage(attribution?: SpendAttribution): Promise<void> {
+  private syncUsage(attribution?: SpendAttribution, deletion?: {
+    sessions: string[];
+    purge: (usage: Map<string, ReturnType<typeof sumUsage>>) => void;
+  }): Promise<void> {
     const run = this.usageSyncChain.then(async () => {
       const pi = await this.piHarness.pi();
       const nowMs = Date.now();
-      const sessionIds = new Set<string>(["1"]);
+      const sessionIds = new Set<string>(["1", ...(deletion?.sessions ?? [])]);
       for (const r of this.sql<{ sid: string }>`SELECT piSessionId AS sid FROM sh_resident_role WHERE piSessionId IS NOT NULL`) {
         sessionIds.add(r.sid);
       }
@@ -1012,10 +1035,12 @@ export class Steward extends Agent<Env> {
         }
         sessionEntries.push({ piSessionId: sid, total, ...(sessionAttr ? { attribution: sessionAttr } : {}) });
       }
-      // Read monotonic global usage AFTER per-session UsageDoc snapshots so a brand-new
+      // Read global usage AFTER per-session UsageDoc snapshots so a brand-new
       // Role session completing mid-loop is always reflected in globalDelta (never clamped to 0).
       const globalTotal = sumUsage(await pi.usage(BACKGROUND_CONTEXT));
       this.ledger.budget.observeSessions(globalTotal, sessionEntries, nowMs);
+      // Serialize the cursor rebase and removal with all other reads of pi.usage().
+      deletion?.purge(new Map(sessionEntries.map(entry => [entry.piSessionId, entry.total])));
     });
     this.usageSyncChain = run.catch(() => {});
     return run;
@@ -1690,6 +1715,7 @@ export class Steward extends Agent<Env> {
           listShares: (args) => this.artifactShareSvc.listShares(args),
           revokeShare: (shareId, origin) => this.artifactShareSvc.revokeShare(shareId, origin),
         },
+        deletion: this.deletionSvc,
         archiveThread: (input) => this.archiveThread(input),
         diagnosePrWatch: (input, signal) => this.diagnosePrWatchForWorkspace(input, signal),
         githubToken: () => this.env.OTTO_GITHUB_READ_TOKEN,
@@ -2062,6 +2088,11 @@ export class Steward extends Agent<Env> {
         // question per call: a unique id (review #3 — a per-run id collided and INSERT OR
         // IGNORE silently swallowed repeats).
         const qid = forwarded?.qid ?? `q_steward_${ulid()}`;
+        // Keep the persisted indices identical to the filtered buttons, even if only "new" survives.
+        const candidates = input.candidates.filter(({ threadId }) => {
+          const target = this.ledger.threads.get(threadId);
+          return target && !target.archived && !target.archiving;
+        });
         let effectiveOptions = input.options;
         if (forwarded === null) {
           this.ledger.questions.insert({
@@ -2070,7 +2101,7 @@ export class Steward extends Agent<Env> {
             workerId: null,
             text: input.question,
             options: input.options,
-            candidates: input.candidates,
+            candidates,
             ...(input.deferredActionJson !== undefined ? { deferredActionJson: input.deferredActionJson } : {}),
             ...(input.deferredExpiresAt !== undefined ? { deferredExpiresAt: input.deferredExpiresAt } : {}),
           });
@@ -2102,7 +2133,7 @@ export class Steward extends Agent<Env> {
         const buttons: AskCardButton[] =
           input.candidates.length > 0
             ? [
-                ...input.candidates.map((candidate, index) => ({
+                ...candidates.map((candidate, index) => ({
                   label: candidate.label,
                   action: `ask:${qid}:${index}`,
                 })),
@@ -2860,9 +2891,11 @@ export class Steward extends Agent<Env> {
         return;
       case "cmd_ack":
         this.connectorProto.handleCmdAck(state?.deviceId, message);
+        void this.deletionSvc.recover();
         return;
       case "cmd_result":
         this.connectorProto.handleCmdResult(state?.deviceId, message);
+        void this.deletionSvc.recover();
         return;
       case "events":
         this.connectorProto.handleEvents(connection, message);
@@ -3090,6 +3123,14 @@ export class Steward extends Agent<Env> {
       holdReason?: "machine_draining";
     } = {},
   ): Promise<{ cmdId: string; cseq: number; state: string }> {
+    if (opts.workerId && this.sql`SELECT 1 FROM sh_deleted_worker WHERE workerId=${opts.workerId}`.length &&
+      (!["cleanup_worktree", "stop_process"].includes(kind) || !opts.cmdId ||
+       !this.sql`SELECT 1 FROM sh_thread_deletion d,json_each(d.pendingCleanupCmds) c
+          WHERE status='pending' AND json_extract(c.value,'$.cmdId')=${opts.cmdId}
+            AND COALESCE(json_extract(c.value,'$.kind'),'cleanup_worktree')=${kind}
+            AND json_extract(c.value,'$.workerId')=${opts.workerId}
+            AND json_extract(c.value,'$.deviceId')=${deviceId}`.length))
+      throw new WorkspaceError("thread_deleting",409);
     if (this.ledger.takeovers.blocked(kind,opts.workerId,args,deviceId)) throw new WorkspaceError("owner_takeover",409);
     // `cmdId` is the idempotency key for steward tool replays (protocol §7.1): the start_worker
     // tool passes "tool:<taskId>" so a replayed call converges on the same command row —
@@ -3362,7 +3403,12 @@ export class Steward extends Agent<Env> {
 
   // Periodic backstop (spike-conclusions bug 5): a command queued for a device that never
   // comes back must not wait forever even when `notAfter` is null ("wait until online").
+  async recoverThreadDeletions(): Promise<void> {
+    await this.deletionSvc.recover();
+  }
+
   async sweepIdle(): Promise<void> {
+    await this.deletionSvc.recover();
     const nowMs = Date.now();
     // notAfter enforcement while offline (protocol §4.2, PR #51 review finding 2): deliver()
     // marks lapsed rows when something attempts them, but a HELD row is never attempted
@@ -4168,6 +4214,13 @@ export class Steward extends Agent<Env> {
     // clearing unread on every Thread the card reported (§6.5: the reply means they were
     // all seen).
     const quotedThreadIds = input.parentId ? this.ledger.outbound.threadIdsForProviderMsg(input.parentId) : [];
+    const assertWritable = (id: string) => {
+      const thread = this.ledger.threads.get(id);
+      if (thread?.deleting) throw new WorkspaceError("thread_deleting", 409);
+      if (!thread || thread.archived || thread.archiving) throw new WorkspaceError("thread_archived", 409);
+    };
+    if (input.routedThreadId) assertWritable(input.routedThreadId);
+    if (quotedThreadIds.length === 1) assertWritable(quotedThreadIds[0]!);
     for (const quotedThreadId of quotedThreadIds) {
       this.ledger.threads.markRead(quotedThreadId);
       this.ledger.threads.resetAutoHops(quotedThreadId);
@@ -4312,6 +4365,7 @@ export class Steward extends Agent<Env> {
       }
     }
     if (this.ledger.continuation.stale(session)) throw new WorkspaceError("run_in_progress",409);
+    if (routedId) assertWritable(routedId);
     if (!input.parentId) recordInput();
     if (session==="1" && routedId) seedPrefix = this.ledger.continuation.hard("thread",routedId).text;
     const text = `${seedPrefix}${note}${escaped}`;

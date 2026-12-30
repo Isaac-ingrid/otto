@@ -3,6 +3,8 @@ import { it, expect } from "vitest";
 import { serverKey, type MediaReceipt, MEDIA_MAX_BYTES } from "@isaac2ingrid/protocol";
 import { clipBase64 } from "@isaac2ingrid/protocol/test/clip.ts";
 import { mediaStore, type MediaStore } from "../src/media-store.ts";
+import { ThreadDeletion } from "../src/thread-deletion.ts";
+import { cleanupImpact } from "../src/thread-cleanup.ts";
 import { uploadMedia, playMedia, listMedia } from "../src/bounded-media.ts";
 import { createRetentionStore } from "../src/ledger-retention.ts";
 import type { Ledger } from "../src/ledger.ts";
@@ -122,6 +124,20 @@ it(
         expect(await l.retention.pruneMedia(store, expiry)).toBe(1);
         expect(await store.stats(receipt.mediaId)).toBeNull();
         expect((await range("bytes=1-3")).status).toBe(404);
+        const third=await (await upload(1000,device.token,clip,"art_delete")).json() as MediaReceipt;
+        l.evidenceSql`UPDATE sh_worker SET state='idle',worktreeStatus='cleaned' WHERE workerId=${workerId}`;
+        l.evidenceSql`UPDATE sh_thread SET state='idle' WHERE threadId='t_evidence'`;
+        const deletion=()=>new ThreadDeletion({ledger:l,media:()=>store,online:()=>true,
+          enqueue:async()=>{ throw new Error("unexpected worktree"); },cancelFollowup:async()=>{},cancelWatch:()=>{},
+          notify:()=>{},settleUsage:async()=>{}});
+        const impact=cleanupImpact(l,l.threads.get("t_evidence")!,Date.now());
+        store.delete=async()=>{throw new Error("media unavailable");};
+        const erase=()=>deletion().start("t_evidence","delete-media",impact.revision,true);
+        expect(await erase()).toMatchObject({status:"incomplete"});
+        expect(await store.stats(third.mediaId)).not.toBeNull();
+        store.delete=remove;
+        expect(await erase()).toMatchObject({status:"completed"});
+        expect(await store.stats(third.mediaId)).toBeNull();
       });
     } finally {
       await cleanup();

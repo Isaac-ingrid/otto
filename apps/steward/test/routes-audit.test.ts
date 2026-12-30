@@ -227,6 +227,11 @@ describe("routes audit: no unauthenticated surface beyond the documented entry p
       ["POST", "/app/api/roles/role_probe/skills"],
       ["POST", "/app/api/fanouts/cancel"],
       ["POST", "/app/api/fanouts/draft-plan"],
+      ["GET", "/app/api/thread-cleanups/job_probe"],
+      ["POST", "/app/api/threads/t_probe/delete"],
+      ["GET", "/app/api/threads/t_probe/cleanup-impact"],
+      ["POST", "/app/api/threads/archive-preview"],
+      ["POST", "/app/api/threads/archive-batch"],
       ["PATCH", "/app/api/threads/t_probe"],
       ["POST", "/app/api/threads/t_probe/read"],
     ] as const) {

@@ -677,7 +677,7 @@ export function createTelemetry({
           COALESCE(SUM(COALESCE(costUsd, 0)), 0) AS costUsd,
           COALESCE(MAX(at), 0) AS lastAt
         FROM sh_worker_usage
-        WHERE day >= ${startDay} AND day <= ${endDay}
+        WHERE day >= ${startDay} AND day <= ${endDay} AND threadId IS NOT NULL
         GROUP BY threadId
       `;
 
@@ -852,15 +852,14 @@ export function createTelemetry({
       };
     },
 
-    /** Today's (UTC) Steward token and USD usage grouped by Resident Role via `sh_usage_event ⋈ sh_run.roleId` (ADR-0010 Stage 3/4). */
+    /** Today's (UTC) Steward token and USD usage grouped by Resident Role via `sh_usage_event.roleId` (ADR-0010 Stage 3/4). */
     roleUsageToday(at = now()): Map<string, { costUsd: number; tokens: number }> {
       const day = budgetDay(at);
       const rows = sql<{ roleId: string; costUsd: number; tokens: number }>`
-        SELECT r.roleId AS roleId, COALESCE(SUM(u.costUsd), 0) AS costUsd, COALESCE(SUM(u.tokens), 0) AS tokens
+        SELECT u.roleId AS roleId, COALESCE(SUM(u.costUsd), 0) AS costUsd, COALESCE(SUM(u.tokens), 0) AS tokens
         FROM sh_usage_event u
-        INNER JOIN sh_run r ON r.operationId = u.operationId
-        WHERE u.day = ${day} AND r.roleId IS NOT NULL
-        GROUP BY r.roleId
+        WHERE u.day = ${day} AND u.roleId IS NOT NULL
+        GROUP BY u.roleId
       `;
       const out = new Map<string, { costUsd: number; tokens: number }>();
       for (const row of rows) {
@@ -878,22 +877,20 @@ export function createTelemetry({
       const row = sql<{ tokens: number }>`
         SELECT COALESCE(SUM(u.tokens), 0) AS tokens
         FROM sh_usage_event u
-        INNER JOIN sh_run r ON r.operationId = u.operationId
-        WHERE u.day = ${day} AND r.roleId = ${roleId}
+        WHERE u.day = ${day} AND u.roleId = ${roleId}
       `[0];
       return Math.max(0, Math.round(row?.tokens ?? 0));
     },
 
-    /** Today's (UTC) Worker tokens attributed to each Resident Role via `sh_worker_usage ⋈ sh_thread.ownerRoleId`
+    /** Today's (UTC) Worker tokens attributed to each Resident Role via `sh_worker_usage.roleId`
      *  (ADR-0013 §4.2: strictly read-only telemetry display; never enforced in any guard). */
     roleWorkerTokensToday(at = now()): Map<string, number> {
       const day = budgetDay(at);
       const rows = sql<{ roleId: string; tokens: number }>`
-        SELECT t.ownerRoleId AS roleId, COALESCE(SUM(u.totalTokens), 0) AS tokens
+        SELECT u.roleId AS roleId, COALESCE(SUM(u.totalTokens), 0) AS tokens
         FROM sh_worker_usage u
-        INNER JOIN sh_thread t ON t.threadId = u.threadId
-        WHERE u.day = ${day} AND t.ownerRoleId IS NOT NULL
-        GROUP BY t.ownerRoleId
+        WHERE u.day = ${day} AND u.roleId IS NOT NULL
+        GROUP BY u.roleId
       `;
       const out = new Map<string, number>();
       for (const row of rows) {

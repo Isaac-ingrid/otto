@@ -74,7 +74,7 @@ export function buildRoleSessionSeed(ledger: Ledger, role: ResidentRoleRow): str
     `（系统注：这是常驻岗位「${escapeMarkers(role.name)}」（@${escapeMarkers(role.slug)}，${role.roleId}，会话代际 Gen ${role.sessionGeneration ?? 1}）的专属独立会话首轮上下文。` +
       `工具预设：${role.allowedToolPreset}；仓库作用域：${escapeMarkers(scopeDesc)}；启用入站路由数：${routes.length}。）`,
   ];
-  const ownedThreads = ledger.threads.list().filter((t) => t.ownerRoleId === role.roleId).slice(0, 6);
+  const ownedThreads = ledger.threads.list({ forRouting: true }).filter((t) => t.ownerRoleId === role.roleId).slice(0, 6);
   if (ownedThreads.length > 0) {
     const lines = ownedThreads.map((t) => {
       const q = ledger.questions.openForThread(t.threadId);

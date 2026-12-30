@@ -12,6 +12,8 @@ import {
   sanitizeSearchText,
   type WorkspaceSearchResponse,
 } from "../src/search.ts";
+import { ThreadDeletion } from "../src/thread-deletion.ts";
+import { cleanupImpact } from "../src/thread-cleanup.ts";
 import type { Steward } from "../src/steward.ts";
 import type { WorkspaceMessagesAroundResult } from "../src/workspace.ts";
 import { configureAndBind, llmState, ownerStub, resetLedgerState, webLogin } from "./helpers.ts";
@@ -124,6 +126,25 @@ describe("search query parsing, snippet slicing, and highlight offsets", () => {
 });
 
 describe("Stage 1 hybrid workspace search & 046_workspace_search_fts migration", () => {
+  it("removes all search documents including run-routed input and reports in the deletion transaction",async()=>{
+    await withFreshDo(async({ledger,sql})=>{
+      const thread=ledger.threads.create({threadId:"erase-index",title:"uniqueneedle",goal:""});
+      ledger.ownerInputs.record("local","idx","uniqueneedle",null);
+      sql`INSERT INTO sh_run(operationId,kind,routedThreadId,text,status,createdAt)
+        VALUES('user:idx','user','erase-index','uniqueneedle','done',1)`;
+      sql`INSERT INTO sh_report(workerId,threadId,seq,status,summary,receivedAt)
+        VALUES('w_idx','erase-index',1,'done','uniqueneedle',1)`;
+      const search=()=>ledger.search.query({q:"uniqueneedle",scope:"all"}).items;
+      expect(search().length).toBeGreaterThanOrEqual(3);
+      const service=new ThreadDeletion({ledger,online:()=>true,media:()=>null,notify:()=>{},
+        enqueue:async()=>{},cancelFollowup:async()=>{},cancelWatch:()=>{},settleUsage:async()=>{}});
+      const {revision}=cleanupImpact(ledger,thread,Date.now());
+      expect(await service.start(thread.threadId,"remove-index",revision)).toMatchObject({status:"completed"});
+      expect(search()).toEqual([]);
+      expect(sql`SELECT * FROM sh_report_fts WHERE threadId='erase-index'`).toEqual([]);
+    });
+  });
+
   it("recalls >=3-char FTS5 and <3-char CJK/ASCII LIKE fallback across all 5 scopes with exact anchors", async () => {
     await withFreshDo(({ sql, ledger, nowRef }) => {
       sql`INSERT INTO sh_machine (deviceId, name, online, maxWorkers) VALUES ('dev_1', 'mac-studio', 1, 4)`;

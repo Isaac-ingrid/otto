@@ -117,6 +117,7 @@ export interface ThreadRow {
   lastActivityAt: number;
   archived: boolean;
   archiving?: boolean;
+  deleting?: boolean;
   autoHops?: number;
   createdFromMsg: string | null;
   createdAt: number;
@@ -996,6 +997,7 @@ export const threadFromRow = (r: Record<string, unknown>): ThreadRow => ({
   lastActivityAt: r.lastActivityAt as number,
   archived: !!r.archived,
   archiving: !!r.archiving,
+  deleting: !!r.deleting,
   autoHops: typeof r.autoHops === "number" ? r.autoHops : 0,
   createdFromMsg: (r.createdFromMsg as string | null) ?? null,
   createdAt: r.createdAt as number,

@@ -23,6 +23,7 @@ import {
   configureAndBind,
   connectWeb,
   messageEvent,
+  openBrowserSession,
   ownerStub,
   pairFakeConnector,
   postEvent,
@@ -140,6 +141,38 @@ describe("047_telemetry_and_worker_context migration and live Worker telemetry",
 });
 
 describe("Steward 5-category spend attribution and reconciliation conservation", () => {
+  it("conserves global, role and project spend after physical deletion of a routed thread",async()=>{
+    const session=await openBrowserSession();
+    const at=Date.now(), day=budgetDay(at);
+    const stats=(instance:Steward)=>{
+      const l=(instance as unknown as {ledger:Ledger}).ledger;
+      const budgetConfig=resolveBudgetConfig(1);
+      return {
+        series:l.telemetry.query({at,days:7,budgetConfig,budgetState:l.budget.state(budgetConfig,at)}).series,
+        projects:l.projects.spend7dByProject(at),roles:l.telemetry.roleUsageToday(at),
+        tokens:l.telemetry.roleTokensToday("role",at),workers:l.telemetry.roleWorkerTokensToday(at),
+      };
+    };
+    const before=await runInDurableObject(ownerStub(),(instance:Steward)=>{
+      const l=(instance as unknown as {ledger:Ledger}).ledger;
+      l.threads.create({threadId:"costs",title:"spend",goal:"",projectId:"proj",ownerRoleId:"role"});
+      instance.sql`INSERT INTO sh_run(operationId,kind,routedThreadId,roleId,text,status,createdAt)
+        VALUES('usage-op','user','costs','role','','done',${at})`;
+      instance.sql`INSERT INTO sh_usage_event(day,at,category,kind,operationId,costUsd,tokens)
+        VALUES(${day},${at},'chat','user','usage-op',0.23,121)`;
+      instance.sql`INSERT INTO sh_worker_usage(workerId,seq,day,at,threadId,deviceId,agent,outcome,totalTokens,costUsd)
+        VALUES('usage-worker',1,${day},${at},'costs','dev','pi','reported',221,0.84)`;
+      return stats(instance);
+    });
+    expect(before.projects.get("proj")).toEqual({stewardCostUsd:0.23,stewardTokens:121,workerTokens:221,workerReportedCostUsd:0.84});
+    expect(before.tokens).toBe(121);
+    expect(before.workers.get("role")).toBe(221);
+    const path="/app/api/threads/costs/";
+    const {data}=await session.getJson(path+"cleanup-impact");
+    expect((await session.postJson(path+"delete",{id:"delete-costs",expectedRevision:data.revision,confirmPermanent:true})).status).toBe(200);
+    expect(await runInDurableObject(ownerStub(),stats)).toEqual(before);
+  });
+
   it("attributes chat, wake, schedule, pr_triage, and memory_skill accurately and reconciles pre-047 unattributed gaps", async () => {
     // Exercise a real end-to-end Steward LLM turn (`faux` reports tokens > 0, $0 cost) through pollRuns.
     await scriptModel(fauxAssistantMessage([fauxText("当前一切正常。")]));

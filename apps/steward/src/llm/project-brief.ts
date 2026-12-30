@@ -166,7 +166,7 @@ export function buildActiveProjectLineVariants(
     if (activeProjects.length === 0) return [];
   }
 
-  const allUnarchivedThreads = ledger.threads?.list ? ledger.threads.list() : [];
+  const allUnarchivedThreads = ledger.threads?.list ? ledger.threads.list({ forRouting: true }) : [];
   const statusMap = ledger.deps?.statusByThreads ? ledger.deps.statusByThreads() : new Map();
   const shown = activeProjects.slice(0, 3);
   const extra = activeProjects.length - shown.length;
@@ -297,7 +297,7 @@ export function buildFocusedProjectBriefExtension(
     ]);
     const statusMap = ledger.deps?.statusByThreads ? ledger.deps.statusByThreads() : new Map();
     const siblings = ledger.threads
-      .list()
+      .list({ forRouting: true })
       .filter(
         (t) =>
           t.projectId === activeProject.projectId &&

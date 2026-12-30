@@ -149,7 +149,7 @@ export function runVerifyProdCli() {
     failCheck(`Remote doctor.sh check failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
-  // 3. SQLite migrations (050–093) & machine state
+  // 3. SQLite migrations (050–094) & machine state
   section(`3/4 Cloud SQLite Migrations (${PROD_SCHEMA_EXPECTATIONS.migrationRange}) & Machine Snapshot`);
   try {
     const sqlOut = execFileSync("bash", [remoteSh, buildRemoteSchemaCheckScript()], {

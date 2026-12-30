@@ -3,6 +3,9 @@
 // routes back as user_reply_to, the idle-attach reminder, and settle-time dispatch
 // verification. The model is the scripted faux provider; every other hop is the production
 // path (webhook → run → tools → dispatcher → outbound queue → card callback).
+import { runInDurableObject } from "cloudflare:test";
+import type { Steward } from "../src/steward.ts";
+import { buildSituationBrief } from "../src/llm/brief.ts";
 import { beforeEach, describe, expect, it } from "vitest";
 import { fauxAssistantMessage, fauxText, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
 import {
@@ -10,6 +13,7 @@ import {
   messageEvent,
   modelRequests,
   llmState,
+  openBrowserSession,
   ownerStub,
   pairFakeConnector,
   postEvent,
@@ -220,6 +224,127 @@ describe("the routing confidence gate (steward.md §3.3 / §7.2, issue #7)", () 
 });
 
 describe("ask_user candidate buttons and click routing (steward.md §3.3/§9.1, issue #7)", () => {
+  it("keeps dormant work out of fuzzy recall and brief but permits deliberate selection", async () => {
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error exercise the real ledger under the isolated host
+      const ledger = instance.ledger;
+      const { threadId } = ledger.threads.create({ title: "Restore billing integration", goal: "invoice export", repoIds: ["billing"] });
+      instance.sql`UPDATE sh_thread SET lastActivityAt=${Date.now() - 7 * 86_400_000} WHERE threadId=${threadId}`;
+      const recall = () => ledger.threads.findCandidates({ text: "invoice export", hints: ["billing"] }).candidates;
+      expect(recall()).toEqual([]);
+      expect(buildSituationBrief(ledger)).not.toContain(threadId);
+      for (const input of [{ text: threadId }, { text: "Continue Restore billing integration" }, { text: "", explicitThreadId: threadId }]) {
+        expect(ledger.threads.findCandidates(input).explicitThread?.threadId).toBe(threadId);
+      }
+      instance.sql`UPDATE sh_thread SET unread=1 WHERE threadId=${threadId}`;
+      expect(recall()).toHaveLength(1);
+      ledger.threads.markRead(threadId);
+      ledger.followups.create({ threadId, followupId: "f_later", reason: "inspect", sourceRef: "test", createdBy: "user", dueAt: Date.now() + 90_000 });
+      expect(recall()).toHaveLength(1);
+      ledger.threads.setArchiving(threadId, true);
+      expect(ledger.threads.findCandidates({ text: threadId, explicitThreadId: threadId }).candidates).toEqual([]);
+      expect(buildSituationBrief(ledger)).not.toContain(threadId);
+    });
+  });
+
+  it("keeps multiple named dormant threads, owner control and pending review in scope", async () => {
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = s.ledger;
+      const now = Date.now();
+      for (const title of ["Alpha invoice", "Beta archive", "Owner task", "Review task"])
+        ledger.threads.create({threadId:"t_"+title.split(" ")[0], title, goal:""});
+      s.sql`UPDATE sh_thread SET lastActivityAt=${now - 8 * 86_400_000}`;
+      const hits = ledger.threads.findCandidates({text:"Compare Alpha invoice and t_Beta"});
+      expect(hits.explicitThread).toBeNull();
+      expect(hits.candidates.map(t=>t.threadId).sort()).toEqual(["t_Alpha","t_Beta"]);
+      expect(buildSituationBrief(ledger, now - 2 * 86_400_000)).toContain("t_Alpha");
+      expect(buildSituationBrief(ledger, now)).not.toContain("t_Alpha");
+      s.sql`INSERT INTO sh_owner_takeover(takeoverId,threadId,workerId,deviceId,repoId,branch,status,createdAt,updatedAt)
+        VALUES('owner','t_Owner','w','d','repo','topic','ACTIVE',1,1)`;
+      s.sql`INSERT INTO sh_parallel_group(groupId,threadId,repoRef,topology,status,createdAt)
+        VALUES('review','t_Review','repo','race','pending_review',1)`;
+      expect(ledger.threads.list({forRouting:true,now}).map(t=>t.threadId).sort()).toEqual(["t_Owner","t_Review"]);
+    });
+  });
+
+  it("keeps an ordinary question open after its source starts deletion", async () => {
+    await scriptModel(fauxAssistantMessage([fauxToolCall("ask_user",{question:"Choose a branch",options:["A","B"]})],{stopReason:"toolUse"}));
+    await dm("Which branch?");
+    await waitRunsSettled();
+    await waitWhileOutboundPending();
+    const row = (await ownerStub().outboundRows(30)).find(r=>r.kind==="card" && String(r.payload).includes("Choose a branch"))!;
+    const action = JSON.parse(String(row.payload)).card.buttons[0].action as string;
+    const qid = action.split(":")[1]!;
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      s.ledger.threads.create({threadId:"dying",title:"Branch",goal:""});
+      s.sql`UPDATE sh_question SET threadId='dying' WHERE qid=${qid}`;
+      s.sql`UPDATE sh_thread SET deleting=1,archiving=1 WHERE threadId='dying'`;
+    });
+    await postEvent(cardActionEvent(row.providerMsgId!, action));
+    await waitWhileOutboundPending();
+    expect((await ownerStub().debugSnapshot()).questions.find(q=>q.qid===qid)?.status).toBe("open");
+    expect((await llmState()).runs.some(r=>r.operationId.startsWith("user:act:"))).toBe(false);
+  });
+
+  it("keeps old button indices stable when a candidate is permanently deleted",async()=>{
+    const session=await openBrowserSession();
+    const ids=await runInDurableObject(ownerStub(),(s:Steward)=>{
+      // @ts-expect-error isolated ledger fixture
+      const l=s.ledger;
+      return ["Erase destination","Keep destination"].map(title=>l.threads.create({title,goal:""}).threadId);
+    });
+    await scriptModel(fauxAssistantMessage([fauxToolCall("ask_user",{question:"Which destination?",
+      candidates:ids.map((threadId,i)=>({threadId,label:i?"keep":"erase"}))})],{stopReason:"toolUse"}));
+    await dm("choose a destination");
+    await waitRunsSettled();
+    await waitWhileOutboundPending();
+    const card=async()=>(await ownerStub().outboundRows(30)).find(r=>r.kind==="card"&&String(r.payload).includes("Which destination?"))!;
+    const row=await card();
+    const buttons=JSON.parse(String(row.payload)).card.buttons;
+    const path="/app/api/threads/"+ids[0]+"/";
+    const {data}=await session.getJson(path+"cleanup-impact");
+    expect((await session.postJson(path+"delete",{id:"delete-destination",expectedRevision:data.revision,confirmPermanent:true})).status).toBe(200);
+    const next=JSON.parse(String((await card()).payload)).card.buttons;
+    expect(next[0].label).toBe("已删除");
+    expect(next[1]).toEqual(buttons[1]);
+    await postEvent(cardActionEvent(row.providerMsgId!,buttons[0].action));
+    await waitRunsSettled();
+    expect((await llmState()).runs.some(r=>r.operationId.startsWith("user:act:"))).toBe(false);
+    await runInDurableObject(ownerStub(),(s:Steward)=>{
+      // @ts-expect-error isolated ledger fixture
+      const l=s.ledger;
+      expect(l.threads.findCandidates({text:"Erase destination",explicitThreadId:ids[0]}).candidates.map(c=>c.threadId)).not.toContain(ids[0]);
+    });
+  });
+
+  it("filters archived buttons before saving their indices and refuses a newly stale choice", async () => {
+    const ids = await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error seed candidate lifecycle states
+      const ledger = instance.ledger;
+      const first = ledger.threads.create({ title: "Hidden", goal: "" }).threadId;
+      ledger.threads.setArchived(first, true);
+      return [first, ledger.threads.create({ title: "Visible", goal: "" }).threadId];
+    });
+    await scriptModel(fauxAssistantMessage([fauxToolCall("ask_user", { question: "Select destination", candidates: [
+      { threadId: ids[0]!, label: "Hidden" }, { threadId: ids[1]!, label: "Visible" },
+    ] })], { stopReason: "toolUse" }));
+    await dm("select a destination");
+    await waitRunsSettled();
+    await waitWhileOutboundPending();
+    const row = (await ownerStub().outboundRows(30)).find(r => r.kind === "card" && JSON.stringify(r.payload).includes("Select destination"))!;
+    const buttons = JSON.parse(String(row.payload)).card.buttons as {label: string; action: string}[];
+    expect(buttons.map(b => b.label)).toEqual(["Visible", "新开一件事"]);
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      instance.sql`UPDATE sh_thread SET archived=1 WHERE threadId=${ids[1]!}`;
+    });
+    await postEvent(cardActionEvent(row.providerMsgId!, buttons[0]!.action));
+    await waitRunsSettled();
+    expect((await llmState()).runs.some(r => r.operationId.startsWith("user:act:"))).toBe(false);
+    expect((await ownerStub().debugSnapshot()).questions.find(q => q.qid === buttons[0]!.action.split(":")[1])?.status).toBe("open");
+  });
+
   it("a routing ask sends ≤3 candidate buttons + 新开一件事; the click routes back as user_reply_to and attaches without further confidence", async () => {
     const fake = await connectedMachine();
     const a = await ownerStub().dispatchForTest({ prompt: "修复登录页报错", repoRef: "repo-a", newTitle: "修复登录页报错" });

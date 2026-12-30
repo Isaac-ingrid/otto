@@ -218,11 +218,23 @@ async function selftest(): Promise<void> {
   //    (recall score ≥ the weak band) never misses the candidate set; weak scorers may
   //    (the 12-cap and the brief cover them), and that is printed, not failed.
   const attachCases = CASES.filter((c) => c.expect.kind === "attach");
+  // ADR-0035 splits lifecycle eligibility from ranking. Exercise the original world
+  // first, then keep all 52 ranking cases (and their scores, ages and caps) intact
+  // with open follow-ups on the otherwise dormant threads.
+  const dormant = THREADS.filter(t => t.state === "idle_clean" && t.ageH >= 7 * 24);
+  let leaks = 0;
   let inSet = 0;
   let strongMisses = 0;
   const misses: string[] = [];
   for (const c of attachCases) {
     const world = openSeededLedger(now);
+    const original = world.ledger.threads.findCandidates({ text: c.text });
+    for (const t of dormant) {
+      const named = c.text.includes(t.title) || c.text.includes(t.id);
+      if (!named && original.candidates.some(candidate => candidate.threadId === t.id)) leaks++;
+      world.ledger.followups.create({ followupId: "f_" + t.id, threadId: t.id, createdBy: "user",
+        dueAt: now + 3_600_000, reason: "Check progress", sourceRef: "selftest" });
+    }
     const candidates = world.ledger.threads.findCandidates({ text: c.text }).candidates;
     const expected = (c.expect as { threadId: string }).threadId;
     const rank = candidates.findIndex((candidate) => candidate.threadId === expected);
@@ -235,6 +247,9 @@ async function selftest(): Promise<void> {
       misses.push(`#${c.id}${strong ? "(强)" : ""} ${c.text}`);
     }
   }
+  check("dormant threads stay out of fuzzy recall", dormant.length > 0 && leaks === 0, `${leaks} leaks across ${attachCases.length} queries`);
+  check("dormant threads accept explicit titles", dormant.every(t =>
+    ledger.threads.findCandidates({ text: t.title }).explicitThread?.threadId === t.id));
   check("recall: strong scorers never miss the set", strongMisses === 0, `${strongMisses} strong misses of ${attachCases.length}`);
   console.log(`    in-set ${inSet}/${attachCases.length}; weak misses: ${misses.filter((m) => !m.includes("(强)")).join("; ") || "none"}`);
 

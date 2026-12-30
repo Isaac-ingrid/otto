@@ -314,6 +314,7 @@ export interface WebDeps {
     | "onCouncilFinalized"
     | "armInspections"
     | "draftPlanFromCommittee"
+    | "deletion"
     | "archiveThread"
     | "diagnosePrWatch"
     | "githubToken"

@@ -22,6 +22,9 @@ function snapshot(path: string) {
         db.prepare("SELECT 1 FROM sh_owner_takeover WHERE releasedAt IS NULL").get()) {
       throw new Error("Finish owner takeovers and upgrade before migrating");
     }
+    if (db.prepare("SELECT 1 FROM sh_thread_deletion WHERE status!='completed' LIMIT 1").get()) {
+      throw new Error("Finish pending or incomplete thread deletions before migrating");
+    }
     const tables = Object.fromEntries(portable.map(table => [table, rows(db, "SELECT * FROM " + table + " ORDER BY rowid")]));
     // Never transfer replayable owner mutations, API token responses or queued deliveries.
     tables.sh_web_request = tables.sh_web_request!.filter(row => row.status === "done" && String(row.id).startsWith("readonly:"));

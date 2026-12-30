@@ -1,6 +1,9 @@
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { beforeEach, describe, expect, it } from "vitest";
+import { UsageDoc, type ConversationId } from "@earendil-works/pi-durable";
+import { ThreadDeletion } from "../src/thread-deletion.ts";
+import { cleanupImpact } from "../src/thread-cleanup.ts";
 import type { Steward } from "../src/steward.ts";
 import {
   configureAndBind,
@@ -10,6 +13,7 @@ import {
   postEvent,
   resetLedgerState,
   scriptModel,
+  waitForCondition,
   waitForWorkerState,
   waitRunsSettled,
   webLogin,
@@ -26,6 +30,7 @@ async function openSession() {
     return (await res.json()) as {
       csrf: string;
       archivedCount: number;
+      archivedCountsByProject: Record<string, number>;
       threads: Array<{
         id: string;
         archived: boolean;
@@ -45,13 +50,365 @@ async function openSession() {
       },
       body: JSON.stringify(body),
     });
-  return { cookie, csrf: snap.csrf, getWorkspace, archive };
+  const cleanup = (path: string, body?: Record<string, unknown>, origin = ORIGIN) =>
+    SELF.fetch(ORIGIN + "/app/api/threads/" + path, {
+      method: body ? "POST" : "GET",
+      headers: { cookie, origin, "content-type": "application/json", "x-csrf-token": snap.csrf },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    });
+  return { cookie, csrf: snap.csrf, getWorkspace, archive, cleanup };
 }
 
 describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
   beforeEach(async () => {
     await resetLedgerState();
     await configureAndBind();
+  });
+
+  it("charges the first Home usage after deleting an expensive dedicated conversation", async () => {
+    const { cleanup } = await openSession();
+    const spend = async (s: Steward, id: string, dollars: number, tokens: number) => {
+      const pi = await s.piHarness.pi();
+      await pi.commit(async tx => {
+        const doc = await tx.doc(UsageDoc, Number(id) as ConversationId);
+        doc.models.example = {
+          input: tokens, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: tokens,
+          cost: { input: dollars, output: 0, cacheRead: 0, cacheWrite: 0, total: dollars },
+        };
+      }, { abortSignal: undefined, value: () => undefined, toString: () => "test" });
+    };
+    const initial = await ownerStub().budgetStatus();
+    await runInDurableObject(ownerStub(), async (s: Steward) => {
+      const own = (await s.piHarness.sessions.create()).id;
+      // @ts-expect-error isolated ledger fixture
+      s.ledger.threads.create({ threadId: "costly", title: "Usage", goal: "" });
+      s.sql`UPDATE sh_thread SET piSessionId=${own} WHERE threadId='costly'`;
+      await spend(s, String(own), 12, 12000);
+    });
+    const before = await ownerStub().budgetStatus();
+    expect(before.costUsd).toBe(initial.costUsd + 12);
+    const { revision } = await (await cleanup("costly/cleanup-impact")).json() as {revision:string};
+    expect(await (await cleanup("costly/delete", {id:"delete-costly", expectedRevision:revision, confirmPermanent:true})).json())
+      .toMatchObject({status:"completed"});
+    expect(await ownerStub().budgetStatus()).toMatchObject({costUsd:before.costUsd, tokens:before.tokens});
+    await runInDurableObject(ownerStub(), (s: Steward) => spend(s, "1", 0.25, 90));
+    expect(await ownerStub().budgetStatus()).toMatchObject({costUsd:before.costUsd + 0.25, tokens:before.tokens + 90});
+  });
+
+  it("purges a dedicated Pi conversation without touching Home or a role", async () => {
+    const {cleanup}=await openSession();
+    const ids=await runInDurableObject(ownerStub(),async (s:Steward)=>{
+      const own=(await s.piHarness.sessions.create()).id;
+      const role=(await s.piHarness.sessions.create()).id;
+      // @ts-expect-error isolated ledger fixture
+      const l=s.ledger;
+      l.threads.create({threadId:"private-pi",title:"private",goal:""});
+      s.sql`UPDATE sh_thread SET piSessionId=${own} WHERE threadId='private-pi'`;
+      s.sql`INSERT INTO sh_resident_role(roleId,slug,name,soulText,piSessionId,createdAt,updatedAt)
+        VALUES('role-pi','protected','Protected','',${role},1,1)`;
+      s.sql`INSERT INTO sh_run(operationId,kind,routedThreadId,text,status,createdAt,piSessionId)
+        VALUES('role-run','user','private-pi','','done',1,${role}),('home-run','user','private-pi','','done',1,'1')`;
+      expect(s.sql`SELECT id FROM pi_conversations WHERE id IN (1,${role},${own})`).toHaveLength(3);
+      return {own,role};
+    });
+    const data=await (await cleanup("private-pi/cleanup-impact")).json() as {revision:string};
+    expect(await (await cleanup("private-pi/delete",{id:"delete-pi",expectedRevision:data.revision,confirmPermanent:true})).json())
+      .toMatchObject({status:"completed"});
+    await runInDurableObject(ownerStub(),(s:Steward)=>{
+      expect(s.sql`SELECT id FROM pi_conversations WHERE id=${ids.own}`).toHaveLength(0);
+      expect(s.sql`SELECT id FROM pi_documents WHERE owner_id=${ids.own} AND scope_kind='conversation'`).toHaveLength(0);
+      expect(s.sql`SELECT id FROM pi_conversations WHERE id IN (1,${ids.role})`).toHaveLength(2);
+    });
+  });
+
+  it("blocks running, taken-over, scheduled, blueprint-linked, dirty, unpushed and offline work",async()=>{
+    const {cleanup}=await openSession();
+    await runInDurableObject(ownerStub(),(s:Steward)=>{
+      // @ts-expect-error isolated ledger fixture
+      const l=s.ledger;
+      l.threads.create({threadId:"deny",title:"deny",goal:""});
+      for(const workerId of ["dirty","unpushed","active"]) {
+        l.workers.register({workerId,threadId:"deny",deviceId:"offline",repoId:"repo",mode:"write",agent:"pi"});
+        if(workerId==="active") continue;
+        s.sql`UPDATE sh_worker SET state='idle',branch='topic',worktreeStatus='active' WHERE workerId=${workerId}`;
+        const git=JSON.stringify({branch:"topic",base:"main",dirty:workerId==="dirty"?1:0,ahead:1,pushed:false,filesChanged:1,insertions:1,deletions:0});
+        s.sql`INSERT INTO sh_report(workerId,threadId,seq,status,summary,git,receivedAt)
+          VALUES(${workerId},'deny',1,'done','report',${git},1)`;
+      }
+      s.sql`INSERT INTO sh_owner_takeover(takeoverId,threadId,workerId,deviceId,repoId,branch,status,createdAt,updatedAt)
+        VALUES('take','deny','dirty','offline','repo','topic','ACTIVE',1,1)`;
+      s.sql`INSERT INTO sh_routine(routineId,kind,createdFromMsg,scheduleKind,instruction,threadId,createdAt)
+        VALUES('routine','once','msg','once','check','deny',1)`;
+      s.sql`INSERT INTO sh_artifact(artifactId,threadId,kind,summary,content,byteLength,sha256,createdAt)
+        VALUES('bp','deny','blueprint','bp','x',1,'sha',1)`;
+      s.sql`INSERT INTO sh_project(projectId,slug,name,blueprintArtifactId,createdAt,updatedAt)
+        VALUES('other','other','Other','bp',1,1)`;
+    });
+    const data=await (await cleanup("deny/cleanup-impact")).json() as {revision:string};
+    expect(data).toMatchObject({canDelete:false,deleteBlockers:expect.arrayContaining([
+      "running","takeover","dirty","unpushed","offline","routine","blueprint"])});
+    const rejected=await cleanup("deny/delete",{id:"delete-deny",expectedRevision:data.revision,confirmPermanent:true});
+    expect(rejected.status).toBe(409);
+    expect(await rejected.json()).toMatchObject({error:"delete_blocked"});
+  });
+
+  it("binds deletion to current impact, invalidates route slots, removes routed FTS documents and preserves confirmed notes", async () => {
+    const { cleanup, archive } = await openSession();
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const l = instance.ledger;
+      for (const threadId of ["erase","retain"]) l.threads.create({threadId,title:threadId,goal:""});
+      l.ownerInputs.record("local","routed","private content",null);
+      l.followups.create({threadId:"erase",followupId:"fu-delete",dueAt:Date.now()+600000,
+        createdBy:"user",reason:"follow",sourceRef:"owner"});
+      instance.sql`INSERT INTO sh_pr_watch(id,threadId,url,status,createdAt,expiresAt,intervalMs,nextCheckAt)
+        VALUES ('watch-delete','erase','https://github.com/test/test/pull/2','active',1,${Date.now()+86400000},300000,${Date.now()+300000})`;
+      l.deps.add({threadId:"retain",dependsOnThreadId:"erase",createdBy:"user:routed"});
+      instance.sql`INSERT INTO sh_run(operationId,kind,routedThreadId,text,status,createdAt)
+        VALUES ('user:routed','user','erase','private content','done',1)`;
+      instance.sql`INSERT INTO sh_note(noteId,layer,kind,text,bytes,source,evidence,confirmed,createdAt)
+        VALUES ('memory','global','rule','keep',4,'owner','thread:erase',1,0)`;
+      instance.sql`INSERT INTO sh_question(qid,text,candidates,askedAt) VALUES ('route','choose',
+        '[{"threadId":"erase","label":"secret title"},{"threadId":"retain","label":"retained"}]',1)`;
+    });
+    const impact = async (id:string) => await (await cleanup(id+"/cleanup-impact")).json() as {revision:string};
+    const req = {id:"delete-erase",expectedRevision:(await impact("erase")).revision,confirmPermanent:true,revokeShares:true};
+    expect((await cleanup("erase/delete",{...req,force:true})).status).toBe(400);
+    expect((await cleanup("erase/delete",{...req,confirmPermanent:false})).status).toBe(400);
+    expect((await cleanup("erase/delete",req,"https://other.example")).status).toBe(403);
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      instance.sql`UPDATE sh_thread SET unread=1 WHERE threadId='erase'`;
+    });
+    const stale = await cleanup("erase/delete",req);
+    expect(stale.status).toBe(409);
+    expect(await stale.json()).toMatchObject({error:"impact_changed",impact:{messages:1,followups:1,prWatches:1,downstream:1}});
+    req.expectedRevision=(await impact("erase")).revision;
+    const res=await cleanup("erase/delete",req);
+    const result=await res.json();
+    expect(result).toMatchObject({status:"completed",threadId:"erase"});
+    expect(await (await cleanup("erase/delete",req)).json()).toEqual(result);
+    expect(await (await cleanup("erase/delete",{...req,revokeShares:false})).json()).toEqual(result);
+    const conflict=await cleanup("erase/delete",{...req,expectedRevision:"different"});
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({error:"id_conflict"});
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      expect(instance.sql`SELECT * FROM sh_thread_fts WHERE threadId='erase'`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_message_fts WHERE body MATCH 'private'`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_run WHERE operationId='user:routed'`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_followup WHERE threadId='erase'`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_pr_watch WHERE threadId='erase'`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_thread_dep WHERE dependsOnThreadId='erase'`).toEqual([]);
+      expect(instance.sql`SELECT text,evidence FROM sh_note WHERE noteId='memory'`).toEqual([{text:"keep",evidence:null}]);
+      expect(instance.sql`SELECT json_extract(candidates,'$[0].label') a,json_extract(candidates,'$[1].threadId') b
+        FROM sh_question WHERE qid='route'`).toEqual([{a:"已删除",b:"retain"}]);
+    });
+    expect((await archive("retain",{id:"archive-retain",archived:true})).status).toBe(200);
+    expect(await (await cleanup("retain/delete",{...req,id:"delete-retain",expectedRevision:(await impact("retain")).revision})).json())
+      .toMatchObject({status:"completed"});
+  });
+
+  it.each(["no_worktree", "not_found"])("accepts %s after ambiguous and idle-hot cleanup receipts", async code => {
+    const c = await pairFakeConnector("hot-mac", {autorun:false});
+    await c.connect();
+    const {cleanup, cookie} = await openSession();
+    const workerId = "hot-worker";
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = s.ledger;
+      ledger.threads.create({threadId:"hot", title:"Idle", goal:""});
+      ledger.workers.register({workerId, threadId:"hot", deviceId:c.deviceId, repoId:"repo-a", agent:"pi", mode:"readonly"});
+      s.sql`UPDATE sh_worker SET state='idle',sessionId='hot',worktreeStatus='active' WHERE workerId=${workerId}`;
+      s.sql`UPDATE sh_thread SET state='idle' WHERE threadId='hot'`;
+      s.sql`INSERT INTO sh_agent_cooldown(deviceId,scopeKey,agent,limitedUntil,updatedAt,parkedWorkerIdsJson,probeWorkerId)
+        VALUES(${c.deviceId},'key','pi',1,1,'["keep","hot-worker","other"]',${workerId})`;
+      s.sql`INSERT INTO sh_outbound(id,kind,receiveId,threadId,payload,status,nextAttemptAt,createdAt)
+        VALUES('hot-outbound','card','owner','hot','{}','sent',1,1)`;
+      s.sql`INSERT INTO sh_routine_offer(offerId,spec,sourceMsg,createdAt,outboundId)
+        VALUES('offer','{"threadId":"hot"}','private',1,NULL),('offer2','{}','private',1,'hot-outbound'),
+          ('keep','{}','unrelated',1,NULL)`;
+    });
+    const {revision} = await (await cleanup("hot/cleanup-impact")).json() as {revision:string};
+    const req = {id:"delete-hot",expectedRevision:revision,confirmPermanent:true};
+    const started = await (await cleanup("hot/delete",req)).json() as {jobId:string};
+    expect(started).toMatchObject({status:"pending"});
+    const {jobId} = started;
+    const status = async () => (await (await SELF.fetch(ORIGIN+"/app/api/thread-cleanups/"+jobId,
+      {headers:{cookie}})).json() as {status:string}).status;
+    const [first] = await c.waitForCmds(1);
+    c.send({t:"cmd_ack",re:first!.id,status:"ambiguous"});
+    await waitForCondition(status, v=>v==="incomplete", "ambiguous receipt");
+    expect(await (await cleanup("hot/delete",{...req,revokeShares:true})).json()).toMatchObject({jobId,status:"pending"});
+    const second = (await c.waitForCmds(2))[1]!;
+    expect(second.id).not.toBe(first!.id);
+    c.send({t:"cmd_result",re:second.id,ok:false,error:{code:"worker_running",message:"stop_process first"}});
+    const stop = (await c.waitForCmds(3))[2]!;
+    expect(stop).toMatchObject({kind:"stop_process",args:{workerId}});
+    expect(await status()).toBe("pending");
+    c.send({t:"cmd_result",re:stop.id,ok:true,data:{}});
+    const last = (await c.waitForCmds(4))[3]!;
+    expect(last.kind).toBe("cleanup_worktree");
+    expect(last.args).toEqual({workerId});
+    if (code === "not_found") {
+      c.send({t:"cmd_ack",re:last.id,status:"duplicate",result:{ok:false,error:{code,message:code}}});
+    } else {
+      c.send({t:"cmd_result",re:last.id,ok:false,error:{code,message:code}});
+    }
+    await waitForCondition(status,v=>v==="completed","idempotent cleanup");
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      expect(s.sql`SELECT parkedWorkerIdsJson,probeWorkerId FROM sh_agent_cooldown WHERE scopeKey='key'`)
+        .toEqual([{parkedWorkerIdsJson:'["keep","other"]',probeWorkerId:null}]);
+      expect(s.sql`SELECT offerId FROM sh_routine_offer`).toEqual([{offerId:'keep'}]);
+    });
+  });
+
+  it("drains a receipt received while enqueueing the second worktree", async () => {
+    await runInDurableObject(ownerStub(), async (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = s.ledger;
+      const threadId = "multi";
+      ledger.threads.create({threadId,title:"Multiple",goal:""});
+      for (const workerId of ["first","second","never","inplace"]) {
+        ledger.workers.register({workerId,threadId,deviceId:"mac",repoId:workerId,agent:"pi",mode:"readonly"});
+        s.sql`UPDATE sh_worker SET state='idle',worktreeStatus='active',sessionId=${workerId === "never" ? null : workerId}
+          WHERE workerId=${workerId}`;
+      }
+      s.sql`INSERT INTO sh_repo(repoId,deviceId,name,path,writeIsolation,updatedAt) VALUES('inplace','mac','repo','/repo','in-place',1)`;
+      s.sql`UPDATE sh_thread SET state='idle' WHERE threadId=${threadId}`;
+      const pre = cleanupImpact(ledger,ledger.threads.get(threadId)!,Date.now(),()=>true);
+      expect(pre.impact.worktrees.map(w=>w.workerId).sort()).toEqual(["first","second"]);
+      let sent = 0;
+      const service = new ThreadDeletion({ledger,online:()=>true,media:()=>null,notify:()=>{},
+        cancelFollowup:async()=>{},cancelWatch:()=>{},settleUsage:async()=>{},
+        enqueue:async ({workerId,cmdId,deviceId})=>{
+          s.sql`INSERT INTO outbox(cmdId,deviceId,workerId,cseq,kind,payload,state,createdAt)
+            VALUES(${cmdId},${deviceId},${workerId},${++sent},'cleanup_worktree','{}','sent',1)`;
+          if (sent === 2) {
+            s.sql`UPDATE outbox SET state='done' WHERE deviceId='mac'`;
+            void service.recover();
+          }
+        }});
+      expect(await service.start(threadId,"multi-job",pre.revision)).toMatchObject({status:"completed"});
+      expect(sent).toBe(2);
+    });
+  });
+
+  it("archives with the live preflight revision even if the persisted machine flag disagrees", async () => {
+    const c = await pairFakeConnector("live-machine", {autorun:false});
+    const {cleanup, archive} = await openSession();
+    await runInDurableObject(ownerStub(), (s: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = s.ledger;
+      ledger.threads.create({threadId:"live",title:"Machine",goal:""});
+      ledger.workers.register({workerId:"live-w",threadId:"live",deviceId:c.deviceId,repoId:"repo-a",agent:"pi",mode:"readonly"});
+      s.sql`UPDATE sh_worker SET state='idle',sessionId='live',worktreeStatus='active' WHERE workerId='live-w'`;
+      s.sql`UPDATE sh_thread SET state='idle' WHERE threadId='live'`;
+      s.sql`INSERT OR REPLACE INTO sh_machine(deviceId,name,online) VALUES(${c.deviceId},'stale',1)`;
+    });
+    const pre = await (await cleanup("live/cleanup-impact")).json() as {revision:string;canDelete:boolean};
+    expect(pre).toMatchObject({canArchive:true,canDelete:false,deleteBlockers:["offline"]});
+    expect((await archive("live",{id:"archive-live",revision:pre.revision,archived:true,cleanupPolicy:"auto"})).status).toBe(200);
+  });
+
+  it("keeps workers until successful non-forced cleanup, retries failures and acknowledges late events without payloads", async () => {
+    const c=await pairFakeConnector("mac-delete",{autorun:false});
+    await c.connect();
+    const {cleanup,cookie,archive}=await openSession();
+    const threadId="tree-delete", workerId="w_delete";
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const l=instance.ledger;
+      l.threads.create({threadId,title:"tree",goal:""});
+      l.workers.register({workerId,threadId,deviceId:c.deviceId,repoId:"repo-a",agent:"pi",mode:"readonly"});
+      instance.sql`UPDATE sh_worker SET state='idle',sessionId='started',worktreeStatus='active' WHERE workerId=${workerId}`;
+      instance.sql`UPDATE sh_thread SET state='idle' WHERE threadId=${threadId}`;
+    });
+    const impact=await (await cleanup(threadId+"/cleanup-impact")).json() as {revision:string};
+    expect(impact).toMatchObject({canDelete:true,impact:{cleanWorktrees:1}});
+    const req={id:"delete-worktree",expectedRevision:impact.revision,confirmPermanent:true};
+    const post=()=>cleanup(threadId+"/delete",req);
+    const start=await (await post()).json() as {jobId:string};
+    expect(start).toMatchObject({status:"pending"});
+    const progress=async()=>await (await SELF.fetch(ORIGIN+"/app/api/thread-cleanups/"+start.jobId,{headers:{cookie}})).json() as {status:string};
+    const [first]=await c.waitForCmds(1);
+    expect(first!.args).toEqual({workerId});
+    c.send({t:"cmd_ack",re:first!.id,status:"accepted"});
+    expect(await progress()).toMatchObject({status:"pending"});
+    expect((await archive(threadId,{id:"restore-during",archived:false})).status).toBe(409);
+    c.send({t:"cmd_result",re:first!.id,ok:false,error:{code:"dirty",message:"blocked"}});
+    await waitForCondition(progress,r=>r.status==="incomplete","failed cleanup");
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      expect(instance.sql`SELECT workerId FROM sh_worker WHERE threadId=${threadId}`).toHaveLength(1);
+    });
+    expect(await (await post()).json()).toMatchObject({jobId:start.jobId,status:"pending"});
+    const [,second]=await c.waitForCmds(2);
+    expect(second!.args).toEqual({workerId});
+    // The machine may know more than a stale idle projection. Never stop an active run.
+    c.send({t:"cmd_result",re:second!.id,ok:false,error:{code:"worker_running",message:"worker is running; stop it and let it settle"}});
+    await waitForCondition(progress,r=>r.status==="incomplete","running cleanup");
+    expect(c.cmds.some(cmd=>cmd.kind==="stop_process")).toBe(false);
+    expect(await (await post()).json()).toMatchObject({jobId:start.jobId,status:"pending"});
+    const third = (await c.waitForCmds(3))[2]!;
+    expect(third).toMatchObject({kind:"cleanup_worktree",args:{workerId}});
+    c.send({t:"cmd_result",re:third.id,ok:true,data:{}});
+    await waitForCondition(progress,r=>r.status==="completed","successful cleanup");
+    await c.emit("settled",workerId,{seq:1,outcome:"reported"});
+    await c.emit("settled",workerId,{seq:1,outcome:"reported"});
+    c.send({t:"events",id:"out-of-order",batch:[{workerId,seq:4,ts:Date.now(),type:"settled",outcome:"reported"}]});
+    await c.emit("settled",workerId,{seq:2,outcome:"reported"});
+    c.send({t:"events_gap",workerId,from:3,to:3});
+    await c.waitForEventsAck(workerId,4);
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      expect(instance.sql`SELECT * FROM sh_worker WHERE workerId=${workerId}`).toEqual([]);
+      expect(instance.sql`SELECT * FROM event_inbox WHERE workerId=${workerId}`).toEqual([]);
+      expect(instance.sql`SELECT * FROM sh_worker_usage WHERE workerId=${workerId}`).toEqual([]);
+      expect(instance.sql`SELECT upTo,processedUpTo FROM worker_ack WHERE workerId=${workerId}`).toEqual([{upTo:4,processedUpTo:4}]);
+    });
+  });
+
+  it("previews by project, rechecks changed work, and replays a batch without widening its scope", async () => {
+    const { cleanup, getWorkspace, archive } = await openSession();
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = instance.ledger;
+      for (const threadId of ["safe", "change", "later", "watch", "other", "active", "question"]) {
+        ledger.threads.create({ threadId, title: threadId, goal: "", projectId: threadId === "other" ? "p2" : "p1" });
+      }
+      ledger.followups.create({ threadId: "later", followupId: "f_pending", dueAt: Date.now() + 60_000,
+        createdBy: "user", reason: "check", sourceRef: "test" });
+      instance.sql`INSERT INTO sh_pr_watch (id,threadId,url,status,createdAt,expiresAt,intervalMs,nextCheckAt)
+        VALUES ('watch1','watch','https://github.com/test/test/pull/1','active',1,${Date.now()+86_400_000},300000,${Date.now()+300000})`;
+      ledger.questions.insert({ qid: "q_owner", threadId: "question", workerId: null, text: "Proceed?" });
+      instance.sql`UPDATE sh_thread SET state='running' WHERE threadId='active'`;
+      instance.sql`UPDATE sh_thread SET lastActivityAt=${Date.now() - 15 * 86_400_000}`;
+    });
+    const scope = { olderThanDays: 14, projectId: "p1" };
+    expect((await cleanup("archive-preview", scope, "https://elsewhere.example")).status).toBe(403);
+    expect((await cleanup("archive-preview", { olderThanDays: 1 })).status).toBe(400);
+    expect(await (await cleanup("archive-preview", { ...scope, olderThanDays: 30 })).json()).toEqual({ eligible: [], skipped: [] });
+    const preview = await cleanup("archive-preview", scope);
+    expect(preview.status).toBe(200);
+    expect(await preview.json()).toMatchObject({
+      eligible: [{ threadId: "change" }, { threadId: "safe" }],
+      skipped: [
+        { threadId: "active", reasons: ["running"] }, { threadId: "later", reasons: ["followups"] },
+        { threadId: "question", reasons: expect.arrayContaining(["questions"]) }, { threadId: "watch", reasons: ["prWatches"] },
+      ],
+    });
+    const impact = await (await cleanup("change/cleanup-impact")).json() as { revision: string };
+    expect(impact).toMatchObject({ canArchive: true, canDelete: true, impact: { unread: false } });
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      instance.sql`UPDATE sh_thread SET unread=1 WHERE threadId='change'`;
+    });
+    expect((await archive("change", { id: "stale-impact", archived: true, revision: impact.revision })).status).toBe(409);
+    const batch = { ...scope, id: "batch-test-01", threadIds: ["safe", "change", "other", "safe"] };
+    const result = await (await cleanup("archive-batch", batch)).json();
+    expect(result).toMatchObject({ archived: [{ threadId: "safe" }], failed: [],
+      skipped: [{ threadId: "change", reasons: ["unread"] }, { threadId: "other", reasons: ["outOfScope"] }] });
+    expect((await getWorkspace()).archivedCountsByProject).toEqual({ p1: 1 });
+    expect((await archive("safe", { id: "restore-safe", archived: false })).status).toBe(200);
+    expect(await (await cleanup("archive-batch", batch)).json()).toEqual(result);
+    expect((await getWorkspace()).archivedCount).toBe(0);
+    expect((await cleanup("archive-batch", { ...batch, olderThanDays: 7 })).status).toBe(409);
   });
 
   it("resumes the original cleanup plan after only its first outbox row was committed", async () => {
@@ -162,7 +519,10 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
     });
     expect(d1.kind).toBe("dispatched");
     const { threadId, workerId } = await waitForWorkerState("idle");
-    const { archive, getWorkspace } = await openSession();
+    const { archive, getWorkspace, cleanup } = await openSession();
+    expect(await (await cleanup(threadId + "/cleanup-impact")).json()).toMatchObject({
+      impact: { riskyWorktrees: 1, worktrees: [{ workerId, risk: "dirty" }] },
+    });
 
     // State 5: auto rejects with 409 worktree_unmerged + structured unmergedWorkers
     const autoRes = await archive(threadId, { id: "req-unmerged-auto", archived: true });
