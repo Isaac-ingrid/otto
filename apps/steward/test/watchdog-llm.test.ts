@@ -106,10 +106,13 @@ describe("the ⟦watchdog⟧ ask (issue #3, steward.md §8.4)", () => {
 
     await backdate(workerId, 21);
     expect(await sweep()).toEqual({ stalled: 1, reaped: 0 });
-    await waitWhileOutboundPending();
-
-    // The deterministic notice still goes out — and no model input was created for it.
-    const cards = (await ownerStub().outboundRows(30)).filter((r) => r.kind === "card" && r.status === "sent");
+    // The deterministic notice drains asynchronously from sh_notify into sh_outbound.
+    const cards = (
+      await waitFor(
+        () => ownerStub().outboundRows(30),
+        (rows) => rows.some((r) => r.kind === "card" && r.status === "sent"),
+      )
+    ).filter((r) => r.kind === "card" && r.status === "sent");
     expect(JSON.stringify(cards)).toContain("没有任何动静");
     expect(await watchdogWakes()).toEqual([]);
     expect((await llmState()).runs.filter((r) => r.kind === "watchdog")).toEqual([]);
