@@ -90,13 +90,19 @@ export function availableReposForPicker(machines) {
   return [...seen.values()];
 }
 
+export function sidebarMenu(label, buttons) {
+  return h('details', { class: 'sidebar-menu' },
+    h('summary', { 'aria-label': label, title: label }, '⋯'),
+    h('div', { class: 'sidebar-options' }, buttons));
+}
+
 export function renderThreadTreeNode({
   thread,
   active,
   hasWorkers,
   expanded,
   meta,
-  previewText,
+  activity,
   selectedThread,
   selectedSession,
   agentName,
@@ -105,7 +111,18 @@ export function renderThreadTreeNode({
   workerHrefFor = (wid) => `/app/threads/${thread.id}/workers/${wid}`,
   showProjectBadge = true,
 }) {
-  const isPureTopic = (thread.kind ?? 'matter') === 'topic' && !hasWorkers;
+  const blocked = thread.frozen ? 'cleanup_takeover' : thread.archiving ? 'cleanup_archiving'
+    : activity.executing ? 'archiveActiveHint' : null;
+  const archiveButton = (quick) => h('button', {
+    type: 'button', class: quick ? 'thread-quick' : 'menu-archive',
+    disabled: Boolean(thread.deletion) || (!thread.archived && Boolean(blocked)), title: blocked ? t(blocked) : null,
+    dataset: { action: thread.archived ? 'unarchive-thread' : 'quick-archive', thread: thread.id },
+  }, t(thread.archived ? 'sidebarRestore' : 'archiveThread'));
+  const deleteButton = (quick) => h('button', {
+    type: 'button', class: quick ? 'thread-quick thread-delete' : 'thread-delete',
+    disabled: !thread.deletion && Boolean(blocked), title: blocked && !thread.deletion ? t(blocked) : null,
+    dataset: { action: 'delete-thread', thread: thread.id },
+  }, t(thread.deletion ? 'deleteResume' : quick ? 'deleteShort' : 'deleteMenu'));
   const depStatus = thread.depStatus === 'blocked' || thread.depStatus === 'ready' ? thread.depStatus : null;
   const depTooltip = depStatus ? formatThreadDepTooltip(thread) : '';
   return h('div', { class: `thread-tree-node${expanded ? ' is-expanded' : ''}` },
@@ -117,10 +134,10 @@ export function renderThreadTreeNode({
         'aria-label': t('toggleWorkersTree', { count: thread.workers.length }),
         title: t('toggleWorkersTree', { count: thread.workers.length }),
         dataset: { action: 'toggle-thread-workers', thread: thread.id, focus: `tree:${thread.id}` },
-      }, icon(expanded ? 'chevron-down' : 'chevron-right')) : null,
+      }, icon(expanded ? 'chevron-down' : 'chevron-right')) : h('span', { class: 'thread-tree-space', 'aria-hidden': 'true' }),
       h('a', {
         class: `thread-item${active ? ' active' : ''}${hasWorkers ? ' with-toggle' : ''}`,
-        href: threadHref,
+        href: threadHref, title: [thread.title, meta].filter(Boolean).join(' · '),
         dataset: { nav: thread.id, focus: `thread:${thread.id}` },
         'aria-current': active ? 'page' : null,
       },
@@ -138,10 +155,15 @@ export function renderThreadTreeNode({
         thread.ownerRoleSlug || thread.ownerRoleId
           ? h('span', { class: 'role-owner-pill' }, `@${thread.ownerRoleSlug ?? thread.ownerRoleId}`)
           : null,
-        isPureTopic ? h('span', { class: 'topic-pill' }, t('topicBadge')) : null,
         thread.unread ? h('span', { class: 'unread', 'aria-label': t('unread') }) : null),
-      h('div', { class: 'thread-preview' }, previewText),
-      h('div', { class: 'thread-meta' }, h('span', { title: meta }, meta), h('span', null, ago(thread.lastActivityAt))))),
+      h('div', { class: 'thread-meta' }, h('span', null, t(activity.label)), h('span', null, ago(thread.lastActivityAt)))),
+      h('div', { class: 'thread-actions' }, archiveButton(true), thread.archived ? deleteButton(true) : null,
+        sidebarMenu(t('sidebarMore', { title: thread.title }), [
+          h('button', { type: 'button', dataset: { action: 'thread-details', thread: thread.id } }, t('sidebarDetails')),
+          archiveButton(false),
+          blocked && !thread.deletion ? h('small', null, t(blocked)) : null,
+          deleteButton(false),
+        ]))),
     expanded ? h('div', { class: 'thread-worker-tree' },
       orderThreadWorkers(thread.workers).map((worker) => {
         const workerActive = selectedThread === thread.id && selectedSession === worker.id;
@@ -151,7 +173,7 @@ export function renderThreadTreeNode({
         const rel = worker.workerRelation && worker.workerRelation !== 'relay'
           ? t(workerRelationKey(worker.workerRelation))
           : null;
-        const sub = [rel, worker.branch ?? worker.machine].filter(Boolean).join(' / ');
+        const sub = [rel, worker.branch, worker.machine].filter(Boolean).join(' / ');
         return h('a', {
           class: `thread-worker-row${workerActive ? ' active' : ''}`,
           href: workerHrefFor(worker.id),

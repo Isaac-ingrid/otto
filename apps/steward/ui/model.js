@@ -3,7 +3,7 @@
 
 import { plainText } from './format.js';
 
-export const THREAD_STATE_ORDER = ['waiting_you', 'running', 'idle'];
+export const THREAD_STATE_ORDER = ['waiting_you', 'running', 'recent', 'earlier', 'archived'];
 const ACTIVE_WORKER_STATES = ['queued', 'starting', 'running', 'recovering'];
 
 export const isActiveWorker = (worker) => ACTIVE_WORKER_STATES.includes(worker.state);
@@ -31,26 +31,62 @@ export function threadMatches(thread, query) {
   return haystack.filter(Boolean).join('\n').toLowerCase().includes(needle);
 }
 
-/**
- * Threads grouped for the sidebar: waiting on the owner first, then running, then idle, then archived.
- * @template {{ state: string; archived?: boolean; projectId?: string | null }} T
+export function deletionEffects(impact) {
+  const labels = { shares: 'revoke', feedback: 'feedbackLinks', downstream: 'unlink' };
+  return ['messages', 'reports', 'artifacts', 'media', 'shares', 'feedback', 'feedbackItems', 'prWatches',
+    'followups', 'downstream', 'questions', 'proposals', 'cleanWorktrees']
+    .filter(key => impact[key] > 0).map(key => ({ key: labels[key] ?? key, count: impact[key] }));
+}
+
+export function threadActivity(thread, attention = [], busyScopes = []) {
+  const waits = (thread.workflow?.waitingOn ?? []).map(item => item.kind);
+  const workers = thread.workers ?? [];
+  const card = attention.find(item => item.threadId === thread.id && item.kind !== 'memory' && !item.id?.startsWith('skilloffer:'));
+  const decision = Boolean(card || thread.state === 'waiting_you' ||
+    waits.some(kind => ['owner_question', 'owner_approval', 'race_pick'].includes(kind)) ||
+    workers.some(w => w.gateStatus === 'escalated'));
+  const orchestration = thread.orchestration ?? {};
+  const escalated = workers.filter(w => w.gateStatus === 'escalated').length;
+  const executing = thread.state === 'running' || busyScopes.includes(thread.id) || workers.some(isActiveWorker) ||
+    orchestration.activeGates > escalated || orchestration.activeParallelGroups > 0 || orchestration.activeCommittees > 0;
+  const external = waits.find(kind => ['pr_external', 'dependency', 'quota_cooldown', 'machine_offline', 'owner_takeover'].includes(kind));
+  const latest = workers.reduce((last, w) => !last || w.createdAt > last.createdAt ? w : last, null);
+  let label = workers.length ? 'sidebarReported' : 'sidebarChat';
+  if (thread.archived) label = 'archived';
+  else if (decision) label = waits.includes('owner_question') ||
+    (card?.kind === 'question' && !waits.includes('owner_approval') && !waits.includes('race_pick') && !escalated && !card.id?.startsWith('notify:settled:'))
+    ? 'sidebarAnswer' : 'sidebarConfirm';
+  else if (thread.unread) label = 'sidebarNews';
+  else if (external === 'machine_offline' || external === 'owner_takeover') label = 'sidebar_' + external;
+  else if (executing) label = 'sidebarExecuting';
+  else if (external) label = 'sidebar_' + external;
+  else if (['stopped', 'cancelled'].includes(latest?.outcome)) label = 'sidebarStopped';
+  return { decision, executing, external, label };
+}
+
+/** Stable within each priority. Never demote an open unread selection on its read receipt.
+ * @template T
  * @param {T[]} threads
  * @param {string} query
  * @param {string | null} [projectId]
+ * @param {{now?: number, attention?: object[], busyScopes?: string[], sticky?: string | null}} [options]
  * @returns {Array<{ state: string; threads: T[] }>}
  */
-export function groupThreads(threads, query, projectId = null) {
-  const scoped = projectId
-    ? threads.filter((thread) => thread.projectId === projectId)
-    : threads;
-  const shown = scoped.filter((thread) => threadMatches(thread, query));
-  const active = shown.filter((thread) => !thread.archived);
-  const archived = shown.filter((thread) => Boolean(thread.archived));
-  const groups = THREAD_STATE_ORDER
-    .map((state) => ({ state, threads: active.filter((thread) => thread.state === state) }))
-    .filter((group) => group.threads.length > 0);
-  if (archived.length > 0) groups.push({ state: 'archived', threads: archived });
-  return groups;
+export function groupThreads(threads, query, projectId = null, { now = Date.now(), attention = [], busyScopes = [], sticky = null } = {}) {
+  const decisions = [], unread = [], running = [], waiting = [], recent = [], earlier = [], archived = [];
+  for (const thread of threads) {
+    if ((projectId && thread.projectId !== projectId) || !threadMatches(thread, query)) continue;
+    const { decision, executing, external } = threadActivity(thread, attention, busyScopes);
+    if (thread.archived) archived.push(thread);
+    else if (decision) decisions.push(thread);
+    else if (thread.unread || thread.id === sticky) unread.push(thread);
+    else if (executing && external !== 'machine_offline' && external !== 'owner_takeover') running.push(thread);
+    else if (external) waiting.push(thread);
+    else if (now - thread.lastActivityAt >= 7 * 86_400_000) earlier.push(thread);
+    else recent.push(thread);
+  }
+  const buckets = [decisions.concat(unread), running.concat(waiting), recent, earlier, archived];
+  return THREAD_STATE_ORDER.map((state, index) => ({ state, threads: buckets[index] })).filter(group => group.threads.length);
 }
 
 /**

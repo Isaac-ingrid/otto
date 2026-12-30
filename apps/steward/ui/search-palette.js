@@ -4,14 +4,14 @@
 import { h, icon } from './dom.js';
 import { formatClock, formatDay, formatRelative } from './format.js';
 import { localeTag, t, tOr } from './i18n.js';
-import { isImeComposing, nextRovingItem } from './model.js';
+import { groupThreads, isImeComposing, nextRovingItem } from './model.js';
 
 export const SEARCH_PALETTE_SCOPES = ['all', 'threads', 'messages', 'reports', 'pr', 'memory'];
 
 export const SEARCH_PALETTE_I18N_KEYS = [
   'spScope_all', 'spScope_threads', 'spScope_messages', 'spScope_reports', 'spScope_pr', 'spScope_memory',
   'spKind_thread', 'spKind_message', 'spKind_report', 'spKind_pr_watch', 'spKind_memory',
-  'spSuggest_waiting', 'spSuggest_running', 'spSuggest_recent',
+  'spSuggest_waiting', 'spSuggest_running', 'spSuggest_recent', 'spSuggest_earlier', 'spSuggest_archived',
 ];
 
 const KIND_ICONS = {
@@ -89,27 +89,10 @@ export function buildLocalSuggestions(snapshot, query = '', limit = 8) {
   const threads = Array.isArray(snapshot?.threads) ? snapshot.threads : [];
   if (threads.length === 0) return [];
   const needle = typeof query === 'string' ? query.trim().toLowerCase() : '';
-  const activePool = threads.filter((entry) => !entry.archived);
-  const pool = activePool.length > 0 || !needle ? activePool : threads;
-  const filtered = needle
-    ? threads.filter((entry) => {
-      const hay = [
-        entry.title,
-        entry.goal,
-        entry.summary,
-        entry.machine,
-        ...(entry.repos ?? []),
-        ...(entry.workers ?? []).map((w) => w.branch),
-      ].filter(Boolean).join('\n').toLowerCase();
-      return hay.includes(needle);
-    })
-    : pool;
-
-  const rank = (entry) => (entry.archived ? 3 : entry.state === 'waiting_you' ? 0 : entry.state === 'running' ? 1 : 2);
-  const sorted = [...filtered].sort((a, b) => rank(a) - rank(b) || (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
-
-  return sorted.slice(0, Math.max(1, limit)).map((thread) => {
-    const suggestGroup = thread.state === 'waiting_you' ? 'waiting' : thread.state === 'running' ? 'running' : 'recent';
+  const groups = groupThreads(threads, needle, null, { now: snapshot.now, attention: snapshot.attention, busyScopes: snapshot.busyScopes });
+  const sorted = groups.filter(group => needle || group.state !== 'archived')
+    .flatMap(group => group.threads.map(thread => ({ thread, suggestGroup: group.state === 'waiting_you' ? 'waiting' : group.state })));
+  return sorted.slice(0, Math.max(1, limit)).map(({ thread, suggestGroup }) => {
     const subtitle = [(thread.repos ?? []).join(', '), thread.machine].filter(Boolean).join(' · ') || null;
     const rawSnippet = (thread.summary || thread.goal || '').replace(/\s+/g, ' ').trim().slice(0, 140);
     return {
@@ -561,6 +544,13 @@ export function createSearchPalette(deps) {
         sp.truncated = false;
         paint();
       }
+    },
+    clearResults() {
+      abortPending();
+      sp.items = [];
+      sp.activeIndex = 0;
+      sp.rev += 1;
+      resultsEl?.replaceChildren();
     },
     abort() {
       abortPending();

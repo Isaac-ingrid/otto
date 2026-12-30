@@ -1,3 +1,4 @@
+import { createThreadCleanupModal } from './thread-cleanup-modal.js';
 import { autoHandoffSection, continuationSection, quietPolicySection, quietValues } from './automation-view.js';
 import { agentModels, updateAgentModel } from './agent-models-view.js';
 import { createPushController } from './push-client.js';
@@ -41,7 +42,7 @@ import {
   pageKeyFor,
   renderHomeFoldBar,
   renderSubtopicSection,
-  renderThreadTreeNode,
+  renderThreadTreeNode, sidebarMenu,
 } from './subtopics.js';
 import {
   parseAtMentionRole,
@@ -72,7 +73,7 @@ import { classifyWorkerContext, formatCompactTokens } from './telemetry.js';
 import { createArtifactFrameController, isHtmlArtifactKind } from './artifact-frame.js';
 import { mountSessionViewer } from './session.js';
 import {
-  ACTION_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, previewOf, serializeModelDraft, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
+  ACTION_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, attentionFor, availableChatModels, canAnswerCard, canInspectWorkerDiff, filterAttentionByProject, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isActiveWorker, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, threadActivity, serializeModelDraft, summarize, thinkingAdjusted, thinkingAfterModelChange, withPending, workOn,
 } from './model.js';
 
 import { isBlocking, activityFilter, activityHref, renderActivity, decisionVersion, liveDecision, canUndo, createUndoWindow, reviewButton, followUpId, migrateReply, supersededCard } from './activity-view.js';
@@ -88,6 +89,23 @@ const cap = (word) => word.charAt(0).toUpperCase() + word.slice(1);
 const uuid = () => globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 const detailsMedia = matchMedia('(max-width: 1180px)');
 let detailsOverlay = null;
+
+const folded = new Set(['earlier', 'archived']);
+const foldKey = 'otto.sidebar.folded';
+try {
+  const saved = JSON.parse(localStorage.getItem(foldKey));
+  if (Array.isArray(saved)) {
+    folded.clear();
+    for (const key of saved) if (['running', 'recent', 'earlier', 'archived'].includes(key)) folded.add(key);
+  }
+} catch { /* Storage unavailable or invalid. */ }
+
+function setFolded(group, collapse) {
+  if (collapse) folded.add(group);
+  else folded.delete(group);
+  if (group === 'archived') state.showArchived = !collapse;
+  try { localStorage.setItem(foldKey, JSON.stringify([...folded])); } catch { /* Session only. */ }
+}
 
 const state = {
   snapshot: null,
@@ -166,7 +184,8 @@ const state = {
   modelDraftNotice: null, // lifecycle feedback belongs inside the settings modal, not behind it
   stoppingScopes: new Set(), // stop requests in flight by scope ('home' | threadId)
   onboarding: null, // { step: 'model' | 'security', passkeyAdd, confirm }
-  showArchived: false,
+  showArchived: !folded.has('archived'),
+  stickyUnread: null,
   archivingThreads: new Set(),
   stoppingWorkers: new Set(),
   stoppingThreadPlans: new Set(),
@@ -247,10 +266,13 @@ function syncToastTopLayer() {
   } catch { /* Top Layer popover unsupported or detached */ }
 }
 
-function toast(text) {
+function toast(text, restoreId = null) {
   const node = $('#toast');
   if (!node) return;
   node.textContent = text;
+  if (restoreId) node.append(' · ', h('button', {
+    type: 'button', dataset: { action: 'unarchive-thread', thread: restoreId },
+  }, t('sidebarRestore')));
   node.hidden = false;
   syncToastTopLayer();
   if ($('#dialog')?.open) announce(text);
@@ -583,8 +605,8 @@ function updateWorkspaceLabel() {
 function renderSidebar() {
   const snapshot = state.snapshot;
   const list = $('#thread-list');
-  const archivedCount = snapshot.archivedCount ?? 0;
   const activeProject = activeProjectLens();
+  const archivedCount = activeProject ? snapshot.archivedCountsByProject?.[activeProject.projectId] ?? 0 : snapshot.archivedCount ?? 0;
   const projectsEl = $('#sidebar-projects');
   if (projectsEl) {
     const projRows = (snapshot.projects ?? []).map((p) => [p.projectId, p.slug, p.name, p.status, p.goal ?? '', p.threadCounts?.total ?? 0]);
@@ -618,48 +640,65 @@ function renderSidebar() {
     thread.id, thread.title, thread.state, thread.kind ?? 'matter', thread.ownerRoleSlug ?? '',
     thread.projectId ?? '', thread.projectSlug ?? '', thread.depStatus ?? 'none',
     (thread.blocking ?? []).map((b) => [b.edgeId, b.title, b.satisfyOn]),
-    Boolean(thread.archived), thread.unread, thread.lastActivityAt, thread.machine,
+    Boolean(thread.archived), thread.deletion, thread.archiving, thread.unread, thread.lastActivityAt, thread.machine,
     thread.workers.map((worker) => [worker.id, worker.agent, worker.state, worker.gateStatus, worker.workerRelation, worker.branch, worker.machine, worker.createdAt]),
-    previewOf(thread, snapshot.messages),
+    thread.workflow?.waitingOn, thread.orchestration, thread.frozen, thread.goal, thread.summary, thread.repos,
+    thread.workers.map(worker => worker.outcome),
   ]);
-  redraw('threads', [getLocale(), state.filter, state.projectSlug, activeProject?.projectId ?? null, state.selected, state.session, [...state.unfoldedThreads], state.showArchived, archivedCount, rows, minuteBucket()], () => preservingFocus(list, () => {
-    const groups = groupThreads(snapshot.threads, state.filter, activeProject?.projectId ?? null);
-    const archivedToggle = archivedCount > 0 || state.showArchived
-      ? h('div', { class: 'archived-toggle-wrap' }, h('button', {
-        type: 'button', class: 'archived-toggle', 'aria-pressed': String(state.showArchived),
-        dataset: { action: 'toggle-archived', focus: 'toggle-archived' },
-      }, h('span', null, icon('archive'), ' ', t('showArchived', { count: archivedCount })), icon(state.showArchived ? 'chevron-down' : 'chevron-right')))
-      : null;
-    if (groups.length === 0) {
-      const searching = state.filter.trim() !== '';
-      list.replaceChildren(...[h('div', { class: 'empty-state' }, icon(searching ? 'search' : 'layers'),
+  redraw('threads', [getLocale(), state.filter, state.projectSlug, activeProject?.projectId ?? null, state.selected, state.session, [...state.unfoldedThreads], state.showArchived, archivedCount, [...folded], state.stickyUnread, snapshot.busyScopes, snapshot.attention.map(a => [a.threadId, a.kind, a.id]), rows, minuteBucket()], () => preservingFocus(list, () => {
+    const searching = Boolean(state.filter.trim());
+    const groups = groupThreads(snapshot.threads, state.filter, activeProject?.projectId ?? null, {
+      now: serverNow(), attention: snapshot.attention, busyScopes: snapshot.busyScopes, sticky: state.stickyUnread,
+    });
+    if (!searching && archivedCount && !groups.some(group => group.state === 'archived')) {
+      groups.push({ state: 'archived', threads: [] });
+    }
+    if (!groups.length) {
+      list.replaceChildren(h('div', { class: 'empty-state' }, icon(searching ? 'search' : 'layers'),
         h('strong', null, t(searching ? 'noResults' : 'noThreads')), h('p', null, t(searching ? 'searchHint' : 'noThreadsHelp')),
-        searching ? h('button', { type: 'button', class: 'button', dataset: { action: 'clear-search' } }, t('clearSearch')) : null), archivedToggle].filter(Boolean));
+        searching ? h('button', { type: 'button', class: 'button', dataset: { action: 'clear-search' } }, t('clearSearch')) : null));
       return;
     }
-    list.replaceChildren(...groups.map((group) => h('section', { class: 'thread-group' },
-      h('h2', { class: 'group-label' }, h('span', { class: `status-dot ${stateColor(group.state)}` }), stateLabel(group.state), h('span', { class: 'group-count' }, t(group.threads.length === 1 ? 'threadCountOne' : 'threadCount', { count: group.threads.length }))),
-      group.threads.map((thread) => {
-        const active = state.selected === thread.id && !state.session;
-        const hasWorkers = thread.workers.length > 0;
-        const expanded = hasWorkers && (state.unfoldedThreads.has(thread.id) || (state.selected === thread.id && Boolean(state.session)));
-        const meta = [[...new Set(thread.workers.map((worker) => worker.agent))].join(', '), thread.machine].filter(Boolean).join(' · ');
-        return renderThreadTreeNode({
-          thread,
-          active,
-          hasWorkers,
-          expanded,
-          meta,
-          previewText: previewOf(thread, snapshot.messages),
-          selectedThread: state.selected,
-          selectedSession: state.session,
-          agentName,
-          ago,
-          threadHref: urlFor(thread.id, null),
-          workerHrefFor: (wid) => urlFor(thread.id, wid),
-          showProjectBadge: !activeProject,
-        });
-      }))), ...(archivedToggle ? [archivedToggle] : []));
+    list.replaceChildren(...groups.map(group => {
+      const key = group.state;
+      const count = key === 'archived' && !searching ? archivedCount : group.threads.length;
+      const collapsed = !searching && folded.has(key);
+      const toggle = key !== 'waiting_you' && !searching;
+      const heading = h('div', { class: 'group-label' },
+        h('h2', null,
+        h(toggle ? 'button' : 'span', {
+          class: 'group-heading', type: toggle ? 'button' : null,
+          'aria-expanded': toggle ? String(!collapsed) : null,
+          dataset: toggle ? { action: key === 'archived' ? 'toggle-archived' : 'toggle-group', group: key, focus: 'group:' + key } : null,
+        }, toggle ? icon(collapsed ? 'chevron-right' : 'chevron-down') : null,
+        h('span', { class: 'status-dot ' + stateColor(key) }), t('sidebarGroup_' + key),
+        h('span', { class: 'group-count' }, t(count === 1 ? 'threadCountOne' : 'threadCount', { count })))),
+        key === 'earlier' && !searching ? sidebarMenu(t('batchArchive'), [
+          h('button', { type: 'button', dataset: { action: 'archive-batch-open' } }, t('batchArchive')),
+        ]) : null);
+      return h('section', { class: 'thread-group', dataset: { group: key } }, heading,
+        collapsed ? null : group.threads.map((thread) => {
+          const active = state.selected === thread.id && !state.session;
+          const hasWorkers = thread.workers.length > 0;
+          const expanded = hasWorkers && (state.unfoldedThreads.has(thread.id) || (state.selected === thread.id && Boolean(state.session)));
+          const meta = [...new Set(thread.workers.flatMap(worker => [worker.agent, worker.machine]).concat(thread.machine).filter(Boolean))].join(' · ');
+          return renderThreadTreeNode({
+            thread,
+            active,
+            hasWorkers,
+            expanded,
+            meta,
+            activity: threadActivity(thread, snapshot.attention, snapshot.busyScopes),
+            selectedThread: state.selected,
+            selectedSession: state.session,
+            agentName,
+            ago,
+            threadHref: urlFor(thread.id, null),
+            workerHrefFor: (wid) => urlFor(thread.id, wid),
+            showProjectBadge: !activeProject,
+          });
+        }));
+    }));
   }));
   const homeHref = urlFor(null, null, null);
   const homeLink = $('#threads-panel [data-nav="all"]');
@@ -1974,25 +2013,43 @@ function activeShares(thread) {
 }
 
 
-async function archiveThread(threadId, archived, cleanupPolicy = 'auto') {
+const { quickArchive, openDeletion, confirmDeletion, deletionSection, previewArchive, batchSection, executeArchiveBatch } =
+  createThreadCleanupModal({
+    state, threadById, request, toast, archiveThread, uuid, bumpDialog, closeDialog, go,
+    resetHome() {
+      $('#message-input').value = state.drafts.get('all') ?? '';
+      resizeInput();
+      unmountViewer();
+    },
+    clearResults: () => searchPalette.clearResults(),
+    subscribeThread, refresh, ensureScopePage,
+  });
+
+async function archiveThread(threadId, archived, cleanupPolicy = 'auto', revision) {
   if (!threadId || state.archivingThreads.has(threadId)) return;
   state.archivingThreads.add(threadId);
   renderContext();
   if (state.dialog?.type === 'archive-confirm') bumpDialog();
   try {
-    const body = archived ? { id: uuid(), archived: true, cleanupPolicy } : { id: uuid(), archived: false };
+    const body = archived ? { id: uuid(), archived: true, cleanupPolicy, revision } : { id: uuid(), archived: false };
     const { status, data } = await request(`/app/api/threads/${encodeURIComponent(threadId)}/archive`, body);
     if (status === 200 && data) {
       if (state.dialog?.type === 'archive-confirm') closeDialog();
       if (!archived) toast(t('threadUnarchivedDone'));
-      else if (data.queuedWorkers?.length) toast(t('threadArchivedQueued'));
-      else if (data.cleanedWorkers?.length) toast(t('threadArchivedCleaned'));
-      else toast(t('threadArchivedDone'));
+      else {
+        if (state.selected === threadId) go();
+        toast(t(data.queuedWorkers?.length ? 'threadArchivedQueued' : data.cleanedWorkers?.length ? 'threadArchivedCleaned' : 'threadArchivedDone'), threadId);
+      }
       await refresh();
       return;
     }
     if (status === 409 && data?.error === 'thread_active') {
       toast(t('archiveActiveHint'));
+      await refresh();
+      return;
+    }
+    if (revision && status === 409) {
+      toast(t('cleanup_changed'));
       await refresh();
       return;
     }
@@ -3249,6 +3306,8 @@ function dialogContent() {
         : null,
     };
   }
+  if (state.dialog.type === 'delete-thread') return { title: t('deleteConfirm'), body: deletionSection() };
+  if (state.dialog.type === 'archive-batch') return { title: t('batchArchive'), body: batchSection() };
   if (state.dialog.type === 'archive-confirm') return { title: t('archiveConfirmTitle'), body: archiveConfirmSection() };
   if (state.dialog.type === 'artifact-preview') {
     const aid = state.dialog.artifactId;
@@ -3366,7 +3425,7 @@ const controlPlane = createControlPlane({
   getMachines: () => state.snapshot?.machines ?? [],
   openThread: async (threadId, archived = false) => {
     if (archived && !state.showArchived) {
-      state.showArchived = true;
+      setFolded('archived', false);
       renderSidebar();
       await refresh();
     }
@@ -3474,7 +3533,7 @@ function flashElement(target, duration = 1600) {
 async function activateSearchHit(hit) {
   if (!hit || typeof hit !== 'object') return;
   if (hit.threadArchived && !state.showArchived) {
-    state.showArchived = true;
+    setFolded('archived', false);
     renderSidebar();
     await refresh();
   }
@@ -3963,7 +4022,7 @@ async function refresh() {
   try {
     do {
       refreshAgain = false;
-      const { status, data } = await request(state.showArchived ? '/app/api/workspace?includeArchived=1' : '/app/api/workspace');
+      const { status, data } = await request(state.showArchived || state.filter.trim() || threadById(state.selected)?.archived ? '/app/api/workspace?includeArchived=1' : '/app/api/workspace');
       if (status === 401) return;
       if (status !== 200 || !data) throw new Error(`workspace ${status}`);
       if (state.fatal === 'unreachable') state.fatal = null;
@@ -4021,6 +4080,7 @@ function accept(data) {
     if (roleChanged) void loadRolesDetail();
   }
   if (state.selected && !threadById(state.selected)) {
+    state.stickyUnread = null;
     state.selected = null; // archived or gone: fall back to the whole conversation
     state.session = null;
     history.replaceState(null, '', urlFor(null, null, null));
@@ -4092,7 +4152,8 @@ function accept(data) {
 let reading = false;
 function markSelectedRead() {
   const thread = state.selected ? threadById(state.selected) : null;
-  if (!thread?.unread || reading) return;
+  if (!thread?.unread || thread.archived || reading) return;
+  state.stickyUnread = thread.id;
   reading = true;
   request(`/app/api/threads/${thread.id}/read`, {}).then(() => refresh()).catch(() => {}).finally(() => { reading = false; });
 }
@@ -5494,6 +5555,7 @@ function go({ thread = null, worker = null, role = null, project = undefined, ac
     state.historySlice = null;
   }
   state.selectedRole = nextRole;
+  if (state.selected !== next) state.stickyUnread = null;
   state.selected = next;
   state.session = nextWorker;
   state.projectSlug = nextProject;
@@ -5665,6 +5727,7 @@ function setThreadSearch(open) {
   toggle.setAttribute('aria-expanded', String(open));
   if (!open && state.filter) {
     state.filter = input.value = '';
+    if (!state.showArchived) void refresh();
     renderSidebar();
   }
   (open ? input : toggle).focus();
@@ -5676,7 +5739,9 @@ $('#thread-search').addEventListener('keydown', event => {
   setThreadSearch(false);
 });
 $('#thread-search').addEventListener('input', (event) => {
+  const wasSearching = Boolean(state.filter.trim());
   state.filter = event.target.value;
+  if (wasSearching !== Boolean(state.filter.trim()) && !state.showArchived) void refresh();
   if (state.snapshot) renderSidebar();
 });
 window.addEventListener('popstate', () => go(routeFromLocation(), { push: false }));
@@ -5781,6 +5846,9 @@ document.addEventListener('focusin', (event) => {
 });
 
 document.addEventListener('click', async (event) => {
+  for (const menu of document.querySelectorAll('.sidebar-menu[open]')) {
+    if (!menu.contains(event.target) || event.target.closest('button')) menu.open = false;
+  }
   const roleLink = event.target.closest('a[data-nav-role]');
   if (roleLink && event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey) {
     event.preventDefault();
@@ -5967,13 +6035,16 @@ document.addEventListener('click', async (event) => {
     case 'details': return detailsOpen() ? closeDetails() : openDetails();
     case 'thread-search': return setThreadSearch($('#thread-search').closest('label').hidden);
     case 'running':
-    case 'attention': return go({ activity: dataset.action === 'running' ? 'running' : 'needs', project: null, activityRole: null });
+      setFolded('running', false);
+      return go({ activity: 'running', project: null, activityRole: null });
+    case 'attention': return go({ activity: 'needs', project: null, activityRole: null });
     case 'review-changes': return openReview(dataset.thread || state.selected, dataset.worker, dataset.group);
     case 'undo-decision': return undoWindow.cancel();
     case 'close-details': return closeDetails();
     case 'clear-search':
       state.filter = '';
       $('#thread-search').value = '';
+      if (!state.showArchived) void refresh();
       renderSidebar();
       return $('#thread-search').focus();
     case 'clear-reply':
@@ -6066,8 +6137,11 @@ document.addEventListener('click', async (event) => {
     case 'api-token-dismiss':
       state.revealedApiToken = null;
       return bumpDialog();
+    case 'toggle-group':
+      setFolded(dataset.group, !folded.has(dataset.group));
+      return renderSidebar();
     case 'toggle-archived':
-      state.showArchived = !state.showArchived;
+      setFolded('archived', state.showArchived);
       renderSidebar();
       return void refresh();
     case 'toggle-diff': return toggleWorkerDiff(dataset.worker);
@@ -6136,6 +6210,19 @@ document.addEventListener('click', async (event) => {
     case 'open-pr-diagnosis': return openPrDiagnosisDialog(dataset.watch, { head: dataset.head || null, threadId: dataset.thread || null, url: dataset.url || null });
     case 'prefill-pr-fix': return void prDiagnosisModal.prefillQuickFix(dataset.watch, { head: dataset.head || null, threadId: dataset.thread || null, url: dataset.url || null });
     case 'pause-thread-routine': return void mutateThreadPlanItem({ action: 'pause_routine', routineId: dataset.routine, paused: true }, `r:${dataset.routine}`);
+    case 'delete-thread': return void openDeletion(dataset.thread);
+    case 'delete-thread-confirm': return void confirmDeletion();
+    case 'archive-batch-open': {
+      const project = activeProjectLens();
+      state.dialog = { type: 'archive-batch', projectId: project?.projectId ?? null, projectName: project?.name };
+      return void previewArchive(14);
+    }
+    case 'archive-days': return void previewArchive(Number(dataset.days));
+    case 'archive-batch-confirm': return void executeArchiveBatch();
+    case 'thread-details':
+      select(dataset.thread);
+      return openDetails();
+    case 'quick-archive': return void quickArchive(dataset.thread);
     case 'archive-thread': return void archiveThread(dataset.thread, true, 'auto');
     case 'unarchive-thread': return void archiveThread(dataset.thread, false);
     case 'rotate-thread-session': return void rotateThreadSession(dataset.thread);

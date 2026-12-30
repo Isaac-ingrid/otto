@@ -73,10 +73,16 @@ export function executionSections({
         : t('rotateSessionBtn', { gen: thread.sessionGeneration ?? 1 })) : null,
       h('button', {
         type: 'button', class: 'button quiet',
-        disabled: thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
+        disabled: thread.deletion || thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
         title: !thread.archived && hasActive ? t('archiveActiveHint') : null,
         dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
-      }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread')))),
+      }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))),
+      h('button', {
+        type: 'button', class: 'button danger',
+        disabled: !thread.deletion && (thread.frozen || archiving || hasActive) ? true : null,
+        title: thread.frozen ? t('cleanup_takeover') : hasActive ? t('cleanup_running') : null,
+        dataset: { action: 'delete-thread', thread: thread.id, focus: 'delete:' + thread.id },
+      }, t(thread.deletion ? 'deleteResume' : 'deleteMenu'))),
     council,
     dependencies.controls,
     !history && quota(thread.autoHandoffBudget)),

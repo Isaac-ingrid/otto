@@ -45,6 +45,11 @@ test.afterAll(async () => {
 test.beforeEach(async () => {
   blockedBrowserRequests = [];
   server = await startBrowserTestServer();
+  // Windows can allocate the NFS lock-manager port, which Chromium rejects before HTTP.
+  if (server.port === 4045) {
+    await server.close();
+    server = await startBrowserTestServer();
+  }
   await context.clearCookies();
 });
 
@@ -812,6 +817,141 @@ test.describe("Workspace browser smoke suite", () => {
     await expect(page.locator("#password-form")).toBeVisible();
   });
 
+  test("A reopened deletion polls receipts and blocks migration until cleanup finishes", async () => {
+    server.ledger.threads.create({threadId:"reopen",title:"Cleanup in progress",goal:""});
+    server.db.exec("UPDATE sh_thread SET deleting=1,archiving=1 WHERE threadId='reopen'");
+    server.db.prepare(`INSERT INTO sh_thread_deletion(jobId,requestId,threadId,reqSig,revision,status,step,
+      pendingCleanupCmds,pendingMediaKeys,createdAt,updatedAt)
+      VALUES('job','delete-reopen','reopen','hash','revision','pending','worktrees','[]','[]',1,?)`).run(Date.now());
+    const { migrationGate } = await import("../node-host/migration.ts");
+    const path = server.db.location()!;
+    const exportSnapshot = () => migrationGate(path, ["migrate","export",path+".snapshot"]);
+    expect(exportSnapshot).toThrow(/thread deletions/);
+    await signInToWorkspace(page,server);
+    const row = page.locator("#thread-list .thread-row-shell",{hasText:"Cleanup in progress"});
+    await row.hover();
+    await row.locator("summary").click();
+    await row.locator('[data-action="delete-thread"]').click();
+    const status = page.locator(".archive-confirm [role=status]");
+    const confirm = page.locator('[data-action="delete-thread-confirm"]');
+    await expect(status).toContainText(/等待清理回执|Waiting for cleanup/i);
+    await expect(confirm).toBeDisabled();
+    await expect(page.locator(".archive-confirm [role=alert]")).toHaveCount(0);
+    server.db.exec("UPDATE sh_thread_deletion SET status='incomplete',error='timeout' WHERE jobId='job'");
+    expect(exportSnapshot).toThrow(/thread deletions/);
+    await expect(status).toContainText(/删除未完成|Deletion incomplete/i);
+    await expect(confirm).toBeEnabled();
+    await page.locator('.archive-confirm [data-action="close-dialog"]').click();
+  });
+
+  test("Permanent deletion requires fresh confirmation and never opens the next unread thread", async () => {
+    for (const id of ["erase","arch","unread","busy","bound"]) server.ledger.threads.create({threadId:id,title:"Delete test "+id,goal:""});
+    server.ledger.threads.setArchived("arch",true);
+    server.db.exec("INSERT INTO sh_routine(routineId,kind,createdFromMsg,scheduleKind,instruction,threadId,createdAt) VALUES('p2-bound','once','msg','once','test','bound',1)");
+    server.db.exec("UPDATE sh_thread SET unread=1 WHERE threadId='unread'");
+    server.db.exec("UPDATE sh_thread SET state='running' WHERE threadId='busy'");
+    await signInToWorkspace(page,server);
+    const row=(id:string)=>page.locator("#thread-list .thread-row-shell",{hasText:"Delete test "+id});
+    const confirm=page.locator('[data-action="delete-thread-confirm"]');
+    await row("busy").hover();
+    await row("busy").locator("summary").click();
+    await expect(row("busy").locator('[data-action="delete-thread"]')).toBeDisabled();
+    await row("busy").locator("summary").click();
+    await row("bound").hover();
+    await row("bound").locator("summary").click();
+    await row("bound").locator('[data-action="delete-thread"]').click();
+    await expect(confirm).toBeDisabled();
+    await expect(page.locator(".archive-confirm [role=alert]")).toContainText(/例行任务|routine/i);
+    await page.locator('.archive-confirm [data-action="close-dialog"]').click();
+    await row("erase").locator(".thread-item").click();
+    await expect(page.locator('.inspector-more [data-action="delete-thread"]')).toHaveCount(1);
+    await row("erase").hover();
+    await row("erase").locator("summary").click();
+    await row("erase").locator('[data-action="delete-thread"]').click();
+    await expect(confirm).toBeEnabled();
+    server.db.exec("UPDATE sh_thread SET title='changed' WHERE threadId='erase'");
+    await confirm.click();
+    await expect(page.locator(".archive-confirm [role=alert]")).toBeVisible();
+    expect(server.ledger.threads.get("erase")).toBeTruthy();
+    await confirm.click();
+    await expect(page).toHaveURL(/\/app$/);
+    await expect(row("unread").locator(".unread")).toBeVisible();
+    await page.locator('[data-action="toggle-archived"]').click();
+    await row("arch").hover();
+    await row("arch").locator(".thread-quick.thread-delete").click();
+    await confirm.click();
+    await expect.poll(()=>server.ledger.threads.get("arch")).toBeNull();
+    expect(server.ledger.threads.get("erase")).toBeNull();
+  });
+
+  test("Sidebar folds survive reload, search expands matches and archive actions keep selection safe", async () => {
+    const ledger = server.ledger;
+    for (const threadId of ["busy", "recent", "unread", "old", "ancient", "stored"]) {
+      ledger.threads.create({ threadId, title: "Sidebar " + threadId, goal: "" });
+    }
+    server.db.exec("UPDATE sh_thread SET state='running' WHERE threadId='busy'");
+    server.db.exec("UPDATE sh_thread SET unread=1 WHERE threadId='unread'");
+    server.db.prepare("UPDATE sh_thread SET lastActivityAt=? WHERE threadId IN ('old','ancient','unread')").run(Date.now()-16*86_400_000);
+    ledger.threads.setArchived("stored", true);
+    await signInToWorkspace(page, server);
+    const group = (key: string) => page.locator(`section.thread-group[data-group="${key}"]`);
+    const row = (id: string) => page.locator("#thread-list .thread-row-shell", { hasText: "Sidebar " + id });
+    for (const key of ["running", "recent"]) await group(key).locator(".group-heading").click();
+    await page.reload();
+    for (const key of ["running", "recent", "earlier", "archived"]) {
+      await expect(group(key).locator(".group-heading")).toHaveAttribute("aria-expanded", "false");
+    }
+    await page.locator('[data-action="thread-search"]').click();
+    await page.locator("#thread-search").fill("Sidebar");
+    await expect(page.locator("#thread-list .thread-item")).toHaveCount(6);
+    await page.locator("#thread-search").press("Escape");
+    await expect(page.locator("#thread-list .thread-item")).toHaveCount(1);
+    await page.locator('[data-action="running"]').click();
+    await expect(group("running").locator(".group-heading")).toHaveAttribute("aria-expanded", "true");
+    await row("busy").hover();
+    await expect(row("busy").locator(".thread-quick")).toBeDisabled();
+    await row("unread").locator(".thread-item").focus();
+    await expect(row("unread").locator(".thread-quick")).toBeVisible();
+    await row("unread").hover();
+    await row("unread").locator(".thread-quick").click();
+    await expect(page.locator("#confirm-dialog")).toBeVisible();
+    await page.locator('#confirm-dialog [data-response="cancel"]').click();
+    expect(ledger.threads.get("unread")?.unread).toBe(true);
+    await row("unread").locator(".thread-item").click();
+    await expect(row("unread").locator(".unread")).toHaveCount(0);
+    await expect(group("waiting_you").locator(".thread-item")).toHaveCount(1);
+    await group("recent").locator(".group-heading").click();
+    await row("recent").locator(".thread-item").click();
+    await expect(group("waiting_you")).toHaveCount(0);
+    await row("recent").locator(".thread-quick").click();
+    await expect(page).toHaveURL(/\/app$/);
+    await page.locator('#toast [data-action="unarchive-thread"]').click();
+    await expect(row("recent")).toBeVisible();
+    await group("earlier").locator("summary").click();
+    await expect(page.locator('.thread-group h2 details')).toHaveCount(0);
+    await page.locator('[data-action="archive-batch-open"]').click();
+    await expect(page.locator('[data-days="14"]')).toHaveAttribute("aria-pressed", "true");
+    const confirm = page.locator('[data-action="archive-batch-confirm"]');
+    await expect(confirm).toBeEnabled();
+    await page.locator('[data-days="30"]').click();
+    await expect(confirm).toBeDisabled();
+    await page.locator('[data-days="7"]').click();
+    await confirm.click();
+    await expect.poll(() => ledger.threads.get("ancient")?.archived).toBe(true);
+    await group("archived").locator(".group-heading").click();
+    await expect(row("old")).toBeVisible();
+    const size = page.viewportSize()!;
+    try {
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.locator('.mobile-tabs [data-mobile-view="threads"]').click();
+      await row("old").locator("summary").click();
+      await row("old").locator(".menu-archive").click();
+      await expect.poll(() => ledger.threads.get("old")?.archived).toBe(false);
+    } finally {
+      await page.setViewportSize(size);
+    }
+  });
+
   test("Thread navigation, scoped search and cross-day resumption stay distinct from review", async () => {
     const l = server.ledger;
     const { threadId } = l.threads.create({ title: "Restore Windows startup", goal: "One process after reboot" });
@@ -845,6 +985,13 @@ test.describe("Workspace browser smoke suite", () => {
     await page.locator('[data-action="thread-search"]').click();
     await expect(search).toBeFocused();
     await search.press("Escape");
+    const sidebarGeometry = await page.locator("#thread-list .thread-item").evaluateAll(rows => rows.map(row => ({
+      title: row.querySelector(".thread-title")!.getBoundingClientRect().left,
+      time: row.querySelector(".thread-meta span:last-child")!.getBoundingClientRect().right,
+      height: row.getBoundingClientRect().height,
+    })));
+    expect(sidebarGeometry).toHaveLength(2);
+    expect(sidebarGeometry[0]).toEqual(sidebarGeometry[1]);
     await page.locator('[data-action="toggle-thread-workers"]').click();
     await expect(page.locator(".thread-worker-row")).toContainText("otto/startup");
     await page.locator("#thread-list .thread-item").filter({ hasText: "Restore Windows" }).click();

@@ -15,7 +15,7 @@ import { env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { STRINGS, getLocale, setLocale, t, tOr } from "../ui/i18n.js";
 import { dayKey, formatClock, formatDay, formatRelative, formatUsd, parseInline, parseMarkup, plainText, safeUrl, trimOpenMarkup } from "../ui/format.js";
-import { ACTION_KEYS, ARTIFACT_KIND_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, orderThreadWorkers, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
+import { ACTION_KEYS, ARTIFACT_KIND_KEYS, DIFF_ERROR_KEYS, FATAL_COPY, GATE_STATUS_KEYS, KNOWN_TITLES, WORKTREE_STATUS_KEYS, availableChatModels, canAnswerCard, canInspectWorkerDiff, deletionEffects, diffErrorKey, groupByDay, groupThreads, hasModelDraftChanges, initialSetupStep, isImeComposing, isPointOutsideRect, mergeMessages, messagesFor, modelAfterProviderChange, modelRejectionKey, nextRovingItem, orderThreadWorkers, parseDiffLines, previewOf, serializeModelDraft, splitPatchByFile, summarize, thinkingAdjusted, thinkingAfterModelChange, threadMatches, withPending, workOn } from "../ui/model.js";
 import { createCheckpointModal, formatCheckpointPlainText } from "../ui/checkpoint.js";
 import { CONTROL_PLANE_I18N_KEYS, CONTROL_PLANE_TABS, controlPlaneCounts, createControlPlane, skillErrorKey, skillTargetI18nKey } from "../ui/control-plane.js";
 import { PR_DIAGNOSIS_I18N_KEYS, formatPrDiagnosisPlainText, prActionButtonKey, prDiagnosisCategoryKey, prDiagnosisSkipKey, prDiagnosisSourceKey, prReviewDecisionKey } from "../ui/pr-diagnosis.js";
@@ -368,9 +368,34 @@ describe("what the page derives from a snapshot", () => {
     workers: [{ agent: "pi", machine: "mac-studio", branch: `otto/${id}`, state: "idle" }], timeline: [], ...over,
   });
 
+  it("lists revocation, retained feedback removal and downstream unlinking distinctly from archive impacts", () => {
+    expect(deletionEffects({messages:2, reports:0, shares:1, feedback:1, feedbackItems:3, downstream:4, cleanWorktrees:1}))
+      .toEqual([{key:"messages",count:2},{key:"revoke",count:1},{key:"feedbackLinks",count:1},
+        {key:"feedbackItems",count:3},{key:"unlink",count:4},{key:"cleanWorktrees",count:1}]);
+  });
+
+  it("keeps each decision ahead of unread and active work, including at the seven-day boundary", () => {
+    const now = 7 * 86_400_000;
+    const list = [
+      thread("read", { lastActivityAt: 0 }), thread("new", { lastActivityAt: 1 }),
+      thread("news", { lastActivityAt: 0, unread: true }),
+      thread("ci", { workflow: { waitingOn: [{ kind: "pr_external" }] } }),
+      thread("run", { orchestration: { activeCommittees: 1 } }),
+      thread("gate", { state: "running", workers: [{ gateStatus: "escalated" }] }),
+      thread("card", { state: "running" }), thread("gone", { archived: true, unread: true }),
+    ];
+    const attention = [{ threadId: "card", id: "race:1", kind: "question" }];
+    const groups = groupThreads(list, "", null, { now, attention });
+    expect(groups.map(g => [g.state, g.threads.map(t => t.id)])).toEqual([
+      ["waiting_you", ["gate", "card", "news"]], ["running", ["run", "ci"]],
+      ["recent", ["new"]], ["earlier", ["read"]], ["archived", ["gone"]],
+    ]);
+    expect(groupThreads(list, "Thread read", null, { now, sticky: "read" })[0]?.state).toBe("waiting_you");
+  });
+
   it("groups threads by who is waiting on whom, and searches every field that identifies one", () => {
     const threads = [thread("a"), thread("b", { state: "running" }), thread("c", { state: "waiting_you", repos: ["billing"] }), thread("d", { machine: "mac-mini", workers: [{ agent: "claude", machine: "mac-mini", branch: null, state: "idle" }] })];
-    expect(groupThreads(threads, "").map((group) => [group.state, group.threads.map((entry: { id: string }) => entry.id)])).toEqual([["waiting_you", ["c"]], ["running", ["b"]], ["idle", ["a", "d"]]]);
+    expect(groupThreads(threads, "").map((group) => [group.state, group.threads.map((entry: { id: string }) => entry.id)])).toEqual([["waiting_you", ["c"]], ["running", ["b"]], ["recent", ["a", "d"]]]);
     expect(groupThreads(threads, "billing").flatMap((group) => group.threads.map((entry: { id: string }) => entry.id))).toEqual(["c"]);
     expect(groupThreads(threads, "CLAUDE").flatMap((group) => group.threads.map((entry: { id: string }) => entry.id))).toEqual(["d"]);
     expect(threadMatches(threads[0], "otto/a")).toBe(true); // by branch
@@ -603,7 +628,7 @@ describe("worker diff and thread archive views", () => {
       { id: "t_run_arch", title: "Stale", state: "running", archived: true, repos: [], workers: [] },
     ];
     expect(groupThreads(threads, "").map((g) => [g.state, g.threads.map((t: { id: string }) => t.id)])).toEqual([
-      ["idle", ["t_idle"]],
+      ["recent", ["t_idle"]],
       ["archived", ["t_arch", "t_run_arch"]],
     ]);
     expect(summarize({ machines: [], threads, attention: [] }).running).toBe(0);
@@ -764,6 +789,7 @@ describe("global search palette helpers", () => {
 
   it("ranks local suggestions by waiting_you, running, then recent active threads", () => {
     const suggestions = buildLocalSuggestions({
+      now: 500,
       threads: [
         { id: "t-idle", title: "Refactor auth", state: "idle", archived: false, repos: ["otto"], machine: "m1", lastActivityAt: 300, summary: "done", workers: [] },
         { id: "t-run", title: "Build search", state: "running", archived: false, repos: ["otto"], machine: "m1", lastActivityAt: 100, summary: "indexing", workers: [] },
