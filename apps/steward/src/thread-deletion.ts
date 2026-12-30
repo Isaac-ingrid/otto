@@ -36,7 +36,7 @@ function progress({jobId, requestId, threadId, status, step, error, completedAt}
 }
 
 export class ThreadDeletion {
-  private readonly rerun = new Set<string>();
+  private readonly rerun = new Map<string, boolean>();
   private readonly active = new Map<string, Promise<void>>();
   constructor(private readonly deps: Dependencies) {}
   private get sql() { return this.deps.ledger.evidenceSql; }
@@ -108,16 +108,22 @@ export class ThreadDeletion {
     if (job.status === "completed" || (job.status === "incomplete" && !retry)) return progress(job);
     let running = this.active.get(jobId);
     if (running) {
-      this.rerun.add(jobId);
+      this.rerun.set(jobId, Boolean(this.rerun.get(jobId)) || retry);
     } else {
       running = Promise.resolve().then(async () => {
         try {
           let current = job;
-          do {
+          let shouldRetry = retry;
+          for (;;) {
             this.rerun.delete(jobId);
-            await this.advance(current, retry && current.status === "incomplete");
+            const timedOut = current.status === "pending" && current.step === "worktrees" && Date.now() - current.updatedAt >= 60_000;
+            await this.advance(current, shouldRetry && (current.status === "incomplete" || timedOut));
             current = this.get(jobId)!;
-          } while (current.status === "pending" && this.rerun.has(jobId));
+            if (!this.rerun.has(jobId)) break;
+            shouldRetry = Boolean(this.rerun.get(jobId));
+            if (current.status === "completed") break;
+            if (current.status === "incomplete" && !shouldRetry) break;
+          }
         } catch {
           this.fail(jobId, "cleanup_failed");
         } finally {
@@ -354,6 +360,7 @@ function purgeThread(ledger: Ledger, threadId: string) {
     sql`DELETE FROM history_relay WHERE workerId=${workerId}`;
     sql`DELETE FROM outbox WHERE workerId=${workerId}`;
     sql`DELETE FROM sh_artifact_upload_staging WHERE workerId=${workerId}`;
+    sql`DELETE FROM sh_context_state WHERE scopeKind='worker' AND scopeId=${workerId}`;
   }
   sql`DELETE FROM sh_pr_watch_approval WHERE json_extract(command,'$.threadId')=${threadId}
     OR json_extract(command,'$.watch.threadId')=${threadId}`;

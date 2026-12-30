@@ -188,7 +188,8 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
     expect(result).toMatchObject({status:"completed",threadId:"erase"});
     expect(await (await cleanup("erase/delete",req)).json()).toEqual(result);
     expect(await (await cleanup("erase/delete",{...req,revokeShares:false})).json()).toEqual(result);
-    const conflict=await cleanup("erase/delete",{...req,expectedRevision:"different"});
+    expect((await cleanup("erase/delete",{...req,expectedRevision:"different"})).status).toBe(400);
+    const conflict=await cleanup("erase/delete",{...req,expectedRevision:"0".repeat(64)});
     expect(conflict.status).toBe(409);
     expect(await conflict.json()).toMatchObject({error:"id_conflict"});
     await runInDurableObject(ownerStub(), (instance: Steward) => {
@@ -362,6 +363,159 @@ describe("Thread 5-state archive & cleanup_worktree Outbox loop", () => {
       expect(instance.sql`SELECT * FROM event_inbox WHERE workerId=${workerId}`).toEqual([]);
       expect(instance.sql`SELECT * FROM sh_worker_usage WHERE workerId=${workerId}`).toEqual([]);
       expect(instance.sql`SELECT upTo,processedUpTo FROM worker_ack WHERE workerId=${workerId}`).toEqual([{upTo:4,processedUpTo:4}]);
+    });
+  });
+
+  it("allows deleting threads with terminal ambiguous outbox, scrubs worker context state, maps deleting trigger aborts to 409, and skips archive-batch recovery", async () => {
+    const c = await pairFakeConnector("ambig-mac", { autorun: false });
+    await c.connect();
+    const { cleanup, cookie, csrf } = await openSession();
+    const workerId = "ambig-worker";
+    let projectId = "";
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = instance.ledger;
+      ledger.threads.create({ threadId: "ambig", title: "Ambiguous history", goal: "" });
+      ledger.workers.register({ workerId, threadId: "ambig", deviceId: c.deviceId, repoId: "repo-a", agent: "pi", mode: "readonly" });
+      instance.sql`UPDATE sh_worker SET state='idle', worktreeStatus='cleaned' WHERE workerId=${workerId}`;
+      instance.sql`UPDATE sh_thread SET state='idle' WHERE threadId='ambig'`;
+      // Historical terminal ambiguous command must NOT block deletion for 30 days.
+      instance.sql`INSERT INTO outbox(cseq,cmdId,deviceId,kind,workerId,payload,state,attempts,createdAt)
+        VALUES(999,'cmd-ambig-old',${c.deviceId},'send',${workerId},'{}','ambiguous',1,1)`;
+      instance.sql`INSERT INTO sh_context_state(scopeKind,scopeId,staleSession) VALUES('worker',${workerId},'9')`;
+      // Pending archive-batch row must be skipped cleanly by recoverWorkspaceInputs().
+      instance.sql`INSERT INTO sh_web_request(id,status,payload,createdAt)
+        VALUES('archive-batch:interrupted','pending','{"req":"{}","targets":["ambig"]}',1)`;
+      projectId = "prj_del_guard";
+      instance.sql`INSERT INTO sh_project(projectId,slug,name,status,repoIdsJson,createdAt,updatedAt) VALUES(${projectId},'del-guard','DelGuard','active','["repo-a"]',1,1)`;
+      // Verify recoverWorkspaceInputs does not throw on interrupted archive-batch rows.
+      // @ts-expect-error internal recovery entry
+      await instance.recoverWorkspaceInputs();
+      expect(instance.sql`SELECT reason FROM sh_channel_log WHERE reason='web_recovery_failed'`).toEqual([]);
+      // Cross-resource mutation targeting a deleting thread must return 409 thread_deleting, not 503.
+      ledger.threads.create({ threadId: "mid-del", title: "Mid delete", goal: "" });
+      instance.sql`UPDATE sh_thread SET deleting=1, archiving=1 WHERE threadId='mid-del'`;
+    });
+
+    const attachRes = await SELF.fetch(`https://example.com/app/api/projects/${projectId}/threads`, {
+      method: "POST",
+      headers: { cookie, origin: "https://example.com", "content-type": "application/json", "x-csrf-token": csrf },
+      body: JSON.stringify({ id: "attach-mid-del", action: "attach", threadId: "mid-del" }),
+    });
+    expect(attachRes.status).toBe(409);
+    expect(await attachRes.json()).toMatchObject({ error: "thread_deleting" });
+
+    const impact = await (await cleanup("ambig/cleanup-impact")).json() as { canDelete: boolean; deleteBlockers: string[]; revision: string };
+    expect(impact).toMatchObject({ canDelete: true, deleteBlockers: [] });
+    const delRes = await cleanup("ambig/delete", { id: "delete-ambig", expectedRevision: impact.revision, confirmPermanent: true });
+    expect(delRes.status).toBe(200);
+    expect(await delRes.json()).toMatchObject({ status: "completed", threadId: "ambig" });
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      expect(instance.sql`SELECT * FROM sh_context_state WHERE scopeKind='worker' AND scopeId=${workerId}`).toEqual([]);
+    });
+    c.close();
+  });
+
+  it("wakes pending deletion on disconnect, hello pendingAcks reconnect, and concurrent owner retry", async () => {
+    const c = await pairFakeConnector("wake-del-mac", { autorun: false });
+    await c.connect();
+    const { cleanup, cookie } = await openSession();
+    const workerId = "wake-del-worker";
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = instance.ledger;
+      ledger.threads.create({ threadId: "wake-del", title: "Reconnect delete", goal: "" });
+      ledger.workers.register({ workerId, threadId: "wake-del", deviceId: c.deviceId, repoId: "repo-a", agent: "pi", mode: "readonly" });
+      instance.sql`UPDATE sh_worker SET state='idle', sessionId='s1', worktreeStatus='active' WHERE workerId=${workerId}`;
+      instance.sql`UPDATE sh_thread SET state='idle' WHERE threadId='wake-del'`;
+    });
+    const impact = await (await cleanup("wake-del/cleanup-impact")).json() as { canDelete: boolean; revision: string };
+    expect(impact.canDelete).toBe(true);
+    const req = { id: "delete-wake", expectedRevision: impact.revision, confirmPermanent: true };
+    const started = await (await cleanup("wake-del/delete", req)).json() as { jobId: string; status: string };
+    expect(started.status).toBe("pending");
+    const [cmd1] = await c.waitForCmds(1);
+    expect(cmd1!.kind).toBe("cleanup_worktree");
+
+    // 1. Disconnecting mid-deletion must immediately surface incomplete(offline), not wait 60s.
+    c.close();
+    const offlineState = await waitForCondition(
+      async () => await (await SELF.fetch(`https://example.com/app/api/thread-cleanups/${started.jobId}`, { headers: { cookie } })).json() as { status: string; error: string | null },
+      (st) => st.status === "incomplete" && st.error === "offline",
+      "deletion marked offline on disconnect",
+    );
+    expect(offlineState).toMatchObject({ status: "incomplete", error: "offline" });
+
+    // 2. Reconnect and settle cmd1 via hello.pendingAcks: first retry back to pending, then reconnect with done ack.
+    await c.connect();
+    const retried = await (await cleanup("wake-del/delete", req)).json() as { status: string };
+    expect(retried.status).toBe("pending");
+    const [, cmd2] = await c.waitForCmds(2);
+    const cmd2Id = String(cmd2!.id);
+    c.close();
+    await waitForCondition(
+      async () => await (await SELF.fetch(`https://example.com/app/api/thread-cleanups/${started.jobId}`, { headers: { cookie } })).json() as { status: string },
+      (st) => st.status === "incomplete",
+      "second disconnect marks incomplete",
+    );
+    // Reconnect and immediately settle cmd2 via hello.pendingAcks after re-entering pending.
+    await runInDurableObject(ownerStub(), (instance: Steward) => {
+      instance.sql`UPDATE sh_thread_deletion SET status='pending', error=NULL WHERE jobId=${started.jobId}`;
+    });
+    const baseHello = c.helloOverrides.bind(c);
+    c.helloOverrides = () => ({ ...baseHello(), pendingAcks: [{ cmdId: cmd2Id, state: "done" }] });
+    await c.connect();
+    const settled = await waitForCondition(
+      async () => await (await SELF.fetch(`https://example.com/app/api/thread-cleanups/${started.jobId}`, { headers: { cookie } })).json() as { status: string },
+      (st) => st.status === "completed",
+      "hello.pendingAcks wakes deletion to completed",
+    );
+    expect(settled.status).toBe("completed");
+    c.close();
+
+    // 3. Concurrent retry=true arriving while a non-retry resume(false) is active must NOT be dropped.
+    const { ThreadDeletion } = await import("../src/thread-deletion.ts");
+    await runInDurableObject(ownerStub(), async (instance: Steward) => {
+      // @ts-expect-error isolated ledger fixture
+      const ledger = instance.ledger;
+      ledger.threads.create({ threadId: "race-retry", title: "Concurrent retry", goal: "" });
+      const rev = (await import("../src/thread-cleanup.ts")).cleanupImpact(ledger, ledger.threads.get("race-retry")!, Date.now()).revision;
+      ledger.followups.create({ threadId: "race-retry", followupId: "f_race", dueAt: Date.now() + 60_000, createdBy: "user", reason: "r", sourceRef: "s" });
+      let releaseFirst!: () => void;
+      let cancelCalls = 0;
+      const firstPaused = new Promise<void>((resolve) => { releaseFirst = resolve; });
+      let enteredFirst!: () => void;
+      const onFirstEnter = new Promise<void>((resolve) => { enteredFirst = resolve; });
+      const deletion = new ThreadDeletion({
+        ledger,
+        online: () => true,
+        enqueue: async () => {},
+        cancelFollowup: async (fid: string) => {
+          cancelCalls += 1;
+          if (cancelCalls === 1) {
+            enteredFirst();
+            await firstPaused;
+            // First non-retry pass leaves followup open -> advance() marks job incomplete!
+            return;
+          }
+          instance.sql`UPDATE sh_followup SET status='cancelled' WHERE followupId=${fid}`;
+        },
+        cancelWatch: () => {},
+        media: () => null,
+        settleUsage: async (_s, purge) => purge(new Map()),
+        notify: () => {},
+      });
+      const rev2 = (await import("../src/thread-cleanup.ts")).cleanupImpact(ledger, ledger.threads.get("race-retry")!, Date.now()).revision;
+      expect(rev2).not.toBe(rev);
+      const firstPromise = deletion.start("race-retry", "req-race-retry", rev2, false);
+      await onFirstEnter;
+      // While non-retry pass is paused, explicit owner retry arrives!
+      const retryPromise = deletion.start("race-retry", "req-race-retry", rev2, false);
+      releaseFirst();
+      const [r1, r2] = await Promise.all([firstPromise, retryPromise]);
+      expect(r1.status).toBe("completed");
+      expect(r2.status).toBe("completed");
+      expect(cancelCalls).toBe(2);
     });
   });
 

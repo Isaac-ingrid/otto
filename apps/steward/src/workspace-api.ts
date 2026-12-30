@@ -1590,7 +1590,7 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
       const body = await readJson(request);
       const { id, expectedRevision, confirmPermanent, revokeShares } = body;
       if (typeof id !== "string" || !REQUEST_ID.test(id) || typeof expectedRevision !== "string" ||
-          !expectedRevision || confirmPermanent !== true || (revokeShares !== undefined && typeof revokeShares !== "boolean") ||
+          !/^[a-f0-9]{64}$/.test(expectedRevision) || confirmPermanent !== true || (revokeShares !== undefined && typeof revokeShares !== "boolean") ||
           Object.keys(body).some(key => !["id","expectedRevision","confirmPermanent","revokeShares"].includes(key)))
         throw new WorkspaceError("bad_request",400);
       const result = await deps.deletion.start(deleteMatch[1]!, id, expectedRevision, revokeShares);
@@ -2305,6 +2305,9 @@ export async function handleWorkspaceApi(request: Request, url: URL, session: Ap
   } catch (error) {
     if (error instanceof WorkspaceError) {
       return json({ error: error.code, ...error.details }, error.status);
+    }
+    if (error instanceof Error && error.message.includes("thread_deleting")) {
+      return json({ error: "thread_deleting" }, 409);
     }
     // The mutation did not complete; the client retries with the same request id.
     deps.audit("web_api_failed", `${url.pathname} ${error instanceof Error ? error.message : String(error)}`);

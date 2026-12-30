@@ -129,7 +129,7 @@ export function buildSituationBrief(ledger: Ledger, now: number = Date.now()): s
     return ["Thread（等你 > 进行中 > 空闲）：", ...lines];
   };
 
-  const projectLineVariants = buildActiveProjectLineVariants(ledger);
+  const projectLineVariants = buildActiveProjectLineVariants(ledger, { now });
   const projectOptions: string[][] =
     projectLineVariants.length > 0 ? [...projectLineVariants.map((line) => [line]), []] : [[]];
 
@@ -236,7 +236,7 @@ export function buildFocusedThreadBrief(ledger: Ledger, threadId: string, now: n
       ? `角色画像：${enabledProfiles.map((p) => `${p.profileId}[${p.agent}/${p.defaultMode}]（${clip(p.notes, 32)}）`).join("；")}`
       : null;
 
-  const projExt = buildFocusedProjectBriefExtension(ledger, thread, activeOwnerRole);
+  const projExt = buildFocusedProjectBriefExtension(ledger, thread, activeOwnerRole, now);
   const scopeLines: string[] = [
     `当前子话题（本会话专属作用域，写操作仅限本子话题）：${thread.threadId}「${thread.title}」[${STATE_LABEL[thread.state] ?? thread.state}${thread.kind === "topic" ? "，纯话题" : ""}]${projExt.headerBadges}`,
   ];

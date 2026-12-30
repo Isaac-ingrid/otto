@@ -144,7 +144,7 @@ export function buildRoleSituationBrief(
 
   const slugByProjectId = resolveVisibleProjectSlugMap(ledger);
   const blockedSet = resolveBlockedThreadSet(ledger);
-  const projectVariants = buildActiveProjectLineVariants(ledger, { role, roleThreads: sortedThreads });
+  const projectVariants = buildActiveProjectLineVariants(ledger, { role, roleThreads: sortedThreads, now });
   const projectOptions: string[][] =
     projectVariants.length > 0 ? [...projectVariants.map((line) => [line]), []] : [[]];
 

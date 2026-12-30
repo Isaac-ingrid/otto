@@ -402,7 +402,7 @@ export class Steward extends Agent<Env> {
         await this.dispatcher.handleHandoffSourceMissing(workerId);
         this.notifyWorkspaces();
       },
-      onMachineOnline: () => this.sweepOrchestration(),
+      onMachineOnline: () => { void this.sweepOrchestration(); void this.deletionSvc.recover(); },
       onPressureChanged:()=>this.notifyWorkspaces(),
       onMachineStatusChanged: (deviceId, draining) => {
         const machineName = this.ledger.machines.get(deviceId)?.name ?? deviceId;
@@ -2775,6 +2775,7 @@ export class Steward extends Agent<Env> {
     // each browser hears why (§6.6 machine_offline) instead of waiting out its own timeout.
     this.historySubs.notifyDeviceOfflineRelays(state.deviceId);
     this.ledger.machines.setOnline(state.deviceId, false);
+    void this.deletionSvc.recover();
     this.rearmNoticeDrain(); // a recovery intent may now be counting down its debounce
   }
 
@@ -5310,6 +5311,7 @@ export class Steward extends Agent<Env> {
         row.id.startsWith("wstop:") ||
         row.id.startsWith("tstop:") ||
         row.id.startsWith("archive:") ||
+        row.id.startsWith("archive-batch:") ||
         row.id.startsWith("prdiag:") ||
         row.id.startsWith("worktree-cleanup:") ||
         row.id.startsWith("thread-create:") ||
@@ -5349,7 +5351,7 @@ export class Steward extends Agent<Env> {
           });
           this.ledger.webRequests.complete(row.id);
         } catch (error) {
-          if (error instanceof WorkspaceError && ["role_archived", "role_not_found", "thread_archived", "thread_not_found"].includes(error.code)) {
+          if (error instanceof WorkspaceError && ["role_archived", "role_not_found", "thread_archived", "thread_not_found", "thread_deleting"].includes(error.code)) {
             this.ledger.webRequests.abandon(row.id);
           }
           this.logChannel("web_recovery_failed", `${row.id} ${errorText(error)}`);
@@ -5358,7 +5360,7 @@ export class Steward extends Agent<Env> {
       }
       try { await this.submitWorkspaceMessage(JSON.parse(row.payload) as WorkspaceInput); }
       catch (error) {
-        if (error instanceof WorkspaceError && ["role_archived", "role_not_found", "thread_archived", "thread_not_found"].includes(error.code)) {
+        if (error instanceof WorkspaceError && ["role_archived", "role_not_found", "thread_archived", "thread_not_found", "thread_deleting"].includes(error.code)) {
           this.ledger.webRequests.abandon(row.id);
         }
         this.logChannel("web_recovery_failed", `${row.id} ${errorText(error)}`);

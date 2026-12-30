@@ -96,7 +96,7 @@ export function cleanupImpact(ledger: Ledger, thread: ThreadRow, now: number, on
   if (sql`SELECT 1 FROM sh_project p JOIN sh_artifact a ON a.artifactId=p.blueprintArtifactId
     WHERE a.threadId=${threadId}`.length) deleteBlockers.push("blueprint");
   if (sql`SELECT 1 FROM outbox WHERE workerId IN (SELECT workerId FROM sh_worker WHERE threadId=${threadId})
-    AND state NOT IN ('done','failed','expired','cancelled') LIMIT 1`.length ||
+    AND state NOT IN ('done','failed','expired','cancelled','ambiguous') LIMIT 1`.length ||
     sql`SELECT 1 FROM sh_offline_dispatch WHERE threadId=${threadId} AND status IN ('waiting','offered','switching')`.length)
     deleteBlockers.push("command");
   if (sql`SELECT 1 FROM sh_artifact_media WHERE threadId=${threadId} AND state='uploading' AND expiresAt>${now}`.length)

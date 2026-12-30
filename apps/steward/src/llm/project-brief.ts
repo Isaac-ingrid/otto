@@ -142,7 +142,7 @@ export function formatThreadProjectAndDepBadges(
  */
 export function buildActiveProjectLineVariants(
   ledger: Ledger,
-  opts?: { role?: ResidentRoleRow; roleThreads?: ThreadRow[] },
+  opts?: { role?: ResidentRoleRow; roleThreads?: ThreadRow[]; now?: number },
 ): string[] {
   if (!ledger.projects?.list) return [];
   let activeProjects = ledger.projects.list({ status: "active" });
@@ -166,7 +166,9 @@ export function buildActiveProjectLineVariants(
     if (activeProjects.length === 0) return [];
   }
 
-  const allUnarchivedThreads = ledger.threads?.list ? ledger.threads.list({ forRouting: true }) : [];
+  const allUnarchivedThreads = ledger.threads?.list
+    ? ledger.threads.list({ forRouting: true, ...(opts?.now !== undefined ? { now: opts.now } : {}) })
+    : [];
   const statusMap = ledger.deps?.statusByThreads ? ledger.deps.statusByThreads() : new Map();
   const shown = activeProjects.slice(0, 3);
   const extra = activeProjects.length - shown.length;
@@ -196,6 +198,7 @@ export function buildFocusedProjectBriefExtension(
   ledger: Ledger,
   thread: ThreadRow,
   activeOwnerRole: ResidentRoleRow | null,
+  now?: number,
 ): {
   headerBadges: string;
   projectLine: string | null;
@@ -297,7 +300,7 @@ export function buildFocusedProjectBriefExtension(
     ]);
     const statusMap = ledger.deps?.statusByThreads ? ledger.deps.statusByThreads() : new Map();
     const siblings = ledger.threads
-      .list({ forRouting: true })
+      .list({ forRouting: true, ...(now !== undefined ? { now } : {}) })
       .filter(
         (t) =>
           t.projectId === activeProject.projectId &&
