@@ -5828,6 +5828,15 @@ document.addEventListener('keydown', (event) => {
       return;
     }
   }
+  if (event.key === 'Escape' && !$('#dialog').open && !$('#confirm-dialog').open) {
+    const openMenus = [...document.querySelectorAll('.sidebar-menu[open]')];
+    if (openMenus.length) {
+      event.preventDefault();
+      for (const menu of openMenus) menu.open = false;
+      openMenus[0]?.querySelector('summary')?.focus();
+      return;
+    }
+  }
   if (!detailsOverlay || $('#dialog').open) return;
   if (event.key === 'Escape') {
     event.preventDefault();

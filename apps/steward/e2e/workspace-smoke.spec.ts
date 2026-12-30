@@ -831,11 +831,16 @@ test.describe("Workspace browser smoke suite", () => {
     const row = page.locator("#thread-list .thread-row-shell",{hasText:"Cleanup in progress"});
     await row.hover();
     await row.locator("summary").click();
+    await expect(row.locator("details.sidebar-menu")).toHaveAttribute("open", "");
+    await page.keyboard.press("Escape");
+    await expect(row.locator("details.sidebar-menu")).not.toHaveAttribute("open", "");
+    await row.locator("summary").click();
     await row.locator('[data-action="delete-thread"]').click();
     const status = page.locator(".archive-confirm [role=status]");
     const confirm = page.locator('[data-action="delete-thread-confirm"]');
     await expect(status).toContainText(/等待清理回执|Waiting for cleanup/i);
     await expect(confirm).toBeDisabled();
+    await expect(page.locator('.archive-confirm [data-action="close-dialog"]')).toBeEnabled();
     await expect(page.locator(".archive-confirm [role=alert]")).toHaveCount(0);
     server.db.exec("UPDATE sh_thread_deletion SET status='incomplete',error='timeout' WHERE jobId='job'");
     expect(exportSnapshot).toThrow(/thread deletions/);

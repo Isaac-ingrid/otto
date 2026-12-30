@@ -40,15 +40,16 @@ export function createThreadCleanupModal({
       if (status !== 200 || !data) return toast(t('actionFailed'));
       const prior = thread.deletion;
       const dialog = state.dialog = { type: 'delete-thread', threadId, title: data.title ?? thread.title, data, wasSelected: state.selected === threadId,
-        saving: Boolean(prior), retry: false, token: prior?.requestId ?? uuid(), revision: prior?.revision ?? data.revision };
+        saving: false, polling: Boolean(prior), retry: false, token: prior?.requestId ?? uuid(), revision: prior?.revision ?? data.revision };
       bumpDialog();
       if (prior) await watchDeletion(dialog, { status: 'pending', jobId: prior.jobId }, true);
     } catch { toast(t('actionFailed')); }
   }
 
   function deletionSection() {
-    const { data, title, saving, changed, retry, error } = state.dialog;
-    const blocked = !saving && !retry && !data.canDelete;
+    const { data, title, saving, polling, changed, retry, error } = state.dialog;
+    const busy = Boolean(saving || polling);
+    const blocked = !busy && !retry && !data.canDelete;
     const details = deletionEffects(data.impact).map(({ key, count }) => cleanupLabel(key, count));
     return h('div', { class: 'archive-confirm' },
       h('strong', null, title),
@@ -58,11 +59,11 @@ export function createThreadCleanupModal({
       blocked ? h('div', { role: 'alert' }, h('p', null, t('deleteBlocked')),
         h('ul', null, data.deleteBlockers.map(key => h('li', null, cleanupLabel(key))))) : null,
       h('p', { class: 'delete-warning' }, t('deleteWarning')),
-      saving || retry ? h('p', { role: 'status' }, t(saving ? 'deletePending' : 'deleteIncomplete'),
+      busy || retry ? h('p', { role: 'status' }, t(busy ? 'deletePending' : 'deleteIncomplete'),
         error ? ' ' + cleanupLabel(error) : '') : null,
       h('div', { class: 'dialog-actions confirm-actions' },
         h('button', { type: 'button', class: 'button', disabled: saving, dataset: { action: 'close-dialog' } }, t('actionCancel')),
-        h('button', { type: 'button', class: 'button danger', disabled: saving || blocked,
+        h('button', { type: 'button', class: 'button danger', disabled: busy || blocked,
           dataset: { action: 'delete-thread-confirm' } }, t(retry ? 'retry' : 'deleteConfirm'))));
   }
 
@@ -91,6 +92,9 @@ export function createThreadCleanupModal({
   }
 
   async function watchDeletion(dialog, data, immediate = false) {
+    dialog.polling = true;
+    dialog.saving = false;
+    bumpDialog();
     try {
       while (data?.status === 'pending') {
         if (!immediate) await new Promise(resolve => setTimeout(resolve, 750));
@@ -104,6 +108,7 @@ export function createThreadCleanupModal({
     } catch {
       dialog.error = 'cleanup_failed';
     } finally {
+      dialog.polling = false;
       if (state.dialog === dialog && dialog.error) {
         dialog.retry = true;
         dialog.saving = false;
@@ -114,7 +119,7 @@ export function createThreadCleanupModal({
 
   async function confirmDeletion() {
     const dialog = state.dialog;
-    if (dialog?.type !== 'delete-thread' || dialog.saving || (!dialog.retry && !dialog.data.canDelete)) return;
+    if (dialog?.type !== 'delete-thread' || dialog.saving || dialog.polling || (!dialog.retry && !dialog.data.canDelete)) return;
     const { threadId, revision, token } = dialog;
     dialog.saving = true;
     dialog.error = null;

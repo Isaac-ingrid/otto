@@ -111,11 +111,12 @@ export function renderThreadTreeNode({
   workerHrefFor = (wid) => `/app/threads/${thread.id}/workers/${wid}`,
   showProjectBadge = true,
 }) {
-  const blocked = thread.frozen ? 'cleanup_takeover' : thread.archiving ? 'cleanup_archiving'
-    : activity.executing ? 'archiveActiveHint' : null;
+  const blocked = thread.deletion ? 'cleanup_deleting' : thread.frozen ? 'cleanup_takeover'
+    : thread.archiving ? 'cleanup_archiving' : activity.executing ? 'archiveActiveHint' : null;
   const archiveButton = (quick) => h('button', {
     type: 'button', class: quick ? 'thread-quick' : 'menu-archive',
-    disabled: Boolean(thread.deletion) || (!thread.archived && Boolean(blocked)), title: blocked ? t(blocked) : null,
+    disabled: Boolean(thread.deletion) || (!thread.archived && Boolean(blocked)),
+    title: thread.deletion ? t('cleanup_deleting') : (!thread.archived && blocked ? t(blocked) : null),
     dataset: { action: thread.archived ? 'unarchive-thread' : 'quick-archive', thread: thread.id },
   }, t(thread.archived ? 'sidebarRestore' : 'archiveThread'));
   const deleteButton = (quick) => h('button', {
