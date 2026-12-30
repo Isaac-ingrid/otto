@@ -13,6 +13,13 @@ with `threadId`, and tool-less `POST /app/api/side-ask` `/btw`) are contract-ver
 chat, `/btw` side-ask badge, and Home `focused`/`all` fold pills). Passkeys and production sign-in
 are not accepted here.
 
+ADR-0035 sidebar checks run separately with
+`corepack pnpm -C apps/steward exec playwright test e2e/workspace-smoke.spec.ts --project=chromium --grep "Sidebar folds|Thread navigation"`.
+Use the group headings, scoped search, row actions, toast restore and mobile menu. Check read
+receipts, Home selection, preview thresholds and archive state. The two-runtime
+`thread-archive-cleanup.test.ts` covers cleanup-impact, archive-preview and archive-batch
+including changed inputs, replay and project scope. Permanent deletion is outside this journey.
+
 The ADR-0023 alternate owner entry point has a dedicated browser journey:
 `corepack pnpm -C apps/steward exec playwright test e2e/local-first.spec.ts --project=chromium`.
 A password-authenticated owner with no model key uses a scripted Connector hello, downloads the

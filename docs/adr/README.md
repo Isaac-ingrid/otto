@@ -6,7 +6,7 @@ Check the implementation and linked tests for what runs today. [Plans](../plan/R
 preserve delivery context. Coverage identifies a test entry point, separate from any
 recorded run or deployment. “Recorded” refers to the original ADR’s stated scope.
 
-The [schema](../../apps/steward/src/schema.ts) and [verification manifest](../../apps/steward/src/prod-verify-manifest.ts) now reach `093_bounded_media_annotations`. ADR-0030 uses migration 091. ADR-0031 keeps machine snapshots in memory. ADR-0019 and ADR-0032 share migration 092 for frozen screenshot copies and moderated feedback. ADR-0033 adds private media metadata and timeline annotations in 093.
+The [schema](../../apps/steward/src/schema.ts) and [verification manifest](../../apps/steward/src/prod-verify-manifest.ts) now reach `094_thread_deletion_and_usage_attribution`. ADR-0030 uses migration 091. ADR-0031 keeps machine snapshots in memory. ADR-0019 and ADR-0032 share migration 092 for frozen screenshot copies and moderated feedback. ADR-0033 adds private media metadata and timeline annotations in 093.
 
 | ADR | Decision | Implementation | Verification |
 | --- | --- | --- | --- |
@@ -44,3 +44,4 @@ The [schema](../../apps/steward/src/schema.ts) and [verification manifest](../..
 | [ADR-0032: 受控外部产物反馈与团队标注收件箱](0032-moderated-external-artifact-feedback.md) | Accepted | Implemented | Recorded |
 | [ADR-0033: 有界媒体存储与时间轴标注](0033-bounded-media-storage-and-temporal-annotations.md) | Accepted | Implemented | Recorded |
 | [ADR-0034: 工作区布局与视觉系统演进](0034-workspace-ui-redesign-and-visual-system.md) | Accepted | Implemented | [Browser](../../apps/steward/e2e/council-playbook.spec.ts) |
+| [ADR-0035: 事项栏、归档与永久删除](0035-sidebar-lifecycle-and-thread-deletion.md) | Accepted | P0–P2 implemented (094) | [Archive](../../apps/steward/test/thread-archive-cleanup.test.ts) |
