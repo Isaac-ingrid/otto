@@ -75,7 +75,7 @@ export function executionSections({
         type: 'button', class: 'button quiet',
         disabled: thread.deletion || thread.frozen || archiving || (!thread.archived && hasActive) ? true : null,
         title: thread.deletion ? t('cleanup_deleting') : (!thread.archived && hasActive ? t('archiveActiveHint') : null),
-        dataset: { action: thread.archived ? 'unarchive-thread' : 'quick-archive', thread: thread.id, focus: `archive:${thread.id}` },
+        dataset: { action: thread.archived ? 'unarchive-thread' : 'archive-thread', thread: thread.id, focus: `archive:${thread.id}` },
       }, icon('archive'), t(thread.archived ? (archiving ? 'unarchivingThread' : 'unarchiveThread') : (archiving ? 'archivingThread' : 'archiveThread'))),
       h('button', {
         type: 'button', class: 'button danger',

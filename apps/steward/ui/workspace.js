@@ -6231,8 +6231,8 @@ document.addEventListener('click', async (event) => {
     case 'thread-details':
       select(dataset.thread);
       return openDetails();
-    case 'quick-archive': return void quickArchive(dataset.thread);
-    case 'archive-thread': return void archiveThread(dataset.thread, true, 'auto');
+    case 'quick-archive':
+    case 'archive-thread': return void quickArchive(dataset.thread);
     case 'unarchive-thread': return void archiveThread(dataset.thread, false);
     case 'rotate-thread-session': return void rotateThreadSession(dataset.thread);
     case 'archive-confirm-keep': return void archiveThread(dataset.thread, true, 'keep');
